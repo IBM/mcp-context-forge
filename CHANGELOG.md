@@ -70,6 +70,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Fixed
+
+- Gateway catalog refresh (`POST /gateways/{id}/tools/refresh` and the other callers of `_reconcile_gateway_catalog`) no longer discards in-place tool updates when the same pass also removes stale items. The gateway is now expired per collection instead of as a whole, so pending `input_schema`/`description` updates survive and the reported `tools_updated` count matches the stored rows ([#7273](https://github.com/IBM/mcp-context-forge/issues/7273), [#7152](https://github.com/IBM/mcp-context-forge/issues/7152), [#7322](https://github.com/IBM/mcp-context-forge/pull/7322)).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
