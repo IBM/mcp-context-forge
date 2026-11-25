@@ -1217,8 +1217,40 @@ def _should_trace_request_path(path: str) -> bool:
     return False
 
 
-# OpenTelemetryRequestMiddleware owns the HTTP server span. FastAPI native tracing emits a duplicate sibling span.
-FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"tracing": False}
+def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
+    """Return whether OpenTelemetryRequestMiddleware creates the server span for the request.
+
+    FastAPI native tracing calls this predicate as ``TelemetryConfig["exclude"]``. FastAPI skips
+    its own server span when the predicate returns ``True``, so each request gets 1 server span.
+
+    Args:
+        scope: ASGI connection scope.
+
+    Returns:
+        bool: ``True`` for HTTP requests to a traced path while gateway OTEL tracing is active.
+
+    Examples:
+        >>> from unittest.mock import patch
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/tools/abc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        False
+    """
+
+    if scope.get("type") != "http" or not otel_tracing_enabled():
+        return False
+    return _should_trace_request_path(str(scope.get("path", "") or ""))
+
+
+FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"exclude": gateway_owns_request_span}
 
 
 class OpenTelemetryRequestMiddleware:

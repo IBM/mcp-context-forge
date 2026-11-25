@@ -26,6 +26,7 @@ from mcpgateway.observability import (
     create_span,
     extract_baggage_span_attribute_policy,
     FASTAPI_TELEMETRY_CONFIG,
+    gateway_owns_request_span,
     inject_trace_context_headers,
     init_telemetry,
     otel_context_active,
@@ -1135,14 +1136,33 @@ def test_upstream_request_context_is_a_noop_without_otel_baggage(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("telemetry_kwargs", "expected_server_span_scopes"),
+    ("scope", "tracing_enabled", "expected"),
     [
-        pytest.param({"telemetry": FASTAPI_TELEMETRY_CONFIG}, ["mcp-gateway"], id="gateway-config"),
-        pytest.param({}, ["fastapi", "mcp-gateway"], id="fastapi-default"),
+        pytest.param({"type": "http", "path": "/rpc"}, True, True, id="traced-path"),
+        pytest.param({"type": "http", "path": "/servers/abc123/mcp"}, True, True, id="server-alias"),
+        pytest.param({"type": "http", "path": "/tools/abc"}, True, False, id="rest-route"),
+        pytest.param({"type": "websocket", "path": "/rpc"}, True, False, id="websocket"),
+        pytest.param({"type": "http", "path": "/rpc"}, False, False, id="gateway-tracing-off"),
+        pytest.param({"type": "http"}, True, False, id="missing-path"),
     ],
 )
-def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, telemetry_kwargs, expected_server_span_scopes):
-    """FASTAPI_TELEMETRY_CONFIG removes the duplicate server span that FastAPI native tracing adds by default."""
+def test_gateway_owns_request_span(monkeypatch, scope, tracing_enabled, expected):
+    """FastAPI skips its server span only when OpenTelemetryRequestMiddleware creates one."""
+    monkeypatch.setattr(observability, "_TRACER", MagicMock() if tracing_enabled else None)
+
+    assert gateway_owns_request_span(scope) is expected
+
+
+@pytest.mark.parametrize(
+    ("telemetry_kwargs", "method", "path", "expected_server_spans"),
+    [
+        pytest.param({"telemetry": FASTAPI_TELEMETRY_CONFIG}, "POST", "/rpc", [("mcp-gateway", "POST /rpc")], id="gateway-config-traced-path"),
+        pytest.param({"telemetry": FASTAPI_TELEMETRY_CONFIG}, "GET", "/tools/abc", [("fastapi", "GET /tools/{tool_id}")], id="gateway-config-rest-route"),
+        pytest.param({}, "POST", "/rpc", [("fastapi", "POST /rpc"), ("mcp-gateway", "POST /rpc")], id="fastapi-default-traced-path"),
+    ],
+)
+def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, telemetry_kwargs, method, path, expected_server_spans):
+    """FASTAPI_TELEMETRY_CONFIG removes the duplicate server span and keeps FastAPI spans on other routes."""
     otel_trace = pytest.importorskip("opentelemetry.trace")
     trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")
     export_sdk = pytest.importorskip("opentelemetry.sdk.trace.export")
@@ -1161,15 +1181,18 @@ def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch
 
     app = FastAPI(**telemetry_kwargs)
 
-    @app.get("/health")
-    async def health():
+    @app.post("/rpc")
+    async def rpc():
         return {"ok": True}
 
-    traced_app = OpenTelemetryRequestMiddleware(app, should_trace_request_path=lambda _path: True)
-    response = TestClient(traced_app).get("/health")
+    @app.get("/tools/{tool_id}")
+    async def get_tool(tool_id: str):
+        return {"id": tool_id}
+
+    app.add_middleware(OpenTelemetryRequestMiddleware)
+    response = TestClient(app).request(method, path)
     provider.force_flush()
 
     assert response.status_code == 200
     server_spans = [span for span in exporter.get_finished_spans() if span.kind == otel_trace.SpanKind.SERVER]
-    assert sorted(span.instrumentation_scope.name for span in server_spans) == expected_server_span_scopes
-    assert {span.name for span in server_spans} == {"GET /health"}
+    assert sorted((span.instrumentation_scope.name, span.name) for span in server_spans) == expected_server_spans
