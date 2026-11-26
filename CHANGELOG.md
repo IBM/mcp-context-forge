@@ -45,6 +45,14 @@
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 
+### Breaking Changes
+
+- **API token lifecycle hardening (breaking for `/tokens` clients)** - Deactivating a token and changing its scope now follow the rules of the issued bearer, which carries its scope and stays valid until its JTI is revoked.
+    - `PUT /tokens/{token_id}` with `is_active=false` now revokes the token, so the issued bearer stops working immediately. Before, it only hid the token from listings.
+    - Deactivation is permanent. `PUT /tokens/{token_id}` with `is_active=true` on a deactivated token returns HTTP 400.
+    - `POST /tokens` and `POST /tokens/teams/{team_id}` with `is_active=false` return HTTP 400. Before, they returned a bearer for a token marked inactive.
+    - `PUT /tokens/{token_id}` with a `scope` that differs from the issued scope (`server_id`, permissions, IP, time or usage restrictions) returns HTTP 400. Resending the issued scope is accepted.
+    - To reactivate a token or change its scope, create a new token and revoke the old one.
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 
