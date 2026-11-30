@@ -7,7 +7,6 @@ Tests for the killable worker pool shared by jq and schema validation.
 """
 
 # Standard
-import multiprocessing
 import os
 import re
 import threading
@@ -303,11 +302,23 @@ def test_discard_hands_the_executor_one_idle_permit_per_killed_worker():
     assert instance._current_executor() is None  # pylint: disable=protected-access
 
 
-def test_shutdown_during_a_rebuild_kills_the_pool_the_rebuild_publishes():
+def test_shutdown_during_a_rebuild_kills_the_pool_the_rebuild_publishes(monkeypatch):
     """Shutdown that lands mid-rebuild must not let the rebuilt pool outlive it."""
     instance = SandboxPool(name="test", workers_fn=lambda: 1, timeout_fn=lambda: 0.1, initializer=_slow_init)
     instance.start()
     _kill_pool(instance)
+    real_build_warm = instance._build_warm  # pylint: disable=protected-access
+    rebuild_started = threading.Event()
+    rebuilt_workers = []
+
+    def observed_build_warm(workers):
+        """Flag that the rebuild is under way and remember the workers it creates."""
+        rebuild_started.set()
+        pool = real_build_warm(workers)
+        rebuilt_workers.extend(pool._processes.values())  # pylint: disable=protected-access
+        return pool
+
+    monkeypatch.setattr(instance, "_build_warm", observed_build_warm)
     outcome = []
 
     def rebuild_and_call():
@@ -319,13 +330,17 @@ def test_shutdown_during_a_rebuild_kills_the_pool_the_rebuild_publishes():
 
     thread = threading.Thread(target=rebuild_and_call)
     thread.start()
-    time.sleep(0.1)  # inside the warm-up, before the new pool is published
-    instance.shutdown()
+    assert rebuild_started.wait(timeout=5.0)
+    instance.shutdown()  # lands while the rebuild still holds the build lock
     thread.join()
 
     assert instance._current_executor() is None  # pylint: disable=protected-access
     assert outcome  # the caller got an answer or an error, never a hang
-    assert not multiprocessing.active_children(), "the rebuilt pool's workers survived shutdown"
+    assert rebuilt_workers
+    deadline = time.monotonic() + 5.0
+    while any(worker.is_alive() for worker in rebuilt_workers) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not any(worker.is_alive() for worker in rebuilt_workers), "the rebuilt pool's workers survived shutdown"
 
 
 def test_shutdown_kills_a_worker_running_a_runaway_call():
