@@ -19,6 +19,23 @@ from mcpgateway.schemas import _encode_auth_headers_list, A2AAgentCreate, A2AAge
 from mcpgateway.utils.services_auth import decode_auth
 
 
+@pytest.mark.parametrize("value", ["none", "NONE", "NoNe"])
+def test_nested_tool_none_auth_normalized(value):
+    """Nested tool authentication uses the canonical no-auth value."""
+    # First-Party
+    from mcpgateway.schemas import AuthenticationValues
+
+    assert AuthenticationValues(auth_type=value).auth_type == ""
+    assert AuthenticationValues().auth_type is None
+    create = ToolCreate(name="test", url="https://example.com", request_type="POST", auth={"auth_type": value})
+    update = ToolUpdate(auth={"auth_type": value})
+    assert create.auth.auth_type == ""
+    assert update.auth.auth_type == ""
+    assert ToolUpdate().auth is None
+    with pytest.raises(ValidationError):
+        ToolUpdate(auth={"auth_type": "OAuth"})
+
+
 def test_gateway_create_authheaders_multi_duplicate(caplog):
     caplog.set_level("WARNING", logger="mcpgateway.schemas")
     gateway = GatewayCreate(

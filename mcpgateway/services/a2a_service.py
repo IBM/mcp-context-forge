@@ -2844,8 +2844,12 @@ class A2AAgentService(BaseService):
         if not request_headers or not agent_passthrough_headers:
             return {}, {}
 
+        # First-Party
+        from mcpgateway.utils.verify_credentials import _resolve_auth_header_name
+
+        auth_header = _resolve_auth_header_name(settings).lower()
         whitelist_lower = {h.lower() for h in agent_passthrough_headers}
-        whitelisted_headers = {k: v for k, v in request_headers.items() if k in whitelist_lower}
+        whitelisted_headers = {k: v for k, v in request_headers.items() if k.lower() in whitelist_lower and k.lower() != auth_header}
 
         # Plugin hooks ALWAYS get sanitized headers (no sensitive headers ever)
         plugin_headers = _filter_sensitive_headers(whitelisted_headers)

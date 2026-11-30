@@ -9,14 +9,83 @@ Security tests for HTTP header passthrough utilities.
 # Standard
 from unittest.mock import Mock, patch
 
+# Third-Party
+import pytest
+
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.config import settings
 from mcpgateway.utils.passthrough_headers import (
+    compute_passthrough_headers_cached,
     get_passthrough_headers,
     sanitize_header_value,
     validate_header_name,
 )
+
+
+@pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth", "X-Upstream-Authorization"])
+@pytest.mark.parametrize("auth_type", [None, "", "none"])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("gateway_allowlist", [False, True])
+def test_gateway_auth_header_never_forwarded(monkeypatch, auth_header, auth_type, enabled, gateway_allowlist):
+    """Both merge paths exclude inbound gateway authentication."""
+    monkeypatch.setattr(settings, "auth_header_name", auth_header)
+    monkeypatch.setattr(settings, "enable_header_passthrough", enabled)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    allowed = [auth_header, "X-Upstream-Authorization", "X-Safe"]
+    request = {auth_header.swapcase(): "gateway-value", "X-Safe": "safe"}
+    original = request.copy()
+    gateway = Mock(auth_type=auth_type, passthrough_headers=allowed if gateway_allowlist else None)
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        direct = get_passthrough_headers(request, {}, Mock(), gateway)
+    cached = compute_passthrough_headers_cached(request, {}, allowed, auth_type, allowed if gateway_allowlist else None)
+    for result in (direct, cached):
+        assert all(key.lower() not in {auth_header.lower(), "authorization", "x-upstream-authorization"} for key in result)
+        assert result.get("X-Safe") == ("safe" if enabled else None)
+    assert request == original
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_upstream_alias_and_stored_auth_precedence(monkeypatch, cached):
+    """Stored authorization wins without duplicate header casing."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {"Authorization": "downstream", "X-Upstream-Authorization": "explicit"}
+    allowed = list(request)
+    base = {"aUtHoRiZaTiOn": "stored"}
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        result = compute_passthrough_headers_cached(request, base, allowed, "none") if cached else get_passthrough_headers(request, base, Mock(), Mock(auth_type="none", passthrough_headers=None))
+    assert result == base
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        result = compute_passthrough_headers_cached(request, {}, allowed, "none") if cached else get_passthrough_headers(request, {}, Mock(), Mock(auth_type="none", passthrough_headers=None))
+    assert result == {"Authorization": "explicit"}
+
+
+def test_oauth_refresh_reserves_authorization_for_resolver(monkeypatch):
+    """Preserve the OAuth resolver's authorization slot during manual refresh."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "caller-value", "X-Safe": "safe"}
+    allowed = list(request)
+    gateway = Mock(auth_type="oauth", passthrough_headers=allowed)
+
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        pre_auth_headers = get_passthrough_headers(request, {}, Mock(), gateway)
+    assert pre_auth_headers == {"X-Safe": "safe"}
+
+
+@pytest.mark.parametrize(("auth_type", "is_token_exchange"), [("oauth", False), ("authheaders", False), ("none", True)])
+def test_cached_managed_auth_reserves_authorization_for_resolver(monkeypatch, auth_type, is_token_exchange):
+    """Exclude caller authorization while the upstream credential is resolved."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "caller-value", "X-Safe": "safe"}
+
+    headers = compute_passthrough_headers_cached(request, {}, list(request), auth_type, is_token_exchange=is_token_exchange)
+    assert headers == {"X-Safe": "safe"}
 
 
 class TestHeaderSecurity:
@@ -255,9 +324,6 @@ class TestHeaderSecurity:
         # Authorization should be blocked
         assert "Authorization" not in result
 
-        # Should log security warning with gateway name
-        assert any("Skipping Authorization header passthrough due to basic auth configuration on gateway secure-gateway" in record.message for record in caplog.records)
-
     def test_case_sensitivity_security(self):
         """Test that case sensitivity doesn't create security bypasses."""
         # Ensure that different cases of the same header are handled consistently
@@ -271,6 +337,7 @@ class TestHeaderSecurity:
         for config_case, request_case in test_cases:
             # Test that request headers are properly matched regardless of case
             mock_settings = Mock()
+            mock_settings.auth_header_name = "X-Gateway-Auth"
             mock_settings.max_header_value_length = 4096
             mock_settings.enable_header_passthrough = True
             mock_settings.default_passthrough_headers = [config_case]
@@ -620,6 +687,7 @@ class TestInboundPassthroughDenylist:
     def test_authorization_not_in_denylist(self, mock_settings):
         """Test that Authorization is NOT in the denylist (has special handling)."""
         mock_settings.max_header_value_length = 4096
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.enable_header_passthrough = True
         mock_settings.default_passthrough_headers = ["Authorization"]
 

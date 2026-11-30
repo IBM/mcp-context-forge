@@ -26,6 +26,8 @@ When clients make requests through ContextForge, certain headers (like authentic
 
 **The header passthrough feature is disabled by default for security.** You must explicitly enable it:
 
+The configured `AUTH_HEADER_NAME` is never forwarded from inbound requests, even when allowlisted or when sensitive header passthrough is enabled. A distinct `Authorization` header can be forwarded under an allowlist or by a legacy `auth_type=none` registration. `X-Upstream-Authorization` supplies an upstream `Authorization` header without general passthrough when no stored upstream credential takes precedence. This alias is unavailable when it is the configured gateway authentication header. New tool writes normalize `auth_type=none` to no auth.
+
 ```bash
 # Enable the feature (disabled by default)
 ENABLE_HEADER_PASSTHROUGH=true
@@ -218,7 +220,7 @@ For gateways, the system follows this priority order:
 2. **Global configuration** (from database)
 3. **Environment variable defaults** (lowest priority)
 
-For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted.
+For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted. The configured gateway authentication header is excluded in either case.
 
 ### Example Flow
 
@@ -544,7 +546,7 @@ sequenceDiagram
 - ✅ **Check**: Did you restart the gateway after setting the flag?
 - ✅ **Check**: Are you seeing "Header passthrough is disabled" in debug logs?
 
-**Note**: `X-Upstream-Authorization` is renamed regardless of the `ENABLE_HEADER_PASSTHROUGH` flag, except for gateways with a gateway-managed credential (`oauth`, `bearer`, `basic`, `authheaders`). If only `X-Upstream-Authorization` is missing, check the transport-specific notes below.
+**Note**: `X-Upstream-Authorization` is renamed regardless of the `ENABLE_HEADER_PASSTHROUGH` flag, unless it is the gateway authentication header or an upstream credential takes precedence. If only `X-Upstream-Authorization` is missing, check the transport-specific notes below.
 
 **Other Causes**:
 

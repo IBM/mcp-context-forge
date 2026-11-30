@@ -4498,7 +4498,13 @@ class ToolService(BaseService):
 
             # Forward passthrough headers if configured
             if gateway.passthrough_headers and request_headers:
+                # First-Party
+                from mcpgateway.utils.verify_credentials import _resolve_auth_header_name
+
+                inbound_auth_header = _resolve_auth_header_name(settings).lower()
                 for header_name in gateway.passthrough_headers:
+                    if header_name.lower() == inbound_auth_header:
+                        continue
                     header_value = request_headers.get(header_name.lower()) or request_headers.get(header_name)
                     if header_value:
                         headers[header_name] = header_value

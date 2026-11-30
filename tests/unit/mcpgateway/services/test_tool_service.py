@@ -11133,6 +11133,38 @@ class TestInvokeToolDirect:
         return mock_fresh_session
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth"])
+    async def test_direct_proxy_excludes_inbound_auth(self, tool_service, mock_direct_gateway, auth_header):
+        """Direct proxy excludes gateway authentication and keeps allowed headers."""
+        mock_direct_gateway.passthrough_headers = [auth_header.swapcase(), "X-Safe"]
+        session = AsyncMock()
+        session.session.call_tool = AsyncMock(return_value=MagicMock())
+        captured = {}
+
+        @asynccontextmanager
+        async def client(**kwargs):
+            captured.update(kwargs["headers"])
+            yield session
+
+        with (
+            patch("mcpgateway.services.tool_service.fresh_db_session", self._make_fresh_db_session(mock_direct_gateway)),
+            patch("mcpgateway.services.tool_service.settings") as mock_settings,
+            patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
+            patch("mcpgateway.services.tool_service.build_gateway_auth_headers", return_value={"Authorization": "stored"}),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", client),
+        ):
+            mock_settings.auth_header_name = auth_header
+            mock_settings.mcpgateway_direct_proxy_enabled = True
+            mock_settings.mcpgateway_direct_proxy_timeout = 30
+            await tool_service.invoke_tool_direct(
+                gateway_id="gw-direct-1", name="remote_tool", arguments={}, user_email="user@example.com", token_teams=[],
+                request_headers={auth_header.lower(): "inbound", "x-safe": "safe"},
+            )
+        assert captured["Authorization"] == "stored"
+        assert captured["X-Safe"] == "safe"
+        assert all(key.lower() != auth_header.lower() for key in captured if key != "Authorization")
+
+    @pytest.mark.asyncio
     async def test_invoke_tool_direct_success(self, tool_service, mock_direct_gateway):
         """Happy path: gateway found, direct_proxy mode, access allowed, tool call succeeds."""
         expected_result = MagicMock()
