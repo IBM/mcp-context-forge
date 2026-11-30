@@ -37,6 +37,7 @@ def mock_db():
     """Create a mock database session."""
     db = MagicMock(spec=Session)
     db.execute = MagicMock()
+    db.get = MagicMock(return_value=None)  # no existing TokenRevocation row by default
     db.add = MagicMock()
     db.commit = MagicMock()
     db.refresh = MagicMock()
@@ -1168,6 +1169,30 @@ class TestTokenCatalogService:
             mock_db.add.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_update_token_with_reordered_scope_lists_is_noop(self, token_service, mock_db, mock_api_token):
+        """Resending permissions and IP restrictions in a different order is not a scope change."""
+        mock_api_token.server_id = "server-123"
+        mock_api_token.resource_scopes = ["tools.read", "resources.read"]
+        mock_api_token.ip_restrictions = ["192.168.1.0/24", "10.0.0.0/8"]
+        mock_api_token.time_restrictions = {}
+        mock_api_token.usage_limits = {}
+        reordered = TokenScope(server_id="server-123", permissions=["resources.read", "tools.read"], ip_restrictions=["10.0.0.0/8", "192.168.1.0/24"])
+
+        with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = mock_api_token
+
+            await token_service.update_token(
+                token_id="token-123",
+                user_email="test@example.com",
+                scope=reordered,
+                caller_permissions=["tools.read", "resources.read"],
+            )
+
+            assert mock_api_token.resource_scopes == ["tools.read", "resources.read"]
+            assert mock_api_token.ip_restrictions == ["192.168.1.0/24", "10.0.0.0/8"]
+            mock_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "changed_field, new_value",
         [
@@ -1245,6 +1270,24 @@ class TestTokenCatalogService:
 
             assert mock_api_token.is_active is False
             mock_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_revoke_token_after_deactivation_adds_no_second_revocation(self, token_service, mock_db, mock_api_token):
+        """Revoking a token whose JTI is already revoked adds no second row and still invalidates the cache."""
+        mock_api_token.is_active = False
+        mock_db.get.return_value = MagicMock(spec=TokenRevocation)
+
+        with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = mock_api_token
+
+            with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as mock_invalidate:
+                result = await token_service.revoke_token("token-123", "test@example.com", "test@example.com")
+
+        assert result is True
+        mock_db.get.assert_called_once_with(TokenRevocation, "jti-123")
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_called_once()
+        mock_invalidate.assert_awaited_once_with("jti-123")
 
     @pytest.mark.asyncio
     async def test_update_token_reactivate_rejected(self, token_service, mock_db, mock_api_token):

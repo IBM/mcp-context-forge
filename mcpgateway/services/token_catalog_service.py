@@ -331,6 +331,9 @@ class TokenCatalogService:
     def _scope_differs(token: EmailApiToken, scope: TokenScope) -> bool:
         """Check whether a requested scope differs from the scope stored on a token.
 
+        ``permissions`` and ``ip_restrictions`` are compared as sets, because the order of their
+        entries carries no meaning.
+
         Args:
             token: Stored token record
             scope: Requested scope
@@ -347,11 +350,14 @@ class TokenCatalogService:
             True
             >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.read"], ip_restrictions=["10.0.0.0/8"]))
             True
+            >>> stored.resource_scopes = ["tools.read", "tools.execute"]
+            >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.execute", "tools.read"]))
+            False
         """
         return (
             scope.server_id != token.server_id
-            or scope.permissions != (token.resource_scopes or [])
-            or scope.ip_restrictions != (token.ip_restrictions or [])
+            or set(scope.permissions) != set(token.resource_scopes or [])
+            or set(scope.ip_restrictions) != set(token.ip_restrictions or [])
             or scope.time_restrictions != (token.time_restrictions or {})
             or scope.usage_limits != (token.usage_limits or {})
         )
@@ -900,6 +906,9 @@ class TokenCatalogService:
 
         Raises:
             ValueError: If token not found or name conflicts
+            PublicValidationError: If ``is_active`` is True for a deactivated token (a deactivated token
+                is revoked and cannot be reactivated), or if ``scope`` differs from the scope the token
+                was issued with (the scope is signed into the issued JWT and cannot be changed).
 
         Examples:
             >>> service = TokenCatalogService(None)  # Would use real DB session
@@ -952,7 +961,9 @@ class TokenCatalogService:
     async def _revoke_token_record(self, token: EmailApiToken, revoked_by: str, reason: Optional[str]) -> None:
         """Mark a token inactive, blacklist its JTI and invalidate the auth cache.
 
-        Commits the session, including any other pending changes on the session.
+        Idempotent: a JTI that is already blacklisted is not added again, since ``TokenRevocation.jti``
+        is the primary key. The cache is invalidated on every call. Commits the session, including any
+        other pending changes on the session.
 
         Args:
             token: Token record to revoke
@@ -964,7 +975,8 @@ class TokenCatalogService:
             >>> # await service._revoke_token_record(token, "admin@example.com", "reason")
         """
         token.is_active = False
-        self.db.add(TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason))
+        if self.db.get(TokenRevocation, token.jti) is None:
+            self.db.add(TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason))
         self.db.commit()
 
         # Invalidate auth cache synchronously so revoked tokens are rejected immediately

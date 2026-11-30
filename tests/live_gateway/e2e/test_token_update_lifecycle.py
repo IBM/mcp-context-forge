@@ -141,3 +141,13 @@ def test_delete_still_stops_issued_bearer(gateway: _Gateway, token: _Token) -> N
     assert gateway.client.delete(f"/tokens/{token.token_id}").status_code in (200, 204)
 
     assert _list_tools(gateway, token.bearer) == 401
+
+
+def test_delete_after_deactivate_succeeds(gateway: _Gateway, token: _Token) -> None:  # pylint: disable=redefined-outer-name
+    """Revoking an already deactivated token succeeds and the bearer stays rejected."""
+    assert gateway.client.put(f"/tokens/{token.token_id}", json={"is_active": False}).status_code == 200
+
+    response = gateway.client.delete(f"/tokens/{token.token_id}")
+
+    assert response.status_code in (200, 204)
+    assert _list_tools(gateway, token.bearer) == 401
