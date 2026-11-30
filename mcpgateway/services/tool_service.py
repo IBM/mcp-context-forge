@@ -1882,7 +1882,10 @@ class ToolService(BaseService):
             tool_dict["headers"] = _decrypt_tool_headers_for_runtime(headers)
             headers = tool_dict["headers"]
             can_view = requesting_user_is_admin
-            if not can_view and getattr(tool, "owner_email", None) == requesting_user_email:
+            # Owner access needs both identities present and equal: a null owner compared with
+            # an unidentified requester is ``None == None``, which must not grant access.
+            tool_owner_email = getattr(tool, "owner_email", None)
+            if not can_view and tool_owner_email and requesting_user_email and tool_owner_email == requesting_user_email:
                 can_view = True
             if (
                 not can_view
