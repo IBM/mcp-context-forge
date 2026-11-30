@@ -571,11 +571,14 @@ class TestUpdateToken:
 
     @pytest.mark.asyncio
     async def test_update_token_deactivate(self, mock_db, mock_current_user, mock_token_record):
-        """Test deactivating a token passes is_active=False to the service."""
+        """Test deactivating a token passes is_active=False to the service once tokens.revoke is held."""
         request = TokenUpdateRequest(is_active=False)
         mock_token_record.is_active = False
 
-        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
+        with (
+            patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class,
+            patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=True) as mock_check,
+        ):
             mock_service = mock_service_class.return_value
             mock_service.get_default_team_id = AsyncMock(return_value=None)
             mock_service.update_token = AsyncMock(return_value=mock_token_record)
@@ -585,6 +588,42 @@ class TestUpdateToken:
             assert response.is_active is False
             call_args = mock_service.update_token.call_args
             assert call_args[1]["is_active"] is False
+            mock_check.assert_awaited_once()
+            assert mock_check.await_args.args[1] == "tokens.revoke"
+
+    @pytest.mark.asyncio
+    async def test_update_token_deactivate_without_revoke_permission_denied(self, mock_db, mock_current_user):
+        """Deactivating revokes the JTI, so a caller without tokens.revoke gets 403 and nothing is written."""
+        request = TokenUpdateRequest(is_active=False)
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class, patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=False):
+            mock_service = mock_service_class.return_value
+            mock_service.update_token = AsyncMock()
+
+            with pytest.raises(HTTPException) as exc_info:
+                await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+            mock_service.update_token.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("update_kwargs", [{"name": "Renamed"}, {"description": "new"}, {"is_active": True}, {"is_active": None}])
+    async def test_update_token_without_deactivation_does_not_require_revoke(self, mock_db, mock_current_user, mock_token_record, update_kwargs):
+        """Only deactivation needs tokens.revoke. Other updates keep needing just tokens.update."""
+        request = TokenUpdateRequest(**update_kwargs)
+
+        with (
+            patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class,
+            patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=False) as mock_check,
+        ):
+            mock_service = mock_service_class.return_value
+            mock_service.get_default_team_id = AsyncMock(return_value=None)
+            mock_service.update_token = AsyncMock(return_value=mock_token_record)
+
+            await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            mock_check.assert_not_awaited()
+            mock_service.update_token.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_update_token_reactivate_rejected(self, mock_db, mock_current_user):
