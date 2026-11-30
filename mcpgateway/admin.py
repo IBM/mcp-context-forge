@@ -13485,6 +13485,7 @@ async def admin_add_gateway(
             owner_email=user_email,
             initialize_timeout=settings.httpx_admin_read_timeout,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
 
         # Provide specific guidance for OAuth Authorization Code flow
@@ -13642,6 +13643,7 @@ async def admin_update_gateway_rest(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         is_pending = _gateway_result_status(result) == "pending"
         # Keep accepted/success text in `message`; reserve `error` for failures.
@@ -13941,6 +13943,7 @@ async def admin_edit_gateway(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         is_pending = _gateway_result_status(result) == "pending"
         # Keep accepted/success text in `message`; reserve `error` for failures.

@@ -8412,6 +8412,7 @@ async def register_gateway(
             owner_email=user_email,
             visibility=visibility,
             user_id=get_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):
@@ -8552,6 +8553,7 @@ async def update_gateway(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):
