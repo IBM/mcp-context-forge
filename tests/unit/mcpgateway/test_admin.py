@@ -12539,11 +12539,36 @@ async def test_admin_get_user_edit_keeps_plain_name_readable(monkeypatch, mock_r
 
 
 @pytest.mark.asyncio
+async def test_admin_get_user_edit_renders_missing_full_name_as_empty(monkeypatch, mock_request, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email="a@example.com", full_name=None, is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("a%40example.com", mock_request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+
+    assert 'name="full_name" value=""' in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_admin_get_user_edit_escapes_root_path_in_update_url(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    request = Request({"type": "http", "headers": [], "root_path": "/gw&x"})
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email="a@example.com", full_name="A", is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("a%40example.com", request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+
+    assert 'hx-post="/gw&amp;x/admin/users/a%40example.com/update"' in response.body.decode()
+
+
+@pytest.mark.asyncio
 async def test_admin_add_team_members_escapes_error_messages(monkeypatch, mock_db, allow_permission):
     monkeypatch.setattr(settings, "email_auth_enabled", True)
-    payload_email = f"x{HTML_BREAKOUT}@example.com"
+    payload_emails = [f"x{i}{HTML_BREAKOUT}@example.com" for i in range(6)]
     request = MagicMock(spec=Request)
-    request.form = AsyncMock(return_value=FakeForm({"user_email": payload_email, "role": "member"}))
+    request.form = AsyncMock(return_value=FakeForm({"associatedUsers": payload_emails}))
 
     team_service = MagicMock()
     team_service.get_team_by_id = AsyncMock(return_value=SimpleNamespace(id="team-1", visibility="public"))
@@ -12558,9 +12583,10 @@ async def test_admin_add_team_members_escapes_error_messages(monkeypatch, mock_d
     response = await admin_add_team_members("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
     body = response.body.decode()
 
-    assert "user not found" in body
+    assert "6 error(s)" in body
+    assert "and 1 more" in body
     assert HTML_BREAKOUT_RAW not in body
-    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
+    assert body.count("&lt;b id=&quot;cfmarker&quot;&gt;") == 5
 
 
 @pytest.mark.asyncio
@@ -12575,12 +12601,13 @@ async def test_admin_update_team_member_role_escapes_email(monkeypatch, mock_db,
     team_service.update_member_role = AsyncMock(return_value=None)
     monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
 
-    request.state.token_teams = ["team-1"]
+    request.state = make_test_scope_request(["team-1"]).state
     response = await admin_update_team_member_role("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
     body = response.body.decode()
 
     assert "Role updated successfully" in body
     assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
 
 
 @pytest.mark.asyncio
@@ -12595,12 +12622,13 @@ async def test_admin_remove_team_member_escapes_email(monkeypatch, mock_db, allo
     team_service.remove_member_from_team = AsyncMock(return_value=True)
     monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
 
-    request.state.token_teams = ["team-1"]
+    request.state = make_test_scope_request(["team-1"]).state
     response = await admin_remove_team_member("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
     body = response.body.decode()
 
     assert "removed successfully" in body
     assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
 
 
 @pytest.mark.asyncio
@@ -12616,6 +12644,7 @@ async def test_admin_approve_join_request_escapes_member_email(monkeypatch, mock
 
     assert "approved" in body.lower()
     assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
 
 
 @pytest.mark.asyncio

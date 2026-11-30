@@ -8925,9 +8925,9 @@ async def admin_get_user_edit(
             # This is not a password value; suppress Bandit false positive B105.
             password_requirements_html = ""  # nosec B105
 
-        safe_email = html.escape(user_obj.email, quote=True)
-        safe_full_name = html.escape(user_obj.full_name or "", quote=True)
-        safe_update_url = html.escape(f"{root_path}/admin/users/{urllib.parse.quote(decoded_email, safe='')}/update", quote=True)
+        safe_email = html.escape(user_obj.email)
+        safe_full_name = html.escape(user_obj.full_name or "")
+        safe_update_url = html.escape(f"{root_path}/admin/users/{urllib.parse.quote(decoded_email, safe='')}/update")
 
         edit_form = f"""
         <div id="user-edit-modal-content" class="space-y-4">
