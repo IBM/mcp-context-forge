@@ -79,7 +79,19 @@ from mcpgateway.db import ToolMetric, ToolMetricsHourly
 from mcpgateway.observability import create_child_span, create_span, inject_trace_context_headers, set_span_attribute, set_span_error, set_span_ok, upstream_request_context
 from mcpgateway.plugins.control_telemetry import ControlTelemetryAccumulator, record_control_telemetry
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
-from mcpgateway.schemas import mask_sigv4_config, AuthenticationValues, ToolCreate, ToolMetrics, ToolPreviewResponse, ToolPreviewTarget, ToolPreviewWarning, ToolRead, ToolUpdate, TopPerformer
+from mcpgateway.schemas import (
+    mask_sigv4_config,
+    AuthenticationValues,
+    RESPONSE_FILTER_VARIABLE,
+    ToolCreate,
+    ToolMetrics,
+    ToolPreviewResponse,
+    ToolPreviewTarget,
+    ToolPreviewWarning,
+    ToolRead,
+    ToolUpdate,
+    TopPerformer,
+)
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import prepare_a2a_invocation, prepare_pinned_a2a_invocation
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
@@ -89,6 +101,7 @@ from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_d
 from mcpgateway.services.encryption_service import protect_sigv4_config_sync
 from mcpgateway.services.event_service import EventService
 from mcpgateway.services.http_client_service import get_isolated_http_client
+from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.mcp_apps import is_app_visible_tool, is_model_visible_tool, mcp_apps_enabled, optional_extension_metadata, validate_extension_metadata
 from mcpgateway.services.metrics_buffer_service import get_metrics_buffer_service
@@ -111,10 +124,9 @@ from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slu
 from mcpgateway.utils.display_name import generate_display_name
 from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers
-from mcpgateway.utils.header_filtering import filter_sensitive_headers
+from mcpgateway.utils.header_filtering import filter_sensitive_headers, is_sensitive_tool_header_name, is_tool_credential_header_name
 from mcpgateway.utils.identity_propagation import build_identity_headers, build_identity_meta, IdentitySigningError
-from mcpgateway.utils.jq_guard import assert_safe_jq_filter
-from mcpgateway.utils.jq_runner import JqFilterBusy, JqFilterError, JqFilterTimeout, run_jq_filter
+from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
@@ -309,27 +321,6 @@ SYSTEM_ACTOR = "system"
 _ENCRYPTED_TOOL_HEADER_VALUE_KEY = "_mcpgateway_encrypted_header_value_v1"
 _TOOL_HEADER_DATA_KEY = "data"
 _TOOL_HEADER_LEGACY_VALUE_KEY = "value"
-_SENSITIVE_TOOL_HEADER_PATTERNS = (
-    re.compile(r"^authorization$", re.IGNORECASE),
-    re.compile(r"^proxy-authorization$", re.IGNORECASE),
-    re.compile(r"^x-api-key$", re.IGNORECASE),
-    re.compile(r"^api-key$", re.IGNORECASE),
-    re.compile(r"^apikey$", re.IGNORECASE),
-    # Keep broad-enough auth matching while avoiding operational noise from
-    # non-secret tracing/idempotency headers (e.g. X-Correlation-Token).
-    re.compile(r"^x-(?:auth|api|access|refresh|client|bearer|session|security)[-_]?(?:token|secret|key)$", re.IGNORECASE),
-    re.compile(r"^(?:auth|api|access|refresh|client|bearer|session|security)[-_]?(?:token|secret|key)$", re.IGNORECASE),
-    # Protocol-level and credential-bearing headers that must not be set via mapping.
-    re.compile(r"^cookie$", re.IGNORECASE),
-    re.compile(r"^set-cookie$", re.IGNORECASE),
-    re.compile(r"^host$", re.IGNORECASE),
-    re.compile(r"^transfer-encoding$", re.IGNORECASE),
-    re.compile(r"^content-length$", re.IGNORECASE),
-    re.compile(r"^connection$", re.IGNORECASE),
-    re.compile(r"^upgrade$", re.IGNORECASE),
-    # Prevent caller-controllable encoding dispatch via header_mapping (see #4139).
-    re.compile(r"^content-type$", re.IGNORECASE),
-)
 
 
 def _mapping_keys(value: Any) -> Optional[list[str]]:
@@ -416,19 +407,6 @@ def _identity_signing_failure(audience: Any, exc: IdentitySigningError) -> "Tool
     return ToolInvocationError("Identity claim signing is misconfigured for the tool gateway")
 
 
-def _is_sensitive_tool_header_name(name: str) -> bool:
-    """Return whether a tool header name should be treated as sensitive.
-
-    Args:
-        name: Header name to evaluate.
-
-    Returns:
-        ``True`` when header value should be protected.
-    """
-    normalized_name = str(name).strip().lower()
-    return any(pattern.match(normalized_name) for pattern in _SENSITIVE_TOOL_HEADER_PATTERNS)
-
-
 def _is_encrypted_tool_header_value(value: Any) -> bool:
     """Return whether a header value uses encrypted envelope format.
 
@@ -490,7 +468,7 @@ def _protect_tool_headers_for_storage(headers: Optional[Dict[str, Any]], existin
 
     protected: Dict[str, Any] = {}
     for key, value in headers.items():
-        if _is_sensitive_tool_header_name(key):
+        if is_sensitive_tool_header_name(key):
             existing_value = existing_by_lower.get(str(key).strip().lower())
             protected[key] = _encrypt_tool_header_value(value, existing_value)
         else:
@@ -682,7 +660,7 @@ def _handle_json_parse_error(response, error, is_error_response: bool = False) -
     ``ToolResult.content`` with ``is_error=True``. On the 2xx success path that only
     happens when the tool declares an ``outputSchema``; otherwise the raw text is
     passed through as a successful result. Never pass the result to
-    ``extract_using_jq``: ``TextContent`` is not JSON-serializable, so the filter
+    ``apply_response_filter``: ``TextContent`` is not JSON-serializable, so the filter
     fails and replaces this message with a generic jsonpath error.
 
     Args:
@@ -876,105 +854,115 @@ def _validate_tool_input_arguments(arguments: Dict[str, Any], input_schema: Opti
     return None
 
 
-def extract_using_jq(data, jq_filter=""):
-    """
-    Extracts data from a given input (string, dict, or list) using a jq filter string.
+class ResponseFilterError(Exception):
+    """A tool's response filter produced no result.
 
-    The filter is refused if it uses a restricted jq built-in, then delegated to
-    the sandboxed runner in :mod:`mcpgateway.utils.jq_runner`, which owns program
-    compilation, caching, and the worker pool. A refusal, a timeout, or an
-    execution failure comes back as a single ``TextContent`` in a list, which
-    callers must treat as an error result rather than as tool output.
+    ``str(exc)`` is the message to return to the caller. ``detail`` is the engine's
+    reason, for the log only. ``warning`` marks the retryable cases, a timeout and a
+    busy sandbox, which are logged at WARNING rather than ERROR.
+    """
+
+    def __init__(self, message: str, detail: str = "", warning: bool = False) -> None:
+        """Record the caller-facing message and the log-only detail.
+
+        Args:
+            message: Text safe to return to the caller.
+            detail: The engine's reason, kept out of the response.
+            warning: True when the failure is transient and worth retrying.
+        """
+        super().__init__(message)
+        self.detail = detail
+        self.warning = warning
+
+
+def apply_response_filter(data, expression=""):
+    """Apply a tool's response filter, a CEL expression, to its response.
+
+    The expression sees the response as ``response`` and may return any JSON
+    value. It runs in the sandboxed CEL runner, which owns compilation, caching
+    and the worker pool.
 
     Args:
-        data (str, dict, list): The input JSON data. Can be a string, dict, or list.
-        jq_filter (str): The jq filter string to extract the desired data.
+        data (str, dict, list): The response. A string is parsed as JSON first.
+        expression (str): The CEL expression.
 
     Returns:
-        The result of applying the jq filter to the input data.
+        The value the expression produced, or ``data`` unchanged when there is no filter.
+
+    Raises:
+        ResponseFilterError: If the response is not JSON data, or the filter times out,
+            does not compile, or fails to evaluate.
 
     Examples:
-        >>> extract_using_jq('{"a": 1, "b": 2}', '.a')
-        [1]
-        >>> extract_using_jq({'a': 1, 'b': 2}, '.b')
-        [2]
-        >>> extract_using_jq('[{"a": 1}, {"a": 2}]', '.[].a')
+        >>> apply_response_filter('{"a": 1, "b": 2}', 'response.a')
+        1
+        >>> apply_response_filter({'a': 1, 'b': 2}, 'response.b')
+        2
+        >>> apply_response_filter('[{"a": 1}, {"a": 2}]', 'response.map(x, x.a)')
         [1, 2]
-        >>> extract_using_jq('not a json', '.a')
-        ['Invalid JSON string provided.']
-        >>> extract_using_jq({'a': 1}, '')
+        >>> apply_response_filter('not a json', 'response.a')
+        Traceback (most recent call last):
+        ...
+        mcpgateway.services.tool_service.ResponseFilterError: Invalid JSON string provided.
+        >>> apply_response_filter({'a': 1}, '')
         {'a': 1}
     """
-    if not jq_filter or jq_filter == "":
+    expression = str(expression or "").strip()
+    if not expression:
         return data
-
-    # Validate that jq_filter looks like a valid jq expression
-    jq_filter_str = str(jq_filter).strip()
-    if not jq_filter_str:
-        return data
-
-    # Check if it looks like an email address (common mistake when jsonpath_filter
-    # field contains corrupted data). Intentionally simple regex to avoid false
-    # positives with valid jq expressions like .foo|.bar
-    if re.match(r"^[^.\[\]|]+@[^.\[\]|]+\.[^.\[\]|]+$", jq_filter_str):
-        logger.warning("Invalid jq filter (email address): %s. Treating as empty filter.", jq_filter_str)
-        return data
-
-    # Track if input was originally a string (for error handling)
-    was_string = isinstance(data, str)
-
-    if was_string:
-        # If the input is a string, parse it as JSON
+    if isinstance(data, str):
         try:
             data = orjson.loads(data)
-        except orjson.JSONDecodeError:
-            return ["Invalid JSON string provided."]
+        except orjson.JSONDecodeError as exc:
+            raise ResponseFilterError("Invalid JSON string provided.") from exc
     elif not isinstance(data, (dict, list)):
-        # If the input is not a string, dict, or list, raise an error
-        return ["Input data must be a JSON string, dictionary, or list."]
-
-    # Refuse restricted built-ins before execution. This covers rows written
-    # before the schema validator existed, and any writer that bypasses it.
+        raise ResponseFilterError("Input data must be a JSON string, dictionary, or list.")
     try:
-        assert_safe_jq_filter(jq_filter_str)
-    except ValueError as exc:
-        logger.warning("Refused jq filter: %s", exc)
-        return [TextContent(type="text", text="jsonpath filter uses a restricted jq builtin")]
-
-    try:
-        result = run_jq_filter(jq_filter_str, data)
-        if result == [None]:
-            return [TextContent(type="text", text="Error applying jsonpath filter")]
-    except JqFilterTimeout:
-        logger.warning("jq filter exceeded its time limit and was terminated")
-        return [TextContent(type="text", text="jsonpath filter exceeded the execution time limit")]
-    except JqFilterBusy:
-        logger.warning("jq filter sandbox had no free worker")
-        return [TextContent(type="text", text="jsonpath filter sandbox is busy, try again")]
-    except JqFilterError as exc:
-        logger.warning("jq filter failed: %s", exc)
-        return [TextContent(type="text", text="Error applying jsonpath filter")]
-
-    return result
+        return evaluate_value(expression, {RESPONSE_FILTER_VARIABLE: data})
+    except CelTimeout as exc:
+        raise ResponseFilterError("jsonpath filter exceeded the execution time limit", detail=str(exc), warning=True) from exc
+    except CelBusy as exc:
+        raise ResponseFilterError("jsonpath filter sandbox is busy, try again", detail=str(exc), warning=True) from exc
+    except CelSyntaxError as exc:
+        raise ResponseFilterError("jsonpath filter is not a valid CEL expression", detail=str(exc)) from exc
+    except CelError as exc:
+        raise ResponseFilterError("Error applying jsonpath filter", detail=str(exc)) from exc
 
 
-def _is_jq_filter_error(filtered_response) -> bool:
-    """Report whether ``extract_using_jq`` returned an error rather than data.
-
-    Refusals, timeouts, and execution failures come back as a list holding a
-    single ``TextContent``. Filter output never contains ``TextContent``
-    instances on either sink: the REST sink filters ``response.json()`` and the
-    MCP passthrough sink filters a ``model_dump(mode="json")`` payload, both of
-    which are plain JSON data by the time the filter runs.
+def _filter_error_content(exc: ResponseFilterError, tool_name: str) -> list:
+    """Log a failed response filter against its tool and return the error content for the caller.
 
     Args:
-        filtered_response: Whatever ``extract_using_jq`` returned.
+        exc: The failure raised by ``apply_response_filter``.
+        tool_name: The tool whose filter failed.
 
     Returns:
-        True when the value is an error result that must not be reported as a
-        successful invocation.
+        A single ``TextContent`` holding the caller-safe message.
     """
-    return isinstance(filtered_response, list) and len(filtered_response) > 0 and isinstance(filtered_response[0], TextContent)
+    log = logger.warning if exc.warning else logger.error
+    log("Response filter of tool %s failed: %s. %s", sanitize_for_log(tool_name), exc, sanitize_for_log(exc.detail))
+    return [TextContent(type="text", text=str(exc))]
+
+
+def _as_content_blocks(value: Any) -> list:
+    """Turn a filter result into MCP content blocks.
+
+    ``ToolResult.content`` must be a list of content blocks. A result that
+    already is a list is returned as is. Any other value becomes one text block
+    holding the value as JSON.
+
+    Args:
+        value: The value the filter returned.
+
+    Returns:
+        A list of content blocks.
+    """
+    if isinstance(value, list) and value:
+        try:
+            return ToolResult(content=value).content
+        except ValidationError:
+            pass
+    return [TextContent(type="text", text=orjson.dumps(value).decode())]
 
 
 _VALID_HTTP_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.0-9A-Z^_`a-z|~]+$")
@@ -1036,7 +1024,7 @@ def _validate_header_mapping_targets(mapping: dict[str, str], tool_name: str) ->
         ToolInvocationError: If any target header name is sensitive or malformed.
     """
     for target_header in mapping.values():
-        if _is_sensitive_tool_header_name(target_header):
+        if is_sensitive_tool_header_name(target_header):
             raise ToolInvocationError(f"header_mapping for tool '{tool_name}' targets sensitive header {repr(target_header[:64])}")
         if not _VALID_HTTP_HEADER_NAME.match(target_header):
             raise ToolInvocationError(f"header_mapping for tool '{tool_name}' contains invalid header name {repr(target_header[:64])}")
@@ -2633,10 +2621,11 @@ class ToolService(BaseService):
             db.add(db_tool)
             db.commit()
             db.refresh(db_tool)
-            notify_dataplane()
-            await self._notify_tool_added(db_tool)
+            after_import_commit_sync(notify_dataplane)
+            await after_import_commit(self._notify_tool_added, db_tool)
             if db_tool.tool_validation_policy:
-                record_policy_change(
+                after_import_commit_sync(
+                    record_policy_change,
                     resource_type="tool",
                     resource_id=db_tool.id,
                     resource_name=db_tool.name,
@@ -2647,7 +2636,8 @@ class ToolService(BaseService):
                 )
 
             # Structured logging: Audit trail for tool creation
-            audit_trail.log_action(
+            after_import_commit_sync(
+                audit_trail.log_action,
                 user_id=user_id or created_by or SYSTEM_ACTOR,
                 action="create_tool",
                 resource_type="tool",
@@ -2694,14 +2684,14 @@ class ToolService(BaseService):
 
             # Invalidate cache after successful creation
             cache = _get_registry_cache()
-            await cache.invalidate_tools()
+            await after_import_commit(cache.invalidate_tools)
             tool_lookup_cache = _get_tool_lookup_cache()
-            await tool_lookup_cache.invalidate(db_tool.name, gateway_id=str(db_tool.gateway_id) if db_tool.gateway_id else None)
+            await after_import_commit(tool_lookup_cache.invalidate, db_tool.name, gateway_id=str(db_tool.gateway_id) if db_tool.gateway_id else None)
             # Also invalidate tags cache since tool tags may have changed
             # First-Party
             from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-            await admin_stats_cache.invalidate_tags()
+            await after_import_commit(admin_stats_cache.invalidate_tags)
 
             return self.convert_tool_to_read(db_tool, requesting_user_email=getattr(db_tool, "owner_email", None))
         except IntegrityError as ie:
@@ -5928,6 +5918,7 @@ class ToolService(BaseService):
         a2a_agent_name: Optional[str] = None
         a2a_agent_endpoint_url: Optional[str] = None
         a2a_agent_type: Optional[str] = None
+        a2a_agent_protocol_binding: Optional[str] = None
         a2a_agent_protocol_version: Optional[str] = None
         a2a_agent_auth_type: Optional[str] = None
         a2a_agent_auth_value: Optional[str] = None
@@ -5955,6 +5946,7 @@ class ToolService(BaseService):
             a2a_agent_name = a2a_agent.name
             a2a_agent_endpoint_url = a2a_agent.endpoint_url
             a2a_agent_type = a2a_agent.agent_type
+            a2a_agent_protocol_binding = getattr(a2a_agent, "protocol_binding", None)
             a2a_agent_protocol_version = a2a_agent.protocol_version
             a2a_agent_auth_type = a2a_agent.auth_type
             a2a_agent_auth_value = a2a_agent.auth_value
@@ -6471,15 +6463,14 @@ class ToolService(BaseService):
                                 result = {"response_text": response.text[: settings.rest_response_text_max_length]} if response.text else {"error": "Empty response body"}
                             if parse_error is not None and tool_output_schema:
                                 # A non-JSON body cannot satisfy outputSchema, so report the parse error.
-                                # Skip jq here: TextContent is not JSON-serializable.
+                                # Skip the filter here: TextContent is not JSON-serializable.
                                 tool_result = ToolResult(content=parse_error, is_error=True)
                             else:
                                 logger.debug("REST API tool response: %s", result)
-                                filtered_response = await asyncio.to_thread(extract_using_jq, result, tool_jsonpath_filter)
-                                # Check if extract_using_jq returned an error (list of TextContent objects)
-                                if _is_jq_filter_error(filtered_response):
-                                    # Error case - use the TextContent directly
-                                    tool_result = ToolResult(content=filtered_response, is_error=True)
+                                try:
+                                    filtered_response = await asyncio.to_thread(apply_response_filter, result, tool_jsonpath_filter)
+                                except ResponseFilterError as exc:
+                                    tool_result = ToolResult(content=_filter_error_content(exc, name), is_error=True)
                                     success = False
                                 else:
                                     tool_result = self._coerce_to_tool_result(filtered_response)
@@ -7183,14 +7174,18 @@ class ToolService(BaseService):
                             if is_err is None:
                                 is_err = getattr(tool_call_result, "isError", False)
                             upstream_failed = bool(is_err)
-                            filtered_response = await asyncio.to_thread(extract_using_jq, content, tool_jsonpath_filter)
-
-                            # A refused or timed-out filter must be reported as an error here
-                            # too. Without this the refusal string was recorded as a successful
-                            # invocation carrying it as if it were real tool output.
-                            if _is_jq_filter_error(filtered_response):
+                            try:
+                                filtered_response = await asyncio.to_thread(apply_response_filter, content, tool_jsonpath_filter)
+                            except ResponseFilterError as exc:
+                                # A failed filter is a failed invocation, never tool output.
+                                filtered_response = _filter_error_content(exc, name)
                                 is_err = True
                                 structured = None
+                            else:
+                                if tool_jsonpath_filter:
+                                    # The filter replaces the whole response, structured content included.
+                                    filtered_response = _as_content_blocks(filtered_response)
+                                    structured = None
                             tool_result = ToolResult(content=filtered_response, structured_content=structured, is_error=is_err, meta=getattr(tool_call_result, "meta", None))
                             success = not is_err
                             logger.debug("Final tool_result: %s", tool_result)
@@ -7267,6 +7262,7 @@ class ToolService(BaseService):
                         plugin_input_headers=plugin_headers,
                         plugin_output_headers=plugin_returned_headers,
                         correlation_id=get_correlation_id(),
+                        protocol_binding=a2a_agent_protocol_binding,
                     )
                     for existing_key in [hk for hk in prepared.headers if hk.lower() == "x-vault-tokens"]:
                         del prepared.headers[existing_key]
@@ -8008,6 +8004,8 @@ class ToolService(BaseService):
         user_email: Optional[str] = None,
         user_id: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        import_clear_credentials: bool = False,
+        import_platform_admin: bool = False,
     ) -> ToolRead:
         """
         Update an existing tool.
@@ -8023,6 +8021,8 @@ class ToolService(BaseService):
             user_email (Optional[str]): Email of user performing update (for ownership check).
             user_id (Optional[str]): Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
             token_teams (Optional[List[str]]): Token team scope of the requester, used when the tool inherits a SigV4 gateway credential. None means admin bypass, [] means public-only.
+            import_platform_admin: Verified unrestricted administrator for this import update.
+            import_clear_credentials: Clear credentials tied to the previous origin.
 
         Returns:
             The updated ToolRead object.
@@ -8065,7 +8065,7 @@ class ToolService(BaseService):
             affected_server_ids = self._server_ids_for_tool_cache_invalidation(db, tool.id, old_gateway_id)
 
             # Check ownership if user_email provided
-            if user_email:
+            if user_email and not import_platform_admin:
                 # First-Party
                 from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
@@ -8168,6 +8168,12 @@ class ToolService(BaseService):
                 tool.integration_type = tool_update.integration_type
             if tool_update.request_type is not None:
                 tool.request_type = tool_update.request_type
+            original_sigv4_config = tool.sigv4_config
+            if import_clear_credentials:
+                tool.auth_type = None
+                tool.auth_value = None
+                tool.sigv4_config = None
+                tool.headers = {key: value for key, value in (tool.headers or {}).items() if not is_tool_credential_header_name(key)}
             if tool_update.headers is not None:
                 tool.headers = _protect_tool_headers_for_storage(tool_update.headers, existing_headers=tool.headers)
             if tool_update.input_schema is not None:
@@ -8185,7 +8191,6 @@ class ToolService(BaseService):
             if tool_update.visibility is not None:
                 tool.visibility = tool_update.visibility
 
-            original_sigv4_config = tool.sigv4_config
             if tool_update.auth is not None:
                 if tool_update.auth.auth_type is not None:
                     if tool.auth_type == "sigv4" and tool_update.auth.auth_type != "sigv4":
@@ -8231,12 +8236,19 @@ class ToolService(BaseService):
             tool.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(tool)
-            notify_dataplane()
-            await self._notify_tool_updated(tool)
+            after_import_commit_sync(notify_dataplane)
+            await after_import_commit(self._notify_tool_updated, tool)
             logger.info("Updated tool: %s", tool.name)
             if policy_was_changed:
-                record_policy_change(
-                    resource_type="tool", resource_id=tool.id, resource_name=tool.name, team_id=tool.team_id, user_email=user_email or modified_by, old=old_policy, new=tool.tool_validation_policy
+                after_import_commit_sync(
+                    record_policy_change,
+                    resource_type="tool",
+                    resource_id=tool.id,
+                    resource_name=tool.name,
+                    team_id=tool.team_id,
+                    user_email=user_email or modified_by,
+                    old=old_policy,
+                    new=tool.tool_validation_policy,
                 )
 
             # Structured logging: Audit trail for tool update
@@ -8248,7 +8260,8 @@ class ToolService(BaseService):
             if tool_update.description:
                 changes.append("description updated")
 
-            audit_trail.log_action(
+            after_import_commit_sync(
+                audit_trail.log_action,
                 user_id=user_id or user_email or modified_by or SYSTEM_ACTOR,
                 action="update_tool",
                 resource_type="tool",
@@ -8289,15 +8302,15 @@ class ToolService(BaseService):
 
             # Invalidate cache after successful update
             cache = _get_registry_cache()
-            await cache.invalidate_tools()
+            await after_import_commit(cache.invalidate_tools)
             tool_lookup_cache = _get_tool_lookup_cache()
-            await tool_lookup_cache.invalidate(old_tool_name, gateway_id=str(old_gateway_id) if old_gateway_id else None, affected_server_ids=affected_server_ids)
-            await tool_lookup_cache.invalidate(tool.name, gateway_id=str(tool.gateway_id) if tool.gateway_id else None, affected_server_ids=affected_server_ids)
+            await after_import_commit(tool_lookup_cache.invalidate, old_tool_name, gateway_id=str(old_gateway_id) if old_gateway_id else None, affected_server_ids=affected_server_ids)
+            await after_import_commit(tool_lookup_cache.invalidate, tool.name, gateway_id=str(tool.gateway_id) if tool.gateway_id else None, affected_server_ids=affected_server_ids)
             # Also invalidate tags cache since tool tags may have changed
             # First-Party
             from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-            await admin_stats_cache.invalidate_tags()
+            await after_import_commit(admin_stats_cache.invalidate_tags)
 
             return self.convert_tool_to_read(tool, requesting_user_email=getattr(tool, "owner_email", None))
         except PermissionError as pe:
@@ -8931,6 +8944,7 @@ class ToolService(BaseService):
             auth_query_params=agent.auth_query_params,
             oauth_headers=oauth_headers,
             correlation_id=get_correlation_id(),
+            protocol_binding=getattr(agent, "protocol_binding", None),
         )
         logger.info("invoke tool request_data prepared: %s", prepared.request_data)
 

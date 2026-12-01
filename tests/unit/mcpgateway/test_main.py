@@ -4965,6 +4965,34 @@ class TestA2AAgentEndpoints:
         assert response.status_code == 200
         mock_service.delete_agent.assert_called_once()
 
+    @patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", ["team-a"]))
+    @patch("mcpgateway.main.a2a_service")
+    def test_a2a_mutations_forward_token_teams(self, mock_service, _mock_scope, test_client, auth_headers):
+        """Update, state and delete pass the token's team scope to the service."""
+        mock_service.update_agent = AsyncMock(return_value=_make_a2a_agent_read(name="agent-1"))
+        mock_service.set_agent_state = AsyncMock(return_value=_make_a2a_agent_read(enabled=False))
+        mock_service.delete_agent = AsyncMock(return_value=None)
+
+        assert test_client.put("/a2a/agent-1", json={"description": "d"}, headers=auth_headers).status_code == 200
+        assert test_client.post("/a2a/agent-1/state?activate=false", headers=auth_headers).status_code == 200
+        assert test_client.delete("/a2a/agent-1", headers=auth_headers).status_code == 200
+
+        assert mock_service.update_agent.call_args.kwargs["token_teams"] == ["team-a"]
+        assert all(call.kwargs["token_teams"] == ["team-a"] for call in mock_service.set_agent_state.call_args_list)
+        assert mock_service.delete_agent.call_args.kwargs["token_teams"] == ["team-a"]
+
+    @patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", ["team-a"]))
+    @patch("mcpgateway.main.a2a_service")
+    def test_a2a_mutations_return_403_outside_token_team_scope(self, mock_service, _mock_scope, test_client, auth_headers):
+        """A service PermissionError from the token team check maps to 403."""
+        mock_service.update_agent = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+        mock_service.set_agent_state = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+        mock_service.delete_agent = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+
+        assert test_client.put("/a2a/agent-1", json={"description": "d"}, headers=auth_headers).status_code == 403
+        assert test_client.post("/a2a/agent-1/state?activate=false", headers=auth_headers).status_code == 403
+        assert test_client.delete("/a2a/agent-1", headers=auth_headers).status_code == 403
+
     @patch("mcpgateway.main.a2a_service")
     def test_test_a2a_agent_success(self, mock_service, test_client, auth_headers):
         """POST /a2a/{agent_id}/test returns the success envelope."""
@@ -7162,13 +7190,13 @@ def _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, *, failing=None):
 
         return hook
 
-    for name in ("start_jq_pool", "start_validation_pool", "start_cel_pool", "shutdown_jq_pool", "shutdown_validation_pool", "shutdown_cel_pool"):
+    for name in ("start_validation_pool", "start_cel_pool", "shutdown_validation_pool", "shutdown_cel_pool"):
         monkeypatch.setattr(main_mod, name, make_hook(name))
 
 
 @pytest.mark.asyncio
 async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkeypatch):
-    """The lifespan starts the jq, validation and CEL pools before bootstrap, and stops them in the same order on exit."""
+    """The lifespan starts the validation and CEL pools before bootstrap, and stops them in the same order on exit."""
     # First-Party
     import mcpgateway.main as main_mod
 
@@ -7178,9 +7206,9 @@ async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkey
     monkeypatch.setattr("mcpgateway.bootstrap_db.main", AsyncMock(side_effect=lambda: calls.append("bootstrap_db")))
 
     async with main_mod.lifespan(main_mod.app):
-        assert calls == ["start_jq_pool", "start_validation_pool", "start_cel_pool", "bootstrap_db"]
+        assert calls == ["start_validation_pool", "start_cel_pool", "bootstrap_db"]
 
-    assert calls[4:] == ["shutdown_jq_pool", "shutdown_validation_pool", "shutdown_cel_pool"]
+    assert calls[3:] == ["shutdown_validation_pool", "shutdown_cel_pool"]
 
 
 @pytest.mark.asyncio
@@ -7191,15 +7219,15 @@ async def test_lifespan_aborts_boot_when_a_sandbox_pool_fails_to_start(monkeypat
 
     _stub_lifespan_dependencies(monkeypatch, main_mod)
     calls = []
-    _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, failing="start_jq_pool")
+    _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, failing="start_validation_pool")
     bootstrap = AsyncMock()
     monkeypatch.setattr("mcpgateway.bootstrap_db.main", bootstrap)
 
-    with pytest.raises(RuntimeError, match="start_jq_pool failed"):
+    with pytest.raises(RuntimeError, match="start_validation_pool failed"):
         async with main_mod.lifespan(main_mod.app):
             pytest.fail("lifespan must not yield when a sandbox pool fails to start")
 
-    assert calls == ["start_jq_pool"]
+    assert calls == ["start_validation_pool"]
     bootstrap.assert_not_awaited()
 
 

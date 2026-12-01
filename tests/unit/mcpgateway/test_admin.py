@@ -6766,7 +6766,7 @@ class TestA2AAgentManagement:
         assert isinstance(result, RedirectResponse)
         assert result.status_code == 303
         assert "#a2a-agents" in result.headers["location"]
-        mock_toggle_status.assert_called_with(mock_db, "agent-1", True, user_email="test-user")
+        mock_toggle_status.assert_called_with(mock_db, "agent-1", True, user_email="test-user", token_teams=[])
 
     @patch.object(A2AAgentService, "set_agent_state")
     async def test_admin_set_a2a_agent_state_error_handlers(self, mock_toggle_status, mock_request, mock_db):
@@ -6816,7 +6816,7 @@ class TestA2AAgentManagement:
         assert isinstance(result, RedirectResponse)
         assert result.status_code == 303
         assert "#a2a-agents" in result.headers["location"]
-        mock_delete_agent.assert_called_with(mock_db, "agent-1", user_email="test-user", purge_metrics=False)
+        mock_delete_agent.assert_called_with(mock_db, "agent-1", user_email="test-user", purge_metrics=False, token_teams=[])
 
     @patch.object(A2AAgentService, "delete_agent")
     async def test_admin_delete_a2a_agent_error_handlers(self, mock_delete_agent, mock_request, mock_db):
@@ -9536,7 +9536,8 @@ class TestImportConfigurationEndpoints:
 
         # Mock request body
         import_data = {"version": "1.0", "servers": [{"name": "test-server", "url": "https://example.com"}], "tools": []}
-        request_body = {"import_data": import_data, "conflict_strategy": "update", "dry_run": False, "selected_entities": {"servers": True, "tools": True}}
+        selection = {"servers": ["test-server"], "tools": []}
+        request_body = {"import_data": import_data, "conflict_strategy": "update", "dry_run": False, "selected_entities": selection}
         mock_request.json = AsyncMock(return_value=request_body)
 
         result = await admin_import_configuration(mock_request, mock_db, user={"email": "test-user@example.com", "db": mock_db})
@@ -9546,6 +9547,7 @@ class TestImportConfigurationEndpoints:
         assert body["import_id"] == "import-123"
         assert body["status"] == "completed"
         mock_import_config.assert_called_once()
+        assert mock_import_config.call_args.kwargs["selected_entities"] == selection
 
     async def test_admin_import_configuration_missing_import_data(self, mock_request, mock_db):
         """Test import configuration with missing import_data."""
@@ -9614,7 +9616,7 @@ class TestImportConfigurationEndpoints:
         assert call_kwargs["imported_by"] == "dict-user@example.com"
 
     @patch.object(ImportService, "get_import_status")
-    async def test_admin_get_import_status_success(self, mock_get_status, mock_db):
+    async def test_admin_get_import_status_success(self, mock_get_status, mock_request, mock_db):
         """Test getting import status successfully."""
         # First-Party
 
@@ -9622,29 +9624,31 @@ class TestImportConfigurationEndpoints:
         mock_status.to_dict.return_value = {"import_id": "import-123", "status": "in_progress", "progress": {"total": 10, "completed": 5, "errors": 0}}
         mock_get_status.return_value = mock_status
 
-        result = await admin_get_import_status("import-123", user={"email": "test-user@example.com", "db": mock_db})
+        with patch("mcpgateway.admin.get_import_request_scope", return_value=("test-user@example.com", ["team-1"], False)) as mock_scope:
+            result = await admin_get_import_status("import-123", request=mock_request, db=mock_db, user={"email": "test-user@example.com", "db": mock_db})
 
         assert isinstance(result, JSONResponse)
         body = json.loads(result.body)
         assert body["import_id"] == "import-123"
         assert body["status"] == "in_progress"
-        mock_get_status.assert_called_with("import-123")
+        mock_scope.assert_awaited_once()
+        mock_get_status.assert_called_once_with("import-123", imported_by="test-user@example.com", token_teams=["team-1"], unrestricted_admin=False)
 
     @patch.object(ImportService, "get_import_status")
-    async def test_admin_get_import_status_not_found(self, mock_get_status, mock_db):
+    async def test_admin_get_import_status_not_found(self, mock_get_status, mock_request, mock_db):
         """Test getting import status when not found."""
         # First-Party
 
         mock_get_status.return_value = None
 
         with pytest.raises(HTTPException) as excinfo:
-            await admin_get_import_status("nonexistent", user={"email": "test-user@example.com", "db": mock_db})
+            await admin_get_import_status("nonexistent", request=mock_request, db=mock_db, user={"email": "test-user@example.com", "db": mock_db})
 
         assert excinfo.value.status_code == 404
         assert "Import nonexistent not found" in str(excinfo.value.detail)
 
     @patch.object(ImportService, "list_import_statuses")
-    async def test_admin_list_import_statuses(self, mock_list_statuses, mock_db):
+    async def test_admin_list_import_statuses(self, mock_list_statuses, mock_request, mock_db):
         """Test listing all import statuses."""
         # First-Party
 
@@ -9654,14 +9658,15 @@ class TestImportConfigurationEndpoints:
         mock_status2.to_dict.return_value = {"import_id": "import-2", "status": "failed"}
         mock_list_statuses.return_value = [mock_status1, mock_status2]
 
-        result = await admin_list_import_statuses(user={"email": "test-user@example.com", "db": mock_db})
+        with patch("mcpgateway.admin.get_import_request_scope", return_value=("test-user@example.com", ["team-1"], False)):
+            result = await admin_list_import_statuses(request=mock_request, db=mock_db, user={"email": "test-user@example.com", "db": mock_db})
 
         assert isinstance(result, JSONResponse)
         body = json.loads(result.body)
         assert len(body) == 2
         assert body[0]["import_id"] == "import-1"
         assert body[1]["import_id"] == "import-2"
-        mock_list_statuses.assert_called_once()
+        mock_list_statuses.assert_called_once_with(imported_by="test-user@example.com", token_teams=["team-1"], unrestricted_admin=False)
 
 
 class TestAdminUIMainEndpoint:
@@ -12498,6 +12503,150 @@ async def test_admin_get_user_edit_success(monkeypatch, mock_request, mock_db, a
     assert "Edit User" in response.body.decode()
 
 
+HTML_BREAKOUT = '"><b id="cfmarker">x</b><input value="'
+HTML_BREAKOUT_RAW = '<b id="cfmarker">'
+
+
+@pytest.mark.asyncio
+async def test_admin_get_user_edit_escapes_user_fields(monkeypatch, mock_request, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    stored_email = '"a<b>"@example.com'
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email=stored_email, full_name=HTML_BREAKOUT, is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("%22a%3Cb%3E%22%40example.com", mock_request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+    body = response.body.decode()
+
+    assert response.status_code == 200
+    assert HTML_BREAKOUT_RAW not in body
+    assert '"a<b>"' not in body
+    assert 'name="full_name" value="&quot;&gt;&lt;b id=&quot;cfmarker&quot;&gt;x&lt;/b&gt;&lt;input value=&quot;"' in body
+    assert 'name="email" value="&quot;a&lt;b&gt;&quot;@example.com"' in body
+    assert 'hx-post="/admin/users/%22a%3Cb%3E%22%40example.com/update"' in body
+
+
+@pytest.mark.asyncio
+async def test_admin_get_user_edit_keeps_plain_name_readable(monkeypatch, mock_request, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email="a@example.com", full_name="Ann O'Neil & Co", is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("a%40example.com", mock_request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+
+    assert 'name="full_name" value="Ann O&#x27;Neil &amp; Co"' in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_admin_get_user_edit_renders_missing_full_name_as_empty(monkeypatch, mock_request, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email="a@example.com", full_name=None, is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("a%40example.com", mock_request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+
+    assert 'name="full_name" value=""' in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_admin_get_user_edit_escapes_root_path_in_update_url(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    request = Request({"type": "http", "headers": [], "root_path": "/gw&x"})
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=SimpleNamespace(email="a@example.com", full_name="A", is_admin=False, is_email_verified=lambda: False))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    response = await admin_get_user_edit("a%40example.com", request, db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+
+    assert 'hx-post="/gw&amp;x/admin/users/a%40example.com/update"' in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_admin_add_team_members_escapes_error_messages(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    payload_emails = [f"x{i}{HTML_BREAKOUT}@example.com" for i in range(6)]
+    request = MagicMock(spec=Request)
+    request.form = AsyncMock(return_value=FakeForm({"associatedUsers": payload_emails}))
+
+    team_service = MagicMock()
+    team_service.get_team_by_id = AsyncMock(return_value=SimpleNamespace(id="team-1", visibility="public"))
+    team_service.get_team_members = AsyncMock(return_value=[])
+    team_service.count_team_owners.return_value = 0
+    auth_service = MagicMock()
+    auth_service.get_user_by_email = AsyncMock(return_value=None)
+    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+
+    request.state = make_test_scope_request(["team-1"]).state
+    response = await admin_add_team_members("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
+    body = response.body.decode()
+
+    assert "6 error(s)" in body
+    assert "and 1 more" in body
+    assert HTML_BREAKOUT_RAW not in body
+    assert body.count("&lt;b id=&quot;cfmarker&quot;&gt;") == 5
+
+
+@pytest.mark.asyncio
+async def test_admin_update_team_member_role_escapes_email(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    request = MagicMock(spec=Request)
+    request.form = AsyncMock(return_value=FakeForm({"user_email": HTML_BREAKOUT, "role": "member"}))
+
+    team_service = MagicMock()
+    team_service.get_team_by_id = AsyncMock(return_value=SimpleNamespace(id="team-1"))
+    team_service.get_user_role_in_team = AsyncMock(return_value="owner")
+    team_service.update_member_role = AsyncMock(return_value=None)
+    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
+
+    request.state = make_test_scope_request(["team-1"]).state
+    response = await admin_update_team_member_role("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
+    body = response.body.decode()
+
+    assert "Role updated successfully" in body
+    assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
+
+
+@pytest.mark.asyncio
+async def test_admin_remove_team_member_escapes_email(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    request = MagicMock(spec=Request)
+    request.form = AsyncMock(return_value=FakeForm({"user_email": HTML_BREAKOUT}))
+
+    team_service = MagicMock()
+    team_service.get_team_by_id = AsyncMock(return_value=SimpleNamespace(id="team-1"))
+    team_service.get_user_role_in_team = AsyncMock(return_value="owner")
+    team_service.remove_member_from_team = AsyncMock(return_value=True)
+    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
+
+    request.state = make_test_scope_request(["team-1"]).state
+    response = await admin_remove_team_member("team-1", request=request, db=mock_db, user={"email": "owner@example.com", "db": mock_db})
+    body = response.body.decode()
+
+    assert "removed successfully" in body
+    assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
+
+
+@pytest.mark.asyncio
+async def test_admin_approve_join_request_escapes_member_email(monkeypatch, mock_db, allow_permission):
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    team_service = MagicMock()
+    team_service.get_user_role_in_team = AsyncMock(return_value="owner")
+    team_service.approve_join_request = AsyncMock(return_value=SimpleNamespace(user_email=HTML_BREAKOUT))
+    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
+
+    response = await admin_approve_join_request("team-1", "req-1", mock_db, user={"email": "owner@example.com"}, request=make_test_scope_request(["team-1"]))
+    body = response.body.decode()
+
+    assert "approved" in body.lower()
+    assert HTML_BREAKOUT_RAW not in body
+    assert "&lt;b id=&quot;cfmarker&quot;&gt;" in body
+
+
 @pytest.mark.asyncio
 async def test_admin_get_user_edit_exception(monkeypatch, mock_request, mock_db, allow_permission):
     monkeypatch.setattr(settings, "email_auth_enabled", True)
@@ -13294,6 +13443,28 @@ async def test_get_configuration_settings_does_not_mask_empty_sensitive_values(m
     monkeypatch.setattr(settings, "basic_auth_password", "")
     result = await get_configuration_settings(_db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
     assert result["groups"]["Authentication & Security"]["basic_auth_password"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("database_url", "redis_url", "expected_database", "expected_redis"),
+    [
+        ("postgresql://u:dbpw@db/mcp?sslpassword=qpw", "redis://:rpw@r:6379/0", settings.masked_auth_value, settings.masked_auth_value),  # pragma: allowlist secret
+        ("postgresql://u:pa/ss@db/mcp", None, settings.masked_auth_value, None),  # pragma: allowlist secret
+        ("postgresql://u:pa/ss@db/mcp", "", settings.masked_auth_value, ""),  # pragma: allowlist secret
+        ("", None, "", None),
+        ("sqlite:///./mcp.db", None, settings.masked_auth_value, None),
+    ],
+)
+async def test_get_configuration_settings_redacts_connection_urls(monkeypatch, mock_db, allow_permission, database_url, redis_url, expected_database, expected_redis):
+    """Connection URLs never reach the response (#7051). Empty values pass through; all others are masked."""
+    monkeypatch.setattr(settings, "database_url", database_url)
+    monkeypatch.setattr(settings, "redis_url", redis_url)
+    result = await get_configuration_settings(_db=mock_db, _user={"email": "admin@example.com", "db": mock_db})
+    group = result["groups"]["Database & Cache"]
+    assert group["database_url"] == expected_database
+    assert group["redis_url"] == expected_redis
+    assert not any(secret in json.dumps(result) for secret in ("dbpw", "qpw", "rpw", "pa/ss"))
 
 
 @pytest.mark.asyncio

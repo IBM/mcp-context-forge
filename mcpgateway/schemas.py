@@ -66,8 +66,7 @@ from mcpgateway.common.oauth import (
 from mcpgateway.common.validators import SecurityValidator, validate_core_url
 from mcpgateway.config import settings
 from mcpgateway.utils.base_models import BaseModelWithConfigDict
-from mcpgateway.utils.cel_runner import CelError, evaluate_expression, MAX_EXPRESSION_LENGTH
-from mcpgateway.utils.jq_guard import assert_safe_jq_filter
+from mcpgateway.utils.cel_runner import CelError, check_expression, evaluate_expression, MAX_EXPRESSION_LENGTH
 from mcpgateway.utils.origin import is_allowed_redirect, origin_from_url
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 from mcpgateway.utils.sigv4 import has_query_signature, SIGV4_SENSITIVE_KEYS, SigV4ConfigError, validate_sigv4_config
@@ -1151,23 +1150,37 @@ def _assemble_tool_authheaders(values: Dict[str, Any]) -> Dict[str, Any]:
     return {"auth_type": "authheaders", "auth_value": None}
 
 
+# The name a response filter uses for the tool's response.
+RESPONSE_FILTER_VARIABLE = "response"
+
+
 def _validate_jsonpath_filter_value(value: Optional[str]) -> Optional[str]:
-    """Reject jq filters that use restricted built-ins.
+    """Prove a response filter is a CEL expression that can run.
 
     Shared by ``ToolCreate.validate_jsonpath_filter`` and
     ``ToolUpdate.validate_jsonpath_filter`` so the check has one implementation.
+    The filter is compiled and may reference only ``response``; it is not run,
+    because the response it will see is unknown until the tool is called.
 
     Args:
-        value: The submitted jq filter.
+        value: The submitted filter.
 
     Returns:
-        The filter unchanged when it is safe.
+        The filter unchanged when it compiles.
 
     Raises:
-        ValueError: If the filter uses a restricted jq built-in.
+        ValueError: If the filter is a jq or JSONPath path, or is not a CEL expression over ``response``.
     """
-    if value:
-        assert_safe_jq_filter(value)
+    if value and value.strip():
+        expression = value.strip()
+        if expression.startswith((".", "$")):
+            raise ValueError(
+                f"jsonpath_filter is a jq or JSONPath filter, which is no longer supported; write a CEL expression over '{RESPONSE_FILTER_VARIABLE}', for example '{RESPONSE_FILTER_VARIABLE}.items.map(i, i.name)'"
+            )
+        try:
+            check_expression(expression, {RESPONSE_FILTER_VARIABLE})
+        except CelError as exc:
+            raise ValueError(f"jsonpath_filter is not a valid CEL expression: {exc}") from exc
     return value
 
 
@@ -1211,7 +1224,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
         input_schema (Optional[Dict[str, Any]]): JSON Schema for validating tool parameters. Alias 'inputSchema'.
         output_schema (Optional[Dict[str, Any]]): JSON Schema for validating tool output. Alias 'outputSchema'.
         annotations (Optional[Dict[str, Any]]): Tool annotations for behavior hints such as title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint.
-        jsonpath_filter (Optional[str]): JSON modification filter.
+        jsonpath_filter (Optional[str]): CEL expression applied to the tool response.
         auth (Optional[AuthenticationValues]): Authentication credentials (Basic or Bearer Token or custom headers) if required.
         gateway_id (Optional[str]): ID of the gateway for the tool.
     """
@@ -1240,7 +1253,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
         description="Tool annotations for behavior hints (title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)",
     )
     extension_metadata: Optional[Dict[str, Any]] = Field(default=None, alias="extensionMetadata", description="Extension-specific metadata keyed by extension identifier")
-    jsonpath_filter: Optional[str] = Field(default="", description="JSON modification filter")
+    jsonpath_filter: Optional[str] = Field(default="", description="CEL expression applied to the tool response, which it sees as `response`")
     auth: Optional[AuthenticationValues] = Field(None, description="Authentication credentials (Basic or Bearer Token or custom headers) if required")
     # Declared for OpenAPI discoverability; consumed by the ``assemble_auth`` validator to build ``auth`` for the "authheaders" type.
     auth_headers: Optional[List[Dict[str, str]]] = Field(None, description="List of custom headers for 'authheaders' authentication (array of {'key': ..., 'value': ...} entries)")
@@ -1300,7 +1313,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
                 raise ValueError("A presigned URL cannot be combined with auth_type 'sigv4'")
             if not self.sigv4_config and not self.gateway_id:
                 raise ValueError("sigv4_config is required when auth_type is 'sigv4' and the tool has no gateway")
-            if self.sigv4_config and settings.masked_auth_value in (self.sigv4_config.get("secret_access_key"), self.sigv4_config.get("session_token")):
+            if self.sigv4_config and any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
                 raise ValueError("sigv4_config must carry the real secret_access_key on registration")
         elif self.sigv4_config:
             raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
@@ -1468,16 +1481,16 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
     @field_validator("jsonpath_filter")
     @classmethod
     def validate_jsonpath_filter(cls, value: Optional[str]) -> Optional[str]:
-        """Reject jq filters that use restricted built-ins.
+        """Prove the response filter is a CEL expression over ``response``.
 
         Args:
-            value: The submitted jq filter.
+            value: The submitted filter.
 
         Returns:
-            The filter unchanged when it is safe.
+            The filter unchanged when it compiles.
 
         Raises:
-            ValueError: If the filter uses a restricted jq built-in.
+            ValueError: If the filter is not a CEL expression over ``response``.
         """
         return _validate_jsonpath_filter_value(value)
 
@@ -1907,7 +1920,7 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     output_schema: Optional[Dict[str, Any]] = Field(None, description="JSON Schema for validating tool output")
     annotations: Optional[Dict[str, Any]] = Field(None, description="Tool annotations for behavior hints")
     extension_metadata: Optional[Dict[str, Any]] = Field(default=None, alias="extensionMetadata", description="Extension-specific metadata keyed by extension identifier")
-    jsonpath_filter: Optional[str] = Field(None, description="JSON path filter for rpc tool calls")
+    jsonpath_filter: Optional[str] = Field(None, description="CEL expression applied to the tool response, which it sees as `response`")
     auth: Optional[AuthenticationValues] = Field(None, description="Authentication credentials (Basic or Bearer Token or custom headers) if required")
     # Declared for OpenAPI discoverability; consumed by the ``assemble_auth`` validator to build ``auth`` for the "authheaders" type.
     auth_headers: Optional[List[Dict[str, str]]] = Field(None, description="List of custom headers for 'authheaders' authentication (array of {'key': ..., 'value': ...} entries)")
@@ -2085,16 +2098,16 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     @field_validator("jsonpath_filter")
     @classmethod
     def validate_jsonpath_filter(cls, value: Optional[str]) -> Optional[str]:
-        """Reject jq filters that use restricted built-ins.
+        """Prove the response filter is a CEL expression over ``response``.
 
         Args:
-            value: The submitted jq filter.
+            value: The submitted filter.
 
         Returns:
-            The filter unchanged when it is safe.
+            The filter unchanged when it compiles.
 
         Raises:
-            ValueError: If the filter uses a restricted jq built-in.
+            ValueError: If the filter is not a CEL expression over ``response``.
         """
         return _validate_jsonpath_filter_value(value)
 
@@ -4224,7 +4237,7 @@ class GatewayCreate(BaseModelWithConfigDict):
         if self.auth_type == "sigv4":
             if not self.sigv4_config:
                 raise ValueError("sigv4_config is required when auth_type is 'sigv4'")
-            if settings.masked_auth_value in (self.sigv4_config.get("secret_access_key"), self.sigv4_config.get("session_token")):
+            if any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
                 raise ValueError("sigv4_config must carry the real secret_access_key on registration")
         elif self.sigv4_config:
             raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
@@ -6393,6 +6406,44 @@ class A2AStoredCardRead(BaseModelWithConfigDict):
     etag: Optional[str] = Field(None, description="ETag returned with the card")
     max_age: Optional[int] = Field(None, description="Cache-Control max-age in seconds returned with the card")
     fetched_at: datetime = Field(..., description="When the card was fetched")
+    checked_at: Optional[datetime] = Field(None, description="When a re-fetch last found the card unchanged")
+
+
+class A2ACardRefreshRequest(BaseModelWithConfigDict):
+    """Request to re-fetch the Agent Card of a registered agent.
+
+    Both fields are optional. An empty request re-fetches from the stored ``source_url``,
+    or from the URLs derived from the agent ``endpoint_url`` when no card is stored.
+    """
+
+    base_url: Optional[AnyHttpUrl] = Field(None, description="Agent endpoint or card URL to fetch from instead of the stored source. Requires a2a.create")
+    headers: Optional[Dict[str, str]] = Field(None, description="Headers for this request only. Requires base_url. Never stored")
+
+    @model_validator(mode="after")
+    def validate_request(self) -> "A2ACardRefreshRequest":
+        """Validate the URL and headers with the rules of ``A2AFetchCardRequest``.
+
+        Returns:
+            The validated request.
+
+        Raises:
+            ValueError: If ``headers`` has no ``base_url``.
+        """
+        if self.headers and self.base_url is None:
+            raise ValueError("headers require base_url")
+        if self.base_url is not None:
+            A2AFetchCardRequest(base_url=self.base_url, headers=self.headers)
+        return self
+
+
+class A2ACardRefreshResponse(BaseModelWithConfigDict):
+    """Outcome of re-fetching the Agent Card of a registered agent."""
+
+    status: Literal["unchanged", "updated", "created"] = Field(..., description="Card unchanged, stored as the next version, or stored as the first version")
+    version: int = Field(..., description="Current stored card version after the call")
+    changed_keys: List[str] = Field(default_factory=list, description="Top-level card keys that differ from the previous version")
+    source_url: str = Field(..., description="URL the card came from")
+    checked_at: datetime = Field(..., description="When this check ran")
 
 
 class A2AFetchCardRequest(BaseModelWithConfigDict):
@@ -6467,8 +6518,8 @@ class A2AFetchCardResponse(BaseModelWithConfigDict):
     """
 
     found: bool = Field(..., description="Whether a valid A2A Agent Card was found")
-    outcome: Literal["found", "no_card", "auth_required", "unreachable"] = Field(
-        ..., description="Why the fetch ended: card returned, no card at the location, credentials needed, or host blocked or unreachable"
+    outcome: Literal["found", "no_card", "auth_required", "unreachable", "not_modified"] = Field(
+        ..., description="Why the fetch ended: card returned, no card at the location, credentials needed, host blocked or unreachable, or card unchanged since the supplied ETag"
     )
     reason: Optional[str] = Field(None, description="Fixed explanation when no card was found")
     auth_scheme: Optional[str] = Field(None, description="Scheme name from the WWW-Authenticate header when outcome is auth_required")
@@ -6523,6 +6574,7 @@ class A2AAgentCreate(BaseModel):
     description: Optional[str] = Field(None, description="Agent description")
     endpoint_url: str = Field(..., description="URL endpoint for the agent")
     agent_type: str = Field(default="generic", description="Type of agent (e.g., 'openai', 'anthropic', 'custom')")
+    protocol_binding: Optional[Literal["jsonrpc", "http_json"]] = Field(None, description="Wire binding used to invoke the agent. Unset keeps the agent_type and trailing slash heuristic")
     protocol_version: str = Field(default="1.0", description="A2A protocol version supported")
     capabilities: Dict[str, Any] = Field(default_factory=dict, description="Agent capabilities and features")
     skills: Optional[List[A2AAgentSkill]] = Field(default=None, description="Skills the agent advertises on its Agent Card")
@@ -6896,6 +6948,7 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
     description: Optional[str] = Field(None, description="Agent description")
     endpoint_url: Optional[str] = Field(None, description="URL endpoint for the agent")
     agent_type: Optional[str] = Field(None, description="Type of agent")
+    protocol_binding: Optional[Literal["jsonrpc", "http_json"]] = Field(None, description="Wire binding used to invoke the agent")
     protocol_version: Optional[str] = Field(None, description="A2A protocol version supported")
     capabilities: Optional[Dict[str, Any]] = Field(None, description="Agent capabilities and features")
     skills: Optional[List[A2AAgentSkill]] = Field(None, description="Skills the agent advertises on its Agent Card")
@@ -7295,7 +7348,9 @@ class A2AAgentRead(BaseModelWithConfigDict):
     slug: Optional[str] = Field(None, description="Slug for a2a agent endpoint URL")
     description: Optional[str] = Field(None, description="a2a agent description")
     endpoint_url: str = Field(..., description="a2a agent endpoint URL")
+    tool_id: Optional[str] = Field(None, description="ID of the tool derived from this agent, or None when registration did not create one")
     agent_type: str
+    protocol_binding: Optional[str] = Field(None, description="Wire binding used to invoke the agent")
     protocol_version: str
     capabilities: Dict[str, Any]
     skills: Optional[List[Dict[str, Any]]] = Field(default=None, description="Skills the agent advertises; falls back to capabilities.skills for older agents")
