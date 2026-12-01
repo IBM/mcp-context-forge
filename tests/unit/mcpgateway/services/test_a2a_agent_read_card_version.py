@@ -7,14 +7,18 @@ Unit tests for reporting the stored Agent Card version on A2AAgentRead (#7605).
 """
 
 # Standard
+from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
+from fastapi.responses import HTMLResponse
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 # First-Party
+from mcpgateway.admin import admin_a2a_partial_html
 from mcpgateway.db import A2AAgent, A2AAgentCard, Base
+from mcpgateway.schemas import A2AAgentCreate, PaginationMeta
 from mcpgateway.services.a2a_service import A2AAgentService
 
 SOURCE_URL = "https://agent.example.com/.well-known/agent-card.json"
@@ -173,3 +177,79 @@ class TestBatchCardVersions:
         assert by_id["agent-plain"] is None
         assert by_id["agent-carded"] == 3
         assert by_id["agent-other"] == 2
+
+
+@pytest.mark.asyncio
+async def test_admin_a2a_partial_list_returns_stored_card_version(db, service, monkeypatch):
+    """The admin list partial reports the highest stored card version, not null."""
+    # First-Party
+    from mcpgateway.services.team_management_service import TeamManagementService
+
+    async def no_teams(self, user_email):  # pylint: disable=unused-argument
+        return []
+
+    monkeypatch.setattr(TeamManagementService, "get_user_teams", no_teams)
+    monkeypatch.setattr("mcpgateway.admin.a2a_service", service)
+
+    agents = [db.get(A2AAgent, "agent-plain"), db.get(A2AAgent, "agent-carded"), db.get(A2AAgent, "agent-other")]
+    pagination = PaginationMeta(page=1, per_page=10, total_items=3, total_pages=1, has_next=False, has_prev=False)
+    monkeypatch.setattr(
+        "mcpgateway.admin.paginate_query",
+        AsyncMock(return_value={"data": agents, "pagination": pagination, "links": None}),
+    )
+
+    request = MagicMock()
+    request.scope = {"root_path": ""}
+    request.headers = {}
+    request.app = MagicMock()
+    request.app.state.templates.TemplateResponse.return_value = HTMLResponse(content="<html></html>")
+
+    response = await admin_a2a_partial_html(
+        request,
+        page=1,
+        per_page=10,
+        include_inactive=False,
+        render=None,
+        gateway_id=None,
+        team_id=None,
+        db=db,
+        user={"email": "viewer@example.com", "db": db, "is_admin": True},
+    )
+    assert isinstance(response, HTMLResponse)
+
+    context = request.app.state.templates.TemplateResponse.call_args[0][2]
+    by_id = {row["id"]: row.get("cardVersion", row.get("card_version")) for row in context["data"]}
+    assert by_id["agent-plain"] is None
+    assert by_id["agent-carded"] == 3
+    assert by_id["agent-other"] == 2
+
+
+@pytest.mark.asyncio
+async def test_register_agent_returns_the_stored_card_version(service, monkeypatch):
+    """register_agent commits the fetched card before convert_agent_to_read, so the response has card_version."""
+    # First-Party
+    from mcpgateway.services.a2a_card_import import _build_found_response
+
+    document = {
+        "name": "weather",
+        "version": "2.1.0",
+        "supportedInterfaces": [{"url": "https://agent.example.com/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+    }
+    fetched = _build_found_response(SOURCE_URL, document, etag='"v1"', max_age=300)
+    assert fetched is not None
+    monkeypatch.setattr(service, "_fetch_registration_card", AsyncMock(return_value=fetched))
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        result = await service.register_agent(
+            session,
+            A2AAgentCreate(name="weather-local", endpoint_url="https://agent.example.com/rpc", card_url="https://agent.example.com"),
+        )
+        assert result.card_version == 1
+        agent = session.query(A2AAgent).one()
+        assert service.convert_agent_to_read(agent, db=session).card_version == 1
+        assert session.query(A2AAgentCard).filter(A2AAgentCard.a2a_agent_id == agent.id).count() == 1
+    finally:
+        session.close()
