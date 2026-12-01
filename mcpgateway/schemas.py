@@ -4837,6 +4837,18 @@ class GatewayRead(BaseModelWithConfigDict):
     # Per-gateway refresh configuration
     refresh_interval_seconds: Optional[int] = Field(None, description="Per-gateway refresh interval in seconds")
     last_refresh_at: Optional[datetime] = Field(None, description="Timestamp of last successful refresh")
+    classification: Optional[Literal["hot", "cold"]] = Field(
+        None,
+        description="Hot/cold auto-refresh classification for this gateway; null when classification is disabled, Redis is unavailable, or the gateway is not yet classified",
+    )
+    effective_refresh_interval_seconds: Optional[int] = Field(
+        None,
+        description="Effective catalog auto-refresh interval in seconds, including the per-gateway override and the hot/cold multiplier when classification is active",
+    )
+    next_refresh_at: Optional[datetime] = Field(
+        None,
+        description="Earliest time the next scheduled catalog refresh is due, from last_refresh_at plus the effective interval; null when the gateway has not been refreshed yet",
+    )
 
     # Gateway mode configuration
     gateway_mode: str = Field(default="cache", description="Gateway mode: 'cache' (database caching, default) or 'direct_proxy' (pass-through mode with no caching)")

@@ -10394,9 +10394,10 @@ async def admin_gateways_partial_html(
     # This eliminates the N+1 query problem from calling get_gateway_details() in a loop
     gateways_pydantic = []
     failed_count = 0
+    classifications = await gateway_service._classifications_for_gateways(gateways_db)
     for g in gateways_db:
         try:
-            gateways_pydantic.append(gateway_service.convert_gateway_to_read(g))
+            gateways_pydantic.append(gateway_service.convert_gateway_to_read(g, classification=classifications.get(getattr(g, "url", None))))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert gateway {getattr(g, 'id', 'unknown')} ({getattr(g, 'name', 'unknown')}): {e}")

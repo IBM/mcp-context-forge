@@ -20,10 +20,11 @@ from __future__ import annotations
 # Standard
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import time
-from typing import List, Literal, Optional, TYPE_CHECKING
+from typing import Dict, Iterable, List, Literal, Optional, TYPE_CHECKING
 
 # First-Party
 from mcpgateway.config import settings
@@ -287,6 +288,42 @@ class ServerClassificationService:
             logger.warning("Failed to get classification for %s: %s", url, e)
             return None  # Fail open
 
+    async def get_classifications(self, urls: Iterable[str]) -> Dict[str, Optional[str]]:
+        """Return hot/cold classification for each URL in one Redis round trip.
+
+        URLs that are unclassified, or that cannot be looked up (flag off, no Redis,
+        or a Redis error), map to None. This method never raises.
+
+        Args:
+            urls: Gateway or upstream server URLs.
+
+        Returns:
+            Mapping of each distinct URL to "hot", "cold", or None.
+        """
+        unique_urls = list(dict.fromkeys(url for url in urls if url))
+        result: Dict[str, Optional[str]] = {url: None for url in unique_urls}
+
+        if not unique_urls or not settings.hot_cold_classification_enabled or not self._redis:
+            return result
+
+        try:
+            hot_members, cold_members = await asyncio.gather(
+                self._redis.smembers(self.CLASSIFICATION_HOT_KEY),
+                self._redis.smembers(self.CLASSIFICATION_COLD_KEY),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load server classifications: %s", exc)
+            return result
+
+        hot = {_redis_member_as_text(member) for member in (hot_members or [])}
+        cold = {_redis_member_as_text(member) for member in (cold_members or [])}
+        for url in unique_urls:
+            if url in hot:
+                result[url] = "hot"
+            elif url in cold:
+                result[url] = "cold"
+        return result
+
     def _poll_state_key(self, url: str, poll_type: str, gateway_id: str = "") -> str:
         """Build the Redis key for poll-state tracking.
 
@@ -365,3 +402,69 @@ class ServerClassificationService:
             await self._redis.set(last_poll_key, time.time(), ex=int(interval * 2))  # Expire after 2x interval
         except Exception as e:
             logger.warning("Failed to update poll timestamp for %s: %s", url, e)
+
+
+def _redis_member_as_text(member: object) -> str:
+    """Decode a Redis set member to text.
+
+    Args:
+        member: Value returned by SMEMBERS.
+
+    Returns:
+        UTF-8 text, with invalid bytes replaced.
+    """
+    if isinstance(member, bytes):
+        return member.decode("utf-8", errors="replace")
+    return str(member)
+
+
+def catalog_refresh_interval_seconds(
+    refresh_interval_seconds: Optional[int] = None,
+    classification: Optional[str] = None,
+    *,
+    global_interval: Optional[int] = None,
+    classification_enabled: Optional[bool] = None,
+) -> int:
+    """Return the effective catalog auto-refresh interval in seconds.
+
+    The last-refresh throttle uses the per-gateway interval when set, otherwise
+    the global default. When hot/cold classification is active and the gateway is
+    classified, the classification gate also has to elapse (hot = 1x global,
+    cold = 3x global). The effective interval is the longer of those constraints
+    so the reported next refresh matches when both checks will allow a poll.
+
+    Args:
+        refresh_interval_seconds: Per-gateway override, or None for the default.
+        classification: "hot", "cold", or None when not classified.
+        global_interval: Global default interval. Defaults to settings.gateway_auto_refresh_interval.
+        classification_enabled: Whether the feature flag is on. Defaults to the live setting.
+
+    Returns:
+        Effective interval in seconds, at least 1.
+    """
+    default_interval = int(settings.gateway_auto_refresh_interval if global_interval is None else global_interval)
+    base = int(refresh_interval_seconds) if refresh_interval_seconds is not None else default_interval
+    flag_on = settings.hot_cold_classification_enabled if classification_enabled is None else classification_enabled
+    if flag_on and classification in {"hot", "cold"}:
+        classified_interval = default_interval if classification == "hot" else default_interval * 3
+        base = max(base, int(classified_interval))
+    return max(1, base)
+
+
+def catalog_next_refresh_at(last_refresh_at: Optional[datetime], interval_seconds: int) -> Optional[datetime]:
+    """Return when the next catalog refresh is due from last_refresh_at.
+
+    Args:
+        last_refresh_at: Time of the last successful refresh, or None if never refreshed.
+        interval_seconds: Effective refresh interval in seconds.
+
+    Returns:
+        last_refresh_at + interval with a UTC timezone, or None when there is
+        no successful refresh to measure from.
+    """
+    if last_refresh_at is None:
+        return None
+    stamp = last_refresh_at
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp + timedelta(seconds=int(interval_seconds))
