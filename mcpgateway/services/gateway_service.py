@@ -2715,7 +2715,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             >>> asyncio.run(service._http_client.aclose())
         """
         visibility = "public" if visibility not in ("private", "team", "public") else visibility
-        await self._enforce_mtls_path_admin_only(db, gateway.client_cert, gateway.client_key, owner_email or created_by, token_teams)
+        await self._enforce_mtls_path_admin_only(db, getattr(gateway, "client_cert", None), getattr(gateway, "client_key", None), owner_email or created_by, token_teams)
         try:
             if policy_text(getattr(gateway, "tool_validation_policy", None)):
                 await check_policy_permission(db, owner_email or created_by, resource_type="gateways", team_id=team_id)
