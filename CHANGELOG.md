@@ -28,8 +28,8 @@
 
 - **Admin UI encodes user fields in HTML fragments** - The user edit form encodes the full name, email, and update URL. Team member and join request messages encode member emails and error text.
 - **Virtual-server reads include disabled tools, resources, and prompts** - `ServerRead` (`GET /servers`, `GET /servers/{id}`, and the Admin UI) includes disabled attachments in these lists so edit forms can preserve them. Invocation listings such as `list_server_tools(include_inactive=False)` exclude disabled components. Check each component's `enabled` state before counting it as active.
-- **A2A tools and virtual servers** - Tool calls respect `MCPGATEWAY_A2A_ENABLED` and the caller’s agent access.
-  Virtual server responses list enabled agents within the caller’s scope. An explicit API list replaces the caller-visible associations, including disabled ones.
+- **A2A tools and virtual servers** - Tool calls respect `MCPGATEWAY_A2A_ENABLED` and the caller's agent access.
+  Virtual server responses list enabled agents within the caller's scope. An explicit API list replaces the caller-visible associations, including disabled ones.
   Register an agent to create its derived tool. Manual A2A tool creation is rejected.
   An update may repeat the existing A2A integration type. Valid requests that change agent-managed tool fields receive HTTP 400. Update the agent to change those fields.
 - **Configuration imports and exports omit credentials** - Exports omit recognized credentials. Import ignores credentials in older files.
