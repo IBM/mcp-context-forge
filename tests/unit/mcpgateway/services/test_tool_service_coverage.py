@@ -8527,6 +8527,7 @@ class TestInvokeToolA2A:
             patch.object(settings, "enable_header_passthrough", True),
             patch.object(settings, "enable_overwrite_base_headers", False),
             patch.object(settings, "enable_sensitive_header_passthrough", True),
+            patch.object(settings, "auth_header_name", "X-Gateway-Auth"),
             patch.object(tool_service, "_pydantic_tool_from_payload", return_value=MagicMock()),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=["X-Global-Id"])
@@ -8543,7 +8544,7 @@ class TestInvokeToolA2A:
                 "test_tool",
                 {"interaction_type": "query"},
                 request_headers={
-                    "Authorization": "Bearer client-token",
+                    "Authorization": "Bearer upstream-token",
                     "X-Tenant-Id": "tenant-123",
                     "X-Blocked": "drop-me",
                 },
@@ -8558,20 +8559,14 @@ class TestInvokeToolA2A:
         assert "Authorization" not in payload.headers.root
         assert "X-Global-Id" not in payload.headers.root
         assert "X-Blocked" not in payload.headers.root
-        assert captured_headers["Authorization"] == "Bearer client-token"
+        assert captured_headers["Authorization"] == "Bearer upstream-token"
         assert captured_headers["X-Tenant-Id"] == "tenant-123"
 
     @pytest.mark.asyncio
     async def test_a2a_plugin_authorization_mismatch_sentinel_strips_stale_credential(self, tool_service):
-        """A plugin's empty-string Authorization sentinel strips the real, stale credential.
+        """Remove stale upstream Authorization when the plugin returns an empty value.
 
-        Reproduces the scenario a security review found: the agent has "Authorization" in its
-        passthrough_headers allowlist (so the client's own Authorization would normally reach
-        it) and ENABLE_SENSITIVE_HEADER_PASSTHROUGH is on -- the exact config under which the
-        old code silently dropped the plugin's deletion signal. A mocked plugin (standing in for
-        the Vault plugin's mismatch branch) returns "authorization": "" in its modified_payload.
-        The real, stale client Authorization must never reach the outbound call, regardless of
-        the allowlist/passthrough settings that would otherwise let it through.
+        Use a separate gateway auth header so the upstream Authorization reaches the plugin merge.
         """
         # Third-Party
         from cpex.framework import PluginResult, ToolHookType
@@ -8615,6 +8610,7 @@ class TestInvokeToolA2A:
             patch.object(settings, "enable_header_passthrough", True),
             patch.object(settings, "enable_overwrite_base_headers", False),
             patch.object(settings, "enable_sensitive_header_passthrough", True),
+            patch.object(settings, "auth_header_name", "X-Gateway-Auth"),
             patch.object(tool_service, "_pydantic_tool_from_payload", return_value=MagicMock()),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
@@ -8631,7 +8627,7 @@ class TestInvokeToolA2A:
                 "test_tool",
                 {"interaction_type": "query"},
                 request_headers={
-                    "Authorization": "Bearer stale-client-cred",
+                    "Authorization": "Bearer stale-upstream-token",
                     "X-Tenant-Id": "tenant-123",
                 },
             )
