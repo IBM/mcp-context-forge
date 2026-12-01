@@ -21,6 +21,16 @@ from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
 from mcpgateway.services.a2a_service import A2AAgentService
 
 
+@pytest.fixture(autouse=True)
+def _stub_agent_tool_creation():
+    """Give registration a tool so tests that ignore tool creation still register."""
+    with (
+        patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(return_value=MagicMock(id="tool-1"))),
+        patch("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(return_value=None)),
+    ):
+        yield
+
+
 @pytest.fixture
 def a2a_service():
     """Create an A2AAgentService instance."""
@@ -73,7 +83,7 @@ class TestProtocolBindingPersistence:
         # First-Party
         from mcpgateway.services.tool_service import tool_service
 
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
+        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=MagicMock(id="tool-1"))):
             await a2a_service.register_agent(mock_db, _create(protocol_binding="http_json"))
 
         added_agent = mock_db.add.call_args[0][0]

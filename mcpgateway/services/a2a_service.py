@@ -66,6 +66,7 @@ from mcpgateway.services.a2a_card_import import apply_extended_result, changed_c
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
 from mcpgateway.services.gateway_service_token_cache import get_service_token_cache
@@ -1258,10 +1259,8 @@ class A2AAgentService(BaseService):
 
                 _schedule_a2a_invalidation(new_agent.name)
 
-                # Automatically create a tool for the A2A agent if not already present
-                # Tool creation is wrapped in try/except to ensure agent registration succeeds
-                # even if tool creation fails (e.g., due to visibility or permission issues)
-                tool_db = None
+                # The agent is useless without its tool: a virtual server and an MCP client
+                # invoke the tool. A tool failure therefore fails the registration.
                 try:
                     # First-Party
                     from mcpgateway.services.tool_service import tool_service
@@ -1280,19 +1279,8 @@ class A2AAgentService(BaseService):
                     db.refresh(new_agent)
                     logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
                 except Exception as tool_error:
-                    # Log the error but don't fail agent registration
-                    # Agent was already committed above, so it persists even if tool creation fails
-                    db.rollback()
-                    db.refresh(new_agent)
-                    logger.warning("Failed to create tool for A2A agent %s: %s", new_agent.name, tool_error)
-                    structured_logger.warning(
-                        f"A2A agent '{new_agent.name}' created without tool association",  # noqa: G004
-                        user_id=created_by,
-                        resource_type="a2a_agent",
-                        resource_id=str(new_agent.id),
-                        custom_fields={"error": str(tool_error), "agent_name": new_agent.name},
-                    )
-                    logger.info("Registered new A2A agent: %s (ID: %s) without tool", new_agent.name, new_agent.id)
+                    await self._abort_registration_without_tool(db, new_agent, tool_error, created_by=created_by, created_from_ip=created_from_ip, created_user_agent=created_user_agent)
+                    raise A2AAgentError(f"Agent '{new_agent.name}' was not registered because its tool could not be created: {unexpected_error_detail(tool_error)}") from tool_error
 
                 # Log A2A agent registration for lifecycle tracking
                 structured_logger.info(
@@ -1333,6 +1321,54 @@ class A2AAgentService(BaseService):
                 set_span_error(span, e)
                 db.rollback()
                 raise A2AAgentError(f"Failed to register A2A agent: {unexpected_error_detail(e)}")
+
+    async def _abort_registration_without_tool(
+        self,
+        db: Session,
+        agent: DbA2AAgent,
+        tool_error: Exception,
+        created_by: Optional[str],
+        created_from_ip: Optional[str],
+        created_user_agent: Optional[str],
+    ) -> None:
+        """Remove a committed agent whose tool creation failed and record the failure.
+
+        Args:
+            db: Database session.
+            agent: Agent committed by ``register_agent``.
+            tool_error: Error raised by tool creation.
+            created_by: Username that requested the registration.
+            created_from_ip: IP address of the requester.
+            created_user_agent: User agent of the requester.
+        """
+        agent_id, agent_name, team_id, owner_email = str(agent.id), agent.name, agent.team_id, agent.owner_email
+        logger.warning("Failed to create tool for A2A agent %s: %s", agent_name, tool_error)
+        db.rollback()
+        try:
+            db.delete(db.get(DbA2AAgent, agent_id))
+            db.commit()
+        except Exception as cleanup_error:
+            db.rollback()
+            logger.error("Failed to remove A2A agent %s after tool creation failed; the agent has no tool: %s", agent_id, cleanup_error)
+        try:
+            a2a_stats_cache.invalidate()
+            await _get_registry_cache().invalidate_agents()
+        except Exception as cache_error:
+            logger.warning("Cache invalidation failed after registration abort: %s", cache_error)
+        _schedule_a2a_invalidation(agent_name)
+        get_audit_trail_service().log_action(
+            user_id=created_by or "system",
+            action="create_a2a_agent",
+            resource_type="a2a_agent",
+            resource_id=agent_id,
+            resource_name=agent_name,
+            user_email=owner_email,
+            team_id=team_id,
+            client_ip=created_from_ip,
+            user_agent=created_user_agent,
+            success=False,
+            error_message=f"Tool creation failed: {tool_error}",
+        )
 
     @staticmethod
     async def _fetch_registration_card(

@@ -8894,19 +8894,24 @@ class ToolService(BaseService):
             modified_user_agent: User agent of modification request.
 
         Returns:
-            The updated tool, or None if no associated tool exists.
+            The updated or newly created tool.
         """
-        # Use the tool_id from the agent for efficient lookup
-        if not agent.tool_id:
-            logger.debug("No tool_id found for A2A agent %s, skipping tool update", agent.id)
-            return None
-
-        tool = db.get(DbTool, agent.tool_id)
+        tool = db.get(DbTool, agent.tool_id) if agent.tool_id else None
         if not tool:
-            logger.warning("Tool %s not found for A2A agent %s, resetting tool_id", agent.tool_id, agent.id)
-            agent.tool_id = None
+            if agent.tool_id:
+                logger.warning("Tool %s not found for A2A agent %s, creating a new tool", agent.tool_id, agent.id)
+            tool = await self.create_tool_from_a2a_agent(
+                db,
+                agent,
+                created_by=modified_by,
+                created_from_ip=modified_from_ip,
+                created_via=modified_via,
+                created_user_agent=modified_user_agent,
+            )
+            agent.tool = tool
             db.commit()
-            return None
+            db.refresh(agent)
+            return self.convert_tool_to_read(tool)
         if not a2a_tool_references_agent(tool, agent.id):
             logger.warning("Ignoring invalid tool binding for A2A agent %s", agent.id)
             return None

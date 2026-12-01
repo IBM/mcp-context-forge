@@ -41,6 +41,16 @@ def _make_execute_result(*, scalar=None, scalars_list=None):
     return result
 
 
+@pytest.fixture(autouse=True)
+def _stub_agent_tool_creation():
+    """Give registration a tool so tests that ignore tool creation still register."""
+    with (
+        patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(return_value=MagicMock(id="tool-1"))),
+        patch("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(return_value=None)),
+    ):
+        yield
+
+
 @pytest.fixture
 def a2a_service():
     """Create an A2AAgentService instance."""
@@ -142,7 +152,7 @@ class TestA2AQueryParamAuthRegistration:
         # First-Party
         from mcpgateway.services.tool_service import tool_service
 
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
+        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=MagicMock(id="tool-1"))):
             agent_create = A2AAgentCreate(
                 name="tavily_agent",
                 endpoint_url="https://api.tavily.com/a2a",
@@ -193,7 +203,7 @@ class TestA2AQueryParamAuthRegistration:
         # First-Party
         from mcpgateway.services.tool_service import tool_service
 
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
+        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=MagicMock(id="tool-1"))):
             agent_create = A2AAgentCreate(
                 name="test_agent",
                 endpoint_url="https://api.example.com/a2a",
