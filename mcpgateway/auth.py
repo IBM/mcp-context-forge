@@ -786,6 +786,38 @@ async def get_team_from_token(payload: Dict[str, Any]) -> Optional[str]:
     return team_id
 
 
+def _is_jti_revoked(db: Session, jti: str) -> bool:
+    """Check whether a JWT ID is revoked, using an open database session.
+
+    A JTI is revoked when it has a ``TokenRevocation`` row, or when it belongs to an API token
+    that is marked inactive. The second case covers tokens deactivated before deactivation
+    started to record a revocation: their ``is_active`` flag is the only record of the decision.
+
+    Args:
+        db: Open database session.
+        jti: The JWT ID to check.
+
+    Returns:
+        True if the token is revoked or deactivated, False otherwise.
+
+    Examples:
+        >>> from unittest.mock import MagicMock
+        >>> db = MagicMock()
+        >>> db.execute.return_value.scalar_one_or_none.return_value = "row"
+        >>> _is_jti_revoked(db, "jti-1")
+        True
+        >>> db.execute.return_value.scalar_one_or_none.return_value = None
+        >>> _is_jti_revoked(db, "jti-1")
+        False
+    """
+    # First-Party
+    from mcpgateway.db import EmailApiToken, TokenRevocation  # pylint: disable=import-outside-toplevel
+
+    if db.execute(select(TokenRevocation.jti).where(TokenRevocation.jti == jti)).scalar_one_or_none() is not None:
+        return True
+    return db.execute(select(EmailApiToken.id).where(EmailApiToken.jti == jti, EmailApiToken.is_active.is_(False))).scalar_one_or_none() is not None
+
+
 def _check_token_revoked_sync(jti: str) -> bool:
     """Synchronous helper to check if a token is revoked.
 
@@ -795,14 +827,10 @@ def _check_token_revoked_sync(jti: str) -> bool:
         jti: The JWT ID to check.
 
     Returns:
-        True if the token is revoked, False otherwise.
+        True if the token is revoked or is a deactivated API token, False otherwise.
     """
     with fresh_db_session() as db:
-        # First-Party
-        from mcpgateway.db import TokenRevocation  # pylint: disable=import-outside-toplevel
-
-        result = db.execute(select(TokenRevocation).where(TokenRevocation.jti == jti))
-        return result.scalar_one_or_none() is not None
+        return _is_jti_revoked(db, jti)
 
 
 def _lookup_api_token_sync(token_hash: str) -> Optional[Dict[str, Any]]:
@@ -1243,7 +1271,7 @@ def _get_auth_context_batched_sync(email: str, jti: Optional[str] = None, payloa
     """
     with fresh_db_session() as db:
         # First-Party
-        from mcpgateway.db import EmailTeamMember, TokenRevocation  # pylint: disable=import-outside-toplevel
+        from mcpgateway.db import EmailTeamMember  # pylint: disable=import-outside-toplevel
 
         result = {
             "user": None,
@@ -1335,8 +1363,7 @@ def _get_auth_context_batched_sync(email: str, jti: Optional[str] = None, payloa
 
         # Query 3: Check token revocation (if JTI provided)
         if jti:
-            revoke_result = db.execute(select(TokenRevocation).where(TokenRevocation.jti == jti))
-            result["is_token_revoked"] = result["is_token_revoked"] or revoke_result.scalar_one_or_none() is not None
+            result["is_token_revoked"] = result["is_token_revoked"] or _is_jti_revoked(db, jti)
 
         return result
 

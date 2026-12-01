@@ -53,6 +53,7 @@
     - Deactivation is permanent. `PUT /tokens/{token_id}` with `is_active=true` on a deactivated token returns HTTP 400.
     - `POST /tokens` and `POST /tokens/teams/{team_id}` with `is_active=false` return HTTP 400. Before, they returned a bearer for a token marked inactive.
     - `PUT /tokens/{token_id}` with a `scope` that differs from the issued scope (`server_id`, permissions, IP, time or usage restrictions) returns HTTP 400. Resending the issued scope is accepted.
+    - API tokens deactivated before this change stop working. Authentication now rejects the bearer of any deactivated API token, and migration `8edbbca3e19d` records a revocation for each one. The migration does not undo on downgrade, because that would re-enable those bearers. Run the migration with the application. Any client still using the bearer of a deactivated token gets HTTP 401.
     - To reactivate a token or change its scope, create a new token and revoke the old one.
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening

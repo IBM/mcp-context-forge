@@ -11,8 +11,9 @@ its JTI is revoked. The tests prove that:
 - deactivating a token through ``PUT /tokens/{id}`` stops the issued bearer immediately,
 - a deactivated token cannot be reactivated,
 - a token cannot be created in an inactive state,
-- the scope of an issued token cannot be changed in place, and
-- ``DELETE /tokens/{id}`` keeps revoking the bearer.
+- the scope of an issued token cannot be changed in place,
+- ``DELETE /tokens/{id}`` keeps revoking the bearer, and
+- a token deactivated by older code, which left no revocation row, is rejected.
 
 Every test runs with the auth cache enabled and disabled, so a stale cached decision cannot
 hide a regression. Tokens are minted on a private gateway subprocess (see ``isolated_gateway``).
@@ -23,6 +24,9 @@ No Docker stack is required.
 from __future__ import annotations
 
 # Standard
+from contextlib import closing
+from pathlib import Path
+import sqlite3
 from typing import NamedTuple
 import uuid
 
@@ -151,3 +155,19 @@ def test_delete_after_deactivate_succeeds(gateway: _Gateway, token: _Token) -> N
 
     assert response.status_code in (200, 204)
     assert _list_tools(gateway, token.bearer) == 401
+
+
+def test_token_deactivated_before_revocation_was_recorded_is_rejected(gateway: _Gateway, tmp_path: Path) -> None:  # pylint: disable=redefined-outer-name
+    """A token left inactive without a revocation row by older code is rejected.
+
+    The legacy state is written straight into the database. The bearer is not used first, so no
+    cached decision exists, which matches the first request after a restart.
+    """
+    legacy = _mint_token(gateway)
+    with closing(sqlite3.connect(tmp_path / "gateway.db", timeout=20)) as db:
+        with db:
+            db.execute("UPDATE email_api_tokens SET is_active = 0 WHERE id = ?", (legacy.token_id,))
+        revocations = db.execute("SELECT COUNT(*) FROM token_revocations WHERE jti = (SELECT jti FROM email_api_tokens WHERE id = ?)", (legacy.token_id,)).fetchone()[0]
+    assert revocations == 0
+
+    assert _list_tools(gateway, legacy.bearer) == 401

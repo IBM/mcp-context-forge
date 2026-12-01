@@ -133,6 +133,7 @@ async def test_resolve_teams_from_db_async_cache_hit(monkeypatch):
         set_user_teams=AsyncMock(),
     )
 
+    # First-Party
     import mcpgateway.cache.auth_cache as auth_cache_mod
 
     monkeypatch.setattr(auth_cache_mod, "auth_cache", dummy_cache)
@@ -147,6 +148,7 @@ async def test_resolve_teams_from_db_async_cache_miss_sets_cache(monkeypatch):
         set_user_teams=AsyncMock(),
     )
 
+    # First-Party
     import mcpgateway.cache.auth_cache as auth_cache_mod
 
     monkeypatch.setattr(auth_cache_mod, "auth_cache", dummy_cache)
@@ -398,3 +400,61 @@ def test_get_auth_context_batched_sync_revokes_stale_session(monkeypatch):
 
     assert _run(changed_ts - 1)["is_token_revoked"] is True
     assert _run(changed_ts)["is_token_revoked"] is False
+
+
+@pytest.fixture
+def token_db(monkeypatch):
+    """In-memory database holding the tables the auth helpers read."""
+    # Third-Party
+    import sqlalchemy as sa
+    from sqlalchemy.orm import sessionmaker
+
+    # First-Party
+    from mcpgateway.db import EmailApiToken, EmailTeam, EmailTeamMember, TokenRevocation
+
+    engine = sa.create_engine("sqlite://")
+    for model in (EmailUser, EmailTeam, EmailTeamMember, EmailApiToken, TokenRevocation):
+        model.__table__.create(engine)
+    session = sessionmaker(bind=engine)()
+    monkeypatch.setattr(auth, "fresh_db_session", lambda: _session_ctx(session))
+    yield session
+    session.close()
+    engine.dispose()
+
+
+def _api_token(jti, is_active):
+    # First-Party
+    from mcpgateway.db import EmailApiToken
+
+    return EmailApiToken(id=f"id-{jti}", user_email="user@example.com", name=f"name-{jti}", jti=jti, token_hash=f"hash-{jti}", is_active=is_active)
+
+
+def test_check_token_revoked_sync_treats_deactivated_api_token_as_revoked(token_db):
+    """A token deactivated before revocation rows were written is still rejected."""
+    token_db.add_all([_api_token("legacy-inactive", False), _api_token("active", True)])
+    token_db.commit()
+
+    assert auth._check_token_revoked_sync("legacy-inactive") is True
+    assert auth._check_token_revoked_sync("active") is False
+    assert auth._check_token_revoked_sync("unknown-jti") is False
+
+
+def test_check_token_revoked_sync_honours_revocation_row(token_db):
+    """A revocation row rejects the token even though it is still active."""
+    # First-Party
+    from mcpgateway.db import TokenRevocation
+
+    token_db.add(_api_token("revoked", True))
+    token_db.add(TokenRevocation(jti="revoked", revoked_by="admin@example.com", reason="test"))
+    token_db.commit()
+
+    assert auth._check_token_revoked_sync("revoked") is True
+
+
+def test_get_auth_context_batched_sync_flags_deactivated_api_token(token_db):
+    """The batched query reports a deactivated API token as revoked."""
+    token_db.add_all([_api_token("legacy-inactive", False), _api_token("active", True)])
+    token_db.commit()
+
+    assert auth._get_auth_context_batched_sync("missing@example.com", "legacy-inactive")["is_token_revoked"] is True
+    assert auth._get_auth_context_batched_sync("missing@example.com", "active")["is_token_revoked"] is False
