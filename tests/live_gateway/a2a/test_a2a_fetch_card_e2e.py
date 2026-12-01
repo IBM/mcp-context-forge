@@ -85,7 +85,7 @@ def agent_server():
 
 
 @pytest.fixture(scope="module")
-def gateway(tmp_path_factory):
+def gateway(tmp_path_factory, request):
     """Start an authenticated gateway; yield its base URL and the signing key."""
     tmp_path = tmp_path_factory.mktemp("a2a-fetch-card-gateway")
     port = _free_port()
@@ -102,6 +102,7 @@ def gateway(tmp_path_factory):
         "DEFAULT_USER_PASSWORD": secrets.token_urlsafe(32),
         "PLATFORM_ADMIN_EMAIL": "admin@example.com",
         "AUTH_REQUIRED": "true",
+        "USE_STATEFUL_SESSIONS": str(getattr(request, "param", False)).lower(),
         "REQUIRE_USER_IN_DB": "false",
         "MCPGATEWAY_ADMIN_API_ENABLED": "true",
         "MCPGATEWAY_UI_ENABLED": "false",

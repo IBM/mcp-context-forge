@@ -148,6 +148,20 @@ curl -X POST "http://localhost:4444/servers" \
   }'
 ```
 
+Server reads return IDs of attached agents that are enabled and within the caller's scope.
+An explicit `associated_a2a_agents` update replaces the caller-visible associations, including disabled ones.
+Associations outside the caller's scope stay attached. Omit the field or send `null` to preserve all associations.
+Omit it during unrelated edits because a read can omit disabled agents.
+
+To clear all caller-visible associations, send an empty list:
+
+```bash
+curl -X PUT "http://localhost:4444/servers/$SERVER_ID" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"associated_a2a_agents": []}'
+```
+
 ### 5. Use Agent via MCP Protocol
 
 ```bash

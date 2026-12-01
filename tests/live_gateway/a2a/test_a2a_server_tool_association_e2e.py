@@ -15,6 +15,9 @@ import uuid
 
 # Third-Party
 import httpx
+import httpx2
+from mcp import ClientSession, types
+from mcp.client.streamable_http import streamable_http_client
 import pytest
 
 # Local
@@ -301,3 +304,71 @@ def test_server_explicit_edit_removes_disabled_visible_association(gateway):  # 
     assert _request(gateway, "PUT", path, json={"associated_a2a_agents": []}).status_code == 200
     assert _request(gateway, "POST", state_path, params={"activate": True}).status_code == 200
     assert _request(gateway, "GET", path).json()["associatedA2aAgents"] == []
+
+
+@pytest.mark.parametrize("gateway", [True], ids=["stateful"], indirect=True)
+@pytest.mark.asyncio
+async def test_derived_tool_lifecycle_in_persistent_mcp_session(gateway, invocation_stub):  # noqa: F811
+    """Observe agent changes through one authenticated MCP session."""
+    endpoint_url, requests = invocation_stub
+    agent = _agent(gateway, endpoint_url=endpoint_url)
+    agent_path = f"/a2a/{agent['id']}"
+    server_id = _server(gateway, associated_a2a_agents=[agent["id"]])
+    tool = _request(gateway, "GET", f"/tools/{agent['toolId']}")
+    assert tool.status_code == 200, tool.text
+    tool_name = tool.json()["name"]
+    description = "Updated description for the session lifecycle test"
+    base, key = gateway
+    headers = make_auth_headers(make_test_jwt("admin@example.com", is_admin=True, teams=None, secret=key, algorithm="HS256"))
+    post_session_ids: list[tuple[str | None, str | None]] = []
+
+    async def record_session(response: httpx2.Response) -> None:
+        if response.request.method == "POST":
+            post_session_ids.append((response.request.headers.get("Mcp-Session-Id"), response.headers.get("Mcp-Session-Id")))
+
+    async with httpx2.AsyncClient(headers=headers, timeout=30, trust_env=False, event_hooks={"response": [record_session]}) as client:
+        async with streamable_http_client(f"{base}/servers/{server_id}/mcp", http_client=client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                initial_request_id, session_id = post_session_ids[0]
+                assert initial_request_id is None
+                assert session_id
+
+                async def listed_tool() -> types.Tool | None:
+                    return next((entry for entry in (await session.list_tools()).tools if entry.name == tool_name), None)
+
+                async def assert_call(*, allowed: bool, call_count: int) -> None:
+                    result = await session.call_tool(tool_name, {"query": "hello"})
+                    assert isinstance(result, types.CallToolResult)
+                    assert result.is_error == (not allowed), result
+                    if allowed:
+                        assert isinstance(result.content[0], types.TextContent)
+                        assert "derived tool stub" in result.content[0].text
+                    assert len(requests) == call_count
+
+                assert await listed_tool() is not None
+                await assert_call(allowed=True, call_count=1)
+
+                disabled = _request(gateway, "POST", f"{agent_path}/state", params={"activate": False})
+                assert disabled.status_code == 200, disabled.text
+                assert await listed_tool() is None
+                await assert_call(allowed=False, call_count=1)
+
+                enabled = _request(gateway, "POST", f"{agent_path}/state", params={"activate": True})
+                assert enabled.status_code == 200, enabled.text
+                assert await listed_tool() is not None
+                await assert_call(allowed=True, call_count=2)
+
+                updated = _request(gateway, "PUT", agent_path, json={"description": description})
+                assert updated.status_code == 200, updated.text
+                updated_tool = await listed_tool()
+                assert updated_tool is not None
+                assert updated_tool.description == f"A2A Agent: {description}"
+                await assert_call(allowed=True, call_count=3)
+
+                deleted = _request(gateway, "DELETE", agent_path)
+                assert deleted.status_code == 200, deleted.text
+                assert await listed_tool() is None
+                await assert_call(allowed=False, call_count=3)
+
+                assert {request_id for request_id, _ in post_session_ids[1:]} == {session_id}
