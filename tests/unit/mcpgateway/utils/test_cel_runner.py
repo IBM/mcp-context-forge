@@ -425,13 +425,14 @@ def test_value_runs_in_worker(cel_pool):
 
 @linux_only
 def test_runaway_filter_times_out_and_the_pool_recovers(cel_pool, monkeypatch):
-    """A filter that overruns the configured budget is killed, and the next call still runs."""
-    monkeypatch.setattr(settings, "cel_filter_timeout_seconds", 0.5)
+    """A runaway filter times out under a short budget, and the rebuilt pool handles a normal-budget call."""
     response = list(range(5000))
-    start = time.perf_counter()
-    with pytest.raises(CelTimeout):
-        evaluate_value("response.all(a, response.all(b, a + b >= 0))", {"response": response})
-    assert time.perf_counter() - start < 10.0
+    with monkeypatch.context() as timeout_settings:
+        timeout_settings.setattr(settings, "cel_filter_timeout_seconds", 0.5)
+        start = time.perf_counter()
+        with pytest.raises(CelTimeout):
+            evaluate_value("response.all(a, response.all(b, a + b >= 0))", {"response": response})
+        assert time.perf_counter() - start < 10.0
     assert evaluate_value("response.size()", {"response": response}) == 5000
 
 
