@@ -93,6 +93,7 @@ from mcpgateway.schemas import (
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
+from mcpgateway.services.a2a_reachability import is_transport_failure, record_a2a_reachability
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.content_security import ContentSecurityService
@@ -7544,10 +7545,12 @@ class ToolService(BaseService):
                                     ),
                                     timeout=effective_timeout,
                                 )
+                            record_a2a_reachability(a2a_agent_id_value, True)
                             status_code = http_response.status_code
                             response_data = http_response.json() if status_code == 200 else None
                             response_text = http_response.text
                         except (asyncio.TimeoutError, httpx.TimeoutException):
+                            record_a2a_reachability(a2a_agent_id_value, False)
                             upstream_failed = True
                             a2a_elapsed_ms = (time.time() - a2a_start_time) * 1000
                             structured_logger.log(
@@ -7573,6 +7576,9 @@ class ToolService(BaseService):
                                 await self._run_timeout_post_invoke(name, effective_timeout, global_context, context_table, plugin_manager, ctl_acc=_ctl_acc)
 
                             raise ToolTimeoutError(f"Tool invocation timed out after {effective_timeout}s")
+                        except httpx.TransportError:
+                            record_a2a_reachability(a2a_agent_id_value, False)
+                            raise
                         if status_code == 200:
                             if isinstance(response_data, dict) and "response" in response_data:
                                 val = response_data["response"]
@@ -9203,8 +9209,14 @@ class ToolService(BaseService):
             raise ToolInvocationError("Outbound A2A URL blocked by URL policy") from validation_error
 
         # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-        async with get_isolated_http_client(follow_redirects=False) as client:
-            http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+        try:
+            async with get_isolated_http_client(follow_redirects=False) as client:
+                http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+        except Exception as post_error:
+            if is_transport_failure(post_error):
+                record_a2a_reachability(agent.id, False)
+            raise
+        record_a2a_reachability(agent.id, True)
 
         if http_response.status_code == 200:
             return http_response.json()

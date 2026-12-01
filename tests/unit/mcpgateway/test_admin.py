@@ -24808,6 +24808,26 @@ class TestTemplateButtonGating:
         assert "editA2AAgent" not in html
         assert "/delete" not in html
 
+    @pytest.mark.parametrize(("reachable", "label"), [(None, "Not checked"), (True, "Reachable"), (False, "Unreachable")])
+    def test_agents_partial_reachability_label(self, jinja_env, reachable, label):
+        """An agent the gateway has not observed shows Not checked, not Unreachable."""
+        agent_data = {
+            "id": "agent-1",
+            "name": "Test Agent",
+            "ownerEmail": "owner@example.com",
+            "teamId": "team-1",
+            "visibility": "public",
+            "enabled": True,
+            "reachable": reachable,
+            "description": "An agent",
+            "endpointUrl": "http://example.com/agent",
+            "agentType": "a2a",
+            "tags": [],
+            "team": None,
+        }
+        html = self._render_agents_partial(jinja_env, agent_data, current_user_email="owner@example.com")
+        assert f">{label}</span>" in html
+
     # -- tokens_partial.html button tests --
 
     def _render_tokens_partial(self, jinja_env, token_data_list, current_user_email="user@example.com", is_admin=False, user_team_roles=None):
