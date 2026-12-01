@@ -1208,13 +1208,12 @@ class TestOauthConfigDiscoveryValidation:
         with pytest.raises(ValidationError, match="discovery.grant_type"):
             GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": grant_type}))
 
-    def test_discovery_openid_connect_url_validated(self):
-        with pytest.raises(ValidationError, match="discovery.openIdConnectUrl"):
-            GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "openIdConnectUrl": "javascript:alert(1)"}))
-
-    def test_discovery_openid_connect_url_must_be_string(self):
-        with pytest.raises(ValidationError, match="discovery.openIdConnectUrl must be a string URL"):
-            GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "openIdConnectUrl": 123}))
+    def test_gateway_does_not_validate_openid_connect_url(self):
+        """openIdConnectUrl is an A2A-only key and must not fail gateway updates."""
+        gateway = GatewayUpdate(
+            oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "openIdConnectUrl": "javascript:alert(1)"})
+        )
+        assert gateway.oauth_config["discovery"]["openIdConnectUrl"] == "javascript:alert(1)"
 
 
 class TestA2AOauthDiscoveryConfig:
@@ -1235,3 +1234,35 @@ class TestA2AOauthDiscoveryConfig:
         )
         assert agent.oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
         assert "token_url" not in agent.oauth_config
+
+    def test_a2a_accepts_empty_openid_connect_url(self):
+        """An omitted or empty openIdConnectUrl is ignored on create and update."""
+        created = A2AAgentCreate(
+            name="agent",
+            endpoint_url="https://agent.example.com/rpc",
+            auth_type="oauth",
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}},
+        )
+        assert created.oauth_config["discovery"]["openIdConnectUrl"] == ""
+        updated = A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}})
+        assert updated.oauth_config["discovery"]["openIdConnectUrl"] == ""
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ("javascript:alert(1)", "discovery.openIdConnectUrl"),
+            ("file:///etc/hosts", "discovery.openIdConnectUrl"),
+            ("https://169.254.169.254/.well-known/openid-configuration", "discovery.openIdConnectUrl"),
+            (123, "discovery.openIdConnectUrl must be a string URL"),
+        ],
+    )
+    def test_a2a_rejects_invalid_openid_connect_url(self, schema, value, match):
+        oauth_config = {
+            "grant_type": "client_credentials",
+            "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": value},
+        }
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match=match):
+            schema(**kwargs)
+

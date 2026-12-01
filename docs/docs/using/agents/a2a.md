@@ -300,7 +300,7 @@ Common error codes:
 - `SubscribeToTask` - Subscribe to task updates
 - `GetExtendedAgentCard` - Get agent capabilities
 
-**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
+**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. When a card is imported, an authorization-code-only `securitySchemes` entry is not mapped to `oauth_config` (a warning is recorded). An OIDC (`openIdConnectSecurityScheme`) card is mapped to `client_credentials` with `discovery.openIdConnectUrl`. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
 
 **Features:**
 - ✅ Full RBAC and token scoping
@@ -470,6 +470,7 @@ Notes on the suggested mapping:
 - OAuth `scopes` hold only the scopes the requirement names. A requirement with no scopes requests none.
 - The suggestion never contains credential values, team, visibility or tags.
 - `tokenUrl` and `authorizationUrl` come from the remote card. A warning appears when either points to a host other than the agent host, or does not use `https`. Verify the URL before entering a client secret.
+- An authorization-code-only card is not mapped to `oauth_config`; the suggestion leaves OAuth unset and adds a warning. An OIDC (`openIdConnectSecurityScheme`) card maps to `grant_type: client_credentials` with `discovery.openIdConnectUrl`.
 - A requirement that only a skill declares cannot be mapped, because ContextForge stores one authentication configuration per agent. A warning names up to three such skills. Configure their authentication manually.
 
 The fetch applies the SSRF settings (`SSRF_ALLOW_LOCALHOST`, `SSRF_ALLOW_PRIVATE_NETWORKS`, `SSRF_BLOCKED_NETWORKS`, `SSRF_ALLOWED_NETWORKS`), does not follow redirects,
@@ -549,7 +550,7 @@ For agents that expect standard JSONRPC format:
 |-----------|-------------|---------|
 | `api_key` | API key in Authorization header | `Authorization: Bearer your-key` |
 | `bearer` | Bearer token authentication | `Authorization: Bearer your-token` |
-| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
+| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token. The token endpoint may be a typed `token_url` or a same-origin `token_endpoint` discovered from `discovery.openIdConnectUrl`; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
 | `none` | No authentication required | - |
 
 When `auth_type` is `api_key`, the configured API key is sent as the outbound `Authorization` header. If a base or passthrough request header also contains `Authorization`, the configured A2A agent API key takes precedence for the outbound agent call.

@@ -109,7 +109,10 @@ def _cache_fingerprint(effective: Dict[str, Any]) -> str:
     resource = str(effective.get("resource") or "")
     audience = str(effective.get("audience") or "")
     discovery_url = _discovery_url(effective)
-    return hashlib.sha256(f"{service_token_fingerprint(effective)}|{resource}|{audience}|{discovery_url}".encode("utf-8")).hexdigest()
+    material = f"{service_token_fingerprint(effective)}|{resource}|{audience}"
+    if discovery_url:
+        material = f"{material}|{discovery_url}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _raise_if_recently_failed(fingerprint: str, agent_id: str) -> None:
@@ -219,7 +222,7 @@ async def resolve_a2a_oauth_headers(agent_id: str, agent_name: str, endpoint_url
         manager = oauth_manager or OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
         started = time.monotonic()
         try:
-            response = await manager.get_client_credentials_token_response(effective, send_resource=True)
+            response = await manager.get_client_credentials_token_response(effective, send_resource=True, allow_oidc_discovery=True)
         except Exception as exc:
             logger.warning("OAuth token request failed for A2A agent %s (%s: %s) correlation_id=%s", agent_name, type(exc).__name__, sanitize_exception_message(str(exc)), get_correlation_id())
             message = f"OAuth token request failed for A2A agent '{agent_name}'"

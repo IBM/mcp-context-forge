@@ -182,6 +182,18 @@ def test_fingerprint_covers_discovery_url():
     assert a2a_oauth._cache_fingerprint(first) == a2a_oauth._cache_fingerprint(dict(first))
 
 
+def test_fingerprint_without_discovery_keeps_prior_formula():
+    import hashlib
+    from mcpgateway.services.gateway_service_token_cache import service_token_fingerprint
+
+    base = {"grant_type": "client_credentials", "client_id": "c", "client_secret": "s", "resource": "r", "audience": "a"}  # pragma: allowlist secret
+    expected = hashlib.sha256(f"{service_token_fingerprint(base)}|r|a".encode("utf-8")).hexdigest()
+    assert a2a_oauth._cache_fingerprint(base) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {}}) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {"openIdConnectUrl": ""}}) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {"openIdConnectUrl": "https://idp.example.com/a"}}) != expected
+
+
 @pytest.mark.asyncio
 async def test_discovery_url_change_does_not_serve_the_old_token():
     first_cfg = {
@@ -199,6 +211,21 @@ async def test_discovery_url_change_does_not_serve_the_old_token():
     second = _manager(_jwt("https://agent.example.com"))
     await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, second_cfg, oauth_manager=second)
     second.get_client_credentials_token_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_same_discovery_url_reuses_cached_token():
+    cfg = {
+        "grant_type": "client_credentials",
+        "client_id": "c",
+        "client_secret": "s",  # pragma: allowlist secret
+        "discovery": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+    }
+    first = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=first)
+    second = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=second)
+    second.get_client_credentials_token_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
