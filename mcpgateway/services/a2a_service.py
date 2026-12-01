@@ -879,7 +879,7 @@ class A2AAgentService(BaseService):
             return {}
 
         rows = db.query(A2AAgentCard.a2a_agent_id, func.max(A2AAgentCard.version)).filter(A2AAgentCard.a2a_agent_id.in_(agent_ids)).group_by(A2AAgentCard.a2a_agent_id).all()
-        return {agent_id: version for agent_id, version in rows}
+        return dict(rows)
 
     async def _check_agent_access(
         self,
