@@ -7434,7 +7434,8 @@ class A2AAgentRead(BaseModelWithConfigDict):
     )
     config: Dict[str, Any]
     enabled: bool
-    reachable: bool
+    reachable: Optional[bool] = Field(default=None, description="Last observed reachability. None means the gateway has made no observation.")
+    last_seen: Optional[datetime] = Field(default=None, description="When the gateway last observed the agent's reachability")
     drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
     unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
