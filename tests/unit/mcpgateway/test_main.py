@@ -348,15 +348,15 @@ def test_main_registers_otel_request_middleware_when_tracing_is_enabled():
     assert main_module.OpenTelemetryRequestMiddleware in middleware_classes
 
 
-def test_main_app_skips_fastapi_tracing_where_gateway_owns_the_span():
-    """The main app applies FASTAPI_TELEMETRY_CONFIG, so FastAPI skips only gateway-traced requests."""
+def test_main_app_passes_fastapi_telemetry_config():
+    """The main app passes FASTAPI_TELEMETRY_CONFIG to FastAPI."""
     # First-Party
     import mcpgateway.main as main_module
-    from mcpgateway.observability import gateway_owns_request_span
+    from mcpgateway.observability import FASTAPI_TELEMETRY_CONFIG
 
     telemetry = main_module.app._telemetry  # pylint: disable=protected-access
-    assert telemetry["tracing"] is True
-    assert telemetry["exclude"] is gateway_owns_request_span
+    applied = {key: telemetry.get(key) for key in FASTAPI_TELEMETRY_CONFIG}
+    assert applied == FASTAPI_TELEMETRY_CONFIG, f"main.app does not pass FASTAPI_TELEMETRY_CONFIG to FastAPI(telemetry=...). Applied values: {applied}"
 
 
 def test_get_csp_nonce_from_request_with_none():

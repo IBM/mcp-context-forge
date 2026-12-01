@@ -1153,46 +1153,84 @@ def test_gateway_owns_request_span(monkeypatch, scope, tracing_enabled, expected
     assert gateway_owns_request_span(scope) is expected
 
 
-@pytest.mark.parametrize(
-    ("telemetry_kwargs", "method", "path", "expected_server_spans"),
-    [
-        pytest.param({"telemetry": FASTAPI_TELEMETRY_CONFIG}, "POST", "/rpc", [("mcp-gateway", "POST /rpc")], id="gateway-config-traced-path"),
-        pytest.param({"telemetry": FASTAPI_TELEMETRY_CONFIG}, "GET", "/tools/abc", [("fastapi", "GET /tools/{tool_id}")], id="gateway-config-rest-route"),
-        pytest.param({}, "POST", "/rpc", [("fastapi", "POST /rpc"), ("mcp-gateway", "POST /rpc")], id="fastapi-default-traced-path"),
-    ],
-)
-def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, telemetry_kwargs, method, path, expected_server_spans):
-    """FASTAPI_TELEMETRY_CONFIG removes the duplicate server span and keeps FastAPI spans on other routes."""
+_GATEWAY_SCOPE = "gateway-under-test"
+
+
+def _record_server_spans(monkeypatch, telemetry, method, path):
+    """Send 1 request through a bare FastAPI app with the gateway middleware and return its server spans and status."""
     otel_trace = pytest.importorskip("opentelemetry.trace")
     trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")
     export_sdk = pytest.importorskip("opentelemetry.sdk.trace.export")
     memory_export_sdk = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
 
     # Third-Party
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException
     from fastapi.testclient import TestClient
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Mount, Route
 
     exporter = memory_export_sdk.InMemorySpanExporter()
     provider = trace_sdk.TracerProvider()
     provider.add_span_processor(export_sdk.SimpleSpanProcessor(exporter))
-    # FastAPI native tracing starts only when the global tracer provider is configured.
-    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
-    monkeypatch.setattr(observability, "_TRACER", provider.get_tracer("mcp-gateway"))
+    monkeypatch.setattr(observability, "_TRACER", provider.get_tracer(_GATEWAY_SCOPE))
 
-    app = FastAPI(**telemetry_kwargs)
+    app = FastAPI(telemetry={**telemetry, "tracer_provider": provider})
 
     @app.post("/rpc")
     async def rpc():
+        return {"ok": True}
+
+    @app.post("/servers/{server_id}/mcp")
+    async def server_mcp(server_id: str):
+        return {"id": server_id}
+
+    @app.post("/a2a/invoke")
+    async def a2a_invoke():
+        raise HTTPException(status_code=500, detail="upstream failed")
+
+    @app.get("/health")
+    async def health():
         return {"ok": True}
 
     @app.get("/tools/{tool_id}")
     async def get_tool(tool_id: str):
         return {"id": tool_id}
 
+    async def mcp_endpoint(_request):
+        return PlainTextResponse("ok")
+
+    app.router.routes.append(Mount("/mcp", app=Starlette(routes=[Route("/{path:path}", mcp_endpoint, methods=["POST"])])))
     app.add_middleware(OpenTelemetryRequestMiddleware)
+
     response = TestClient(app).request(method, path)
     provider.force_flush()
-
-    assert response.status_code == 200
     server_spans = [span for span in exporter.get_finished_spans() if span.kind == otel_trace.SpanKind.SERVER]
-    assert sorted((span.instrumentation_scope.name, span.name) for span in server_spans) == expected_server_spans
+    return response.status_code, server_spans
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status", "expected_server_spans"),
+    [
+        pytest.param("POST", "/rpc", 200, [(_GATEWAY_SCOPE, "POST /rpc", "OK")], id="traced-path"),
+        pytest.param("POST", "/servers/abc123/mcp", 200, [(_GATEWAY_SCOPE, "POST /servers/abc123/mcp", "OK")], id="server-alias"),
+        pytest.param("POST", "/mcp/", 200, [(_GATEWAY_SCOPE, "POST /mcp/", "OK")], id="mounted-mcp-app"),
+        pytest.param("POST", "/a2a/invoke", 500, [(_GATEWAY_SCOPE, "POST /a2a/invoke", "ERROR")], id="traced-path-server-error"),
+        pytest.param("GET", "/health", 200, [("fastapi", "GET /health", "UNSET")], id="untraced-health"),
+        pytest.param("GET", "/tools/abc", 200, [("fastapi", "GET /tools/{tool_id}", "UNSET")], id="untraced-rest-route"),
+    ],
+)
+def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, method, path, expected_status, expected_server_spans):
+    """With FASTAPI_TELEMETRY_CONFIG, each request has 1 server span: from the gateway on traced paths, from FastAPI elsewhere."""
+    status_code, server_spans = _record_server_spans(monkeypatch, FASTAPI_TELEMETRY_CONFIG, method, path)
+
+    assert status_code == expected_status
+    assert [(span.instrumentation_scope.name, span.name, span.status.status_code.name) for span in server_spans] == expected_server_spans
+
+
+def test_fastapi_default_telemetry_duplicates_the_gateway_server_span(monkeypatch):
+    """Control case: FastAPI defaults add a second server span on gateway-traced paths."""
+    _status_code, server_spans = _record_server_spans(monkeypatch, {}, "POST", "/rpc")
+
+    scopes = sorted(span.instrumentation_scope.name for span in server_spans)
+    assert scopes == sorted(["fastapi", _GATEWAY_SCOPE]), f"FastAPI default tracing changed. FASTAPI_TELEMETRY_CONFIG may no longer be needed. Server span scopes: {scopes}"

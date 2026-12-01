@@ -88,6 +88,7 @@
 - **Stale catalog lists after writes** ([#6571](https://github.com/IBM/mcp-context-forge/issues/6571)) - Resource, prompt, and server create, gateway update, delete, and ownership transfer, import team assignment, and gRPC service tool changes now invalidate the registry cache. Before, lists stayed stale for up to the cache TTL.
 
 - **Debounced upstream `list_changed` no longer dropped** ([#6571](https://github.com/IBM/mcp-context-forge/issues/6571)) - An upstream `list_changed` notification inside the 5-second debounce window now schedules one trailing refresh. Before, the gateway dropped the notification and missed the change.
+- **One OTEL server span per request** ([#7607](https://github.com/IBM/mcp-context-forge/issues/7607)) - With FastAPI 0.142.0 or later and gateway OTEL tracing on, requests to gateway-traced paths such as `/rpc`, `/mcp`, `/servers/<id>/mcp` and A2A invoke had 2 sibling `SERVER` spans: one from `OpenTelemetryRequestMiddleware` and one from FastAPI native tracing. FastAPI now skips its span on those paths. They keep the gateway span and lose the `fastapi.dependencies`, `fastapi.endpoint` and `fastapi.serialization` child spans. Other routes, and all routes when gateway tracing is off, keep the FastAPI span. The minimum FastAPI version is now 0.142.0.
 
 ## [1.1.1] - 2026-11-10 - Token Exchange Delegation, CEL Tool Validation, A2A v1 Routes, and Security Hardening
 
