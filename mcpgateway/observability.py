@@ -359,7 +359,7 @@ _INSTANA_NATIVE_FOREIGN_PARENT_VERSION = (3, 20)
 def _legacy_instana_span_context(context: Any, span_context_cls: Any) -> Any:
     """Translate an OpenTelemetry ``Context`` into a legacy Instana ``SpanContext``.
 
-    Mirrors the parent conversion that Instana >= 3.12 performs for ``context=``.
+    Mirrors the parent conversion that Instana >= 3.20 performs for ``context=``.
     An explicit context without a valid span yields an invalid Instana span
     context, so the new span becomes a root (standard OTel semantics) instead of
     silently inheriting the ambient current span.
@@ -484,7 +484,9 @@ def _wrap_instana_parent_normalizer(original: Callable[..., Any], span_context_c
         elif len(args) >= 2:
             args = (args[0], _normalize_instana_parent_context(args[1], span_context_cls), *args[2:])
         else:
-            kwargs["context"] = _normalize_instana_parent_context(None, span_context_cls)
+            normalized = _normalize_instana_parent_context(None, span_context_cls)
+            if normalized is not None:
+                kwargs["context"] = normalized
         return original(self, *args, **kwargs)
 
     wrapper.__name__ = getattr(original, "__name__", "wrapper")
@@ -528,7 +530,7 @@ def _accepts_kwarg(func: Any, name: str) -> Optional[bool]:
 
 
 def ensure_legacy_instana_context_compat() -> bool:
-    """Make legacy Instana tracers (< 3.12) accept the standard OTel ``context=`` keyword.
+    """Make Instana tracers (< 3.20) accept the standard OTel ``context=`` keyword and a foreign parent.
 
     MCP SDK 2.x, FastAPI native telemetry, and ContextForge call
     ``start_span(context=...)`` / ``start_as_current_span(context=...)``. Legacy
@@ -541,7 +543,8 @@ def ensure_legacy_instana_context_compat() -> bool:
 
     It is a no-op when Instana was not loaded by the process (this function never
     imports Instana itself), when Instana is 3.20 or later (it converts the parent
-    itself), or when it was already applied.
+    itself), or when it was already applied. An unreadable or unparseable Instana
+    version counts as older than 3.20, so the tracer is wrapped.
 
     Returns:
         True if the Instana tracer is (now) adapted, False otherwise.

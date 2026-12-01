@@ -1160,7 +1160,7 @@ def fake_instana_pre_3_20(monkeypatch):
     class InstanaTracer:
         """Tracer whose ``start_span`` rejects non-Instana parents."""
 
-        def start_span(self, name, context=None, kind=None, attributes=None, links=None, start_time=None, record_exception=True, set_status_on_exception=True):
+        def _create_span(self, context):
             span = otel_trace_api.get_current_span(context)
             parent = None if span is otel_trace_api.INVALID_SPAN else span.get_span_context()
             if parent and not isinstance(parent, SpanContext):
@@ -1170,9 +1170,12 @@ def fake_instana_pre_3_20(monkeypatch):
                 return FakeSpan(SpanContext(parent.trace_id, counter["id"], False), parent.span_id)
             return FakeSpan(SpanContext(counter["id"], counter["id"], False), None)
 
+        def start_span(self, name, context=None, kind=None, attributes=None, links=None, start_time=None, record_exception=True, set_status_on_exception=True):
+            return self._create_span(context)
+
         @contextmanager
         def start_as_current_span(self, name, context=None, kind=None, attributes=None, links=None, start_time=None, record_exception=True, set_status_on_exception=True, end_on_exit=True):
-            span = self.start_span(name=name, context=context, kind=kind)
+            span = self._create_span(context)
             with otel_trace_api.use_span(span, end_on_exit=end_on_exit) as current:
                 yield current
 
@@ -1281,6 +1284,20 @@ class TestInstanaForeignParentCompat:
         fake_instana_pre_3_20().start_span("x", context=context)
         assert captured["baggage"] == "t1"
 
+    def test_context_not_injected_without_foreign_parent(self, fake_instana_pre_3_20):
+        """A call without ``context`` and without an ambient parent adds no ``context`` keyword."""
+        captured = {}
+        original = fake_instana_pre_3_20.start_span
+
+        def spy(self, name, **kwargs):
+            captured["kwargs"] = kwargs
+            return original(self, name, **kwargs)
+
+        fake_instana_pre_3_20.start_span = spy
+        observability.ensure_legacy_instana_context_compat()
+        fake_instana_pre_3_20().start_span("x")
+        assert "context" not in captured["kwargs"]
+
     def test_context_without_parent_passes_through_unchanged(self, fake_instana_pre_3_20):
         """Empty and ``None`` contexts are not rebuilt."""
         # Third-Party
@@ -1307,14 +1324,44 @@ class TestInstanaForeignParentCompat:
         first = (fake_instana_pre_3_20.start_span, fake_instana_pre_3_20.start_as_current_span)
         assert observability.ensure_legacy_instana_context_compat() is True
         assert (fake_instana_pre_3_20.start_span, fake_instana_pre_3_20.start_as_current_span) == first
-        assert not hasattr(first[0].__wrapped__, "__wrapped__")
-        assert getattr(first[0], observability._INSTANA_PARENT_NORMALIZER_MARKER, False)
+        for method in first:
+            assert not getattr(method.__wrapped__, observability._INSTANA_PARENT_NORMALIZER_MARKER, False)
+            assert getattr(method, observability._INSTANA_PARENT_NORMALIZER_MARKER, False)
 
     def test_unrelated_type_error_propagates(self, fake_instana_pre_3_20):
         """Unrelated TypeErrors from the tracer are not swallowed or retried."""
         observability.ensure_legacy_instana_context_compat()
         with pytest.raises(TypeError, match="bogus"):
             fake_instana_pre_3_20().start_span("x", context=self._inbound_context(), bogus=True)
+
+    @pytest.mark.parametrize("version_text", ["3.12.0", "3.19.9"])
+    def test_wrapped_at_range_boundaries(self, fake_instana_pre_3_20, monkeypatch, version_text):
+        """The first and last affected Instana releases are wrapped."""
+        # Standard
+        import sys
+
+        monkeypatch.setattr(sys.modules["instana.version"], "VERSION", version_text)
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert fake_instana_pre_3_20().start_span("x", context=self._inbound_context()).parent_id == self.PARENT_SPAN_ID
+
+    def test_missing_version_module_is_wrapped(self, fake_instana_pre_3_20, monkeypatch):
+        """Without ``instana.version`` in ``sys.modules`` the version is unknown and the tracer is wrapped."""
+        # Standard
+        import sys
+
+        monkeypatch.delitem(sys.modules, "instana.version")
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert fake_instana_pre_3_20().start_span("x", context=self._inbound_context()).parent_id == self.PARENT_SPAN_ID
+
+    def test_invalid_parent_span_context_yields_root_span(self, fake_instana_pre_3_20):
+        """A parent span with an invalid span context produces a root span."""
+        # Third-Party
+        from opentelemetry import trace as otel_trace_api
+
+        observability.ensure_legacy_instana_context_compat()
+        invalid = otel_trace_api.set_span_in_context(otel_trace_api.NonRecordingSpan(otel_trace_api.INVALID_SPAN_CONTEXT))
+        span = fake_instana_pre_3_20().start_span("x", context=invalid)
+        assert span.parent_id is None
 
     @pytest.mark.parametrize("version_text", ["3.20.0", "3.21.4", "4.0.0"])
     def test_noop_for_instana_3_20_and_later(self, fake_instana_pre_3_20, monkeypatch, version_text):
