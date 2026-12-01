@@ -31,6 +31,7 @@ from mcpgateway.services.a2a_agent_plugin_binding_service import (
     A2AAgentPluginBindingForbiddenError,
     A2AAgentPluginBindingNotFoundError,
     A2AAgentPluginBindingService,
+    _known_plugin_identifiers,
     get_bindings_for_agent,
 )
 
@@ -125,7 +126,6 @@ class TestUpsertBinding:
             priority=50,
             config={"enabled": True},
             on_error=None,
-
             caller_email="admin@example.com",
         )
         assert result.team_id == "team-a"
@@ -356,7 +356,7 @@ class TestListBindings:
                 priority=50,
                 config={},
                 on_error=None,
-            caller_email="admin@example.com",
+                caller_email="admin@example.com",
             )
         result, total = service.list_bindings(db_session)
         assert len(result) == 3
@@ -450,6 +450,7 @@ class TestListBindings:
         assert len(result) == 1
         assert total == 1
         assert result[0].team_id == "team-a"
+
     def test_list_bindings_filters_by_allowed_teams(self, service, db_session):
         """Verify that allowed_teams parameter filters results at SQL level."""
         service.upsert_binding(
@@ -580,7 +581,6 @@ class TestListBindings:
         # Should return empty because team-b is not in allowed_teams
         assert len(result) == 0
         assert total == 0
-
 
 
 class TestGetBindingsForAgent:
@@ -782,3 +782,35 @@ class TestDeleteBindingsByReference:
     def test_delete_by_reference_nonexistent(self, service, db_session):
         deleted = service.delete_bindings_by_reference(db_session, "ref-nonexistent")
         assert deleted == []
+
+
+class TestKnownPluginIdentifiers:
+    """Catalog lookup used to reject unknown plugin_id values (#7590)."""
+
+    def test_returns_none_when_plugin_service_cannot_be_loaded(self, monkeypatch):
+        """A catalog that cannot be constructed is treated as unavailable."""
+
+        def boom():
+            raise RuntimeError("plugin service unavailable")
+
+        monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", boom)
+        assert _known_plugin_identifiers() is None
+
+    def test_collects_plugin_name_kind_and_kind_suffix(self, monkeypatch):
+        """Names, fully-qualified kinds, and the kind class suffix are accepted identifiers."""
+        plugin_service = MagicMock()
+        plugin_service.get_plugin_manager.return_value = object()
+        plugin_service.get_all_plugins.return_value = [
+            {"name": "OutputLengthGuardPlugin", "kind": "mcpgateway.plugins.output_length.OutputLengthGuard"},
+            {"name": "", "kind": ""},
+            {"name": 123, "kind": None},
+            {"name": "RateLimiterPlugin", "kind": "RateLimiterPlugin"},
+        ]
+        monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", lambda: plugin_service)
+
+        assert _known_plugin_identifiers() == {
+            "OutputLengthGuardPlugin",
+            "mcpgateway.plugins.output_length.OutputLengthGuard",
+            "OutputLengthGuard",
+            "RateLimiterPlugin",
+        }
