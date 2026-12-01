@@ -11,6 +11,12 @@
 
 ### Fixed
 
+- **Gateway authentication header passthrough** - ContextForge excludes its inbound authentication header from caller passthrough.
+  The shared merge preserves base `Authorization` even with overwrite enabled. For eligible calls, the merge consumes
+  `X-Upstream-Authorization` and sends it under the `Authorization` name only.
+  New REST tool writes normalize `auth_type=none` to no auth. Existing tools stored with `none` can still forward a
+  distinct downstream `Authorization` when `AUTH_HEADER_NAME` uses a different name.
+
 - **CEL sandbox rebuild no longer races the per-call timeout.** After a runaway expression gets its worker killed, the replacement pool now starts and warms its workers before taking the next call, as the pool already did at startup. The first call after a kill no longer spends its own budget on process creation, which made the recovery test flaky on loaded CI runners. The warm-up runs outside the pool's state lock, so a slow rebuild never delays shutdown or a concurrent timeout. Killing a worker no longer lets the executor fork a replacement mid-shutdown, which could leave an orphaned worker that wedged interpreter exit.
 
 =======

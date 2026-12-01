@@ -277,7 +277,7 @@ def _call_schema_tool(client, token, handler_cls, *, tool_name, auth_type=None, 
             payload = response.json()
             assert "result" in payload, payload
             assert handler_cls.requests == [("GET", "/probe")], handler_cls.requests
-            yield response, payload["result"]
+            yield response, payload["result"], tool["id"]
         finally:
             client.delete(f"/servers/{server_id}")
 
@@ -287,7 +287,7 @@ def test_non_json_body_with_output_schema_reports_parse_error(isolated_gateway):
     client, token, _ = isolated_gateway
     body_len = len(_TRUNCATED_BODY)
     expected_echo = _TRUNCATED_BODY.decode()[:_MAX_LENGTH]
-    with _call_schema_tool(client, token, _TruncatedJSONHandler, tool_name="rest_non_json_output_schema_probe") as (call_response, result):
+    with _call_schema_tool(client, token, _TruncatedJSONHandler, tool_name="rest_non_json_output_schema_probe") as (call_response, result, _):
         text = result_text(result)
 
         assert result["isError"] is True
@@ -301,7 +301,7 @@ def test_non_json_body_with_output_schema_reports_parse_error(isolated_gateway):
 def test_large_valid_json_with_output_schema_succeeds(isolated_gateway):
     """A valid JSON body longer than the limit still validates and returns structured content."""
     client, token, _ = isolated_gateway
-    with _call_schema_tool(client, token, _LargeValidJSONHandler, tool_name="rest_large_valid_output_schema_probe") as (call_response, result):
+    with _call_schema_tool(client, token, _LargeValidJSONHandler, tool_name="rest_large_valid_output_schema_probe") as (call_response, result, _):
         assert result.get("isError") is not True, call_response.text
         assert result.get("structuredContent") == {"results": ["x" * 6000]}
 
@@ -310,27 +310,35 @@ def test_rest_tool_excludes_gateway_authentication(isolated_gateway, tmp_path):
     """Normalize new tools and exclude gateway authentication from upstream calls."""
     client, token, _ = isolated_gateway
     tool_name = "rest_auth_boundary_probe"
-    with _call_schema_tool(client, token, _AuthBoundaryHandler, tool_name=tool_name, auth_type="NoNe", call_headers={_PROBE_HEADER: "present"}) as (_, result):
+    with _call_schema_tool(client, token, _AuthBoundaryHandler, tool_name=tool_name, auth_type="NoNe", call_headers={_PROBE_HEADER: "present"}) as (_, result, tool_id):
         assert result.get("isError") is not True
         assert _AuthBoundaryHandler.observations == [_AuthObservation(False, False, False, False, True)]
+        response = client.get(f"/tools/{tool_id}")
+        assert response.status_code == 200
+        assert response.json()["auth"] is None
+        # The read model hides how the database stores a tool without auth.
         with contextlib.closing(sqlite3.connect(tmp_path / "gateway.db")) as connection:
-            assert connection.execute("SELECT auth_type FROM tools WHERE custom_name = ?", (tool_name,)).fetchone() == ("",)
+            assert connection.execute("SELECT auth_type FROM tools WHERE id = ?", (tool_id,)).fetchone() == ("",)
 
 
 @pytest.mark.parametrize(
-    ("isolated_gateway", "explicit_upstream_auth"),
-    [("Authorization", False), (_CUSTOM_AUTH_HEADER, True)],
+    ("isolated_gateway", "legacy_tool", "explicit_upstream_auth"),
+    [("Authorization", False, True), (_CUSTOM_AUTH_HEADER, False, True), ("Authorization", True, False)],
     indirect=["isolated_gateway"],
-    ids=["default-auth-header", "custom-auth-header"],
+    ids=["default-auth-header", "custom-auth-header", "legacy-default-auth-header"],
 )
-def test_rpc_rest_tool_excludes_gateway_authentication(isolated_gateway, explicit_upstream_auth):
+def test_rpc_rest_tool_excludes_gateway_authentication(isolated_gateway, legacy_tool, explicit_upstream_auth, tmp_path):
     """Keep gateway authentication out of upstream RPC tool requests."""
     client = isolated_gateway.client
-    headers = {_PROBE_HEADER: "present"}
-    if explicit_upstream_auth:
-        headers[_UPSTREAM_ALIAS] = _SYNTHETIC_UPSTREAM_AUTH
-
     with _registered_schema_tool(client, _AuthBoundaryHandler, tool_name="rpc_rest_auth_boundary", auth_type="NoNe") as tool:
+        if legacy_tool:
+            # Current API writes normalize this value. Seed an existing row for the runtime check.
+            with contextlib.closing(sqlite3.connect(tmp_path / "gateway.db")) as connection, connection:
+                cursor = connection.execute("UPDATE tools SET auth_type = ? WHERE id = ?", ("none", tool["id"]))
+                assert cursor.rowcount == 1
+        headers = {_PROBE_HEADER: "present"}
+        if explicit_upstream_auth:
+            headers[_UPSTREAM_ALIAS] = _SYNTHETIC_UPSTREAM_AUTH
         response = client.post("/rpc", headers=headers, json=_tool_call_payload(tool["name"]))
         assert response.status_code == 200
         result = response.json()["result"]
@@ -387,7 +395,8 @@ def test_rpc_rest_tool_denials_do_not_dispatch(isolated_gateway):
         assert response.json()["error"]["code"] == -32003
         assert _AuthBoundaryHandler.requests == []
 
-        response = caller_client.post("/rpc", headers=make_auth_headers(same_team), json=payload)
+        response = caller_client.post("/rpc", headers=make_auth_headers(same_team, extra_headers={_PROBE_HEADER: "present"}), json=payload)
         assert response.status_code == 200
         assert response.json()["result"]["structuredContent"] == {"results": []}
         assert _AuthBoundaryHandler.requests == [("GET", "/probe")]
+        assert _AuthBoundaryHandler.observations == [_AuthObservation(False, False, False, False, True)]

@@ -46,12 +46,15 @@ def test_gateway_auth_header_never_forwarded(monkeypatch, auth_header, auth_type
 
 
 @pytest.mark.parametrize("cached", [False, True])
-def test_upstream_alias_and_stored_auth_precedence(monkeypatch, cached):
+@pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth"])
+def test_upstream_alias_and_stored_auth_precedence(monkeypatch, cached, auth_header):
     """Stored authorization wins without duplicate header casing."""
-    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "auth_header_name", auth_header)
     monkeypatch.setattr(settings, "enable_header_passthrough", True)
     monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
-    request = {"Authorization": "downstream", "X-Upstream-Authorization": "explicit"}
+    request = {auth_header: "gateway-value", "X-Upstream-Authorization": "explicit"}
+    if auth_header != "Authorization":
+        request["Authorization"] = "downstream"
     allowed = list(request)
     base = {"aUtHoRiZaTiOn": "stored"}
     with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
@@ -62,8 +65,20 @@ def test_upstream_alias_and_stored_auth_precedence(monkeypatch, cached):
     assert result == {"Authorization": "explicit"}
 
 
-def test_oauth_refresh_reserves_authorization_for_resolver(monkeypatch):
-    """Preserve the OAuth resolver's authorization slot during manual refresh."""
+@pytest.mark.parametrize("auth_type,expected", [("none", {"Authorization": "downstream"}), ("", {}), (None, {})])
+def test_distinct_legacy_authorization_without_allowlist(monkeypatch, auth_type, expected):
+    """Keep distinct downstream authorization for tools stored with legacy no-auth."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", False)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "downstream"}
+    gateway = Mock(auth_type=auth_type)
+
+    assert get_passthrough_headers(request, {}, Mock(), gateway) == expected
+    assert compute_passthrough_headers_cached(request, {}, [], auth_type) == expected
+
+
+def test_uncached_oauth_passthrough_reserves_authorization(monkeypatch):
+    """Preserve the OAuth resolver's authorization slot during header merge."""
     monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
     monkeypatch.setattr(settings, "enable_header_passthrough", True)
     monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
@@ -299,6 +314,7 @@ class TestHeaderSecurity:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_header_security(self, mock_settings, caplog):
         """Test security around Authorization header handling."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -323,6 +339,7 @@ class TestHeaderSecurity:
 
         # Authorization should be blocked
         assert "Authorization" not in result
+        assert "Skipping Authorization header passthrough due to basic auth configuration" in caplog.text
 
     def test_case_sensitivity_security(self):
         """Test that case sensitivity doesn't create security bypasses."""

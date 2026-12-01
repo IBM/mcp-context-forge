@@ -15,7 +15,19 @@ import pytest
 
 # First-Party
 from mcpgateway.config import settings
-from mcpgateway.schemas import _encode_auth_headers_list, A2AAgentCreate, A2AAgentUpdate, AdminCreateUserRequest, EmailRegistrationRequest, GatewayCreate, GatewayUpdate, PublicRegistrationRequest, ToolCreate, ToolUpdate
+from mcpgateway.schemas import (
+    _encode_auth_headers_list,
+    A2AAgentCreate,
+    A2AAgentUpdate,
+    AdminCreateUserRequest,
+    EmailRegistrationRequest,
+    GatewayCreate,
+    GatewayUpdate,
+    PublicRegistrationRequest,
+    ToolCreate,
+    ToolRead,
+    ToolUpdate,
+)
 from mcpgateway.utils.services_auth import decode_auth
 
 
@@ -34,6 +46,34 @@ def test_nested_tool_none_auth_normalized(value):
     assert ToolUpdate().auth is None
     with pytest.raises(ValidationError):
         ToolUpdate(auth={"auth_type": "OAuth"})
+
+
+def test_tool_read_normalizes_legacy_no_auth():
+    """Serialize a nested legacy auth type as canonical no-auth."""
+    read = ToolRead(
+        id="tool-id",
+        original_name="tool",
+        name="tool",
+        custom_name="tool",
+        custom_name_slug="tool",
+        gateway_slug="",
+        url="https://example.com",
+        description=None,
+        request_type="GET",
+        integration_type="REST",
+        headers=None,
+        input_schema={},
+        annotations=None,
+        jsonpath_filter=None,
+        auth={"auth_type": "none"},
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+        enabled=True,
+        deprecated=False,
+        reachable=True,
+        gateway_id=None,
+    )
+    assert read.model_dump()["auth"]["auth_type"] == ""
 
 
 def test_gateway_create_authheaders_multi_duplicate(caplog):

@@ -96,7 +96,7 @@ _INBOUND_PASSTHROUGH_DENYLIST: frozenset[str] = frozenset(
 
 # Gateway auth types whose upstream Authorization credential is owned by the gateway.
 # A caller-supplied X-Upstream-Authorization must never replace it.
-_GATEWAY_MANAGED_AUTH_TYPES: frozenset[str] = frozenset({"oauth", "bearer", "basic", "authheaders", "sigv4"})
+GATEWAY_MANAGED_AUTH_TYPES: frozenset[str] = frozenset({"oauth", "bearer", "basic", "authheaders", "sigv4"})
 
 
 class PassthroughHeadersError(Exception):
@@ -272,7 +272,7 @@ def get_passthrough_headers(request_headers: Dict[str, str], base_headers: Dict[
     request_headers_lower = _inbound_headers(request_headers)
     upstream_auth = request_headers_lower.get("x-upstream-authorization")
 
-    gateway_manages_auth = gateway is not None and (gateway.auth_type or "") in _GATEWAY_MANAGED_AUTH_TYPES
+    gateway_manages_auth = gateway is not None and (gateway.auth_type or "") in GATEWAY_MANAGED_AUTH_TYPES
 
     if upstream_auth and not gateway_manages_auth and not any(k.lower() == "authorization" for k in base_headers):
         try:
@@ -418,11 +418,11 @@ def compute_passthrough_headers_cached(
 
     # X-Upstream-Authorization is renamed to Authorization for upstream, independent of
     # ENABLE_HEADER_PASSTHROUGH. Token-exchange and gateway-managed credentials must never
-    # be replaced by a caller (see _GATEWAY_MANAGED_AUTH_TYPES).
+    # be replaced by a caller (see GATEWAY_MANAGED_AUTH_TYPES).
     request_headers_lower = _inbound_headers(request_headers)
     upstream_auth = request_headers_lower.get("x-upstream-authorization")
 
-    gateway_manages_auth = is_token_exchange or (gateway_auth_type or "") in _GATEWAY_MANAGED_AUTH_TYPES
+    gateway_manages_auth = is_token_exchange or (gateway_auth_type or "") in GATEWAY_MANAGED_AUTH_TYPES
 
     if upstream_auth and not gateway_manages_auth and not any(k.lower() == "authorization" for k in base_headers):
         try:

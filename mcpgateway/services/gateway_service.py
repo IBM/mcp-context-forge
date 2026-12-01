@@ -8325,6 +8325,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # For authorization_code OAuth gateways, empty responses may indicate incomplete auth flow
         is_auth_code_gateway = gateway_auth_type == "oauth" and gateway_oauth_config and isinstance(gateway_oauth_config, dict) and gateway_oauth_config.get("grant_type") == "authorization_code"
 
+        # Reuse resolved authorization to avoid a second OAuth lookup.
         has_resolved_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
 
         # Fetch tools/resources/prompts from MCP server (no DB connection held)

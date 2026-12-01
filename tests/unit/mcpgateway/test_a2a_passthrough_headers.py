@@ -46,8 +46,8 @@ def test_agent_headers_exclude_gateway_auth(monkeypatch, auth_header, sensitive)
 
     monkeypatch.setattr(a2a_service.settings, "auth_header_name", auth_header)
     monkeypatch.setattr(a2a_service.settings, "enable_sensitive_header_passthrough", sensitive)
-    headers = {auth_header.swapcase(): "gateway-value", "x-safe": "safe"}
-    plugin, downstream = A2AAgentService._prepare_header_flows(headers, [auth_header, "X-Safe"])
+    headers = {auth_header.lower(): "gateway-value", auth_header.swapcase(): "gateway-value", "x-safe": "safe", "X-Unnormalized": "ignored"}
+    plugin, downstream = A2AAgentService._prepare_header_flows(headers, [auth_header, "X-Safe", "X-Unnormalized"])
     assert plugin == {"x-safe": "safe"}
     assert downstream == {"x-safe": "safe"}
 
