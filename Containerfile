@@ -46,7 +46,7 @@ ARG ENABLE_PROFILING=false
 #     --build-arg NODEJS_IMAGE=<internal-registry>/ubi9/nodejs-20:latest \
 #     --build-arg UBI_MINIMAL=<internal-registry>/ubi9/ubi-minimal:latest \
 #     .
-ARG UBI_BASE=registry.access.redhat.com/ubi10:10.3-1796105302 
+ARG UBI_BASE=registry.access.redhat.com/ubi10:10.3-1796105302
 ARG NODEJS_IMAGE=registry.access.redhat.com/ubi10/nodejs-24:10.3-1796112113
 ARG UBI_MINIMAL=registry.access.redhat.com/ubi10/ubi-minimal:10.3-1796082554
 # Wheel closure stage — used only for s390x and ppc64le where PyPI manylinux
