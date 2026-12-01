@@ -2279,6 +2279,23 @@ class TestRegisterAgentEdgeCases:
         assert "tool fail" in kwargs["error_message"]
         assert "db" not in kwargs
 
+    async def test_abort_registration_survives_cleanup_and_cache_failures(self, service, mock_db, monkeypatch):
+        """A failed removal or cache invalidation does not stop the audit entry."""
+        agent = SimpleNamespace(id="a1", name="ag", team_id="team-1", owner_email="owner@example.com")
+        mock_db.get.return_value = MagicMock()
+        mock_db.commit.side_effect = Exception("db down")
+        monkeypatch.setattr("mcpgateway.services.a2a_service.a2a_stats_cache", SimpleNamespace(invalidate=MagicMock(side_effect=Exception("cache down"))))
+        monkeypatch.setattr("mcpgateway.services.a2a_service._schedule_a2a_invalidation", MagicMock())
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+
+        await service._abort_registration_without_tool(mock_db, agent, Exception("tool fail"), created_by=None, created_from_ip=None, created_user_agent=None)
+
+        assert mock_db.rollback.call_count == 2
+        audit.log_action.assert_called_once()
+        assert audit.log_action.call_args.kwargs["user_id"] == "system"
+        assert audit.log_action.call_args.kwargs["team_id"] == "team-1"
+
     async def test_register_query_param_disabled(self, service, mock_db, monkeypatch):
         """Query param auth disabled raises ValueError."""
         monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
