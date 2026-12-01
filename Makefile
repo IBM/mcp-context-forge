@@ -844,7 +844,7 @@ clean:
 # help: test-bats            - Run all bats shell tests — alias for bats (tests/**/*.bats; requires bats-core)
 # help: test-mcp-rbac        - [DEPRECATED] Alias for test-e2e (accepts same K=<filter>)
 # help: test-mcp-plugin-parity - MCP plugin parity E2E for the current stack
-# help: test-live-gateway    - Run ALL live-gateway tests (mcp + sso + protocol_compliance)
+# help: test-live-gateway    - Run ALL live-gateway tests (mcp + sso)
 # help: test-plugin-integration - Self-contained plugin E2E tests (boots gateway; PLUGIN=<name> ENFORCEMENT=static|binding|both)
 # help: test-plugin-secrets-detection  - Plugin E2E: SecretsDetection
 # help: test-plugin-encoded-exfil      - Plugin E2E: EncodedExfil
