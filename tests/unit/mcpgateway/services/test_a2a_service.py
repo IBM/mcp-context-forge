@@ -18,6 +18,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import uuid
 
 # Third-Party
+import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -3171,15 +3172,17 @@ class TestInvokeAgentEdgeCases:
             (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True),
             (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True),
             (MagicMock(status_code=500, text="server error"), None, True),
-            (None, ConnectionError("refused"), False),
+            (None, httpx.ConnectError("refused"), False),
+            (None, httpx.ReadTimeout("slow"), False),
+            (None, ValueError("Out of range float values are not JSON compliant"), None),
         ],
-        ids=["success", "jsonrpc-error", "http-500", "transport-failure"],
+        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error"],
     )
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")
     async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, service, mock_db, monkeypatch):
-        """An answer of any kind marks the agent reachable; only a transport failure marks it unreachable."""
+        """An answer of any kind marks the agent reachable. A transport failure marks it unreachable. A local failure records nothing."""
         mock_client = AsyncMock()
         if transport_error is not None:
             mock_client.post.side_effect = transport_error
@@ -3218,7 +3221,7 @@ class TestInvokeAgentEdgeCases:
             pass
 
         assert agent.reachable is expected_reachable
-        assert agent.last_seen is not None
+        assert (agent.last_seen is not None) is (expected_reachable is not None)
 
     @patch("mcpgateway.services.a2a_service.prepare_pinned_a2a_invocation")
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")

@@ -40,7 +40,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop last_seen and restore the reachable default."""
+    """Drop last_seen and restore the NOT NULL constraint on reachable."""
     inspector = sa.inspect(op.get_bind())
     if "a2a_agents" not in inspector.get_table_names():
         return
@@ -48,4 +48,5 @@ def downgrade() -> None:
         return
     op.execute(sa.text("UPDATE a2a_agents SET reachable = :value WHERE reachable IS NULL").bindparams(value=True))
     with op.batch_alter_table("a2a_agents") as batch_op:
+        batch_op.alter_column("reachable", existing_type=sa.Boolean(), nullable=False)
         batch_op.drop_column("last_seen")
