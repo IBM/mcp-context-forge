@@ -989,8 +989,6 @@ class OAuthManager:
                 raise OAuthError(f"OAuth discovery document request failed (status: {response.status_code})")
             try:
                 metadata = await self._read_capped_json_object(response, what="OAuth discovery document")
-            except OAuthError:
-                raise
             except httpx.HTTPError as exc:
                 last_transport_error = exc
                 logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))

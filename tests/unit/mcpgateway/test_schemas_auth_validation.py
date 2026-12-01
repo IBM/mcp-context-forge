@@ -1265,4 +1265,3 @@ class TestA2AOauthDiscoveryConfig:
         kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
         with pytest.raises(ValidationError, match=match):
             schema(**kwargs)
-

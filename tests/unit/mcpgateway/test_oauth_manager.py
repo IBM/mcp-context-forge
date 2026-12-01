@@ -1631,7 +1631,7 @@ class TestClientCredentialsOidcDiscovery:
         response.raise_for_status = MagicMock()
         return response
 
-    def _discovery_response(self, payload=None, status_code=200, *, body=None):
+    def _discovery_response(self, payload=None, status_code=200, *, body=None, content_length="auto"):
         if body is None:
             if payload is None:
                 payload = {"token_endpoint": self._TOKEN_URL, "issuer": "https://idp.example.com"}
@@ -1646,7 +1646,11 @@ class TestClientCredentialsOidcDiscovery:
 
         response = MagicMock()
         response.status_code = status_code
-        response.headers = {"content-type": "application/json", "content-length": str(len(body))}
+        response.headers = {"content-type": "application/json"}
+        if content_length == "auto":
+            response.headers["content-length"] = str(len(body))
+        elif content_length is not None:
+            response.headers["content-length"] = str(content_length)
         response.aiter_bytes = aiter_bytes
         response.content = body
         return response
@@ -1842,6 +1846,123 @@ class TestClientCredentialsOidcDiscovery:
         mock_client.post.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_discovery_invalid_content_length_is_ignored_and_body_is_read(self):
+        """An unparsable Content-Length must not abort a valid discovery document."""
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=self._discovery_response(content_length="not-a-number"))
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            result = await self._discover()
+        assert result["access_token"] == "discovered_token"
+        mock_client.get.assert_awaited()
+        mock_client.post.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_discovery_streamed_body_over_size_limit_is_rejected(self):
+        """Refuse a body that exceeds the cap after an omitted or underestimated Content-Length."""
+        # First-Party
+        from mcpgateway.services.oauth_manager import _MAX_OIDC_DISCOVERY_BODY_BYTES
+
+        mock_client = AsyncMock()
+        oversized = b"{" + b"x" * (_MAX_OIDC_DISCOVERY_BODY_BYTES + 1) + b"}"
+        mock_client.get.return_value = self._discovery_response(body=oversized, content_length=None)
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            with pytest.raises(OAuthError, match="size limit"):
+                await self._discover()
+        mock_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cached_token_endpoint_skips_a_second_discovery_fetch(self):
+        """A still-valid cache entry is used without contacting the discovery endpoint."""
+        # Standard
+        import time
+
+        # First-Party
+        from mcpgateway.services import oauth_manager as oauth_manager_module
+
+        oauth_manager_module._oidc_token_endpoint_cache[self._DISCOVERY_URL] = (time.monotonic() + 60, self._TOKEN_URL)
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            result = await self._discover()
+        assert result["access_token"] == "discovered_token"
+        mock_client.get.assert_not_called()
+        mock_client.post.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_expired_cached_token_endpoint_is_fetched_again(self):
+        """An expired cache entry is dropped so discovery runs again."""
+        # Standard
+        import time
+
+        # First-Party
+        from mcpgateway.services import oauth_manager as oauth_manager_module
+
+        oauth_manager_module._oidc_token_endpoint_cache[self._DISCOVERY_URL] = (time.monotonic() - 1, self._TOKEN_URL)
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=self._discovery_response())
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            result = await self._discover()
+        assert result["access_token"] == "discovered_token"
+        mock_client.get.assert_awaited()
+        mock_client.post.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_discovery_url_pinning_failure_is_wrapped(self):
+        """A URL-policy rejection after syntax validation is reported as a blocked discovery URL."""
+        mock_client = AsyncMock()
+        with (
+            patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+            patch("mcpgateway.services.oauth_manager.resolve_pinned_target", new_callable=AsyncMock, side_effect=ValueError("blocked host")),
+        ):
+            with pytest.raises(OAuthError, match="blocked by URL policy"):
+                await self._discover()
+        mock_client.get.assert_not_called()
+        mock_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_discovery_body_read_errors_are_retried(self):
+        """A transport error while streaming the discovery body is retried like a GET failure."""
+        failed = self._discovery_response()
+
+        async def failing_aiter_bytes(chunk_size=65536):
+            raise httpx.ReadError("truncated")
+            yield  # pragma: no cover - make this an async generator
+
+        failed.aiter_bytes = failing_aiter_bytes
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[failed, self._discovery_response()])
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        manager = OAuthManager(max_retries=2)
+        with (
+            patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+            patch("mcpgateway.services.oauth_manager.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            result = await self._discover(manager=manager)
+        assert result["access_token"] == "discovered_token"
+        assert mock_client.get.await_count == 2
+        mock_client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_discovery_body_read_error_is_exhausted(self):
+        """The last transport error while reading the discovery body is wrapped as OAuthError."""
+        failed = self._discovery_response()
+
+        async def failing_aiter_bytes(chunk_size=65536):
+            raise httpx.ReadError("truncated")
+            yield  # pragma: no cover - make this an async generator
+
+        failed.aiter_bytes = failing_aiter_bytes
+        mock_client = AsyncMock()
+        mock_client.get.return_value = failed
+        manager = OAuthManager(max_retries=1)
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            with pytest.raises(OAuthError, match="Failed to fetch OAuth discovery document"):
+                await self._discover(manager=manager)
+        mock_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_unreachable_discovery_fails_without_sending_credentials(self):
         """Wrap transport errors and do not attempt to send credentials."""
         mock_client = AsyncMock()
@@ -1992,4 +2113,3 @@ class TestClientCredentialsOidcDiscovery:
         mock_get_ssl.assert_called_with(None, client_cert=client_cert, client_key=client_key)
         assert len(constructed) == 2
         assert all(call.get("verify") is mock_ssl_context for call in constructed)
-
