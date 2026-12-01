@@ -863,6 +863,34 @@ class TestA2AAgentService:
         mock_db.commit.assert_called_once()
         assert service.convert_agent_to_read.called
 
+    async def test_set_agent_state_deactivate_clears_reachability(self, service, mock_db, sample_db_agent):
+        """A disabled agent reports no observation."""
+        sample_db_agent.reachable = True
+        sample_db_agent.last_seen = datetime.now(timezone.utc)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, False)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
+    async def test_set_agent_state_activate_does_not_invent_observation(self, service, mock_db, sample_db_agent):
+        """Activation without an explicit reachable value leaves the status unobserved."""
+        sample_db_agent.reachable = None
+        sample_db_agent.last_seen = None
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, True)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
     async def test_delete_agent_success(self, service, mock_db, sample_db_agent):
         """Test successful agent deletion."""
         # Mock database query
@@ -3136,6 +3164,98 @@ class TestInvokeAgentEdgeCases:
         result = await service.invoke_agent(mock_db, "ag", {})
         assert result["ok"] is True
         mock_ts_db.commit.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("response", "transport_error", "expected_reachable"),
+        [
+            (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True),
+            (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True),
+            (MagicMock(status_code=500, text="server error"), None, True),
+            (None, ConnectionError("refused"), False),
+        ],
+        ids=["success", "jsonrpc-error", "http-500", "transport-failure"],
+    )
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, service, mock_db, monkeypatch):
+        """An answer of any kind marks the agent reachable; only a transport failure marks it unreachable."""
+        mock_client = AsyncMock()
+        if transport_error is not None:
+            mock_client.post.side_effect = transport_error
+        else:
+            mock_client.post.return_value = response
+        mock_get_client.return_value = mock_client
+
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=None,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        try:
+            await service.invoke_agent(mock_db, "ag", {})
+        except A2AAgentError:
+            pass
+
+        assert agent.reachable is expected_reachable
+        assert agent.last_seen is not None
+
+    @patch("mcpgateway.services.a2a_service.prepare_pinned_a2a_invocation")
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    async def test_invoke_policy_block_leaves_reachability_unchanged(self, mock_fresh_db, mock_metrics_fn, mock_prepare, service, mock_db, monkeypatch):
+        """A request the gateway blocks before sending says nothing about the agent."""
+        mock_prepare.side_effect = ValueError("blocked")
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=True,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        with pytest.raises(A2AAgentError):
+            await service.invoke_agent(mock_db, "ag", {})
+
+        assert agent.reachable is True
+        assert agent.last_seen is None
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
