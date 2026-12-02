@@ -960,19 +960,20 @@ class OAuthManager:
         for attempt in range(attempts):
             try:
                 pinned_target = await resolve_pinned_target(oidc_url, "OAuth discovery URL")
-                pinned_url = pinned_target.pin(oidc_url)
                 pinned_headers = pinned_target.apply_headers({})
             except ValueError as exc:
                 raise OAuthError(f"OAuth discovery URL blocked by URL policy: {exc}") from exc
 
             try:
                 async with self._oauth_http_client(ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key) as client:
-                    response = await client.get(
-                        pinned_url,
+                    # connect_async tries every validated address (#7409); pin() would dial only the first.
+                    response = await pinned_target.connect_async(
+                        client,
+                        "GET",
+                        oidc_url,
+                        headers=pinned_headers,
                         timeout=self.request_timeout,
                         follow_redirects=False,
-                        headers=pinned_headers,
-                        extensions=pinned_target.extensions,
                     )
             except httpx.HTTPError as exc:
                 logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))
