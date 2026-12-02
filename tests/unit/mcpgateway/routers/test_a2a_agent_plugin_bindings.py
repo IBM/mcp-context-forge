@@ -254,6 +254,58 @@ class TestA2AAgentPluginBindingsRouter:
         with pytest.raises(ValidationError):
             _make_request(priority=priority)
 
+    def _http_client(self, user_ctx: dict[str, Any], db_session: MagicMock):
+        """Minimal app that exposes the bindings router over HTTP."""
+        # Third-Party
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        # First-Party
+        from mcpgateway.db import get_db
+        from mcpgateway.middleware.rbac import get_current_user_with_permissions
+        from mcpgateway.routers.a2a_agent_plugin_bindings import router
+
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: db_session
+        app.dependency_overrides[get_current_user_with_permissions] = lambda: user_ctx
+        return TestClient(app)
+
+    def test_post_unknown_plugin_id_returns_400(self, user_ctx: dict[str, Any], db_session: MagicMock) -> None:
+        """POST /v1/a2a-agents/plugin-bindings maps an unknown plugin_id ValueError to HTTP 400."""
+        client = self._http_client(user_ctx, db_session)
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service:
+            mock_service.upsert_binding.side_effect = ValueError("Unknown plugin_id: NotALoadedPlugin")
+            response = client.post(
+                "/v1/a2a-agents/plugin-bindings/",
+                params={"team_id": "team-a"},
+                json={
+                    "agent_name": "agent_x",
+                    "plugin_id": "NotALoadedPlugin",
+                    "mode": "enforce",
+                    "priority": 50,
+                    "config": {"enabled": True},
+                },
+            )
+        assert response.status_code == 400
+        assert "Unknown plugin_id" in response.json()["detail"]
+
+    def test_post_invalid_mode_returns_422(self, user_ctx: dict[str, Any], db_session: MagicMock) -> None:
+        """POST /v1/a2a-agents/plugin-bindings rejects an invalid mode with HTTP 422."""
+        client = self._http_client(user_ctx, db_session)
+        response = client.post(
+            "/v1/a2a-agents/plugin-bindings/",
+            params={"team_id": "team-a"},
+            json={
+                "agent_name": "agent_x",
+                "plugin_id": "OutputLengthGuardPlugin",
+                "mode": "report",
+                "priority": 50,
+                "config": {"enabled": True},
+            },
+        )
+        assert response.status_code == 422
+
     # ------------------------------------------------------------------
     # GET / — list all
     # ------------------------------------------------------------------

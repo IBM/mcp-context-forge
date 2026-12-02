@@ -338,6 +338,58 @@ class TestUpsertBinding:
         assert result.plugin_id == "OutputLengthGuardPlugin"
         assert result.mode == "permissive"
 
+    def test_existing_binding_can_be_updated_after_plugin_unloaded(self, service, db_session, monkeypatch):
+        """A binding whose plugin left the catalog can still be disabled or retuned."""
+        monkeypatch.setattr(
+            "mcpgateway.services.a2a_agent_plugin_binding_service._known_plugin_identifiers",
+            lambda: {"OutputLengthGuardPlugin"},
+        )
+        created = service.upsert_binding(
+            db=db_session,
+            team_id="team-a",
+            agent_name="agent_x",
+            plugin_id="OutputLengthGuardPlugin",
+            mode="enforce",
+            priority=50,
+            config={},
+            on_error=None,
+            caller_email="admin@example.com",
+        )
+
+        def catalog_without_plugin() -> set[str]:
+            return set()
+
+        monkeypatch.setattr(
+            "mcpgateway.services.a2a_agent_plugin_binding_service._known_plugin_identifiers",
+            catalog_without_plugin,
+        )
+        updated = service.upsert_binding(
+            db=db_session,
+            team_id="team-a",
+            agent_name="agent_x",
+            plugin_id="OutputLengthGuardPlugin",
+            mode="disabled",
+            priority=50,
+            config={},
+            on_error=None,
+            caller_email="admin@example.com",
+        )
+        assert updated.id == created.id
+        assert updated.mode == "disabled"
+
+        with pytest.raises(ValueError, match="Unknown plugin_id"):
+            service.upsert_binding(
+                db=db_session,
+                team_id="team-a",
+                agent_name="agent_new",
+                plugin_id="OutputLengthGuardPlugin",
+                mode="disabled",
+                priority=50,
+                config={},
+                on_error=None,
+                caller_email="admin@example.com",
+            )
+
 
 class TestListBindings:
     def test_list_all_when_empty(self, service, db_session):
@@ -787,17 +839,22 @@ class TestDeleteBindingsByReference:
 class TestKnownPluginIdentifiers:
     """Catalog lookup used to reject unknown plugin_id values (#7590)."""
 
-    def test_returns_none_when_plugin_service_cannot_be_loaded(self, monkeypatch):
-        """A catalog that cannot be constructed is treated as unavailable."""
+    def test_returns_none_when_plugin_service_cannot_be_loaded(self, monkeypatch, caplog):
+        """A catalog that cannot be constructed is treated as unavailable and is logged."""
+        # Standard
+        import logging
 
         def boom():
             raise RuntimeError("plugin service unavailable")
 
         monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", boom)
-        assert _known_plugin_identifiers() is None
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.services.a2a_agent_plugin_binding_service"):
+            assert _known_plugin_identifiers() is None
+        assert "plugin_id validation is disabled" in caplog.text
+        assert "plugin service unavailable" in caplog.text
 
     def test_collects_plugin_name_kind_and_kind_suffix(self, monkeypatch):
-        """Names, fully-qualified kinds, and the kind class suffix are accepted identifiers."""
+        """Only the configured plugin name is accepted; kind and class suffix are ignored."""
         plugin_service = MagicMock()
         plugin_service.get_plugin_manager.return_value = object()
         plugin_service.get_all_plugins.return_value = [
@@ -808,9 +865,6 @@ class TestKnownPluginIdentifiers:
         ]
         monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", lambda: plugin_service)
 
-        assert _known_plugin_identifiers() == {
-            "OutputLengthGuardPlugin",
-            "mcpgateway.plugins.output_length.OutputLengthGuard",
-            "OutputLengthGuard",
-            "RateLimiterPlugin",
-        }
+        assert _known_plugin_identifiers() == {"OutputLengthGuardPlugin", "RateLimiterPlugin"}
+        assert "mcpgateway.plugins.output_length.OutputLengthGuard" not in _known_plugin_identifiers()
+        assert "OutputLengthGuard" not in _known_plugin_identifiers()

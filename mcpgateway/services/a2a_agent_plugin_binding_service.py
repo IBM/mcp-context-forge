@@ -23,12 +23,15 @@ logger = logging.getLogger(__name__)
 
 
 def _known_plugin_identifiers() -> Optional[set[str]]:
-    """Return identifiers of plugins loaded in this process, if the catalog is available.
+    """Return names of plugins loaded in this process, if the catalog is available.
+
+    Runtime lookup matches ``binding.plugin_id`` against the configured plugin
+    name only. A kind or class-name suffix is not accepted, because the gateway
+    applies bindings with ``override_map.get(plugin.name)``.
 
     Returns:
-        A set of plugin names, kinds, and kind class-name suffixes, or ``None``
-        when the plugin manager is not initialized and the catalog cannot be
-        consulted.
+        A set of configured plugin names, or ``None`` when the plugin manager is
+        not initialized and the catalog cannot be consulted.
     """
     # First-Party - lazy to avoid import cycles during startup
     from mcpgateway.services.plugin_service import get_plugin_service  # pylint: disable=import-outside-toplevel
@@ -36,25 +39,22 @@ def _known_plugin_identifiers() -> Optional[set[str]]:
     try:
         plugin_service = get_plugin_service()
     except Exception:
+        logger.warning("A2A plugin binding catalog is unavailable; plugin_id validation is disabled", exc_info=True)
         return None
 
     if plugin_service.get_plugin_manager() is None:
         return None
 
-    identifiers: set[str] = set()
+    names: set[str] = set()
     for plugin in plugin_service.get_all_plugins():
         name = plugin.get("name")
-        kind = plugin.get("kind") or ""
         if isinstance(name, str) and name:
-            identifiers.add(name)
-        if isinstance(kind, str) and kind:
-            identifiers.add(kind)
-            identifiers.add(kind.rsplit(".", 1)[-1])
-    return identifiers
+            names.add(name)
+    return names
 
 
 def _ensure_plugin_id_is_loaded(plugin_id: str) -> None:
-    """Reject a plugin_id that does not name a loaded plugin.
+    """Reject a plugin_id that does not match a loaded plugin name.
 
     Args:
         plugin_id: Plugin identifier from the binding request.
@@ -192,7 +192,6 @@ class A2AAgentPluginBindingService:
             A2AAgentPluginBindingResponse: The created or updated binding.
         """
         mode = mode.value if isinstance(mode, PluginBindingMode) else mode
-        _ensure_plugin_id_is_loaded(plugin_id)
 
         now = utc_now()
         existing = (
@@ -231,6 +230,9 @@ class A2AAgentPluginBindingService:
                 plugin_id,
             )
         else:
+            # Validate only on create so a binding whose plugin later leaves the
+            # catalog can still be updated, including setting mode="disabled".
+            _ensure_plugin_id_is_loaded(plugin_id)
             existing = A2AAgentPluginBinding(
                 id=uuid.uuid4().hex,
                 team_id=team_id,
