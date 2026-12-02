@@ -8325,21 +8325,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # For authorization_code OAuth gateways, empty responses may indicate incomplete auth flow
         is_auth_code_gateway = gateway_auth_type == "oauth" and gateway_oauth_config and isinstance(gateway_oauth_config, dict) and gateway_oauth_config.get("grant_type") == "authorization_code"
 
-        # If the caller already supplied an explicit Authorization header via passthrough
-        # (e.g. X-Upstream-Authorization, renamed by get_passthrough_headers()), that
-        # caller-supplied credential takes precedence and OAuth token resolution is skipped
-        # entirely -- it is a documented escape hatch letting the caller directly supply the
-        # upstream token, independent of gateway.auth_type.
-        has_passthrough_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
+        # Reuse resolved authorization to avoid a second OAuth lookup.
+        has_resolved_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
 
         # Fetch tools/resources/prompts from MCP server (no DB connection held)
         try:
-            if created_via == "manual_refresh" and is_auth_code_gateway and not has_passthrough_authorization:
+            if created_via == "manual_refresh" and is_auth_code_gateway and not has_resolved_authorization:
                 # A manual refresh has an authenticated caller, so resolve their stored OAuth
                 # token. Supplying pre_auth_headers also bypasses the authorization_code early
                 # return in _initialize_gateway, so the refresh reaches the MCP server instead
-                # of silently returning empty lists. An explicit caller-supplied Authorization
-                # header (checked above) always takes precedence over this OAuth lookup.
+                # of silently returning empty lists.
                 oauth_result = await self._resolve_auth_code_refresh_headers(
                     gateway_id=gateway_id,
                     gateway_name=gateway_name,

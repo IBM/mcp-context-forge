@@ -845,9 +845,11 @@ class AuthenticationValues(BaseModelWithConfigDict):
     @field_validator("auth_type")
     @classmethod
     def reject_oauth_auth_type(cls, v: Optional[str]) -> Optional[str]:
-        """Reject oauth as a tool auth_type — OAuth must be configured on the gateway."""
+        """Reject tool OAuth and normalize the no-auth value."""
         if v is not None and v.lower() == "oauth":
             raise ValueError("auth_type 'oauth' is not supported on tools; configure OAuth on the gateway instead")
+        if v is not None and v.lower() == "none":
+            return ""
         return v
 
     # Only For tool read and view tool

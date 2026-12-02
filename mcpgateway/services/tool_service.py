@@ -131,7 +131,7 @@ from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import decode_cursor, encode_cursor, unified_paginate
-from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached, GATEWAY_MANAGED_AUTH_TYPES
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import validate_safely
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
@@ -4495,11 +4495,21 @@ class ToolService(BaseService):
 
             # Prepare headers with gateway auth
             headers = build_gateway_auth_headers(gateway)
+            _gw_auth_type = getattr(gateway, "auth_type", None)
 
             # Forward passthrough headers if configured
             if gateway.passthrough_headers and request_headers:
+                # First-Party
+                from mcpgateway.utils.verify_credentials import _resolve_auth_header_name  # pylint: disable=import-outside-toplevel
+
+                excluded_headers = {_resolve_auth_header_name(settings).lower()}
+                if _gw_auth_type in GATEWAY_MANAGED_AUTH_TYPES or any(key.lower() == "authorization" for key in headers):
+                    excluded_headers.add("authorization")
                 for header_name in gateway.passthrough_headers:
-                    header_value = request_headers.get(header_name.lower()) or request_headers.get(header_name)
+                    header_lower = header_name.lower()
+                    if header_lower in excluded_headers:
+                        continue
+                    header_value = request_headers.get(header_lower) or request_headers.get(header_name)
                     if header_value:
                         headers[header_name] = header_value
 
@@ -4515,7 +4525,7 @@ class ToolService(BaseService):
 
             # SigV4 gateways sign every upstream request; build the signer while the ORM row is loaded.
             direct_proxy_sigv4_auth = None
-            if getattr(gateway, "auth_type", None) == "sigv4":
+            if _gw_auth_type == "sigv4":
                 try:
                     direct_proxy_sigv4_auth = build_stored_sigv4_auth(getattr(gateway, "sigv4_config", None))
                 except SigV4ConfigError as sigv4_exc:
@@ -4525,7 +4535,6 @@ class ToolService(BaseService):
 
             # Snapshot auth_query_params while the ORM session is still open so
             # sanitize_exception_message can redact secrets if the downstream call fails.
-            _gw_auth_type = getattr(gateway, "auth_type", None)
             _gw_auth_query_params: Optional[Dict[str, str]] = None
             if _gw_auth_type == "query_param":
                 raw_qp = getattr(gateway, "auth_query_params", None)
