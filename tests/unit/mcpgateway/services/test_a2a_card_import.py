@@ -312,17 +312,117 @@ class TestAuthFields:
         fields, warnings = suggest_agent_fields(card)
         assert "auth_type" not in fields and warnings
 
-    def test_oauth_authorization_code_maps_flow(self):
-        """An authorization-code flow keeps its URLs and requested scopes."""
-        flow = {"authorizationUrl": "https://idp/a", "tokenUrl": "https://idp/t", "scopes": {"read": "r"}}
+    def test_oauth_authorization_code_is_not_suggested(self):
+        """An authorization-code-only card produces no oauth suggestion and names the flow."""
+        flow = {"authorizationUrl": "https://idp.example.com/a", "tokenUrl": "https://idp.example.com/t", "scopes": {"read": "r"}}
         card = {
             "name": "a",
             "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
             "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {"authorizationCode": flow}}}},
             "securityRequirements": [{"schemes": {"s": {"list": ["write"]}}}],
         }
+        fields, warnings = suggest_agent_fields(card)
+        assert "auth_type" not in fields and "oauth_config" not in fields
+        assert any("authorization_code" in warning and "do not support" in warning for warning in warnings)
+
+    @pytest.mark.parametrize(
+        "scheme",
+        [
+            {"openIdConnectSecurityScheme": {}},
+            {"openIdConnectSecurityScheme": {"openIdConnectUrl": ""}},
+            {"oauth2SecurityScheme": {"flows": {"implicit": {}}}},
+            {"oauth2SecurityScheme": {"flows": {"deviceCode": {}}}},
+            {"oauth2SecurityScheme": {"flows": None}},
+        ],
+    )
+    def test_unsupported_or_incomplete_schemes_use_generic_warning(self, scheme):
+        """Missing OIDC URLs and non-authorization_code OAuth2 flows stay generic."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": scheme},
+            "securityRequirements": [{"schemes": {"s": {}}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert "oauth_config" not in fields
+        assert any("is not supported and was ignored" in warning for warning in warnings)
+        assert all("authorization_code" not in warning for warning in warnings)
+
+    def test_oidc_requirement_with_non_dict_scopes_still_maps(self):
+        """A non-dict scopes value does not block mapping; required scopes stay empty."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": ["read"]}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["oauth_config"]["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        assert fields["oauth_config"]["scopes"] == []
+        assert not any("authorization_code" in warning for warning in warnings)
+
+    @pytest.mark.parametrize("code_first", [True, False])
+    def test_authorization_code_beside_supported_alternatives(self, code_first):
+        """Unsupported flow warnings must not describe a supported unselected alternative."""
+        requirements = [{"schemes": {"code": {}}}, {"schemes": {"bearer": {}}}, {"schemes": {"basic": {}}}]
+        if not code_first:
+            requirements = requirements[1:] + requirements[:1]
+        card = {
+            **V1_CARD,
+            "securitySchemes": {
+                "code": {"oauth2SecurityScheme": {"flows": {"authorizationCode": {"tokenUrl": "https://idp.example.com/token"}}}},
+                "bearer": {"httpAuthSecurityScheme": {"scheme": "bearer"}},
+                "basic": {"httpAuthSecurityScheme": {"scheme": "basic"}},
+            },
+            "securityRequirements": requirements,
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["auth_type"] == "bearer"
+        assert "oauth_config" not in fields
+        assert sorted(warnings) == sorted(
+            [
+                "Security scheme 'code' only offers the authorization_code flow, which A2A agents do not support, and was ignored.",
+                "Security scheme 'basic' is an alternative that was not selected.",
+            ]
+        )
+
+    def test_openid_connect_maps_discovery_url_without_token_url(self):
+        """An OIDC card suggests client_credentials with the discovery URL, not a typed token URL."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": {"list": ["read"]}}}],
+        }
         fields, _ = suggest_agent_fields(card)
-        assert fields["oauth_config"] == {"grant_type": "authorization_code", "authorization_url": "https://idp/a", "token_url": "https://idp/t", "scopes": ["write"]}
+        assert fields["auth_type"] == "oauth"
+        assert fields["oauth_config"] == {
+            "grant_type": "client_credentials",
+            "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+            "scopes": ["read"],
+        }
+        assert "token_url" not in fields["oauth_config"]
+        assert A2AAgentCreate(**fields).oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+
+    def test_client_credentials_is_preferred_over_authorization_code_in_same_scheme(self):
+        """A scheme that also advertises authorization_code still maps the supported flow."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {
+                "s": {
+                    "oauth2SecurityScheme": {
+                        "flows": {
+                            "authorizationCode": {"authorizationUrl": "https://idp.example.com/a", "tokenUrl": "https://idp.example.com/t"},
+                            "clientCredentials": {"tokenUrl": "https://idp.example.com/t"},
+                        }
+                    }
+                }
+            },
+            "securityRequirements": [{"schemes": {"s": {"list": ["read"]}}}],
+        }
+        fields, _ = suggest_agent_fields(card)
+        assert fields["oauth_config"] == {"grant_type": "client_credentials", "token_url": "https://idp.example.com/t", "scopes": ["read"]}
 
     def test_schemes_in_one_requirement_are_not_mapped_separately(self):
         """Schemes in one requirement apply together, so no single auth type is suggested."""
@@ -347,14 +447,13 @@ class TestAuthFields:
         fields, _ = suggest_agent_fields(card)
         assert fields["auth_type"] == "bearer"
 
-    @pytest.mark.parametrize("flow_name, extra", [("clientCredentials", {}), ("authorizationCode", {"authorizationUrl": "https://a.example.com/auth"})])
-    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self, flow_name, extra):
+    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self):
         """A requirement with no scopes requests none, even when the flow advertises some."""
-        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}, **extra}
+        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}}
         card = {
             "name": "a",
             "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
-            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {flow_name: flow}}}},
+            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {"clientCredentials": flow}}}},
             "securityRequirements": [{"schemes": {"s": {}}}],
         }
         fields, _ = suggest_agent_fields(card)
@@ -419,6 +518,18 @@ class TestSkillAuthAndTransportWarnings:
         fields, warnings = suggest_agent_fields(card)
         assert "auth_type" not in fields
         assert any("is not supported and was ignored" in warning for warning in warnings)
+
+    def test_openid_connect_url_on_foreign_host_warns(self):
+        """A discovery URL that leaves the agent host is flagged before a client secret is entered."""
+        card = {
+            **self._BASE,
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "http://idp.example.net/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": {}}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["oauth_config"]["discovery"]["openIdConnectUrl"] == "http://idp.example.net/.well-known/openid-configuration"
+        assert any("idp.example.net" in warning for warning in warnings)
+        assert any("not https" in warning and "openIdConnectUrl" in warning for warning in warnings)
 
     @pytest.mark.parametrize("url, warns", [("http://a.example.com/t", True), ("https://a.example.com/t", False)])
     def test_oauth_url_without_tls_warns_even_on_the_agent_host(self, url, warns):

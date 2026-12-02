@@ -216,11 +216,10 @@ def _validate_oauth_discovery(discovery: Any) -> None:
     if discovery.get("grant_type") not in OAUTH_DISCOVERY_GRANT_TYPES:
         raise ValueError(f"oauth_config.discovery.grant_type must be one of: {', '.join(OAUTH_DISCOVERY_GRANT_TYPES)}")
     raw_value = discovery.get("token_url")
-    if raw_value in (None, ""):
-        return
-    if not isinstance(raw_value, str):
-        raise ValueError("oauth_config.discovery.token_url must be a string URL")
-    validate_core_url(raw_value, "OAuth config discovery.token_url")
+    if raw_value not in (None, ""):
+        if not isinstance(raw_value, str):
+            raise ValueError("oauth_config.discovery.token_url must be a string URL")
+        validate_core_url(raw_value, "OAuth config discovery.token_url")
 
 
 TOKEN_EXCHANGE_ONLY_OAUTH_KEYS = ("discovery", "actor_token_source", "actor_token_type", "actor")
@@ -489,6 +488,15 @@ def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]]) -> Optional[Dict[str
     grant_type = v.get("grant_type", _A2A_OAUTH_GRANT_TYPE)
     if grant_type != _A2A_OAUTH_GRANT_TYPE:
         raise ValueError(f"A2A agents support only the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type, got '{grant_type}'")
+    discovery = v.get("discovery")
+    if discovery is not None and not isinstance(discovery, dict):
+        raise ValueError("oauth_config.discovery must be an object")
+    if isinstance(discovery, dict):
+        oidc_url = discovery.get("openIdConnectUrl")
+        if oidc_url not in (None, ""):
+            if not isinstance(oidc_url, str) or not oidc_url.strip():
+                raise ValueError("oauth_config.discovery.openIdConnectUrl must be a string URL")
+            validate_core_url(oidc_url, "OAuth config discovery.openIdConnectUrl")
     return v
 
 
