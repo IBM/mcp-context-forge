@@ -11716,8 +11716,8 @@ class TestMtlsDecryptExceptionBranches:
     """Cover credential policy failures and decryption fallbacks during activation and refresh."""
 
     @pytest.mark.asyncio
-    async def test_update_rejects_credentials_when_decryption_is_unavailable(self, gateway_service, mock_gateway):
-        """Reject updates when the credential policy cannot inspect the stored key."""
+    async def test_update_reinit_decrypt_exception_uses_key_as_is(self, gateway_service, mock_gateway):
+        """Preserve stored configuration when unrelated updates cannot decrypt the key."""
         mock_gateway.team_id = 1
         mock_gateway.client_cert = "/path/cert.pem"
         mock_gateway.client_key = "raw-key-not-encrypted"
@@ -11739,10 +11739,9 @@ class TestMtlsDecryptExceptionBranches:
             patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read),
             patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("no enc")),
         ):
-            with pytest.raises(GatewayError):
-                await gateway_service.update_gateway(test_db, 1, gateway_update)
+            await gateway_service.update_gateway(test_db, 1, gateway_update)
 
-        gateway_service._initialize_gateway.assert_not_awaited()
+        assert gateway_service._initialize_gateway.call_args.kwargs["client_key"] == "raw-key-not-encrypted"
 
     @pytest.mark.asyncio
     async def test_refresh_decrypt_exception_uses_key_as_is(self, gateway_service, monkeypatch):
@@ -12748,30 +12747,71 @@ class TestGatewayClientCredentialPathPolicy:
     async def test_admin_can_supply_paths(self):
         """Preserve explicitly authorized operator paths."""
         with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock(return_value=True)) as permission:
-            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", "admin@example.com")
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", "admin@example.com", token_teams=None)
         permission.assert_awaited_once_with("admin@example.com", token_teams=None)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("preserve_key", [False, True])
-    async def test_update_rejects_new_or_retained_key_path(self, gateway_service, mock_gateway, test_db, preserve_key):
-        """Reject new key paths and retained encrypted paths before gateway mutation."""
-        encryption = get_encryption_service(settings.auth_encryption_secret)
+    @pytest.mark.parametrize("field", ["client_cert", "client_key"])
+    @pytest.mark.parametrize("scope", [[], ["team-a"]])
+    async def test_update_rejects_new_path(self, gateway_service, mock_gateway, test_db, field, scope):
+        """Reject submitted file references before gateway mutation."""
         mock_gateway.client_cert = self._CERT
-        mock_gateway.client_key = encryption.encrypt_secret("/operator/client.key") if preserve_key else None
+        mock_gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret(_fake_pem_key())
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
         test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
-        update = GatewayUpdate(client_key=settings.masked_auth_value if preserve_key else "/operator/client.key")
+        update = GatewayUpdate(**{field: "/operator/client.pem"})
         permission = AsyncMock(return_value=False)
         gateway_service._initialize_gateway = AsyncMock()
         with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
             with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
-                with pytest.raises(PermissionError):
-                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com")
+                with pytest.raises(PermissionError, match="Filesystem client certificate"):
+                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com", token_teams=scope)
+        permission.assert_awaited_once_with("developer@example.com", token_teams=scope)
         gateway_service._initialize_gateway.assert_not_awaited()
-        assert mock_gateway.client_key != "/operator/client.key"
+        assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("update", [{"name": "renamed"}, {"client_cert": "/operator/client.crt"}, {"client_key": "MASKED"}, {"client_cert": "", "client_key": ""}])
+    @pytest.mark.parametrize("clear_credentials", [False, True])
+    async def test_update_preserves_existing_configuration(self, gateway_service, mock_gateway, test_db, monkeypatch, update, clear_credentials):
+        """Allow unrelated edits and clearing without inspecting stored key contents."""
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
+        mock_gateway.status = "pending"
+        mock_gateway.client_cert = "/operator/client.crt"
+        mock_gateway.client_key = "v2:unreadable"
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        gateway_service.convert_gateway_to_read = Mock(return_value="pending")
+        values = {key: settings.masked_auth_value if value == "MASKED" else value for key, value in update.items()}
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+                if clear_credentials:
+                    gateway_service._enforce_token_exchange_admin_only = AsyncMock(side_effect=RuntimeError("after-validation"))
+                    with pytest.raises(GatewayError):
+                        await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**values), user_email="developer@example.com", import_clear_credentials=True)
+                    gateway_service._enforce_token_exchange_admin_only.assert_awaited_once()
+                else:
+                    await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**values), user_email="developer@example.com")
+        permission.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_public_only_admin_cannot_supply_paths(self):
         """Suppress platform authorization for public-only tokens."""
         with pytest.raises(PermissionError):
             await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email, [])
+
+    @pytest.mark.asyncio
+    async def test_omitted_scope_does_not_authorize_admin_paths(self):
+        """Treat omitted scope as public-only even for the platform administrator."""
+        with pytest.raises(PermissionError, match="Filesystem client certificate"):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email)
+
+    @pytest.mark.asyncio
+    async def test_registration_denial_logs_without_values(self, gateway_service, test_db):
+        """Record rejected configuration without certificate or key values."""
+        gateway = GatewayCreate(name="path-log", url="https://example.com", client_key="/operator/private.pem")
+        with patch("mcpgateway.services.gateway_service.structured_logger.log") as log:
+            with pytest.raises(PermissionError):
+                await gateway_service.register_gateway(test_db, gateway, owner_email=settings.platform_admin_email)
+        event = next(call.kwargs for call in log.call_args_list if call.kwargs.get("event_type") == "gateway_register_permission_denied")
+        assert event["level"] == "WARNING"
+        assert "/operator/private.pem" not in str(event)

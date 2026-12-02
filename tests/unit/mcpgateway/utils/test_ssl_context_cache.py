@@ -337,3 +337,19 @@ def test_is_expired_returns_false_when_no_timestamp(monkeypatch):
     monkeypatch.setattr(ssl_context_cache, "_SSL_CONTEXT_CACHE_TTL", 60)
     result = ssl_context_cache._is_expired("nonexistent-key")
     assert result is False
+
+
+@pytest.mark.parametrize(
+    "cert,key,expected",
+    [
+        (None, None, False),
+        ("", "", False),
+        ("  " + "-----BEGIN CERTIFICATE-----", _fake_pem_key(), False),
+        ("/operator/cert.pem", _fake_pem_key(), True),
+        ("-----BEGIN CERTIFICATE-----", "/operator/key.pem", True),
+        (None, "/operator/key.pem", True),
+    ],
+)
+def test_client_credentials_use_paths(cert, key, expected):
+    """Classify each optional input independently."""
+    assert ssl_context_cache.client_credentials_use_paths(cert, key) is expected
