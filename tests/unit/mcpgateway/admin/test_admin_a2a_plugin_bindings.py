@@ -336,7 +336,9 @@ class TestA2APluginBindingsAdmin:
         body = response.body.decode()
         assert "Invalid mode" in body
 
-    async def test_create_priority_out_of_range(self, mock_request, user_ctx, db_session):
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("priority", ["0", "-1", "1001"])
+    async def test_create_priority_out_of_range(self, mock_request, user_ctx, db_session, priority):
         """Priority outside 1-1000 returns 400."""
         mock_request.form = AsyncMock(
             return_value={
@@ -344,7 +346,7 @@ class TestA2APluginBindingsAdmin:
                 "agent_name": "agent_x",
                 "plugin_id": "OutputLengthGuardPlugin",
                 "mode": "enforce",
-                "priority": "0",
+                "priority": priority,
                 "on_error": "",
                 "config": "{}",
             }
@@ -357,9 +359,91 @@ class TestA2APluginBindingsAdmin:
         assert response.status_code == 400
         body = response.body.decode()
         assert "Invalid priority" in body
+        svc = A2AAgentPluginBindingService()
+        assert svc.list_bindings(db_session)[1] == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("priority", ["1", "1000"])
+    async def test_create_priority_at_bounds_accepted(self, mock_request, user_ctx, db_session, priority):
+        """Priority 1 and 1000 are accepted and stored."""
+        mock_request.form = AsyncMock(
+            return_value={
+                "team_id": "team-a",
+                "agent_name": "agent_x",
+                "plugin_id": "OutputLengthGuardPlugin",
+                "mode": "enforce",
+                "priority": priority,
+                "on_error": "",
+                "config": "{}",
+            }
+        )
+        response = await admin_create_a2a_plugin_binding(
+            request=mock_request,
+            db=db_session,
+            user=user_ctx,
+        )
+        assert response.status_code == 200
+        svc = A2AAgentPluginBindingService()
+        bindings, total = svc.list_bindings(db_session)
+        assert total == 1
+        assert bindings[0].priority == int(priority)
+
+    @pytest.mark.asyncio
+    async def test_create_enforce_ignore_error_mode(self, mock_request, user_ctx, db_session):
+        """A mapped A2A mode such as enforce_ignore_error is stored."""
+        mock_request.form = AsyncMock(
+            return_value={
+                "team_id": "team-a",
+                "agent_name": "agent_x",
+                "plugin_id": "OutputLengthGuardPlugin",
+                "mode": "enforce_ignore_error",
+                "priority": "50",
+                "on_error": "",
+                "config": "{}",
+            }
+        )
+        response = await admin_create_a2a_plugin_binding(
+            request=mock_request,
+            db=db_session,
+            user=user_ctx,
+        )
+        assert response.status_code == 200
+        svc = A2AAgentPluginBindingService()
+        bindings, total = svc.list_bindings(db_session)
+        assert total == 1
+        assert bindings[0].mode == "enforce_ignore_error"
+
+    @pytest.mark.asyncio
+    async def test_create_unknown_plugin_id(self, mock_request, user_ctx, db_session, monkeypatch):
+        """Unknown plugin_id returns 400 HTML and stores no row."""
+        monkeypatch.setattr(
+            "mcpgateway.services.a2a_agent_plugin_binding_service._known_plugin_identifiers",
+            lambda: {"OutputLengthGuardPlugin"},
+        )
+        mock_request.form = AsyncMock(
+            return_value={
+                "team_id": "team-a",
+                "agent_name": "agent_x",
+                "plugin_id": "NotALoadedPlugin",
+                "mode": "enforce",
+                "priority": "50",
+                "on_error": "",
+                "config": "{}",
+            }
+        )
+        response = await admin_create_a2a_plugin_binding(
+            request=mock_request,
+            db=db_session,
+            user=user_ctx,
+        )
+        assert response.status_code == 400
+        body = response.body.decode()
+        assert "Unknown plugin_id" in body
+        svc = A2AAgentPluginBindingService()
+        assert svc.list_bindings(db_session)[1] == 0
+
+    @pytest.mark.asyncio
     async def test_create_invalid_on_error(self, mock_request, user_ctx, db_session):
-
         """on_error not in {fail, ignore, disable, None} returns 400."""
         mock_request.form = AsyncMock(
             return_value={

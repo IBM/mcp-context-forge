@@ -26,7 +26,7 @@ from sqlalchemy.pool import StaticPool
 
 # First-Party
 from mcpgateway.db import Base
-from mcpgateway.schemas import A2AAgentPluginBindingResponse
+from mcpgateway.schemas import A2AAgentPluginBindingMode, A2AAgentPluginBindingResponse, PluginBindingMode
 from mcpgateway.services.a2a_agent_plugin_binding_service import (
     A2AAgentPluginBindingForbiddenError,
     A2AAgentPluginBindingNotFoundError,
@@ -86,6 +86,22 @@ def db_session():
 @pytest.fixture
 def service():
     return A2AAgentPluginBindingService()
+
+
+@pytest.fixture(autouse=True)
+def _fail_open_plugin_catalog(request, monkeypatch):
+    """Keep upsert tests independent of the process-wide plugin catalog.
+
+    Tests that exercise the real catalog lookup opt out by class name.
+    """
+    if getattr(request, "cls", None) is not None and request.cls.__name__ == "TestKnownPluginIdentifiers":
+        yield
+        return
+    monkeypatch.setattr(
+        "mcpgateway.services.a2a_agent_plugin_binding_service._known_plugin_identifiers",
+        lambda: None,
+    )
+    yield
 
 
 class TestToResponse:
@@ -389,6 +405,72 @@ class TestUpsertBinding:
                 on_error=None,
                 caller_email="admin@example.com",
             )
+
+    def test_upsert_accepts_enum_mode_and_stores_string(self, service, db_session):
+        """A PluginBindingMode / A2A enum member is stored as a plain string."""
+        # First-Party
+        from mcpgateway.db import A2AAgentPluginBinding
+
+        result = service.upsert_binding(
+            db=db_session,
+            team_id="team-a",
+            agent_name="agent_x",
+            plugin_id="OutputLengthGuardPlugin",
+            mode=PluginBindingMode.PERMISSIVE,
+            priority=50,
+            config={},
+            on_error=None,
+            caller_email="admin@example.com",
+        )
+        assert result.mode == "permissive"
+        assert isinstance(result.mode, str)
+        row = db_session.query(A2AAgentPluginBinding).filter_by(id=result.id).one()
+        assert row.mode == "permissive"
+        assert type(row.mode) is str
+
+    @pytest.mark.parametrize("mode", list(A2AAgentPluginBindingMode))
+    def test_stored_modes_map_to_runtime_overrides(self, service, db_session, mode):
+        """Every accepted A2A mode maps to a non-None runtime plugin mode."""
+        # First-Party
+        from mcpgateway.db import A2AAgentPluginBinding
+        from mcpgateway.plugins.gateway_plugin_manager import TenantPluginManagerFactory
+
+        result = service.upsert_binding(
+            db=db_session,
+            team_id="team-a",
+            agent_name="agent_x",
+            plugin_id="OutputLengthGuardPlugin",
+            mode=mode,
+            priority=50,
+            config={},
+            on_error=None,
+            caller_email="admin@example.com",
+        )
+        row = db_session.query(A2AAgentPluginBinding).filter_by(id=result.id).one()
+        overrides = TenantPluginManagerFactory._bindings_to_overrides([row])
+        assert overrides is not None
+        assert len(overrides) == 1
+        assert overrides[0].mode is not None
+
+    def test_unmapped_stored_mode_warns_and_sets_none(self, caplog):
+        """Legacy unmapped rows keep running with mode=None and emit a warning."""
+        # Standard
+        import logging
+
+        # First-Party
+        from mcpgateway.plugins.gateway_plugin_manager import TenantPluginManagerFactory
+
+        binding = MagicMock()
+        binding.plugin_id = "OutputLengthGuardPlugin"
+        binding.mode = "sequential"
+        binding.config = {}
+        binding.priority = 50
+        binding.on_error = None
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.plugins.gateway_plugin_manager"):
+            overrides = TenantPluginManagerFactory._bindings_to_overrides([binding])
+        assert overrides is not None
+        assert overrides[0].mode is None
+        assert "unmapped mode" in caplog.text
 
 
 class TestListBindings:
@@ -839,21 +921,35 @@ class TestDeleteBindingsByReference:
 class TestKnownPluginIdentifiers:
     """Catalog lookup used to reject unknown plugin_id values (#7590)."""
 
-    def test_returns_none_when_plugin_service_cannot_be_loaded(self, monkeypatch, caplog):
-        """A catalog that cannot be constructed is treated as unavailable and is logged."""
-        # Standard
-        import logging
+    def test_returns_none_when_plugin_manager_is_none(self, monkeypatch):
+        """Validation is skipped when plugins are disabled or the manager is unset."""
+        plugin_service = MagicMock()
+        plugin_service.get_plugin_manager.return_value = None
+        monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", lambda: plugin_service)
+        assert _known_plugin_identifiers() is None
 
-        def boom():
-            raise RuntimeError("plugin service unavailable")
+    def test_stores_unknown_plugin_id_when_manager_is_none(self, service, db_session, monkeypatch):
+        """Fail-open: an unknown plugin_id is stored when the catalog cannot be consulted."""
+        plugin_service = MagicMock()
+        plugin_service.get_plugin_manager.return_value = None
+        monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", lambda: plugin_service)
+        result = service.upsert_binding(
+            db=db_session,
+            team_id="team-a",
+            agent_name="agent_x",
+            plugin_id="NotALoadedPlugin",
+            mode="enforce",
+            priority=50,
+            config={},
+            on_error=None,
+            caller_email="admin@example.com",
+        )
+        assert result.plugin_id == "NotALoadedPlugin"
+        bindings, total = service.list_bindings(db_session, team_id="team-a")
+        assert total == 1
+        assert bindings[0].plugin_id == "NotALoadedPlugin"
 
-        monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", boom)
-        with caplog.at_level(logging.WARNING, logger="mcpgateway.services.a2a_agent_plugin_binding_service"):
-            assert _known_plugin_identifiers() is None
-        assert "plugin_id validation is disabled" in caplog.text
-        assert "plugin service unavailable" in caplog.text
-
-    def test_collects_plugin_name_kind_and_kind_suffix(self, monkeypatch):
+    def test_collects_only_plugin_names(self, monkeypatch):
         """Only the configured plugin name is accepted; kind and class suffix are ignored."""
         plugin_service = MagicMock()
         plugin_service.get_plugin_manager.return_value = object()
@@ -866,5 +962,3 @@ class TestKnownPluginIdentifiers:
         monkeypatch.setattr("mcpgateway.services.plugin_service.get_plugin_service", lambda: plugin_service)
 
         assert _known_plugin_identifiers() == {"OutputLengthGuardPlugin", "RateLimiterPlugin"}
-        assert "mcpgateway.plugins.output_length.OutputLengthGuard" not in _known_plugin_identifiers()
-        assert "OutputLengthGuard" not in _known_plugin_identifiers()

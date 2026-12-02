@@ -11078,13 +11078,27 @@ class PydanticA2AAgent(BaseModelWithConfigDict):
     endpoint_url: Optional[str] = Field(None, description="Registered endpoint URL for the agent, as configured at registration time")
 
 
+class A2AAgentPluginBindingMode(str, Enum):
+    """A2A plugin binding modes that the runtime can actually apply.
+
+    Only the four keys in ``_LEGACY_MODE_TO_PLUGIN_MODE`` are accepted. The
+    wider ``PluginBindingMode`` vocabulary includes values the A2A path maps
+    to ``mode=None``, which is the failure issue #7590 describes.
+    """
+
+    ENFORCE = "enforce"
+    ENFORCE_IGNORE_ERROR = "enforce_ignore_error"
+    PERMISSIVE = "permissive"
+    DISABLED = "disabled"
+
+
 class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     """Request schema for creating/updating A2A agent plugin bindings.
 
     Attributes:
         agent_name: Agent name (or "*" for team-wide policies).
         plugin_id: Plugin identifier.
-        mode: Plugin execution mode (same vocabulary as PluginPolicyItem).
+        mode: Plugin execution mode (the four values mapped at runtime).
         priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
@@ -11092,9 +11106,9 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
     plugin_id: str = Field(..., min_length=1, max_length=64, description="Plugin identifier")
-    mode: PluginBindingMode = Field(
-        default=PluginBindingMode.ENFORCE,
-        description="Execution mode: enforce, enforce_ignore_error, permissive, disabled, sequential, concurrent, transform, audit, or fire_and_forget",
+    mode: A2AAgentPluginBindingMode = Field(
+        default=A2AAgentPluginBindingMode.ENFORCE,
+        description="Execution mode: enforce, enforce_ignore_error, permissive, or disabled",
     )
     priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")

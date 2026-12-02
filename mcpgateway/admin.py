@@ -131,6 +131,7 @@ from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
     A2AAgentCreate,
+    A2AAgentPluginBindingRequest,
     A2AAgentRead,
     A2AAgentUpdate,
     CatalogBulkRegisterRequest,
@@ -172,7 +173,6 @@ from mcpgateway.schemas import (
     ToolMetrics,
     ToolRead,
     ToolUpdate,
-    PluginBindingMode,
 )
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
 from mcpgateway.services.a2a_service import a2a_enabled, A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, raise_if_a2a_disabled
@@ -18246,36 +18246,45 @@ async def admin_create_a2a_plugin_binding(
                 status_code=400,
             )
 
-        allowed_modes = {item.value for item in PluginBindingMode}
-        if mode not in allowed_modes:
-            return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid mode: {html.escape(str(mode))}</div>',
-                status_code=400,
+        try:
+            binding_request = A2AAgentPluginBindingRequest(
+                agent_name=agent_name,
+                plugin_id=plugin_id,
+                mode=mode,
+                priority=priority,
+                config=config,
+                on_error=on_error,
             )
-        if not 1 <= priority <= 1000:
+        except ValidationError as exc:
+            parts = []
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                field = loc[-1] if loc else "request"
+                parts.append(f"Invalid {field}: {err.get('msg', 'validation error')}")
             return HTMLResponse(
-                content='<div class="bg-red-50 p-4 rounded text-red-700">Invalid priority value; must be an integer between 1 and 1000</div>',
-                status_code=400,
-            )
-        if on_error not in {"fail", "ignore", "disable", None}:
-            return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid on_error: {html.escape(on_error)}</div>',
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape("; ".join(parts) or "Invalid request")}</div>',
                 status_code=400,
             )
 
         caller_email = get_user_email(user)
         service = A2AAgentPluginBindingService()
-        service.upsert_binding(
-            db=db,
-            team_id=team_id,
-            agent_name=agent_name,
-            plugin_id=plugin_id,
-            mode=mode,
-            priority=priority,
-            config=config,
-            on_error=on_error,
-            caller_email=caller_email,
-        )
+        try:
+            service.upsert_binding(
+                db=db,
+                team_id=team_id,
+                agent_name=binding_request.agent_name,
+                plugin_id=binding_request.plugin_id,
+                mode=binding_request.mode,
+                priority=binding_request.priority,
+                config=binding_request.config,
+                on_error=binding_request.on_error,
+                caller_email=caller_email,
+            )
+        except ValueError as exc:
+            return HTMLResponse(
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape(str(exc))}</div>',
+                status_code=400,
+            )
         db.commit()
 
     except Exception as e:
