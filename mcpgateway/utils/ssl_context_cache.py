@@ -72,7 +72,7 @@ def client_credentials_use_paths(client_cert: str | None, client_key: str | None
     Returns:
         True when either nonempty credential lacks a PEM header.
     """
-    return any(isinstance(value, str) and bool(value) and not _is_pem(value) for value in (client_cert, client_key))
+    return any(value and not _is_pem(value) for value in (client_cert, client_key))
 
 
 def _load_client_cert_chain(ctx: ssl.SSLContext, client_cert: str, client_key: str) -> None:
