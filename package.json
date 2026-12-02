@@ -22,7 +22,7 @@
         "prettier": "^3.8.1",
         "retire": "^6.1.0",
         "tailwindcss": "^4.0.0",
-        "terser": "^5.46.0",
+        "terser": "^5.51.4",
         "vite": "^7.3.6",
         "vite-plugin-compression": "^0.5.1",
         "vitest": "^4.1.12"
