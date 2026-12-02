@@ -200,7 +200,9 @@ class TestA2APluginBindingsAdmin:
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_create_success(self, mock_request, user_ctx, db_session, binding_invalidation):
+    @pytest.mark.parametrize("invalidation_error", [None, ConnectionError("Redis unavailable")], ids=["normal", "invalidation-fails"])
+    async def test_create_success(self, mock_request, user_ctx, db_session, binding_invalidation, invalidation_error, caplog):
+        binding_invalidation.side_effect = invalidation_error
         mock_request.form = AsyncMock(
             return_value={
                 "team_id": "team-a",
@@ -228,6 +230,7 @@ class TestA2APluginBindingsAdmin:
         assert total == 1
         assert len(bindings) == 1
         assert bindings[0].agent_name == "agent_x"
+        assert ("was saved, but cache invalidation failed" in caplog.text) == (invalidation_error is not None)
 
     @pytest.mark.asyncio
     async def test_create_validation_missing_fields(self, mock_request, user_ctx, db_session):
@@ -350,7 +353,9 @@ class TestA2APluginBindingsAdmin:
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_delete_success(self, mock_request, user_ctx, db_session, binding_invalidation):
+    @pytest.mark.parametrize("invalidation_error", [None, ConnectionError("Redis unavailable")], ids=["normal", "invalidation-fails"])
+    async def test_delete_success(self, mock_request, user_ctx, db_session, binding_invalidation, invalidation_error, caplog):
+        binding_invalidation.side_effect = invalidation_error
         svc = A2AAgentPluginBindingService()
         svc.upsert_binding(
             db=db_session,
@@ -380,6 +385,7 @@ class TestA2APluginBindingsAdmin:
         # Verify deletion
         _, remaining_total = svc.list_bindings(db_session)
         assert remaining_total == 0
+        assert ("was deleted, but cache invalidation failed" in caplog.text) == (invalidation_error is not None)
 
     @pytest.mark.asyncio
     async def test_delete_not_found(self, mock_request, user_ctx, db_session):

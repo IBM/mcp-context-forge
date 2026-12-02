@@ -18271,7 +18271,6 @@ async def admin_create_a2a_plugin_binding(
             caller_email=caller_email,
         )
         db.commit()
-        await invalidate_a2a_plugin_bindings([binding])
 
     except Exception as e:
         LOGGER.error(f"Error creating A2A plugin binding: {e}")
@@ -18279,6 +18278,11 @@ async def admin_create_a2a_plugin_binding(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Error: {html.escape(unexpected_error_detail(e))}</div>',
             status_code=500,
         )
+
+    try:
+        await invalidate_a2a_plugin_bindings([binding])
+    except Exception:
+        LOGGER.exception("A2A plugin binding %s was saved, but cache invalidation failed", binding.id)
 
     return await _render_a2a_plugin_bindings_partial(request, db)
 
@@ -18315,7 +18319,6 @@ async def admin_delete_a2a_plugin_binding(
         service = A2AAgentPluginBindingService()
         binding = service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
-        await invalidate_a2a_plugin_bindings([binding])
 
     except A2AAgentPluginBindingNotFoundError as e:
         return HTMLResponse(
@@ -18333,6 +18336,11 @@ async def admin_delete_a2a_plugin_binding(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Error: {html.escape(unexpected_error_detail(e))}</div>',
             status_code=500,
         )
+
+    try:
+        await invalidate_a2a_plugin_bindings([binding])
+    except Exception:
+        LOGGER.exception("A2A plugin binding %s was deleted, but cache invalidation failed", binding_id)
 
     return await _render_a2a_plugin_bindings_partial(request, db)
 

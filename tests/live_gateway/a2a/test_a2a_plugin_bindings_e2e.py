@@ -100,9 +100,9 @@ def _gateway_client(directory: Path, env: dict[str, str], key: str) -> Generator
                 process.wait(timeout=5)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def binding_gateway(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple[httpx.Client, str, str, dict[str, str]], None, None]:
-    """Start a gateway with an isolated database and an optional Redis backend."""
+    """Start a fresh gateway with an isolated database for each test."""
     directory = tmp_path_factory.mktemp("agent-binding-gateway")
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _EchoHeaders)
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -171,7 +171,7 @@ def binding_gateway(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple
         thread.join(timeout=5)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def binding_peer(binding_gateway: tuple[httpx.Client, str, str, dict[str, str]], tmp_path_factory: pytest.TempPathFactory) -> Generator[httpx.Client, None, None]:
     """Start a second process with the same database, Redis, and signing key."""
     _, _, key, env = binding_gateway
