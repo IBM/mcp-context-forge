@@ -16,6 +16,7 @@
 =======
 
 - **Admin UI encodes user fields in HTML fragments** - The user edit form encodes the full name, email, and update URL. Team member and join request messages encode member emails and error text.
+- **Virtual-server reads include disabled components** - `ServerRead` (`GET /servers`, `GET /servers/{id}`, and the Admin UI) now lists every attached tool, resource, prompt, and A2A agent in `associated_*`, including disabled ones, so saving an edit form no longer detaches them. Disabled components still stay out of invocation listings such as `list_server_tools(include_inactive=False)`. Clients that counted `associated_*` entries as "active" components must check each component's `enabled` state.
 - **Configuration imports and exports omit credentials** - Exports omit recognized credentials. Import ignores credentials in older files.
   Configure credentials again after restoring into an empty registry. A gateway that needs credentials stays pending.
   The CLI removes `--rekey-secret`, and the import API rejects `rekey_secret` with HTTP 400.

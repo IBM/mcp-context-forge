@@ -16,6 +16,7 @@ import pytest
 
 # First-Party
 from mcpgateway.config import settings
+from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
@@ -23,7 +24,6 @@ from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import ServerCreate, ServerRead, ServerUpdate
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.server_service import (
-    _update_server_associations,
     _validate_server_team_assignment,
     ServerError,
     ServerNotFoundError,
@@ -4054,42 +4054,146 @@ class TestConvertServerToReadAssociatedToolIds:
 class TestEditPreservesDisabledAssociations:
     """Saving a form seeded from the detail response keeps disabled components attached (#7275)."""
 
+    TOOL_IDS = ("a1000000000000000000000000000001", "a1000000000000000000000000000002")
+    RESOURCE_IDS = ("b2000000000000000000000000000001", "b2000000000000000000000000000002")
+    PROMPT_IDS = ("c3000000000000000000000000000001", "c3000000000000000000000000000002")
+    AGENT_IDS = ("d4000000000000000000000000000001", "d4000000000000000000000000000002")
+    AGENT_TOOL_IDS = ("e5000000000000000000000000000001", "e5000000000000000000000000000002")
+
     @pytest.fixture
     def server_service(self):
         return ServerService()
 
     @pytest.fixture
     def attached_server(self, test_db):
-        """Persist a server with one enabled and one disabled component of each kind."""
-        tools = [DbTool(id=f"a100000000000000000000000000000{n}", original_name=f"tool_{n}", url="https://example.com/t", description="d", integration_type="REST", request_type="GET", input_schema={}, enabled=n == 1) for n in (1, 2)]
-        resources = [DbResource(id=f"b200000000000000000000000000000{n}", uri=f"file:///r{n}", name=f"res{n}", description="d", mime_type="text/plain", enabled=n == 1) for n in (1, 2)]
-        prompts = [DbPrompt(id=f"c300000000000000000000000000000{n}", original_name=f"prompt_{n}", name=f"prompt_{n}", description="d", template="t", argument_schema={}, enabled=n == 1) for n in (1, 2)]
-        server = DbServer(id="srv-7275", name="server-7275", description="d", enabled=True, visibility="public", tools=tools, resources=resources, prompts=prompts)
+        """Persist a server with one enabled and one disabled component of each kind, including A2A agents."""
+        tools = [
+            DbTool(id=self.TOOL_IDS[n - 1], original_name=f"tool_{n}", url="https://example.com/t", description="d", integration_type="REST", request_type="GET", input_schema={}, enabled=n == 1)
+            for n in (1, 2)
+        ]
+        resources = [DbResource(id=self.RESOURCE_IDS[n - 1], uri=f"file:///r{n}", name=f"res{n}", description="d", mime_type="text/plain", enabled=n == 1) for n in (1, 2)]
+        prompts = [DbPrompt(id=self.PROMPT_IDS[n - 1], original_name=f"prompt_{n}", name=f"prompt_{n}", description="d", template="t", argument_schema={}, enabled=n == 1) for n in (1, 2)]
+        agent_tools = [
+            DbTool(
+                id=self.AGENT_TOOL_IDS[n - 1],
+                original_name=f"a2a_tool_{n}",
+                url=f"https://agent{n}.example.com",
+                description="d",
+                integration_type="A2A",
+                request_type="POST",
+                input_schema={},
+                enabled=n == 1,
+            )
+            for n in (1, 2)
+        ]
+        agents = [
+            DbA2AAgent(
+                id=self.AGENT_IDS[n - 1],
+                name=f"agent_{n}",
+                slug=f"agent-{n}",
+                endpoint_url=f"https://agent{n}.example.com",
+                agent_type="generic",
+                protocol_version="1.0",
+                capabilities={},
+                config={},
+                tool_id=self.AGENT_TOOL_IDS[n - 1],
+                enabled=n == 1,
+                visibility="public",
+            )
+            for n in (1, 2)
+        ]
+        server = DbServer(id="srv-7275", name="server-7275", description="d", enabled=True, visibility="public", tools=[*tools, *agent_tools], resources=resources, prompts=prompts, a2a_agents=agents)
+        test_db.add_all(agent_tools)
         test_db.add(server)
         test_db.commit()
         yield server
+        test_db.rollback()
         test_db.delete(server)
-        for row in (*tools, *resources, *prompts):
+        for row in (*agents, *agent_tools, *tools, *resources, *prompts):
             test_db.delete(row)
         test_db.commit()
 
+    def _assert_all_attached(self, read):
+        """Assert a ServerRead lists every component, enabled or not."""
+        # Tools include the A2A derived tools because _sync_agent_tools attaches them for every associated agent.
+        assert set(self.TOOL_IDS) <= set(read.associated_tool_ids)
+        assert sorted(read.associated_resources) == sorted(self.RESOURCE_IDS)
+        assert sorted(read.associated_prompts) == sorted(self.PROMPT_IDS)
+        assert sorted(read.associated_a2a_agents) == sorted(self.AGENT_IDS)
+
+    def _assert_enabled_state_untouched(self, server):
+        """Assert disabled components were attached but not re-enabled."""
+        assert {t.id: t.enabled for t in server.tools if t.id in self.TOOL_IDS} == {self.TOOL_IDS[0]: True, self.TOOL_IDS[1]: False}
+        assert {r.id: r.enabled for r in server.resources} == {self.RESOURCE_IDS[0]: True, self.RESOURCE_IDS[1]: False}
+        assert {p.id: p.enabled for p in server.prompts} == {self.PROMPT_IDS[0]: True, self.PROMPT_IDS[1]: False}
+        assert {a.id: a.enabled for a in server.a2a_agents} == {self.AGENT_IDS[0]: True, self.AGENT_IDS[1]: False}
+
     @pytest.mark.asyncio
     async def test_detail_round_trip_keeps_disabled_components(self, server_service, test_db, attached_server):
-        """The detail response lists disabled components and a seeded update retains them."""
+        """The detail response lists disabled components and a seeded update through update_server retains them."""
         detail = await server_service.get_server(test_db, attached_server.id)
+        self._assert_all_attached(detail)
 
-        assert sorted(detail.associated_tool_ids) == ["a1000000000000000000000000000001", "a1000000000000000000000000000002"]
-        assert sorted(detail.associated_resources) == ["b2000000000000000000000000000001", "b2000000000000000000000000000002"]
-        assert sorted(detail.associated_prompts) == ["c3000000000000000000000000000001", "c3000000000000000000000000000002"]
-
-        update = ServerUpdate(associated_tools=detail.associated_tool_ids, associated_resources=detail.associated_resources, associated_prompts=detail.associated_prompts)
-        _update_server_associations(test_db, attached_server, update)
-        test_db.commit()
+        update = ServerUpdate(
+            associated_tools=detail.associated_tool_ids,
+            associated_resources=detail.associated_resources,
+            associated_prompts=detail.associated_prompts,
+            associated_a2a_agents=detail.associated_a2a_agents,
+        )
+        # user_email=None skips the ownership check; the visibility, team and association paths still run.
+        result = await server_service.update_server(test_db, attached_server.id, update, user_email=None)
         test_db.expire_all()
 
-        assert {t.id for t in attached_server.tools} == {"a1000000000000000000000000000001", "a1000000000000000000000000000002"}
-        assert {r.id for r in attached_server.resources} == {"b2000000000000000000000000000001", "b2000000000000000000000000000002"}
-        assert {p.id for p in attached_server.prompts} == {"c3000000000000000000000000000001", "c3000000000000000000000000000002"}
+        self._assert_all_attached(result)
+        self._assert_all_attached(await server_service.get_server(test_db, attached_server.id))
+        assert {t.id for t in attached_server.tools} >= set(self.TOOL_IDS)
+        assert {r.id for r in attached_server.resources} == set(self.RESOURCE_IDS)
+        assert {p.id for p in attached_server.prompts} == set(self.PROMPT_IDS)
+        assert {a.id for a in attached_server.a2a_agents} == set(self.AGENT_IDS)
+        self._assert_enabled_state_untouched(attached_server)
+        # The disabled agent's derived tool stays attached through _sync_agent_tools and stays disabled.
+        derived = {t.id: t.enabled for t in attached_server.tools if t.id in self.AGENT_TOOL_IDS}
+        assert derived == {self.AGENT_TOOL_IDS[0]: True, self.AGENT_TOOL_IDS[1]: False}
+
+    @pytest.mark.asyncio
+    async def test_list_servers_returns_disabled_components_from_db(self, server_service, test_db, attached_server):
+        """list_servers runs a real query and loads disabled components, not only enabled ones."""
+        test_db.expire_all()  # drop the fixture's loaded collections so the query itself populates them
+        # The service commits before converting rows, which expires the eager-loaded collections and hides the query's
+        # loader options behind lazy loads. Neutralise the commit so the result reflects what the query loaded.
+        with patch.object(test_db, "commit"):
+            servers, _ = await server_service.list_servers(test_db, include_inactive=True)
+        listed = next(s for s in servers if s.id == attached_server.id)
+
+        self._assert_all_attached(listed)
+
+    @pytest.mark.asyncio
+    async def test_list_servers_for_user_returns_disabled_components_from_db(self, server_service, test_db, attached_server):
+        """list_servers_for_user runs a real query and loads disabled components, not only enabled ones."""
+        test_db.expire_all()  # drop the fixture's loaded collections so the query itself populates them
+        # See test_list_servers_returns_disabled_components_from_db: skip the commit so the query's own loading is asserted.
+        with patch.object(test_db, "commit"):
+            servers = await server_service.list_servers_for_user(test_db, user_email="user@example.com", include_inactive=True)
+        listed = next(s for s in servers if s.id == attached_server.id)
+
+        self._assert_all_attached(listed)
+
+    @pytest.mark.asyncio
+    async def test_disabled_tools_stay_out_of_invocation_listing(self, test_db, attached_server):
+        """Attached-but-disabled tools are excluded from the invocation-facing tool listing."""
+        # First-Party
+        from mcpgateway.services.tool_service import ToolService
+
+        tools = await ToolService().list_server_tools(test_db, attached_server.id, include_inactive=False)
+        listed_ids = {str(t.id) for t in tools}
+
+        assert self.TOOL_IDS[0] in listed_ids
+        assert self.AGENT_TOOL_IDS[0] in listed_ids
+        assert self.TOOL_IDS[1] not in listed_ids
+        assert self.AGENT_TOOL_IDS[1] not in listed_ids
+
+        with_inactive = await ToolService().list_server_tools(test_db, attached_server.id, include_inactive=True)
+        assert {self.TOOL_IDS[1], self.AGENT_TOOL_IDS[1]} <= {str(t.id) for t in with_inactive}
 
 
 # --------------------------------------------------------------------------- #
