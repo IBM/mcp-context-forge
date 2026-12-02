@@ -62,7 +62,7 @@ from mcpgateway.schemas import (
     A2AStoredCardRead,
     A2ATestError,
 )
-from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_origin, suggest_agent_fields
+from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
@@ -469,6 +469,26 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
         raise PublicValidationError("Send the OAuth client secret again when you change the token URL.")
 
 
+def _credential_changed(current: Optional[str], original: Optional[str]) -> bool:
+    """Return whether two stored credentials hold different values.
+
+    Stored credentials are encrypted with a random nonce, so equal values have different ciphertext.
+
+    Args:
+        current: Stored credential after the edit.
+        original: Stored credential before the edit.
+
+    Returns:
+        ``True`` when the decoded values differ, or when either cannot be decoded.
+    """
+    if current == original:
+        return False
+    try:
+        return decode_auth(current) != decode_auth(original)
+    except Exception:  # pylint: disable=broad-except
+        return True
+
+
 def _origin_of(url: Optional[str]) -> Optional[str]:
     """Return the scheme, host, and port of a URL as an origin URL, parsed as the card fetch parses it.
 
@@ -546,6 +566,10 @@ class A2ACardNotFoundError(A2AAgentNotFoundError):
 
 class A2ACardConflictError(A2AAgentError):
     """Raised when the caller reviewed a pending version that another refresh replaced."""
+
+
+class A2ACardWriteError(A2AAgentError):
+    """Raised when the database write of a card decision fails."""
 
 
 class A2AAgentDisabledError(A2AAgentError):
@@ -1571,15 +1595,12 @@ class A2AAgentService(BaseService):
         Returns:
             The number of agents whose check ran without error.
         """
-        # First-Party
-        from mcpgateway.db import SessionLocal  # pylint: disable=import-outside-toplevel
-
-        with SessionLocal() as db:
+        with fresh_db_session() as db:
             agent_ids = list(db.execute(select(DbA2AAgent.id).where(DbA2AAgent.enabled.is_(True), DbA2AAgent.id.in_(select(A2AAgentCard.a2a_agent_id).where(A2AAgentCard.kind == "public")))).scalars())
         checked = 0
         for agent_id in agent_ids:
             try:
-                with SessionLocal() as db:
+                with fresh_db_session() as db:
                     await self._refresh_card(db, agent_id, A2ACardRefreshRequest())
                 checked += 1
             except A2ACardRefreshThrottledError:
@@ -1587,19 +1608,6 @@ class A2AAgentService(BaseService):
             except Exception as exc:  # pylint: disable=broad-except
                 logger.warning("Scheduled Agent Card re-sync failed for A2A agent %s: %s", SecurityValidator.sanitize_log_message(agent_id), SecurityValidator.sanitize_log_message(str(exc)))
         return checked
-
-    @staticmethod
-    def _same_json(first: Any, second: Any) -> bool:
-        """Return whether two JSON values are equal, without treating ``true`` as ``1``.
-
-        Args:
-            first: First JSON value.
-            second: Second JSON value.
-
-        Returns:
-            ``True`` when both serialize to the same JSON.
-        """
-        return json.dumps(first, sort_keys=True, separators=(",", ":")) == json.dumps(second, sort_keys=True, separators=(",", ":"))
 
     def _store_refreshed_extended_card(self, db: Session, agent_id: str, fetched: A2AFetchCardResponse, now: Any) -> None:
         """Store a changed extended card as the next version, without committing.
@@ -1614,7 +1622,7 @@ class A2AAgentService(BaseService):
             return
         document = fetched.extended_raw_card if fetched.extended_raw_card is not None else fetched.extended_card
         current = self._latest_card(db, agent_id, "extended")
-        if current is not None and self._same_json(current.card, document):
+        if current is not None and same_json(current.card, document):
             current.checked_at = now
             return
         top = db.execute(select(func.max(A2AAgentCard.version)).where(A2AAgentCard.a2a_agent_id == agent_id)).scalar() or 0
@@ -1632,13 +1640,15 @@ class A2AAgentService(BaseService):
                 checked_at=now,
             )
         )
+        db.flush()
+        self._prune_card_history(db, agent_id)
 
     @staticmethod
     def _prune_card_history(db: Session, agent_id: str) -> None:
-        """Delete the oldest superseded and rejected public cards of an agent beyond the retention limit.
+        """Delete the oldest superseded and rejected public cards and the oldest extended cards beyond the retention limit.
 
-        Each status keeps its newest ``a2a_card_retained_versions`` rows. Applied and pending rows are never
-        deleted, and the newest row of each status stays, so version numbers are never reused and a rejected
+        Each group keeps its newest ``a2a_card_retained_versions`` rows. Applied and pending public rows are never
+        deleted, and the newest row of each group stays, so version numbers are never reused and a rejected
         card is still recognised when the remote serves it again.
 
         Args:
@@ -1646,13 +1656,10 @@ class A2AAgentService(BaseService):
             agent_id: Agent ID.
         """
         keep = settings.a2a_card_retained_versions
-        for status in ("superseded", "rejected"):
+        for kind, status in (("public", "superseded"), ("public", "rejected"), ("extended", "applied")):
             stale = (
                 db.execute(
-                    select(A2AAgentCard.id)
-                    .where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == "public", A2AAgentCard.status == status)
-                    .order_by(A2AAgentCard.version.desc())
-                    .offset(keep)
+                    select(A2AAgentCard.id).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == kind, A2AAgentCard.status == status).order_by(A2AAgentCard.version.desc()).offset(keep)
                 )
                 .scalars()
                 .all()
@@ -1697,7 +1704,7 @@ class A2AAgentService(BaseService):
 
         The first card is applied. A card that differs from the current one becomes the pending version and
         replaces an older pending version. A card equal to the current one drops the pending version and clears the
-        drift flag. A card equal to a rejected one leaves the agent drifted and creates no new pending version.
+        drift flag. A card equal to a rejected one drops any other pending version, marks the agent drifted and creates no new pending version.
 
         Args:
             db: Database session.
@@ -1723,7 +1730,7 @@ class A2AAgentService(BaseService):
                 agent.unverified = False
             document = (fetched.raw_card if fetched.raw_card is not None else fetched.card) or {}
             pending = self._latest_card(db, agent_id, status="pending")
-            if latest is not None and (fetched.outcome == "not_modified" or self._same_json(latest.card, document)):
+            if latest is not None and (fetched.outcome == "not_modified" or same_json(latest.card, document)):
                 if pending is not None:
                     pending.status = "superseded"
                     db.flush()
@@ -1750,15 +1757,19 @@ class A2AAgentService(BaseService):
                 return A2ACardRefreshResponse(status="created", version=created.version, changed_keys=changed_card_paths({}, document), source_url=fetched.source_url, checked_at=now)
             changed = changed_card_paths(latest.card, document)
             drifted = bool(agent.drifted) if agent is not None else False
-            if pending is not None and self._same_json(pending.card, document):
+            if pending is not None and same_json(pending.card, document):
                 pending.checked_at = now
                 db.commit()
                 return A2ACardRefreshResponse(
                     status="pending", version=latest.version, pending_version=pending.version, changed_keys=changed, drifted=drifted, source_url=pending.source_url, checked_at=now
                 )
             rejected = self._latest_card(db, agent_id, status="rejected")
-            if rejected is not None and rejected.version > latest.version and self._same_json(rejected.card, document):
+            if rejected is not None and rejected.version > latest.version and same_json(rejected.card, document):
                 rejected.checked_at = now
+                if pending is not None:
+                    pending.status = "superseded"
+                if agent is not None:
+                    agent.drifted = True
                 db.commit()
                 return A2ACardRefreshResponse(status="unchanged", version=latest.version, drifted=True, source_url=latest.source_url, checked_at=now)
             if pending is not None:
@@ -1839,14 +1850,14 @@ class A2AAgentService(BaseService):
         except (IndexError, KeyError, TypeError) as exc:
             raise A2AAgentError("The pending Agent Card declares no callable interface") from exc
         fields: Dict[str, Any] = {key: suggested[key] for key in ("endpoint_url", "protocol_version", "capabilities") if key in suggested}
-        warnings = [warning for warning in suggestion_warnings if "security scheme" in warning.lower() or "jsonrpc" in warning.lower()]
+        warnings = list(suggestion_warnings)
         try:
             fields["skills"] = dump_agent_skills([A2AAgentSkill.model_validate(skill) for skill in normalized.get("skills") or []])
         except ValidationError:
             warnings.append("The card skills do not match the skill format. The agent skills are unchanged.")
         return fields, warnings
 
-    def _pending_for_decision(self, db: Session, agent_id: str, version: int) -> Tuple[Any, A2AAgentCard]:
+    def _pending_for_decision(self, db: Session, agent_id: str, version: int) -> Tuple[DbA2AAgent, A2AAgentCard]:
         """Lock the agent row and return it with the pending card the caller reviewed.
 
         Args:
@@ -1875,7 +1886,7 @@ class A2AAgentService(BaseService):
         """Apply the pending card: make it current and update the agent fields the gateway calls the agent with.
 
         An endpoint on another origin is refused when the agent holds credentials, so a changed card cannot send them elsewhere.
-        The agent name, auth type and credentials are never changed. Security scheme changes come back as warnings.
+        The agent name, auth type and credentials are never changed. A UAID agent keeps the endpoint allowlist check. The linked tool follows the agent.
 
         Args:
             db: Database session.
@@ -1888,7 +1899,10 @@ class A2AAgentService(BaseService):
             The decision with the changed agent fields.
 
         Raises:
-            A2AAgentError: If the card endpoint is not allowed, or the write fails.
+            A2ACardNotFoundError: If no card is pending.
+            A2ACardConflictError: If the pending card has another version.
+            A2ACardWriteError: If the database write fails.
+            A2AAgentError: If the card endpoint is not allowed.
         """
         await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
         agent, pending = self._pending_for_decision(db, agent_id, version)
@@ -1903,6 +1917,11 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError("The pending Agent Card declares an endpoint URL that is not allowed") from exc
                 if agent.auth_type and not same_origin(new_origin, agent.endpoint_url):
                     raise A2AAgentError("The pending Agent Card moves the endpoint to another origin. Update the agent endpoint directly")
+                if agent.uaid:
+                    try:
+                        _validate_uaid_endpoint_domain(endpoint, operation_context="Agent Card apply")
+                    except ValueError as exc:
+                        raise A2AAgentError(f"The pending Agent Card endpoint is not allowed for this UAID agent: {exc}") from exc
             applied = [name for name, value in fields.items() if (getattr(agent, name) or ([] if name == "skills" else None)) != value]
             for name in applied:
                 setattr(agent, name, fields[name])
@@ -1910,6 +1929,8 @@ class A2AAgentService(BaseService):
             agent.drifted = False
             if applied:
                 agent.version += 1
+                agent.modified_by = user_email
+                agent.modified_via = "a2a_card_apply"
             db.commit()
         except A2AAgentError:
             db.rollback()
@@ -1917,12 +1938,30 @@ class A2AAgentService(BaseService):
         except Exception as exc:
             db.rollback()
             logger.warning("Failed to apply the pending Agent Card of A2A agent %s", agent_id, exc_info=True)
-            raise A2AAgentError("Failed to apply the Agent Card") from exc
+            raise A2ACardWriteError("Failed to apply the Agent Card") from exc
         if applied:
+            await self._sync_tool_after_card_apply(db, agent, user_email)
             cache = _get_registry_cache()
             await cache.invalidate_agents()
             _schedule_a2a_invalidation(agent.name)
         return A2ACardDecisionResponse(status="applied", version=pending.version, drifted=False, applied_fields=sorted(applied), warnings=warnings)
+
+    @staticmethod
+    async def _sync_tool_after_card_apply(db: Session, agent: DbA2AAgent, user_email: Optional[str]) -> None:
+        """Update the linked tool after a card apply. A failure is logged, as in ``update_agent``.
+
+        Args:
+            db: Database session.
+            agent: The updated agent.
+            user_email: User who applied the card.
+        """
+        try:
+            # First-Party
+            from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+            await tool_service.update_tool_from_a2a_agent(db=db, agent=agent, modified_by=user_email, modified_via="a2a_card_apply")
+        except Exception as tool_err:  # pylint: disable=broad-except
+            logger.warning("Failed to sync tool for A2A agent %s after an Agent Card apply: %s. The tool may be out of sync.", agent.id, tool_err)
 
     async def reject_pending_card(self, db: Session, agent_id: str, version: int, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> A2ACardDecisionResponse:
         """Reject the pending card: keep the current card and mark the agent as drifted.
@@ -1938,7 +1977,9 @@ class A2AAgentService(BaseService):
             The decision.
 
         Raises:
-            A2AAgentError: If the write fails.
+            A2ACardNotFoundError: If no card is pending.
+            A2ACardConflictError: If the pending card has another version.
+            A2ACardWriteError: If the database write fails.
         """
         await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
         agent, pending = self._pending_for_decision(db, agent_id, version)
@@ -1951,7 +1992,7 @@ class A2AAgentService(BaseService):
         except Exception as exc:
             db.rollback()
             logger.warning("Failed to reject the pending Agent Card of A2A agent %s", agent_id, exc_info=True)
-            raise A2AAgentError("Failed to reject the Agent Card") from exc
+            raise A2ACardWriteError("Failed to reject the Agent Card") from exc
         return A2ACardDecisionResponse(status="rejected", version=pending.version, drifted=True)
 
     async def get_stored_card(
@@ -2874,7 +2915,7 @@ class A2AAgentService(BaseService):
             credential_stored = agent.auth_type in _CARD_CREDENTIAL_AUTH_TYPES and bool(agent.auth_value)
             if not credential_stored:
                 agent.unverified = False
-            elif agent.auth_value != original_auth_value or agent.auth_type != original_auth_type:
+            elif agent.auth_type != original_auth_type or _credential_changed(agent.auth_value, original_auth_value):
                 agent.unverified = True
 
             # Update metadata

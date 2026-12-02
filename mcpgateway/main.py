@@ -203,6 +203,7 @@ from mcpgateway.services.a2a_service import (
     A2AAgentNotFoundError,
     A2AAgentService,
     A2ACardConflictError,
+    A2ACardWriteError,
     A2ACardRefreshThrottledError,
     A2ATaskStateError,
     raise_if_a2a_disabled,
@@ -1362,9 +1363,9 @@ async def _run_a2a_card_sync_loop() -> None:
     try:
         while True:
             await asyncio.sleep(settings.a2a_card_sync_interval)
-            if not is_primary_worker():
-                continue
             try:
+                if not is_primary_worker():
+                    continue
                 checked = await a2a_service.sync_cards()
                 logger.debug("Scheduled Agent Card re-sync checked %s agent(s)", checked)
             except Exception as sync_error:
@@ -5222,7 +5223,7 @@ async def apply_a2a_agent_pending_card(
     Raises:
         HTTPException: If the agent or pending card is not found, the version is stale, or the card cannot be applied.
     """
-    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, apply=True)
+    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, _available_a2a_service().apply_pending_card)
 
 
 @a2a_router.post("/{agent_id}/card/reject", response_model=A2ACardDecisionResponse)
@@ -5249,10 +5250,26 @@ async def reject_a2a_agent_pending_card(
     Raises:
         HTTPException: If the agent or pending card is not found, or the version is stale.
     """
-    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, apply=False)
+    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, _available_a2a_service().reject_pending_card)
 
 
-async def _decide_a2a_pending_card(agent_id: str, decision: A2ACardDecisionRequest, request: Request, db: Session, user: Any, apply: bool) -> A2ACardDecisionResponse:
+def _available_a2a_service() -> A2AAgentService:
+    """Return the A2A service.
+
+    Returns:
+        The A2A service.
+
+    Raises:
+        HTTPException: 503 when A2A is disabled.
+    """
+    if a2a_service is None:
+        raise HTTPException(status_code=503, detail="A2A service not available")
+    return a2a_service
+
+
+async def _decide_a2a_pending_card(
+    agent_id: str, decision: A2ACardDecisionRequest, request: Request, db: Session, user: Any, action: Callable[..., Awaitable[A2ACardDecisionResponse]]
+) -> A2ACardDecisionResponse:
     """Apply or reject the pending card after the ownership check, and audit the result.
 
     Args:
@@ -5261,27 +5278,29 @@ async def _decide_a2a_pending_card(agent_id: str, decision: A2ACardDecisionReque
         request: The FastAPI request object.
         db: The database session.
         user: The authenticated user.
-        apply: ``True`` to apply the card, ``False`` to reject it.
+        action: Bound service method that applies or rejects the pending card.
 
     Returns:
         The decision.
 
     Raises:
-        HTTPException: If the agent or pending card is not found (404), the version is stale (409), or the decision fails (400).
+        HTTPException: If the agent or pending card is not found (404), the version is stale (409), the card is refused (400), or the database write fails (500).
     """
-    if a2a_service is None:
-        raise HTTPException(status_code=503, detail="A2A service not available")
-    user_email, token_teams = await _require_manageable_a2a_agent(a2a_service, db, request, user, agent_id)
-    action = a2a_service.apply_pending_card if apply else a2a_service.reject_pending_card
+    user_email, token_teams = await _require_manageable_a2a_agent(_available_a2a_service(), db, request, user, agent_id)
     try:
         result = await action(db, agent_id, decision.version, user_email=user_email, token_teams=token_teams)
     except A2AAgentNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except A2ACardConflictError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except A2ACardWriteError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except A2AAgentError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    _audit_a2a_card_decision(request, user, agent_id, result)
+    try:
+        _audit_a2a_card_decision(request, user, agent_id, result)
+    except Exception as audit_error:  # pylint: disable=broad-except
+        logger.warning("Failed to audit the Agent Card decision for A2A agent %s: %s", SecurityValidator.sanitize_log_message(agent_id), audit_error)
     logger.info(f"User {safe_log_user(user)} {result.status} version {result.version} of the Agent Card of A2A agent {agent_id}")
     return result
 

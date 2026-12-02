@@ -7457,7 +7457,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     uaid_native_id: Optional[str] = Field(None, description="Native endpoint from UAID for cross-gateway routing")
 
     _normalize_visibility = field_validator("visibility", mode="before")(classmethod(lambda cls, v: _coerce_visibility(v)))
-    _default_card_flags = field_validator("drifted", "unverified", mode="before")(classmethod(lambda cls, v: bool(v)))
+    _default_card_flags = field_validator("drifted", "unverified", mode="before")(classmethod(lambda cls, v: False if v is None else v))
 
     @model_validator(mode="before")
     @classmethod

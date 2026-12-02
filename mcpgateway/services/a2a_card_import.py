@@ -946,6 +946,25 @@ def extended_card_additions(public: Dict[str, Any], extended: Dict[str, Any], pr
     return sorted(paths)
 
 
+def same_json(first: Any, second: Any) -> bool:
+    """Return whether two JSON values are equal, without treating ``true`` as ``1``.
+
+    Args:
+        first: First JSON value.
+        second: Second JSON value.
+
+    Returns:
+        ``True`` when both serialize to the same JSON.
+
+    Examples:
+        >>> same_json({"a": [1, 2]}, {"a": [1, 2]})
+        True
+        >>> same_json(True, 1)
+        False
+    """
+    return json.dumps(first, sort_keys=True, separators=(",", ":")) == json.dumps(second, sort_keys=True, separators=(",", ":"))
+
+
 def changed_card_paths(previous: Dict[str, Any], current: Dict[str, Any], prefix: str = "") -> List[str]:
     """List the dotted paths where two cards differ, including keys that one card lacks.
 
@@ -975,7 +994,7 @@ def changed_card_paths(previous: Dict[str, Any], current: Dict[str, Any], prefix
             paths.append(path)
         elif isinstance(previous[key], dict) and isinstance(current[key], dict):
             paths.extend(changed_card_paths(previous[key], current[key], f"{path}."))
-        elif json.dumps(previous[key], sort_keys=True, separators=(",", ":")) != json.dumps(current[key], sort_keys=True, separators=(",", ":")):
+        elif not same_json(previous[key], current[key]):
             paths.append(path)
     return sorted(paths)
 

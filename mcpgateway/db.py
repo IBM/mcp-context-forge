@@ -5252,7 +5252,16 @@ class A2AAgentCard(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (UniqueConstraint("a2a_agent_id", "version", name="uq_a2a_agent_cards_agent_version"),)
+    __table_args__ = (
+        UniqueConstraint("a2a_agent_id", "version", name="uq_a2a_agent_cards_agent_version"),
+        Index(
+            "uq_a2a_agent_cards_one_pending_public",
+            "a2a_agent_id",
+            unique=True,
+            postgresql_where=text("kind = 'public' AND status = 'pending'"),
+            sqlite_where=text("kind = 'public' AND status = 'pending'"),
+        ),
+    )
 
     agent: Mapped["A2AAgent"] = relationship("A2AAgent", back_populates="cards")
 

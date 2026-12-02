@@ -15,16 +15,17 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi import HTTPException
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 # First-Party
 from mcpgateway import main
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent, A2AAgentCard, Base
-from mcpgateway.schemas import A2ACardDecisionRequest, A2ACardRefreshRequest
+from mcpgateway.schemas import A2ACardDecisionRequest, A2ACardRefreshRequest, A2ACardVersionRead, A2APendingCardRead
 from mcpgateway.services import a2a_service as a2a_service_module
 from mcpgateway.services.a2a_card_import import changed_card_paths
-from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNotFoundError, A2ACardConflictError, A2ACardNotFoundError, A2AAgentService
+from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNotFoundError, A2ACardConflictError, A2ACardNotFoundError, A2ACardWriteError, A2AAgentService, _credential_changed
 from mcpgateway.utils.services_auth import encode_auth
 from tests.unit.mcpgateway.services.test_a2a_card_refresh import _found, _not_modified, _store, ENDPOINT, V1_CARD
 
@@ -480,6 +481,19 @@ class TestRoutes:
         assert exc.value.status_code == status
         main._audit_a2a_card_decision.assert_not_called()
 
+    async def test_a_failed_database_write_is_a_server_error(self, route):
+        route.apply_pending_card.side_effect = A2ACardWriteError("Failed to apply the Agent Card")
+        with pytest.raises(HTTPException) as exc:
+            await self._decide("apply_a2a_agent_pending_card")
+        assert exc.value.status_code == 500
+        main._audit_a2a_card_decision.assert_not_called()
+
+    async def test_a_failed_audit_write_keeps_the_decision_result(self, route):
+        route.reject_pending_card.return_value = MagicMock(status="rejected", version=2)
+        main._audit_a2a_card_decision.side_effect = RuntimeError("audit down")
+        result = await self._decide("reject_a2a_agent_pending_card")
+        assert result is route.reject_pending_card.return_value
+
     async def test_non_owner_is_404_and_changes_nothing(self, route):
         route.check_agent_manage_access.return_value = False
         for name, method in (("apply_a2a_agent_pending_card", "apply_pending_card"), ("reject_a2a_agent_pending_card", "reject_pending_card")):
@@ -501,8 +515,10 @@ class TestRoutes:
         assert exc.value.status_code == 404
 
     async def test_pending_route_returns_the_pending_card(self, route):
-        route.get_pending_card.return_value = MagicMock()
-        assert await self._fn("get_a2a_agent_pending_card")("agent-1", MagicMock(), MagicMock(), {"email": "u@example.com"}) is route.get_pending_card.return_value
+        stored = {"version": 1, "kind": "public", "card": {"name": "a"}, "detected_version": "1.0", "source_url": "https://agent.example.com/card", "fetched_at": "2026-01-01T00:00:00Z"}
+        route.get_pending_card.return_value = A2APendingCardRead(current=stored, pending={**stored, "version": 2, "card": {"name": "b"}}, changed_keys=["name"])
+        result = await self._fn("get_a2a_agent_pending_card")("agent-1", MagicMock(), MagicMock(), {"email": "u@example.com"})
+        assert (result.current.version, result.pending.version, result.changed_keys) == (1, 2, ["name"])
 
     async def test_pending_route_maps_unknown_agent_to_404_and_non_owner_to_404(self, route):
         route.get_pending_card.side_effect = A2AAgentNotFoundError("none")
@@ -518,8 +534,12 @@ class TestRoutes:
         route.get_pending_card.assert_not_awaited()
 
     async def test_versions_route(self, route):
-        route.list_card_versions.return_value = []
-        assert await self._fn("list_a2a_agent_card_versions")("agent-1", MagicMock(), MagicMock(), {"email": "u@example.com"}) == []
+        route.list_card_versions.return_value = [
+            A2ACardVersionRead(version=2, status="applied", source_url="https://agent.example.com/card", fetched_at="2026-01-02T00:00:00Z"),
+            A2ACardVersionRead(version=1, status="applied", source_url="https://agent.example.com/card", fetched_at="2026-01-01T00:00:00Z"),
+        ]
+        versions = await self._fn("list_a2a_agent_card_versions")("agent-1", MagicMock(), MagicMock(), {"email": "u@example.com"})
+        assert [(item.version, item.status) for item in versions] == [(2, "applied"), (1, "applied")]
         route.list_card_versions.side_effect = A2AAgentNotFoundError("none")
         with pytest.raises(HTTPException) as exc:
             await self._fn("list_a2a_agent_card_versions")("agent-1", MagicMock(), MagicMock(), {"email": "u@example.com"})
@@ -583,7 +603,189 @@ class TestSyncLoop:
         await self._run(monkeypatch, False, sync)
         sync.assert_not_awaited()
 
+    async def test_a_failing_primary_check_does_not_stop_the_loop(self, monkeypatch):
+        sync = AsyncMock()
+        calls = []
+
+        async def fake_sleep(_seconds):
+            calls.append(1)
+            if len(calls) > 2:
+                raise asyncio.CancelledError
+
+        def broken():
+            raise RuntimeError("elector down")
+
+        monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(main, "is_primary_worker", broken)
+        monkeypatch.setattr(main, "a2a_service", MagicMock(sync_cards=sync))
+        with pytest.raises(asyncio.CancelledError):
+            await main._run_a2a_card_sync_loop()
+        assert len(calls) == 3
+        sync.assert_not_awaited()
+
     async def test_a_failed_sync_does_not_stop_the_loop(self, monkeypatch):
         sync = AsyncMock(side_effect=RuntimeError("boom"))
         await self._run(monkeypatch, True, sync)
         assert sync.await_count == 2
+
+
+class TestCredentialChanged:
+    """Stored credentials carry a random nonce, so ciphertext equality proves nothing."""
+
+    def test_same_value_with_a_new_nonce_is_unchanged(self):
+        assert _credential_changed(encode_auth({"Authorization": "Bearer s"}), encode_auth({"Authorization": "Bearer s"})) is False
+
+    def test_different_value_is_changed(self):
+        assert _credential_changed(encode_auth({"Authorization": "Bearer new"}), encode_auth({"Authorization": "Bearer old"})) is True
+
+    def test_removed_or_undecodable_value_is_changed(self):
+        assert _credential_changed(None, encode_auth({"Authorization": "Bearer s"})) is True
+        assert _credential_changed("not-ciphertext", "other") is True
+        assert _credential_changed(None, None) is False
+
+
+@pytest.mark.asyncio
+class TestReviewFindings:
+    """Regressions from the review of the pending-card change."""
+
+    async def _reject_x(self, db, service, fetch):
+        _store(db)
+        fetch.return_value = _found(STREAMING_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        await service.reject_pending_card(db, "agent-1", 2)
+
+    async def test_rejected_card_served_again_after_a_revert_sets_the_flag(self, db, service, fetch):
+        await self._reject_x(db, service, fetch)
+        fetch.return_value = _found()
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert _agent(db).drifted is False
+        fetch.return_value = _found(STREAMING_CARD)
+        result = await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert (result.status, result.drifted) == ("unchanged", True)
+        assert _agent(db).drifted is True
+
+    async def test_rejected_card_served_again_supersedes_another_pending_card(self, db, service, fetch):
+        await self._reject_x(db, service, fetch)
+        fetch.return_value = _found({**STREAMING_CARD, "version": "9"})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        fetch.return_value = _found(STREAMING_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert _rows(db) == [(1, "public", "applied"), (2, "public", "rejected"), (3, "public", "superseded")]
+
+    async def test_database_allows_one_pending_public_card(self, db, service, fetch):
+        _store(db)
+        fetch.return_value = _found(STREAMING_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        db.add(A2AAgentCard(a2a_agent_id="agent-1", version=9, kind="public", status="pending", card={}, source_url="https://agent.example.com/card"))
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+    async def test_extended_rows_are_pruned_to_the_limit(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 2)
+        _store(db)
+        for n in range(1, 6):
+            fetch.return_value = _found().model_copy(update={"extended_outcome": "found", "extended_card": {**V1_CARD, "version": f"e{n}"}})
+            await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        extended = [row for row in _rows(db) if row[1] == "extended"]
+        assert [row[0] for row in extended] == [5, 6]
+
+    async def test_apply_runs_the_uaid_allowlist_check(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        agent = _agent(db)
+        agent.uaid = "uaid:aid:abc;uid=0;registry=context-forge;proto=a2a;nativeId=agent.example.com"
+        db.commit()
+        _store(db)
+        fetch.return_value = _found(MOVED_SAME_ORIGIN_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        check = MagicMock(side_effect=ValueError("domain not allowed"))
+        monkeypatch.setattr("mcpgateway.services.a2a_service._validate_uaid_endpoint_domain", check)
+        with pytest.raises(A2AAgentError, match="not allowed for this UAID agent"):
+            await service.apply_pending_card(db, "agent-1", 2)
+        assert check.call_args.args[0] == "https://agent.example.com/rpc/v2"
+        assert _agent(db).endpoint_url == ENDPOINT
+        assert _rows(db) == [(1, "public", "applied"), (2, "public", "pending")]
+
+    async def test_apply_syncs_the_linked_tool_and_records_the_modifier(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        sync = AsyncMock()
+        monkeypatch.setattr("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", sync)
+        _store(db)
+        fetch.return_value = _found(MOVED_SAME_ORIGIN_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        await service.apply_pending_card(db, "agent-1", 2, user_email="owner@example.com")
+        assert sync.await_args.kwargs["modified_by"] == "owner@example.com"
+        assert (_agent(db).modified_by, _agent(db).modified_via) == ("owner@example.com", "a2a_card_apply")
+
+    async def test_apply_succeeds_when_the_tool_sync_fails(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(side_effect=RuntimeError("tool down")))
+        _store(db)
+        fetch.return_value = _found(MOVED_SAME_ORIGIN_CARD)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        result = await service.apply_pending_card(db, "agent-1", 2)
+        assert result.status == "applied"
+        assert _agent(db).endpoint_url == "https://agent.example.com/rpc/v2"
+
+    async def test_apply_without_a_changed_field_skips_the_tool_sync(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        sync = AsyncMock()
+        monkeypatch.setattr("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", sync)
+        _store(db)
+        fetch.return_value = _found({**V1_CARD, "description": "first"})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        await service.apply_pending_card(db, "agent-1", 2)
+        sync.reset_mock()
+        fetch.return_value = _found({**V1_CARD, "description": "second"})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        result = await service.apply_pending_card(db, "agent-1", 3)
+        assert result.applied_fields == []
+        sync.assert_not_awaited()
+
+    async def test_failed_decision_writes_raise_the_write_error(self, db, service, fetch, monkeypatch):
+        await self._reject_x(db, service, fetch)
+        fetch.return_value = _found({**STREAMING_CARD, "version": "9"})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        monkeypatch.setattr(db, "commit", MagicMock(side_effect=RuntimeError("db down")))
+        with pytest.raises(A2ACardWriteError):
+            await service.reject_pending_card(db, "agent-1", 3)
+        with pytest.raises(A2ACardWriteError):
+            await service.apply_pending_card(db, "agent-1", 3)
+
+    async def test_apply_returns_security_scheme_warnings(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        card = {
+            **STREAMING_CARD,
+            "securitySchemes": {"a": {"httpAuthSecurityScheme": {"scheme": "bearer"}}, "b": {"apiKeySecurityScheme": {"location": "header", "name": "X-K"}}},
+            "securityRequirements": [{"schemes": {"a": {}, "b": {}}}],
+        }
+        _store(db)
+        fetch.return_value = _found(card)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        result = await service.apply_pending_card(db, "agent-1", 2)
+        assert any("required together" in warning for warning in result.warnings)
+
+    async def test_apply_returns_the_jsonrpc_warning(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: MagicMock(invalidate_agents=AsyncMock()))
+        card = {**STREAMING_CARD, "supportedInterfaces": [{"url": ENDPOINT, "protocolBinding": "GRPC", "protocolVersion": "1.0"}]}
+        _store(db)
+        fetch.return_value = _found(card)
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        result = await service.apply_pending_card(db, "agent-1", 2)
+        assert any("JSONRPC" in warning for warning in result.warnings)
+
+
+class TestChangedPathsEdges:
+    """Edge cases of ``changed_card_paths``."""
+
+    def test_empty_dict_against_populated_dict(self):
+        assert changed_card_paths({}, {"a": {"b": 1}, "c": 2}) == ["a", "c"]
+        assert changed_card_paths({"a": {"b": 1}}, {}) == ["a"]
+
+    def test_type_transitions(self):
+        assert changed_card_paths({"a": {"b": 1}}, {"a": "x"}) == ["a"]
+        assert changed_card_paths({"a": "x"}, {"a": {"b": 1}}) == ["a"]
+
+    def test_list_changes_inside_nested_objects(self):
+        assert changed_card_paths({"a": {"l": [1, 2]}}, {"a": {"l": [1, 3]}}) == ["a.l"]
+        assert changed_card_paths({"a": {"l": [1, 2]}}, {"a": {"l": [1, 2]}}) == []
