@@ -131,6 +131,7 @@ from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
     A2AAgentCreate,
+    A2AAgentPluginBindingRequest,
     A2AAgentRead,
     A2AAgentUpdate,
     CatalogBulkRegisterRequest,
@@ -18245,30 +18246,45 @@ async def admin_create_a2a_plugin_binding(
                 status_code=400,
             )
 
-        if mode not in {"enforce", "report", "disabled"}:
-            return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid mode: {html.escape(mode)}</div>',
-                status_code=400,
+        try:
+            binding_request = A2AAgentPluginBindingRequest(
+                agent_name=agent_name,
+                plugin_id=plugin_id,
+                mode=mode,
+                priority=priority,
+                config=config,
+                on_error=on_error,
             )
-        if on_error not in {"fail", "ignore", "disable", None}:
+        except ValidationError as exc:
+            parts = []
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                field = loc[-1] if loc else "request"
+                parts.append(f"Invalid {field}: {err.get('msg', 'validation error')}")
             return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid on_error: {html.escape(on_error)}</div>',
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape("; ".join(parts) or "Invalid request")}</div>',
                 status_code=400,
             )
 
         caller_email = get_user_email(user)
         service = A2AAgentPluginBindingService()
-        service.upsert_binding(
-            db=db,
-            team_id=team_id,
-            agent_name=agent_name,
-            plugin_id=plugin_id,
-            mode=mode,
-            priority=priority,
-            config=config,
-            on_error=on_error,
-            caller_email=caller_email,
-        )
+        try:
+            service.upsert_binding(
+                db=db,
+                team_id=team_id,
+                agent_name=binding_request.agent_name,
+                plugin_id=binding_request.plugin_id,
+                mode=binding_request.mode,
+                priority=binding_request.priority,
+                config=binding_request.config,
+                on_error=binding_request.on_error,
+                caller_email=caller_email,
+            )
+        except ValueError as exc:
+            return HTMLResponse(
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape(str(exc))}</div>',
+                status_code=400,
+            )
         db.commit()
 
     except Exception as e:
