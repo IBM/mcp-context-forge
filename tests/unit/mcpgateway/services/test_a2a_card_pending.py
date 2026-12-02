@@ -135,6 +135,64 @@ class TestPendingVersion:
 
 
 @pytest.mark.asyncio
+class TestCardHistoryRetention:
+    """Superseded and rejected rows are pruned, applied and pending rows are not."""
+
+    @staticmethod
+    def _card(n):
+        return {**STREAMING_CARD, "version": str(n)}
+
+    async def test_superseded_rows_are_pruned_to_the_limit(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 2)
+        _store(db)
+        for n in range(1, 6):
+            fetch.return_value = _found(self._card(n))
+            await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        # Five distinct remote cards: v2..v5 were pending in turn. Two superseded rows stay, the newest pending stays.
+        assert _rows(db) == [(1, "public", "applied"), (4, "public", "superseded"), (5, "public", "superseded"), (6, "public", "pending")]
+
+    async def test_version_numbers_are_not_reused_after_pruning(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 1)
+        _store(db)
+        for n in range(1, 5):
+            fetch.return_value = _found(self._card(n))
+            await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert [row[0] for row in _rows(db)] == [1, 4, 5]
+
+    async def test_rejected_rows_are_pruned_to_the_limit_and_the_newest_stays(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 2)
+        _store(db)
+        for n in range(1, 5):
+            fetch.return_value = _found(self._card(n))
+            result = await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+            await service.reject_pending_card(db, "agent-1", result.pending_version)
+        assert _rows(db) == [(1, "public", "applied"), (4, "public", "rejected"), (5, "public", "rejected")]
+
+    async def test_superseded_flood_does_not_evict_the_rejected_card(self, db, service, fetch, monkeypatch):
+        """Each status has its own budget, so a flapping remote cannot push out the rejected card."""
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 1)
+        _store(db)
+        fetch.return_value = _found(self._card(1))
+        result = await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        await service.reject_pending_card(db, "agent-1", result.pending_version)
+        for n in range(2, 6):
+            fetch.return_value = _found(self._card(n))
+            await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert [row for row in _rows(db) if row[2] == "rejected"] == [(2, "public", "rejected")]
+        assert _agent(db).drifted is True
+
+    async def test_applied_and_pending_rows_are_never_pruned(self, db, service, fetch, monkeypatch):
+        monkeypatch.setattr(settings, "a2a_card_retained_versions", 1)
+        _store(db)
+        for n in range(1, 4):
+            fetch.return_value = _found(self._card(n))
+            result = await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+            await service.apply_pending_card(db, "agent-1", result.pending_version)
+        applied = [row for row in _rows(db) if row[2] == "applied"]
+        assert [row[0] for row in applied] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
 class TestDecisions:
     """Apply and reject."""
 
@@ -308,22 +366,39 @@ class TestUnverified:
         agent.auth_type, agent.auth_value, agent.unverified = "bearer", encode_auth({"Authorization": "Bearer s"}), True
         db.commit()
 
-    async def test_refresh_with_the_credential_clears_the_marker(self, db, service, fetch):
+    async def test_accepted_extended_card_request_clears_the_marker(self, db, service, fetch):
+        await self._with_credential(db)
+        _store(db)
+        fetch.return_value = _found().model_copy(update={"extended_outcome": "found"})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert _agent(db).unverified is False
+
+    async def test_public_card_fetch_alone_does_not_clear_the_marker(self, db, service, fetch):
+        """A public card endpoint ignores credentials, so sending them proves nothing."""
         await self._with_credential(db)
         _store(db)
         await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
-        assert _agent(db).unverified is False
+        assert _agent(db).unverified is True
+
+    @pytest.mark.parametrize("outcome", ["auth_rejected", "unavailable"])
+    async def test_rejected_or_unavailable_extended_card_request_keeps_the_marker(self, db, service, fetch, outcome):
+        await self._with_credential(db)
+        _store(db)
+        fetch.return_value = _found().model_copy(update={"extended_outcome": outcome})
+        await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
+        assert _agent(db).unverified is True
 
     async def test_request_headers_do_not_verify_the_stored_credential(self, db, service, fetch):
         await self._with_credential(db)
         _store(db)
+        fetch.return_value = _found().model_copy(update={"extended_outcome": "found"})
         await service.refresh_card(db, "agent-1", A2ACardRefreshRequest(base_url="https://other.example.com/card.json", headers={"X-Key": "k"}))
         assert _agent(db).unverified is True
 
     async def test_cross_origin_source_does_not_verify(self, db, service, fetch):
         await self._with_credential(db)
         _store(db, source_url="https://other.example.com/card.json")
-        fetch.return_value = _found(url="https://other.example.com/card.json")
+        fetch.return_value = _found(url="https://other.example.com/card.json").model_copy(update={"extended_outcome": "found"})
         await service.refresh_card(db, "agent-1", A2ACardRefreshRequest())
         assert _agent(db).unverified is True
 

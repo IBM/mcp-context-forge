@@ -7395,7 +7395,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     enabled: bool
     reachable: bool
     drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
-    unverified: bool = Field(False, description="True when the agent has a credential that no card fetch has checked")
+    unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
     updated_at: datetime
     last_interaction: Optional[datetime]

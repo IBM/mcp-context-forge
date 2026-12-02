@@ -196,14 +196,14 @@ def test_no_card_route_returns_stored_credentials(gateway, remote):  # noqa: F81
     assert all("s3cr3t-key" not in text for text in texts)  # pragma: allowlist secret
 
 
-def test_agent_with_a_credential_is_unverified_until_a_refresh_sends_it(gateway, remote):  # noqa: F811
-    """A saved credential is unverified. A refresh that sends it clears the marker."""
+def test_agent_with_a_credential_stays_unverified_after_a_public_card_refresh(gateway, remote):  # noqa: F811
+    """A saved credential is unverified. A public card endpoint ignores credentials, so reading it proves nothing."""
     agent_id = _register(gateway, remote, auth=True)
     assert _request(gateway, "GET", f"/a2a/{agent_id}").json()["unverified"] is True
 
     assert _request(gateway, "POST", f"/a2a/{agent_id}/card").status_code == 200
 
-    assert _request(gateway, "GET", f"/a2a/{agent_id}").json()["unverified"] is False
+    assert _request(gateway, "GET", f"/a2a/{agent_id}").json()["unverified"] is True
 
 
 def test_agent_without_a_credential_is_not_unverified(gateway, remote):  # noqa: F811

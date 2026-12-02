@@ -523,9 +523,13 @@ A newer pending version replaces an older one. All routes need `a2a.update` and 
 
 Set `A2A_CARD_SYNC_ENABLED=true` to re-fetch the card of every enabled agent with a stored card every `A2A_CARD_SYNC_INTERVAL` seconds (default 3600). Only the primary worker runs the re-sync. The per-agent minimum interval of the on-demand route applies. A changed card becomes a pending version and is never applied.
 
+### Card history
+
+Every distinct card the agent serves is stored as a version. Applied versions stay. Each agent keeps its newest `A2A_CARD_RETAINED_VERSIONS` superseded versions and its newest `A2A_CARD_RETAINED_VERSIONS` rejected versions (default 10 each) and deletes older ones. Pending versions are never deleted.
+
 ### Unverified agents
 
-An agent saved with a `basic`, `bearer` or `authheaders` credential has `unverified` set to `true`. A card re-fetch that sends the credential and is not rejected clears it. Changing the credential sets it again.
+An agent saved with a `basic`, `bearer` or `authheaders` credential has `unverified` set to `true`. A card re-fetch clears it only when the agent accepts the credential on the extended card request. A public card endpoint ignores credentials, so a fetch that only reads the public card does not clear it, and neither does a rejected request. An agent whose card declares no extended card stays `unverified`. Changing the credential sets it again.
 
 **Visibility of stored cards.** The route does not check how the card was fetched. A card fetched with registration credentials is readable by every caller who has `a2a.read` and can see the agent. For a `team` or `public` agent, that includes every team member or every user. Do not register a card behind credentials with a `team` or `public` agent if its content is confidential. Use `private` visibility instead.
 

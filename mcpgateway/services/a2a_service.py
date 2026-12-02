@@ -1557,7 +1557,9 @@ class A2AAgentService(BaseService):
             if result is not None:
                 apply_extended_result(fetched, result)
         checked_url = fetched.source_url or (latest.source_url if latest is not None else "")
-        credential_checked = payload.base_url is None and bool(checked_url) and self._card_credentials(agent, checked_url) is not None
+        # A public card endpoint ignores credentials, so sending them proves nothing. Only an extended card request
+        # that the agent accepted shows that the stored credential is valid.
+        credential_checked = payload.base_url is None and bool(checked_url) and self._card_credentials(agent, checked_url) is not None and fetched.extended_outcome == "found"
         return self._record_card_check(db, agent_id, fetched, latest.version if latest is not None else None, credential_checked)
 
     async def sync_cards(self) -> int:
@@ -1631,6 +1633,33 @@ class A2AAgentService(BaseService):
             )
         )
 
+    @staticmethod
+    def _prune_card_history(db: Session, agent_id: str) -> None:
+        """Delete the oldest superseded and rejected public cards of an agent beyond the retention limit.
+
+        Each status keeps its newest ``a2a_card_retained_versions`` rows. Applied and pending rows are never
+        deleted, and the newest row of each status stays, so version numbers are never reused and a rejected
+        card is still recognised when the remote serves it again.
+
+        Args:
+            db: Database session. The caller commits.
+            agent_id: Agent ID.
+        """
+        keep = settings.a2a_card_retained_versions
+        for status in ("superseded", "rejected"):
+            stale = (
+                db.execute(
+                    select(A2AAgentCard.id)
+                    .where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == "public", A2AAgentCard.status == status)
+                    .order_by(A2AAgentCard.version.desc())
+                    .offset(keep)
+                )
+                .scalars()
+                .all()
+            )
+            if stale:
+                db.execute(delete(A2AAgentCard).where(A2AAgentCard.id.in_(stale)))
+
     def _add_public_card(self, db: Session, agent_id: str, fetched: A2AFetchCardResponse, document: Dict[str, Any], status: str, now: Any) -> A2AAgentCard:
         """Add a public card row as the next version and flush it.
 
@@ -1675,7 +1704,7 @@ class A2AAgentService(BaseService):
             agent_id: Agent ID.
             fetched: Fetch result with outcome ``found`` or ``not_modified``.
             base_version: Version of the current card when the fetch started, or ``None`` when none existed.
-            credential_checked: Whether the fetch sent the stored credential and the agent did not reject it.
+            credential_checked: Whether the agent accepted the stored credential on the extended card request.
 
         Returns:
             The refresh outcome.
@@ -1697,6 +1726,8 @@ class A2AAgentService(BaseService):
             if latest is not None and (fetched.outcome == "not_modified" or self._same_json(latest.card, document)):
                 if pending is not None:
                     pending.status = "superseded"
+                    db.flush()
+                    self._prune_card_history(db, agent_id)
                 if agent is not None:
                     agent.drifted = False
                 self._store_refreshed_extended_card(db, agent_id, fetched, now)
@@ -1734,6 +1765,7 @@ class A2AAgentService(BaseService):
                 pending.status = "superseded"
             created = self._add_public_card(db, agent_id, fetched, document, "pending", now)
             self._store_refreshed_extended_card(db, agent_id, fetched, now)
+            self._prune_card_history(db, agent_id)
             db.commit()
             return A2ACardRefreshResponse(
                 status="pending", version=latest.version, pending_version=created.version, changed_keys=changed, drifted=drifted, source_url=fetched.source_url, checked_at=now
@@ -1913,6 +1945,8 @@ class A2AAgentService(BaseService):
         try:
             pending.status = "rejected"
             agent.drifted = True
+            db.flush()
+            self._prune_card_history(db, agent_id)
             db.commit()
         except Exception as exc:
             db.rollback()
