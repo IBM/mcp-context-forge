@@ -154,6 +154,7 @@ from mcpgateway.services.mcp_apps import merge_mcp_protocol_meta, optional_exten
 from mcpgateway.services.metrics import gateway_health_check_batch_duration_seconds, gateway_health_check_duration_seconds, gateway_health_checks_total
 from mcpgateway.services.oauth_manager import OAuthManager
 from mcpgateway.services.security_logger import get_security_logger, SecuritySeverity
+from mcpgateway.services.server_classification_service import catalog_next_refresh_at, catalog_refresh_interval_seconds
 from mcpgateway.services.server_service import server_service
 from mcpgateway.services.session_affinity import register_gateway_capabilities_for_notifications
 from mcpgateway.services.structured_logger import get_structured_logger
@@ -3626,9 +3627,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # Convert to GatewayRead (common for both pagination types)
         result = []
+        classifications = await self._classifications_for_gateways(gateways_db)
         for s in gateways_db:
             try:
-                result.append(self.convert_gateway_to_read(s))
+                result.append(self.convert_gateway_to_read(s, classification=classifications.get(getattr(s, "url", None))))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert gateway %s (%s): %s", getattr(s, "id", "unknown"), getattr(s, "name", "unknown"), e)
                 # Continue with remaining gateways instead of failing completely
@@ -3738,9 +3740,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # Team names are loaded via joinedload(DbGateway.email_team)
         result = []
+        classifications = await self._classifications_for_gateways(gateways)
         for g in gateways:
             logger.info("Gateway: %s, Team: %s", SecurityValidator.sanitize_log_message(g.team_id), g.team)
-            result.append(self.convert_gateway_to_read(g))
+            result.append(self.convert_gateway_to_read(g, classification=classifications.get(getattr(g, "url", None))))
         return result
 
     @staticmethod
@@ -4872,7 +4875,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     "include_inactive": include_inactive,
                 },
             )
-            return self.convert_gateway_to_read(candidate)
+            classifications = await self._classifications_for_gateways([candidate])
+            return self.convert_gateway_to_read(candidate, classification=classifications.get(getattr(candidate, "url", None)))
 
         if gateway:
             structured_logger.log(
@@ -7390,11 +7394,31 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         return self.convert_gateway_to_read(gateway)
 
-    def convert_gateway_to_read(self, gateway: DbGateway) -> GatewayRead:
+    async def _classifications_for_gateways(self, gateways: list[DbGateway]) -> dict[str, Optional[str]]:
+        """Look up hot/cold classification for a batch of gateways.
+
+        Args:
+            gateways: Gateway database objects
+
+        Returns:
+            Mapping of gateway URL to "hot", "cold", or None. Never raises.
+        """
+        urls = [g.url for g in gateways if getattr(g, "url", None)]
+        empty: dict[str, Optional[str]] = {url: None for url in urls}
+        if not urls or not settings.hot_cold_classification_enabled or not self._classification_service:
+            return empty
+        try:
+            return await self._classification_service.get_classifications(urls)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load gateway classifications: %s", exc)
+            return empty
+
+    def convert_gateway_to_read(self, gateway: DbGateway, classification: Optional[str] = None) -> GatewayRead:
         """Convert a DbGateway instance to a GatewayRead Pydantic model.
 
         Args:
             gateway: Gateway database object
+            classification: Optional hot/cold classification looked up for this gateway
 
         Returns:
             GatewayRead: Pydantic model instance
@@ -7428,6 +7452,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         gateway_dict["tool_count"] = len(gateway.__dict__.get("tools") or [])
         gateway_dict["prompt_count"] = len(gateway.__dict__.get("prompts") or [])
         gateway_dict["resource_count"] = len(gateway.__dict__.get("resources") or [])
+
+        classified = classification if classification in {"hot", "cold"} else None
+        interval = catalog_refresh_interval_seconds(getattr(gateway, "refresh_interval_seconds", None), classified)
+        gateway_dict["classification"] = classified
+        gateway_dict["effective_refresh_interval_seconds"] = interval
+        gateway_dict["next_refresh_at"] = catalog_next_refresh_at(getattr(gateway, "last_refresh_at", None), interval)
 
         return GatewayRead.model_validate(gateway_dict).masked()
 
