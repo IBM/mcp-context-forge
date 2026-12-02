@@ -730,6 +730,21 @@ class TestGetJsonOutcomes:
         _stub_stream(monkeypatch, _Resp(200, b'{"name": "a"}'))
         assert await a2a_card_import._get_json("https://a.example.com/card.json", {"X-K": "v"}) == CardResponse(200, {"name": "a"})  # pylint: disable=protected-access
 
+    @pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
+    async def test_not_modified_after_address_fallback_preserves_cache_headers(self, monkeypatch, error_type):
+        """Keep conditional request and cache headers when a connection failure precedes HTTP 304."""
+        stream = _stub_stream(monkeypatch, _Resp(304, headers={"etag": '"v1"', "cache-control": "public, max-age=60"}), resolved_ips=("2001:db8::1", "192.0.2.1"))
+        stream.side_effect = [error_type("Connection failed"), stream.return_value]
+
+        result = await a2a_card_import._get_json("https://a.example.com/card.json", None, if_none_match='"v1"')  # pylint: disable=protected-access
+
+        assert result == CardResponse(304, etag='"v1"', max_age=60)
+        assert [call.args for call in stream.call_args_list] == [("GET", "https://[2001:db8::1]/card.json"), ("GET", "https://192.0.2.1/card.json")]
+        for call in stream.call_args_list:
+            assert call.kwargs["headers"]["If-None-Match"] == '"v1"'
+            assert call.kwargs["headers"]["Host"] == "a.example.com"
+            assert call.kwargs["extensions"] == {"sni_hostname": "a.example.com"}
+
     @pytest.mark.parametrize("resolved_ips", [("2001:db8::1", "192.0.2.1"), ("192.0.2.1", "2001:db8::1")])
     @pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
     @pytest.mark.parametrize("payload", [None, {"jsonrpc": "2.0", "id": "1", "method": "GetExtendedAgentCard", "params": {}}])
