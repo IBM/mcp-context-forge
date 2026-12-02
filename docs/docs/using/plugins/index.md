@@ -324,6 +324,7 @@ Available hook values for the `hooks` field:
 | `"tool_post_invoke"` | Process tool results after execution | After tool completion |
 | `"resource_pre_fetch"` | Process resource requests before fetching | Before resource retrieval |
 | `"resource_post_fetch"` | Process resource content after loading | After resource content loading |
+| `"catalog_list_post"` | Filter or change MCP list results | After a `tools/list`, `prompts/list`, `resources/list` or `resources/templates/list` result is built |
 
 **HTTP Authentication & Middleware Hooks:**
 
@@ -427,6 +428,7 @@ The plugin framework provides comprehensive hook coverage across the entire MCP 
 | `tool_post_invoke` | After tool execution | Result filtering, PII masking, audit logging, response transformation | `ToolPostInvokePayload` |
 | `resource_pre_fetch` | Before resource fetching | URI validation, protocol checking, metadata injection | `ResourcePreFetchPayload` |
 | `resource_post_fetch` | After resource content retrieval | Content filtering, size validation, sensitive data redaction | `ResourcePostFetchPayload` |
+| `catalog_list_post` | After an MCP list result is built | Per-user tool visibility, list filtering, schema narrowing | `CatalogListPayload` |
 | `http_pre_request` | Before HTTP request processing | Header transformation (e.g., custom token to Bearer) | `HttpPreRequestPayload` |
 | `http_auth_resolve_user` | During user authentication | Custom authentication systems (LDAP, mTLS, token-based) | `HttpAuthResolveUserPayload` |
 | `http_auth_check_permission` | Before RBAC permission checks | Custom permission logic (token-based access, time-based rules) | `HttpAuthCheckPermissionPayload` |
@@ -546,6 +548,17 @@ headers = HttpHeaderPayload({"Authorization": "Bearer token", "Content-Type": "a
 headers["X-Custom-Header"] = "custom_value"
 auth_header = headers["Authorization"]
 ```
+
+### Catalog List Hook Details
+
+The `catalog_list_post` hook runs after the gateway builds a `tools/list`, `prompts/list`, `resources/list` or `resources/templates/list` result, and before the result goes to the client. It runs on virtual server endpoints, on the public RPC endpoint and on direct-proxy pages.
+
+- The payload holds `method`, `server_id` and `items`. Each item is an MCP wire dict, for example a tool with `name`, `description` and `inputSchema`.
+- Return a `modified_payload` with the items to keep. A plugin can change a kept item, for example narrow its `inputSchema`.
+- A plugin cannot add items. The gateway matches returned items to input items by `name` (`uri` for resources, `uriTemplate` for templates) and drops items without a match.
+- A violation returns JSON-RPC error `-32003`. A plugin error returns `-32603`, unless the plugin uses `on_error: ignore` or `on_error: disable`.
+- Pagination cursors stay valid. A page can hold fewer items than the page size when a plugin removes items.
+- External plugin servers must register the hook type in their cpex hook registry, for example by importing `mcpgateway.plugins.catalog_hooks`.
 
 ### Resource Hooks Details
 

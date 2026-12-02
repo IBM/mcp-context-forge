@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`catalog_list_post` plugin hook** ([#7916](https://github.com/IBM/mcp-context-forge/issues/7916)) - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview

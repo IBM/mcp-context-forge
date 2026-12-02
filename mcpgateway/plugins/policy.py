@@ -40,4 +40,6 @@ HOOK_PAYLOAD_POLICIES: dict[str, HookPayloadPolicy] = {
     "http_post_request": HookPayloadPolicy(writable_fields=frozenset({"headers"})),
     "http_auth_resolve_user": HookPayloadPolicy(writable_fields=frozenset()),
     "http_auth_check_permission": HookPayloadPolicy(writable_fields=frozenset({"reason"})),
+    # Catalog lists
+    "catalog_list_post": HookPayloadPolicy(writable_fields=frozenset({"items"})),
 }
