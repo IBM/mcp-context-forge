@@ -456,7 +456,7 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
         >>> _require_secret_reentry_on_token_url_change({"token_url": "https://a/t", "client_secret": "*****"}, {"token_url": "https://b/t"})  # pragma: allowlist secret
         Traceback (most recent call last):
             ...
-        mcpgateway.utils.error_formatter.PublicValidationError: Send the OAuth client secret again when you change the token URL.
+        mcpgateway.utils.error_formatter.PublicValidationError: Send the OAuth client secret again when you change the token URL or the discovery URL.
     """
     if not isinstance(new_config, dict) or not isinstance(stored_config, dict):
         return
@@ -467,7 +467,7 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
     if new_config.get("token_url") == stored_config.get("token_url") and new_discovery_url == stored_discovery_url:
         return
     if any(is_sensitive_oauth_key(key) and value == settings.masked_auth_value for key, value in new_config.items()):
-        raise PublicValidationError("Send the OAuth client secret again when you change the token URL.")
+        raise PublicValidationError("Send the OAuth client secret again when you change the token URL or the discovery URL.")
 
 
 def _origin_of(url: Optional[str]) -> Optional[str]:

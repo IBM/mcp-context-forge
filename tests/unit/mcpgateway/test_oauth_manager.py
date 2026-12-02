@@ -1688,7 +1688,7 @@ class TestClientCredentialsOidcDiscovery:
         mock_client.get.assert_awaited()
         get_kwargs = mock_client.get.await_args.kwargs
         assert get_kwargs["headers"]["Host"] == "idp.example.com"
-        assert "sni" in (get_kwargs.get("extensions") or {}) or get_kwargs.get("extensions") is not None
+        assert get_kwargs["extensions"] == {"sni_hostname": "idp.example.com"}
         mock_client.post.assert_awaited()
         post_url = mock_client.post.await_args.args[0]
         assert post_url.endswith("/oauth/v2/token")
@@ -1890,6 +1890,54 @@ class TestClientCredentialsOidcDiscovery:
         mock_client.post.assert_awaited()
 
     @pytest.mark.asyncio
+    async def test_successful_discovery_is_cached_for_a_second_call(self):
+        """A successful discovery write is reused so a second call does not fetch again."""
+        # Standard
+        import time
+
+        # First-Party
+        from mcpgateway.services import oauth_manager as oauth_manager_module
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=self._discovery_response())
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
+            await self._discover()
+            await self._discover()
+        assert mock_client.get.await_count == 1
+        assert mock_client.post.await_count == 2
+        expires_at, cached_endpoint = oauth_manager_module._oidc_token_endpoint_cache[self._DISCOVERY_URL]
+        assert cached_endpoint == self._TOKEN_URL
+        assert expires_at > time.monotonic()
+
+    @pytest.mark.asyncio
+    async def test_zero_ttl_does_not_cache_the_token_endpoint(self):
+        """dcr_metadata_cache_ttl=0 skips the cache write, so each call fetches discovery."""
+        # First-Party
+        from mcpgateway.config import get_settings
+        from mcpgateway.services import oauth_manager as oauth_manager_module
+
+        real_settings = get_settings()
+
+        class _ZeroTtlSettings:
+            def __getattr__(self, name):
+                if name == "dcr_metadata_cache_ttl":
+                    return 0
+                return getattr(real_settings, name)
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=self._discovery_response())
+        mock_client.post = AsyncMock(return_value=self._token_response())
+        with (
+            patch("mcpgateway.services.oauth_manager.get_settings", return_value=_ZeroTtlSettings()),
+            patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+        ):
+            await self._discover()
+            await self._discover()
+        assert mock_client.get.await_count == 2
+        assert oauth_manager_module._oidc_token_endpoint_cache == {}
+
+    @pytest.mark.asyncio
     async def test_expired_cached_token_endpoint_is_fetched_again(self):
         """An expired cache entry is dropped so discovery runs again."""
         # Standard
@@ -2026,13 +2074,28 @@ class TestClientCredentialsOidcDiscovery:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("url", ["https://169.254.169.254/latest/meta-data", "https://169.254.169.254/.well-known/openid-configuration"])
-    async def test_private_discovery_url_is_rejected_without_network(self, url):
-        """Real URL policy blocks private, loopback, and link-local discovery hosts."""
+    async def test_private_discovery_url_is_rejected_by_core_url_validation(self, url):
+        """validate_core_url blocks private, loopback, and link-local discovery hosts."""
         mock_client = AsyncMock()
         credentials = self._credentials()
         credentials["discovery"]["openIdConnectUrl"] = url
         with patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)):
-            with pytest.raises(OAuthError, match="URL is invalid|blocked by URL policy"):
+            with pytest.raises(OAuthError, match="URL is invalid"):
+                await self._discover(credentials)
+        mock_client.get.assert_not_called()
+        mock_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_private_discovery_url_is_rejected_by_pinned_target_policy(self):
+        """After syntax validation, resolve_pinned_target still blocks a policy-rejected host."""
+        mock_client = AsyncMock()
+        credentials = self._credentials()
+        credentials["discovery"]["openIdConnectUrl"] = "https://169.254.169.254/.well-known/openid-configuration"
+        with (
+            patch("mcpgateway.services.oauth_manager.validate_core_url", side_effect=lambda url, _field: url),
+            patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+        ):
+            with pytest.raises(OAuthError, match="blocked by URL policy"):
                 await self._discover(credentials)
         mock_client.get.assert_not_called()
         mock_client.post.assert_not_called()
@@ -2063,6 +2126,8 @@ class TestClientCredentialsOidcDiscovery:
                 mock_client.post.assert_awaited()
                 posted = mock_client.post.await_args.args[0]
                 assert posted.endswith("/token") or posted.endswith("/oauth/v2/token")
+                host = mock_client.post.await_args.kwargs["headers"]["Host"]
+                assert host.lower().split(":", 1)[0] == "idp.example.com"
             else:
                 with pytest.raises(OAuthError, match="token_endpoint was rejected"):
                     await self._discover()

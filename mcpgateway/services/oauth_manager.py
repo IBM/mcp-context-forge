@@ -956,7 +956,6 @@ class OAuthManager:
             _oidc_token_endpoint_cache.pop(oidc_url, None)
 
         attempts = max(self.max_retries, 1)
-        last_transport_error: Optional[httpx.HTTPError] = None
         token_endpoint: Optional[str] = None
         for attempt in range(attempts):
             try:
@@ -976,7 +975,6 @@ class OAuthManager:
                         extensions=pinned_target.extensions,
                     )
             except httpx.HTTPError as exc:
-                last_transport_error = exc
                 logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))
                 if attempt == attempts - 1:
                     raise OAuthError(f"Failed to fetch OAuth discovery document: {unexpected_error_detail(exc)}") from exc
@@ -990,7 +988,6 @@ class OAuthManager:
             try:
                 metadata = await self._read_capped_json_object(response, what="OAuth discovery document")
             except httpx.HTTPError as exc:
-                last_transport_error = exc
                 logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))
                 if attempt == attempts - 1:
                     raise OAuthError(f"Failed to fetch OAuth discovery document: {unexpected_error_detail(exc)}") from exc
@@ -1009,13 +1006,12 @@ class OAuthManager:
             except (DcrError, ValueError) as exc:
                 raise OAuthError(f"Discovered token_endpoint was rejected: {exc}") from exc
             break
-        else:
-            if last_transport_error is not None:
-                raise OAuthError(f"Failed to fetch OAuth discovery document: {unexpected_error_detail(last_transport_error)}") from last_transport_error
-            raise OAuthError("OAuth configuration missing valid token_url")
 
+        # The loop always raises or breaks with a validated token_endpoint; the
+        # for-else path was unreachable because attempts >= 1 and the last
+        # iteration raises or breaks.
         ttl = get_settings().dcr_metadata_cache_ttl
-        if ttl > 0 and token_endpoint is not None:
+        if ttl > 0:
             _oidc_token_endpoint_cache[oidc_url] = (time.monotonic() + ttl, token_endpoint)
         logger.debug(
             "Resolved OAuth token endpoint host %s from discovery URL %s",

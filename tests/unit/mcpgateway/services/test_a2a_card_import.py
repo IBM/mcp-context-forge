@@ -325,6 +325,42 @@ class TestAuthFields:
         assert "auth_type" not in fields and "oauth_config" not in fields
         assert any("authorization_code" in warning and "do not support" in warning for warning in warnings)
 
+    @pytest.mark.parametrize(
+        "scheme",
+        [
+            {"openIdConnectSecurityScheme": {}},
+            {"openIdConnectSecurityScheme": {"openIdConnectUrl": ""}},
+            {"oauth2SecurityScheme": {"flows": {"implicit": {}}}},
+            {"oauth2SecurityScheme": {"flows": {"deviceCode": {}}}},
+            {"oauth2SecurityScheme": {"flows": None}},
+        ],
+    )
+    def test_unsupported_or_incomplete_schemes_use_generic_warning(self, scheme):
+        """Missing OIDC URLs and non-authorization_code OAuth2 flows stay generic."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": scheme},
+            "securityRequirements": [{"schemes": {"s": {}}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert "oauth_config" not in fields
+        assert any("is not supported and was ignored" in warning for warning in warnings)
+        assert all("authorization_code" not in warning for warning in warnings)
+
+    def test_oidc_requirement_with_non_dict_scopes_still_maps(self):
+        """A non-dict scopes value does not block mapping; required scopes stay empty."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": ["read"]}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["oauth_config"]["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        assert fields["oauth_config"]["scopes"] == []
+        assert not any("authorization_code" in warning for warning in warnings)
+
     @pytest.mark.parametrize("code_first", [True, False])
     def test_authorization_code_beside_supported_alternatives(self, code_first):
         """Unsupported flow warnings must not describe a supported unselected alternative."""
@@ -411,14 +447,13 @@ class TestAuthFields:
         fields, _ = suggest_agent_fields(card)
         assert fields["auth_type"] == "bearer"
 
-    @pytest.mark.parametrize("flow_name, extra", [("clientCredentials", {})])
-    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self, flow_name, extra):
+    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self):
         """A requirement with no scopes requests none, even when the flow advertises some."""
-        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}, **extra}
+        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}}
         card = {
             "name": "a",
             "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
-            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {flow_name: flow}}}},
+            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {"clientCredentials": flow}}}},
             "securityRequirements": [{"schemes": {"s": {}}}],
         }
         fields, _ = suggest_agent_fields(card)

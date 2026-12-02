@@ -489,10 +489,12 @@ def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]]) -> Optional[Dict[str
     if grant_type != _A2A_OAUTH_GRANT_TYPE:
         raise ValueError(f"A2A agents support only the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type, got '{grant_type}'")
     discovery = v.get("discovery")
+    if discovery is not None and not isinstance(discovery, dict):
+        raise ValueError("oauth_config.discovery must be an object")
     if isinstance(discovery, dict):
         oidc_url = discovery.get("openIdConnectUrl")
         if oidc_url not in (None, ""):
-            if not isinstance(oidc_url, str):
+            if not isinstance(oidc_url, str) or not oidc_url.strip():
                 raise ValueError("oauth_config.discovery.openIdConnectUrl must be a string URL")
             validate_core_url(oidc_url, "OAuth config discovery.openIdConnectUrl")
     return v

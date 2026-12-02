@@ -1209,11 +1209,9 @@ class TestOauthConfigDiscoveryValidation:
             GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": grant_type}))
 
     def test_gateway_does_not_validate_openid_connect_url(self):
-        """openIdConnectUrl is an A2A-only key and must not fail gateway updates."""
-        gateway = GatewayUpdate(
-            oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "openIdConnectUrl": "javascript:alert(1)"})
-        )
-        assert gateway.oauth_config["discovery"]["openIdConnectUrl"] == "javascript:alert(1)"
+        """A2A-only discovery keys are ignored on gateway updates and must not fail validation."""
+        gateway = GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "a2aOnlyKey": "not-a-url"}))
+        assert gateway.oauth_config["discovery"]["a2aOnlyKey"] == "not-a-url"
 
 
 class TestA2AOauthDiscoveryConfig:
@@ -1244,7 +1242,9 @@ class TestA2AOauthDiscoveryConfig:
             oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}},
         )
         assert created.oauth_config["discovery"]["openIdConnectUrl"] == ""
-        updated = A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}})
+        updated = A2AAgentUpdate(
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}}
+        )
         assert updated.oauth_config["discovery"]["openIdConnectUrl"] == ""
 
     @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
@@ -1255,6 +1255,7 @@ class TestA2AOauthDiscoveryConfig:
             ("file:///etc/hosts", "discovery.openIdConnectUrl"),
             ("https://169.254.169.254/.well-known/openid-configuration", "discovery.openIdConnectUrl"),
             (123, "discovery.openIdConnectUrl must be a string URL"),
+            ("  ", "discovery.openIdConnectUrl must be a string URL"),
         ],
     )
     def test_a2a_rejects_invalid_openid_connect_url(self, schema, value, match):
@@ -1264,4 +1265,12 @@ class TestA2AOauthDiscoveryConfig:
         }
         kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
         with pytest.raises(ValidationError, match=match):
+            schema(**kwargs)
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    def test_a2a_rejects_non_dict_discovery(self, schema):
+        """A malformed discovery value must not reach storage."""
+        oauth_config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": "x"}
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match="discovery must be an object"):
             schema(**kwargs)

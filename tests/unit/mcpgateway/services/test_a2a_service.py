@@ -562,7 +562,7 @@ class TestA2AAgentService:
         with patch("mcpgateway.services.a2a_service.get_for_update", return_value=sample_db_agent):
             mock_db.commit = MagicMock()
             update_data = A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "client_secret": settings.masked_auth_value, "discovery": new_discovery})
-            with pytest.raises(A2AAgentError, match="client secret again"):
+            with pytest.raises(A2AAgentError, match="discovery URL"):
                 await service.update_agent(mock_db, sample_db_agent.id, update_data)
 
         assert sample_db_agent.oauth_config["discovery"] == stored_discovery
