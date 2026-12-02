@@ -19,6 +19,7 @@ Tests cover:
 
 # Standard
 import asyncio
+import importlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
@@ -176,7 +177,8 @@ class TestToolPluginBindingsRouter:
     def setup_rbac_mocks(self):
         """Bypass RBAC decorators for every test in this class."""
         originals = patch_rbac_decorators()
-        yield
+        with patch("mcpgateway.routers.tool_plugin_bindings.check_permission_inline", new_callable=AsyncMock, return_value=True):
+            yield
         restore_rbac_decorators(originals)
 
     # ------------------------------------------------------------------
@@ -1068,3 +1070,61 @@ class TestWildcardInvalidation:
             await _invalidate_and_broadcast([wildcard])
 
         mock_pub_team.assert_awaited_once_with("team-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_name", ["tool_plugin_bindings", "a2a_agent_plugin_bindings"])
+async def test_writable_teams_require_permission_in_each_visible_team(router_name):
+    """Membership and a permission in another team cannot authorize writes."""
+    module = importlib.import_module(f"mcpgateway.routers.{router_name}")
+    ctx = {"email": "member@example.com", "is_admin": False, "token_teams": ["team-a", "team-b"]}
+    db = MagicMock()
+
+    async def has_permission(_ctx, _permission, *, team_id, db):
+        """Grant plugin management only for team A."""
+        return team_id == "team-a"
+
+    with patch.object(module, "check_permission_inline", side_effect=has_permission) as check:
+        assert await module._writable_teams_from_ctx(ctx, db) == {"team-a"}
+        assert check.await_count == 2
+        for call in check.await_args_list:
+            assert call.args == (ctx, "tools.manage_plugins")
+            assert call.kwargs["db"] is db
+            assert call.kwargs.get("check_any_team", False) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_name", ["tool_plugin_bindings", "a2a_agent_plugin_bindings"])
+async def test_writable_teams_preserve_token_scope(router_name):
+    """A public-only token cannot authorize writes even for an admin."""
+    module = importlib.import_module(f"mcpgateway.routers.{router_name}")
+    with patch.object(module, "check_permission_inline", new_callable=AsyncMock) as check:
+        assert await module._writable_teams_from_ctx({"is_admin": True, "token_teams": []}, MagicMock()) == set()
+        assert await module._writable_teams_from_ctx({"is_admin": True, "token_teams": None}, MagicMock()) is None
+        check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_name", ["tool_plugin_bindings", "a2a_agent_plugin_bindings"])
+async def test_reference_deletion_filters_memberships_by_management_permission(router_name):
+    """Reference deletion skips member teams where the caller cannot manage plugins."""
+    module = importlib.import_module(f"mcpgateway.routers.{router_name}")
+    handler_name = "delete_tool_plugin_bindings_by_reference" if router_name == "tool_plugin_bindings" else "delete_a2a_agent_plugin_bindings_by_reference"
+    handler = getattr(module, handler_name).__wrapped__
+    ctx = {"email": "member@example.com", "is_admin": False, "token_teams": ["team-a", "team-b"]}
+    db = MagicMock()
+
+    async def has_permission(_ctx, _permission, *, team_id, db):
+        """Grant plugin management only for team A."""
+        return team_id == "team-a"
+
+    with (
+        patch.object(module, "check_permission_inline", side_effect=has_permission),
+        patch.object(module, "_service") as service,
+        patch.object(module, "_invalidate_and_broadcast", new_callable=AsyncMock) as invalidate,
+    ):
+        service.delete_bindings_by_reference.return_value = []
+        result = await handler(binding_reference_id="shared-reference", current_user_ctx=ctx, db=db)
+        service.delete_bindings_by_reference.assert_called_once_with(db, "shared-reference", allowed_teams={"team-a"})
+        assert result.total == 0
+        invalidate.assert_awaited_once_with([])

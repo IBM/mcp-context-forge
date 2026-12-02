@@ -128,3 +128,22 @@ def test_team_scoped_sso_provider_grant_cannot_create_provider(isolated_gateway:
     with actor.client() as client:
         _api(client, "POST", "/auth/sso/admin/providers", expected=(403,), json=provider)
     assert all(existing["id"] != provider_id for existing in _api(actor.admin, "GET", "/auth/sso/admin/providers"))
+
+
+@pytest.mark.parametrize("isolated_gateway", [{"STRUCTURED_LOGGING_DATABASE_ENABLED": "true", "LOG_LEVEL": "INFO"}], indirect=True)
+def test_global_log_routes_reject_team_scoped_readers(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Global log routes require global permissions even when a token supplies team context."""
+    actor = _Actor(isolated_gateway)
+    actor.grant(["logs:read", "security:read", "audit:read"], scope="team")
+    routes = [
+        ("POST", "/api/logs/search", {"json": {"limit": 10}}),
+        ("GET", "/api/logs/trace/test-correlation", {}),
+        ("GET", "/api/logs/security-events", {}),
+        ("GET", "/api/logs/audit-trails", {}),
+    ]
+    with actor.client() as client:
+        for method, path, kwargs in routes:
+            _api(client, method, path, expected=(403,), **kwargs)
+        actor.grant(["logs:read", "security:read", "audit:read"], scope="global")
+        for method, path, kwargs in routes:
+            _api(client, method, path, **kwargs)

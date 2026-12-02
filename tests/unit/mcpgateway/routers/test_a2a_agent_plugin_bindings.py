@@ -19,7 +19,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
-from fastapi import HTTPException, status
 import pytest
 
 # First-Party
@@ -76,7 +75,8 @@ class TestA2AAgentPluginBindingsRouter:
     @pytest.fixture(autouse=True)
     def setup_rbac_mocks(self) -> Any:
         originals = patch_rbac_decorators()
-        yield
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings.check_permission_inline", new_callable=AsyncMock, return_value=True):
+            yield
         restore_rbac_decorators(originals)
 
     # ------------------------------------------------------------------
