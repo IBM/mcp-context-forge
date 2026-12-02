@@ -11,6 +11,8 @@
 
 ### Fixed
 
+- **Outbound DNS address fallback** ([#7407](https://github.com/IBM/mcp-context-forge/issues/7407)) - OAuth token requests, LLM completions, cross-gateway A2A calls, and SSE health checks try all validated addresses after connection failures. Each attempt preserves the validated Host header and TLS hostname. Certificate verification failures stop immediately. Streaming requests retry connection setup only, without replaying caller, response-read, or cleanup failures. Each helper requires a client isolated to one validated hostname. A2A invocation through `a2a_protocol.py`, dynamic client registration, OpenAPI fetching, and REST tool invocation remain single-address paths. `PinnedTarget.pin()` now emits `DeprecationWarning`.
+
 - **Gateway authentication header passthrough** - ContextForge excludes its inbound authentication header from caller passthrough.
   The shared merge preserves base `Authorization` even with overwrite enabled. For eligible calls, the merge consumes
   `X-Upstream-Authorization` and sends it under the `Authorization` name only.
@@ -18,8 +20,6 @@
   distinct downstream `Authorization` when `AUTH_HEADER_NAME` uses a different name.
 
 - **CEL sandbox rebuild no longer races the per-call timeout.** After a runaway expression gets its worker killed, the replacement pool now starts and warms its workers before taking the next call, as the pool already did at startup. The first call after a kill no longer spends its own budget on process creation, which made the recovery test flaky on loaded CI runners. The warm-up runs outside the pool's state lock, so a slow rebuild never delays shutdown or a concurrent timeout. Killing a worker no longer lets the executor fork a replacement mid-shutdown, which could leave an orphaned worker that wedged interpreter exit.
-
-=======
 
 - **Admin UI encodes user fields in HTML fragments** - The user edit form encodes the full name, email, and update URL. Team member and join request messages encode member emails and error text.
 - **Virtual-server reads include disabled components** - `ServerRead` (`GET /servers`, `GET /servers/{id}`, and the Admin UI) now lists every attached tool, resource, prompt, and A2A agent in `associated_*`, including disabled ones, so saving an edit form no longer detaches them. Disabled components still stay out of invocation listings such as `list_server_tools(include_inactive=False)`. Clients that counted `associated_*` entries as "active" components must check each component's `enabled` state.

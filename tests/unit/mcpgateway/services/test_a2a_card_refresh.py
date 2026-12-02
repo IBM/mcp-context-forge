@@ -461,11 +461,12 @@ def test_origin_of(url, origin):
 
 
 @pytest.mark.asyncio
-async def test_not_modified_response_is_read_without_a_body(monkeypatch):
+async def test_not_modified_response_is_read_without_a_body():
     """A real 304 answer carries the ETag and max-age and no document."""
     # First-Party
     from mcpgateway.services import a2a_card_import
     from mcpgateway.services.a2a_card_import import CardResponse
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
 
     class _Resp:
         status_code = 304
@@ -482,9 +483,6 @@ async def test_not_modified_response_is_read_without_a_body(monkeypatch):
         def stream(self, *args, **kwargs):
             return _Stream()
 
-    target = MagicMock()
-    target.pin.return_value = "https://1.2.3.4/card.json"
-    target.validated_url = "https://a.example.com/card.json"
-    target.extensions = {}
+    target = PinnedTarget("https://a.example.com/card.json", "a.example.com", "a.example.com", ("1.2.3.4",))
     result = await a2a_card_import._read_body(_Client(), "https://a.example.com/card.json", target, {})  # pylint: disable=protected-access
     assert result == CardResponse(304, etag='"e"', max_age=60)
