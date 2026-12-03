@@ -81,6 +81,15 @@ The gateway constructs:
 GET https://api.example.com/endpoint?user_id=123&include_details=true&response_format=json
 ```
 
+For `POST`, `PUT`, `PATCH` and `DELETE`, mapped arguments also go to the query string. The arguments that are not path parameters, mapped query parameters or mapped headers form the request body. A tool with `"query_mapping": {"dryRun": "dry_run"}` invoked with `{"dryRun": true, "name": "box"}` sends:
+
+```
+POST https://api.example.com/items?dry_run=true
+{"name": "box"}
+```
+
+For `GET`, `query_mapping` also acts as an allowlist: unmapped arguments are not sent.
+
 ### Header Mapping
 
 Map tool parameters to HTTP headers:
@@ -111,6 +120,10 @@ X-API-Key: secret123
 X-Client-ID: client-456
 X-Request-ID: req-789
 ```
+
+Mapped header arguments are sent only as headers. They are not also sent in the query string or the request body.
+
+When a tool has `query_mapping` or `header_mapping`, the query string in the tool URL goes to the query string of every request. A tool with neither mapping keeps its URL unchanged for `POST`, `PUT`, `PATCH` and `DELETE`, so signed URLs still work.
 
 ### Timeout Configuration
 
