@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 Backfill token revocations for API tokens that were deactivated before deactivation revoked the JTI.
 
 Revision ID: 8edbbca3e19d
-Revises: b9d2f4a6c8e1
+Revises: c4e8a1d7f2b9
 
 Before this change, ``PUT /tokens/{token_id}`` with ``is_active=false`` only cleared ``is_active``.
 It did not add a ``token_revocations`` row, so the bearer for that token kept working.
@@ -23,7 +23,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "8edbbca3e19d"  # pragma: allowlist secret
-down_revision: Union[str, Sequence[str], None] = "b9d2f4a6c8e1"  # pragma: allowlist secret
+down_revision: Union[str, Sequence[str], None] = "c4e8a1d7f2b9"  # pragma: allowlist secret
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

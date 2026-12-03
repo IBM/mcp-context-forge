@@ -9,13 +9,18 @@ Check the migration that revokes API tokens deactivated before deactivation reco
 # Standard
 from datetime import datetime, timezone
 import importlib
+from pathlib import Path
 
 # Third-Party
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 import sqlalchemy as sa
 
 EXPIRES = datetime(2030, 1, 1, tzinfo=timezone.utc)
+ALEMBIC_INI = Path(__file__).resolve().parents[3] / "mcpgateway" / "alembic.ini"
+REVISION = "8edbbca3e19d"  # pragma: allowlist secret
 
 
 def _tables(metadata: sa.MetaData) -> tuple[sa.Table, sa.Table]:
@@ -94,3 +99,9 @@ def test_backfill_skips_missing_tables():
             migration.upgrade()
         assert sa.inspect(connection).get_table_names() == []
     engine.dispose()
+
+
+def test_backfill_is_the_single_alembic_head():
+    """The revision extends the chain and does not fork it."""
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    assert script.get_heads() == [REVISION]
