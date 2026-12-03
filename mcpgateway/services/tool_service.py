@@ -6273,6 +6273,9 @@ class ToolService(BaseService):
 
                     final_url = _substitute_url_template(tool_url, payload)
 
+                    # Use the tool's request_type rather than defaulting to POST (using local variable)
+                    method = tool_request_type.upper() if tool_request_type else "POST"
+
                     # --- Extract query params from URL if query_mapping or header_mapping is used ---
                     # When mappings are present (not None/empty), we strip query params from URL and apply transformations.
                     # When mappings are absent (None/empty), preserve query params in URL for signed URLs.
@@ -6286,12 +6289,11 @@ class ToolService(BaseService):
                         final_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                         query_params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
 
+                        mapped_query: dict[str, Any] = {}
                         if tool_query_mapping:
-                            # Only mapped payload keys (renamed) are kept, merged on top of URL query params.
-                            # Unmapped payload keys are intentionally dropped (mapping acts as an allowlist).
-                            payload = apply_mapping_into_target(payload, tool_query_mapping, query_params)
+                            mapped_query = apply_mapping_into_target(payload, tool_query_mapping)
                             # Reject non-scalar values that would be inappropriate as query parameters.
-                            for qk, qv in payload.items():
+                            for qk, qv in mapped_query.items():
                                 if isinstance(qv, (dict, list)):
                                     raise ToolInvocationError(f"Tool '{name}': query_mapping produced non-scalar value for parameter '{qk}'")
 
@@ -6305,9 +6307,16 @@ class ToolService(BaseService):
                                 if isinstance(hdr_val, str) and _INVALID_HEADER_VALUE_CHARS.search(hdr_val):
                                     raise ToolInvocationError(f"Tool '{name}': header_mapping produced value with illegal characters for header '{hdr_name}'")
 
-                    # Use the tool's request_type rather than defaulting to POST (using local variable)
-                    method = tool_request_type.upper() if tool_request_type else "POST"
-                    _url_query_params = query_params if not tool_query_mapping else None
+                        if method == "GET" and tool_query_mapping:
+                            # Only mapped payload keys (renamed) are kept, merged on top of URL query params.
+                            # Unmapped payload keys are intentionally dropped (mapping acts as an allowlist).
+                            payload = {**query_params, **mapped_query}
+                        else:
+                            # Mapped arguments go only to the query string or headers. The other arguments form the body.
+                            payload = {k: v for k, v in payload.items() if k not in (tool_query_mapping or {}) and k not in (tool_header_mapping or {})}
+                            query_params.update(mapped_query)
+
+                    _url_query_params = query_params
 
                     # Detect body encoding from the final Content-Type header (after auth/plugin/mapping modifications).
                     # Supports application/x-www-form-urlencoded and multipart/form-data in addition to the default JSON.
@@ -6378,11 +6387,7 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             if _ct_base == "application/x-www-form-urlencoded":
-                                # NOTE: Intentional asymmetry with the JSON/default path below.
-                                # Form-encoded bodies use params= to keep URL query params on the
-                                # query string (semantically correct for form encoding), whereas
-                                # the JSON path merges them into the body via payload.update() for
-                                # backward compatibility and signed-URL support.
+                                # Form-encoded bodies use params= to keep URL query params on the query string.
                                 form_payload = {k: self._form_value_to_str(v) for k, v in payload.items()}
                                 return await asyncio.wait_for(
                                     rest_http_client.request(
@@ -6413,6 +6418,8 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
+                            if _url_query_params:
+                                request_options["params"] = _url_query_params
                             return await asyncio.wait_for(
                                 rest_http_client.request(method, final_url, json=payload, **request_options),
                                 timeout=effective_timeout,
@@ -6436,12 +6443,6 @@ class ToolService(BaseService):
                                         )
 
                                 payload.update(query_params)
-                            elif has_query_mapping or has_header_mapping:
-                                # When mappings are used (not None/empty), query params were already extracted and mapped
-                                # Merge them into the JSON body for backward compatibility with mapped tools
-                                payload.update(query_params)
-                            # else: No mappings (None or empty) - preserve query params in URL for signed URL support
-                            # (Azure SAS, AWS presigned URLs, webhook signatures, etc.)
 
                             try:
                                 if rest_sigv4_auth is not None:
