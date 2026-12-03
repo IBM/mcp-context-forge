@@ -15,8 +15,65 @@ import pytest
 
 # First-Party
 from mcpgateway.config import settings
-from mcpgateway.schemas import _encode_auth_headers_list, A2AAgentCreate, A2AAgentUpdate, AdminCreateUserRequest, EmailRegistrationRequest, GatewayCreate, GatewayUpdate, PublicRegistrationRequest, ToolCreate, ToolUpdate
+from mcpgateway.schemas import (
+    _encode_auth_headers_list,
+    A2AAgentCreate,
+    A2AAgentUpdate,
+    AdminCreateUserRequest,
+    EmailRegistrationRequest,
+    GatewayCreate,
+    GatewayUpdate,
+    PublicRegistrationRequest,
+    ToolCreate,
+    ToolRead,
+    ToolUpdate,
+)
 from mcpgateway.utils.services_auth import decode_auth
+
+
+@pytest.mark.parametrize("value", ["none", "NONE", "NoNe"])
+def test_nested_tool_none_auth_normalized(value):
+    """Nested tool authentication uses the canonical no-auth value."""
+    # First-Party
+    from mcpgateway.schemas import AuthenticationValues
+
+    assert AuthenticationValues(auth_type=value).auth_type == ""
+    assert AuthenticationValues().auth_type is None
+    create = ToolCreate(name="test", url="https://example.com", request_type="POST", auth={"auth_type": value})
+    update = ToolUpdate(auth={"auth_type": value})
+    assert create.auth.auth_type == ""
+    assert update.auth.auth_type == ""
+    assert ToolUpdate().auth is None
+    with pytest.raises(ValidationError):
+        ToolUpdate(auth={"auth_type": "OAuth"})
+
+
+def test_tool_read_normalizes_legacy_no_auth():
+    """Serialize a nested legacy auth type as canonical no-auth."""
+    read = ToolRead(
+        id="tool-id",
+        original_name="tool",
+        name="tool",
+        custom_name="tool",
+        custom_name_slug="tool",
+        gateway_slug="",
+        url="https://example.com",
+        description=None,
+        request_type="GET",
+        integration_type="REST",
+        headers=None,
+        input_schema={},
+        annotations=None,
+        jsonpath_filter=None,
+        auth={"auth_type": "none"},
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+        enabled=True,
+        deprecated=False,
+        reachable=True,
+        gateway_id=None,
+    )
+    assert read.model_dump()["auth"]["auth_type"] == ""
 
 
 def test_gateway_create_authheaders_multi_duplicate(caplog):
@@ -1150,3 +1207,70 @@ class TestOauthConfigDiscoveryValidation:
     def test_unsupported_discovery_grant_rejected(self, grant_type):
         with pytest.raises(ValidationError, match="discovery.grant_type"):
             GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": grant_type}))
+
+    def test_gateway_does_not_validate_openid_connect_url(self):
+        """A2A-only discovery keys are ignored on gateway updates and must not fail validation."""
+        gateway = GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "a2aOnlyKey": "not-a-url"}))
+        assert gateway.oauth_config["discovery"]["a2aOnlyKey"] == "not-a-url"
+
+
+class TestA2AOauthDiscoveryConfig:
+    """A2A agents may carry an OIDC discovery URL on a client_credentials config."""
+
+    def test_a2a_accepts_openid_connect_discovery_without_token_url(self):
+        agent = A2AAgentCreate(
+            name="agent",
+            endpoint_url="https://agent.example.com/rpc",
+            auth_type="oauth",
+            oauth_config={
+                "grant_type": "client_credentials",
+                "discovery": {
+                    "grant_type": "client_credentials",
+                    "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration",
+                },
+            },
+        )
+        assert agent.oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        assert "token_url" not in agent.oauth_config
+
+    def test_a2a_accepts_empty_openid_connect_url(self):
+        """An omitted or empty openIdConnectUrl is ignored on create and update."""
+        created = A2AAgentCreate(
+            name="agent",
+            endpoint_url="https://agent.example.com/rpc",
+            auth_type="oauth",
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}},
+        )
+        assert created.oauth_config["discovery"]["openIdConnectUrl"] == ""
+        updated = A2AAgentUpdate(
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}}
+        )
+        assert updated.oauth_config["discovery"]["openIdConnectUrl"] == ""
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ("javascript:alert(1)", "discovery.openIdConnectUrl"),
+            ("file:///etc/hosts", "discovery.openIdConnectUrl"),
+            ("https://169.254.169.254/.well-known/openid-configuration", "discovery.openIdConnectUrl"),
+            (123, "discovery.openIdConnectUrl must be a string URL"),
+            ("  ", "discovery.openIdConnectUrl must be a string URL"),
+        ],
+    )
+    def test_a2a_rejects_invalid_openid_connect_url(self, schema, value, match):
+        oauth_config = {
+            "grant_type": "client_credentials",
+            "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": value},
+        }
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match=match):
+            schema(**kwargs)
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    def test_a2a_rejects_non_dict_discovery(self, schema):
+        """A malformed discovery value must not reach storage."""
+        oauth_config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": "x"}
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match="discovery must be an object"):
+            schema(**kwargs)
