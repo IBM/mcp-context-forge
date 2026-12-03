@@ -192,6 +192,42 @@ def test_owner_and_platform_admin_can_still_update_through_import(isolated_gatew
     assert tenants.stored() == (_ATTACKER_URL, tenants.victim, tenants.victim_team)
 
 
+def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Keep existing SigV4 settings when an import updates the same origin."""
+    admin, _, _, _ = isolated_gateway
+    secret = "synthetic-secret-for-import-test"
+    session_token = "synthetic-session-for-import-test"
+    name = f"sigv4-import-{uuid.uuid4().hex[:8]}"
+    config = {"access_key_id": "SYNTHETICACCESSID123", "secret_access_key": secret, "session_token": session_token, "region": "us-east-1", "service": "execute-api"}
+    registration = _api(
+        admin,
+        "POST",
+        "/v1/tools",
+        json={"tool": {"name": name, "url": _VICTIM_URL, "integration_type": "REST", "request_type": "GET", "auth_type": "sigv4", "sigv4_config": config}},
+    )
+    path = f"/v1/tools/{registration['id']}"
+    before = _api(admin, "GET", path)
+    assert before["auth"]["authType"] == "sigv4"
+    masked_config = before["sigv4Config"]
+    assert masked_config["region"] == config["region"]
+    assert masked_config["service"] == config["service"]
+    assert masked_config["secret_access_key"] == "*****"
+    assert masked_config["session_token"] == "*****"
+
+    payload = _import_payload(_VICTIM_URL)
+    payload["import_data"]["entities"]["tools"] = [{"name": name, "url": _VICTIM_URL, "integration_type": "REST", "request_type": "GET", "description": "Updated by import"}]
+    result = _api(admin, "POST", "/v1/import", json=payload)
+    assert result["progress"] == {"total": 1, "processed": 1, "created": 0, "updated": 1, "skipped": 0, "failed": 0}
+    assert result["credentials_required"] == []
+    after = _api(admin, "GET", path)
+    assert after["description"] == "Updated by import"
+    assert after["auth"]["authType"] == "sigv4"
+    assert after["sigv4Config"] == masked_config
+    for response in (registration, before, result, after):
+        assert secret not in str(response)
+        assert session_token not in str(response)
+
+
 def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
     """An unnamed destination matches the caller's own server in the shared team."""
     admin, _, base_url, signing_key = isolated_gateway
