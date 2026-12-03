@@ -30,7 +30,12 @@ from mcpgateway.routers.a2a_agent_plugin_bindings import (
     list_a2a_agent_plugin_bindings_for_team,
     upsert_a2a_agent_plugin_binding,
 )
-from mcpgateway.schemas import A2AAgentPluginBindingListResponse, A2AAgentPluginBindingRequest, A2AAgentPluginBindingResponse
+from mcpgateway.schemas import (
+    A2AAgentPluginBindingListResponse,
+    A2AAgentPluginBindingMode,
+    A2AAgentPluginBindingRequest,
+    A2AAgentPluginBindingResponse,
+)
 
 # Local
 from tests.utils.rbac_mocks import patch_rbac_decorators, restore_rbac_decorators
@@ -225,6 +230,172 @@ class TestA2AAgentPluginBindingsRouter:
                     team_id="team-a",
                 )
         assert exc.value.status_code == 400
+
+    def test_request_schema_rejects_unknown_mode(self) -> None:
+        """An unknown mode such as report is rejected at schema validation (#7590)."""
+        # Third-Party
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError) as exc:
+            _make_request(mode="report")
+        assert "mode" in str(exc.value).lower()
+
+    def test_request_schema_accepts_permissive_mode(self) -> None:
+        """Mapped modes such as permissive are accepted by the request schema."""
+        request = _make_request(mode="permissive")
+        assert request.mode == "permissive"
+
+    @pytest.mark.parametrize("mode", list(A2AAgentPluginBindingMode))
+    def test_request_schema_accepts_all_mapped_modes(self, mode: A2AAgentPluginBindingMode) -> None:
+        """Every A2AAgentPluginBindingMode value is accepted."""
+        request = _make_request(mode=mode)
+        assert request.mode == mode
+
+    @pytest.mark.parametrize("mode", ["sequential", "concurrent", "transform", "audit", "fire_and_forget"])
+    def test_request_schema_rejects_unmapped_plugin_modes(self, mode: str) -> None:
+        """Unmapped PluginBindingMode values are rejected so they cannot be stored with mode=None."""
+        # Third-Party
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError) as exc:
+            _make_request(mode=mode)
+        assert "mode" in str(exc.value).lower()
+
+    def test_request_schema_rejects_unknown_on_error(self) -> None:
+        """on_error values outside fail/ignore/disable are rejected."""
+        # Third-Party
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            _make_request(on_error="skip")
+
+    @pytest.mark.parametrize("on_error", ["fail", "ignore", "disable", None])
+    def test_request_schema_accepts_on_error_values(self, on_error: str | None) -> None:
+        """The three on_error literals and None are accepted."""
+        request = _make_request(on_error=on_error)
+        assert request.on_error == on_error
+
+    @pytest.mark.parametrize("priority", [0, 1001])
+    def test_request_schema_rejects_out_of_range_priority(self, priority: int) -> None:
+        """Priority outside 1-1000 is rejected."""
+        # Third-Party
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            _make_request(priority=priority)
+
+    @pytest.mark.parametrize("priority", [1, 1000])
+    def test_request_schema_accepts_priority_bounds(self, priority: int) -> None:
+        """Priority 1 and 1000 are accepted."""
+        request = _make_request(priority=priority)
+        assert request.priority == priority
+
+    def _http_client(self, user_ctx: dict[str, Any], db_session: MagicMock):
+        """Minimal app that exposes the bindings router over HTTP."""
+        # Third-Party
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        # First-Party
+        from mcpgateway.db import get_db
+        from mcpgateway.middleware.rbac import get_current_user_with_permissions
+        from mcpgateway.routers.a2a_agent_plugin_bindings import router
+
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: db_session
+        app.dependency_overrides[get_current_user_with_permissions] = lambda: user_ctx
+        return TestClient(app)
+
+    def _real_db_session(self):
+        """In-memory SQLite session so HTTP tests can assert stored rows."""
+        # Third-Party
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        # First-Party
+        from mcpgateway.db import Base
+
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=engine)
+        session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+        return engine, session
+
+    def test_post_unknown_plugin_id_returns_400(self, user_ctx: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+        """POST with a real service and patched catalog rejects an unknown plugin_id and stores no row."""
+        # First-Party
+        from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingService
+
+        engine, session = self._real_db_session()
+        try:
+            user_ctx = {**user_ctx, "db": session}
+            monkeypatch.setattr(
+                "mcpgateway.services.a2a_agent_plugin_binding_service._known_plugin_identifiers",
+                lambda: {"OutputLengthGuardPlugin"},
+            )
+            client = self._http_client(user_ctx, session)
+            response = client.post(
+                "/v1/a2a-agents/plugin-bindings/",
+                params={"team_id": "team-a"},
+                json={
+                    "agent_name": "agent_x",
+                    "plugin_id": "NotALoadedPlugin",
+                    "mode": "enforce",
+                    "priority": 50,
+                    "config": {"enabled": True},
+                },
+            )
+            assert response.status_code == 400
+            assert "Unknown plugin_id" in response.json()["detail"]
+            bindings, total = A2AAgentPluginBindingService().list_bindings(session, team_id="team-a")
+            assert bindings == []
+            assert total == 0
+        finally:
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.parametrize(
+        "payload_overrides, field",
+        [
+            ({"mode": "report"}, "mode"),
+            ({"mode": "sequential"}, "mode"),
+            ({"priority": 0}, "priority"),
+            ({"priority": 1001}, "priority"),
+            ({"on_error": "skip"}, "on_error"),
+        ],
+    )
+    def test_post_invalid_field_returns_422(
+        self,
+        user_ctx: dict[str, Any],
+        db_session: MagicMock,
+        payload_overrides: dict[str, Any],
+        field: str,
+    ) -> None:
+        """Invalid mode, priority, or on_error return 422 naming the field and do not call upsert."""
+        client = self._http_client(user_ctx, db_session)
+        payload = {
+            "agent_name": "agent_x",
+            "plugin_id": "OutputLengthGuardPlugin",
+            "mode": "enforce",
+            "priority": 50,
+            "config": {"enabled": True},
+        }
+        payload.update(payload_overrides)
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service:
+            response = client.post(
+                "/v1/a2a-agents/plugin-bindings/",
+                params={"team_id": "team-a"},
+                json=payload,
+            )
+        assert response.status_code == 422
+        loc = response.json()["detail"][0]["loc"]
+        assert field in loc
+        mock_service.upsert_binding.assert_not_called()
 
     # ------------------------------------------------------------------
     # GET / — list all

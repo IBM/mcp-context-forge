@@ -131,6 +131,7 @@ from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
     A2AAgentCreate,
+    A2AAgentPluginBindingRequest,
     A2AAgentRead,
     A2AAgentUpdate,
     CatalogBulkRegisterRequest,
@@ -174,7 +175,7 @@ from mcpgateway.schemas import (
     ToolUpdate,
 )
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
-from mcpgateway.services.a2a_service import a2a_enabled, A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, raise_if_a2a_disabled
+from mcpgateway.services.a2a_service import a2a_enabled, A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, raise_if_a2a_disabled, require_a2a_registration_scope
 from mcpgateway.services.argon2_service import Argon2PasswordService
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.catalog_service import catalog_service, CatalogRegistrationPermissionError
@@ -213,7 +214,7 @@ from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.tag_service import TagService
 from mcpgateway.services.team_management_service import JoinRequestNotFoundError, TeamManagementService, UNSET
 from mcpgateway.services.token_catalog_service import TokenCatalogService
-from mcpgateway.services.tool_service import ToolError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolService
+from mcpgateway.services.tool_service import ToolError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolService, ToolValidationError
 from mcpgateway.utils.create_jwt_token import create_jwt_token, get_jwt_token
 from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationError, safe_error_detail, sanitize_validation_error_for_log, unexpected_error_detail
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
@@ -3436,9 +3437,10 @@ async def admin_servers_partial_html(
     # This eliminates the N+1 query problem from calling get_server_details() in a loop
     servers_pydantic = []
     failed_count = 0
+    scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     for s in servers_db:
         try:
-            servers_pydantic.append(server_service.convert_server_to_read(s, include_metrics=False))
+            servers_pydantic.append(server_service.convert_server_to_read(s, include_metrics=False, db=db, user_email=scoped_email, token_teams=token_teams))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert server {getattr(s, 'id', 'unknown')} ({getattr(s, 'name', 'unknown')}): {e}")
@@ -3967,7 +3969,7 @@ async def admin_set_server_state(
     activate = str(form.get("activate", "true")).lower() == "true"
     is_inactive_checked = str(form.get("is_inactive_checked", "false"))
     try:
-        await server_service.set_server_state(db, server_id, activate, user_email=user_email)
+        await server_service.set_server_state(db, server_id, activate, user_email=user_email, token_teams=get_scoped_resource_access_context(request, user)[1])
     except PermissionError as e:
         LOGGER.warning("Permission denied for user %s setting server %s state: %s", SecurityValidator.sanitize_log_message(user_email), SecurityValidator.sanitize_log_message(server_id), e)
         error_code = "permission_denied"
@@ -7546,7 +7548,7 @@ async def admin_add_team_members(
         if errors:
             result_parts.append(f'<p class="text-red-600 dark:text-red-400">✗ {len(errors)} error(s)</p>')
             for error in errors[:5]:  # Show first 5 errors
-                result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">• {error}</p>')
+                result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">• {html.escape(error)}</p>')
             if len(errors) > 5:
                 result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">... and {len(errors) - 5} more</p>')
 
@@ -7649,7 +7651,7 @@ async def admin_update_team_member_role(
         # Return success message with auto-close and refresh
         success_html = f"""
         <div class="text-green-500 text-center p-4">
-            <p>Role updated successfully for {user_email}</p>
+            <p>Role updated successfully for {html.escape(user_email)}</p>
         </div>
         """
         response = HTMLResponse(content=success_html)
@@ -7729,7 +7731,7 @@ async def admin_remove_team_member(
         # Return success message with script to refresh modal
         success_html = f"""
         <div class="text-green-500 text-center p-4">
-            <p>Member {user_email} removed successfully</p>
+            <p>Member {html.escape(user_email)} removed successfully</p>
         </div>
         """
         response = HTMLResponse(content=success_html)
@@ -8100,7 +8102,7 @@ async def admin_approve_join_request(team_id: str, request_id: str, db: Session 
         response = HTMLResponse(
             content=f"""
         <div class="text-green-600 text-center p-4">
-            <p>Join request approved! {member.user_email} is now a team member.</p>
+            <p>Join request approved! {html.escape(member.user_email)} is now a team member.</p>
         </div>
         """,
             status_code=200,
@@ -8932,20 +8934,23 @@ async def admin_get_user_edit(
             # This is not a password value; suppress Bandit false positive B105.
             password_requirements_html = ""  # nosec B105
 
-        # Create edit form HTML
+        safe_email = html.escape(user_obj.email)
+        safe_full_name = html.escape(user_obj.full_name or "")
+        safe_update_url = html.escape(f"{root_path}/admin/users/{urllib.parse.quote(decoded_email, safe='')}/update")
+
         edit_form = f"""
         <div id="user-edit-modal-content" class="space-y-4">
             <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Edit User</h3>
             <div id="edit-user-error"></div>
-            <form hx-post="{root_path}/admin/users/{user_email}/update" hx-target="#edit-user-error" hx-swap="innerHTML" class="space-y-4">
+            <form hx-post="{safe_update_url}" hx-target="#edit-user-error" hx-swap="innerHTML" class="space-y-4">
                 <div>
                     <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">Email</label>
-                    <input type="email" name="email" value="{user_obj.email}" readonly
+                    <input type="email" name="email" value="{safe_email}" readonly
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white">
                 </div>
                 <div>
                     <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">Full Name</label>
-                    <input type="text" name="full_name" value="{user_obj.full_name or ""}" required
+                    <input type="text" name="full_name" value="{safe_full_name}" required
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 dark:bg-gray-700 text-gray-900 dark:text-white">
                 </div>
                 {
@@ -12577,7 +12582,7 @@ async def admin_get_tool(tool_id: str, request: Request, db: Session = Depends(g
         raise e  # Re-raise for now, or return a 500 JSONResponse if preferred for API consistency
 
 
-def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
+def _build_auth_obj_from_form(form: Any, *, preserve_masked: bool = False) -> Optional[dict[str, Any]]:
     """Parse auth fields from a form and return a serialized auth object, or None.
 
     Custom headers are validated by the same ``_encode_auth_headers_list`` helper the JSON
@@ -12588,6 +12593,7 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
 
     Args:
         form: Multipart form data containing auth_type and credential fields.
+        preserve_masked: Keep the credential for an A2A form that sends a mask.
 
     Returns:
         A dict with auth_type and encrypted auth_value, or None if no valid auth provided.
@@ -12612,24 +12618,25 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
     if auth_type and auth_type.lower() == "oauth":
         raise HTTPException(status_code=422, detail="auth_type 'oauth' is not supported on tools; configure OAuth on the gateway instead")
     auth_obj: Optional[dict[str, Any]] = None
+    masks = (settings.masked_auth_value, "*****") if preserve_masked else ()
     if auth_type:
         if auth_type == "basic":
             username = form.get("auth_username", "")
             password = form.get("auth_password", "")
             if username and password:
                 creds = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode()
-                auth_value = encode_auth({"Authorization": f"Basic {creds}"})
+                auth_value = settings.masked_auth_value if password in masks else encode_auth({"Authorization": f"Basic {creds}"})
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
         elif auth_type == "bearer":
             token = form.get("auth_token", "")
             if token:
-                auth_value = encode_auth({"Authorization": f"Bearer {token}"})
+                auth_value = settings.masked_auth_value if token in masks else encode_auth({"Authorization": f"Bearer {token}"})
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
         elif auth_type == "authheaders":
             populated_headers = [h for h in auth_headers if isinstance(h, dict) and h.get("key")]
             if populated_headers:
                 try:
-                    auth_value = _encode_auth_headers_list(populated_headers)
+                    auth_value = settings.masked_auth_value if all(header.get("value") in masks for header in populated_headers) else _encode_auth_headers_list(populated_headers)
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
@@ -12637,7 +12644,7 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
                 header_key = form.get("auth_header_key", "")
                 header_value = form.get("auth_header_value", "")
                 if header_key and header_value:
-                    auth_value = encode_auth({header_key: header_value})
+                    auth_value = settings.masked_auth_value if header_value in masks else encode_auth({header_key: header_value})
                     auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
     return auth_obj
 
@@ -12807,6 +12814,8 @@ async def admin_add_tool(
     except ToolNameConflictError as ex:
         LOGGER.error(f"ToolNameConflictError in admin_add_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ToolValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ToolError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     except ValidationError as ex:  # This block should catch ValidationError
@@ -12877,9 +12886,6 @@ async def admin_edit_tool(
     tags_str = str(form.get("tags", ""))
     tags: list[str] = [tag.strip() for tag in tags_str.split(",") if tag.strip()] if tags_str else []
 
-    # Build auth object from form fields
-    auth_obj = _build_auth_obj_from_form(form)
-
     visibility = str(form.get("visibility", "private"))
     _check_public_visibility_allowed(visibility, team_id=team_id)
 
@@ -12923,7 +12929,6 @@ async def admin_edit_tool(
         "output_schema": output_schema,
         "annotations": annotations,
         "jsonpath_filter": form.get("jsonpathFilter", ""),
-        "auth": auth_obj,
         "tags": tags,
         "visibility": visibility,
         "owner_email": user_email,
@@ -12937,11 +12942,12 @@ async def admin_edit_tool(
         tool_data["request_type"] = form.get("requestType")
     LOGGER.debug(f"Tool update data built: {tool_data}")
     try:
+        current_tool = db.get(DbTool, tool_id)
+        tool_data["auth"] = _build_auth_obj_from_form(form, preserve_masked=getattr(current_tool, "integration_type", None) == "A2A")
         tool_data.update(_tool_validation_policy_from_form(form))
         tool = ToolUpdate(**tool_data)  # Pydantic validation happens here
 
         # Get current tool to extract current version
-        current_tool = db.get(DbTool, tool_id)
         current_version = getattr(current_tool, "version", 0) if current_tool else 0
 
         # Extract modification metadata
@@ -12959,6 +12965,8 @@ async def admin_edit_tool(
             user_id=get_canonical_user_id(user),
         )
         return ORJSONResponse(content={"message": "Edit tool successfully", "success": True}, status_code=200)
+    except HTTPException:
+        raise
     except PermissionError as e:
         LOGGER.info(f"Permission denied for user {get_user_email(user)}: {e}")
         return ORJSONResponse(
@@ -12972,6 +12980,8 @@ async def admin_edit_tool(
     except ToolNameConflictError as ex:
         LOGGER.error(f"ToolNameConflictError in admin_edit_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ToolValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ToolError as ex:
         LOGGER.error(f"ToolError in admin_edit_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
@@ -17051,17 +17061,25 @@ async def admin_add_a2a_agent(
     try:
         LOGGER.info("A2A agent creation form fields: %s", sorted(str(key) for key in form.keys()))
 
-        _check_public_visibility_allowed(str(form.get("visibility", "private")), team_id=team_id)
-
-        user_email = get_user_email(user)
-        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
+        visibility = str(form.get("visibility", "private"))
+        _check_public_visibility_allowed(visibility, team_id=team_id)
+        scoped_email, token_teams = get_scoped_resource_access_context(request, user)
+        user_email = scoped_email or get_user_email(user)
+        requested_team_id = team_id or getattr(request.state, "team_id", None)
+        requested_team_id = requested_team_id if isinstance(requested_team_id, str) else None
         team_service = TeamManagementService(db)
         try:
-            team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+            verified_team = await team_service.verify_team_for_user(user_email, requested_team_id, token_teams)
         except PermissionError as ex:
             return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
         except PublicValidationError as ex:
             return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
+        if requested_team_id is not None:
+            # A named team stands as requested; require_a2a_registration_scope() authorizes it below.
+            team_id = requested_team_id
+        else:
+            # Public-only tokens never fall back to a team assignment.
+            team_id = None if token_teams == [] else (verified_team or None)
 
         # Process tags
         ts_val = form.get("tags", "")
@@ -17146,7 +17164,7 @@ async def admin_add_a2a_agent(
                 "auth_query_param_key": str(form.get("auth_query_param_key", "")) or None,
                 "auth_query_param_value": str(form.get("auth_query_param_value", "")) or None,
                 "tags": tags,
-                "visibility": form.get("visibility", "private"),
+                "visibility": visibility,
                 "team_id": team_id,
                 "owner_email": user_email,
                 "passthrough_headers": passthrough_headers,
@@ -17158,6 +17176,7 @@ async def admin_add_a2a_agent(
             }
         )
 
+        require_a2a_registration_scope(db, user_email, token_teams, team_id, visibility)
         LOGGER.info(f"Creating A2A agent: {agent_data.name} at {agent_data.endpoint_url}")
 
         # Extract metadata from request
@@ -17174,7 +17193,8 @@ async def admin_add_a2a_agent(
             federation_source=metadata["federation_source"],
             team_id=team_id,
             owner_email=user_email,
-            visibility=form.get("visibility", "private"),
+            visibility=visibility,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse(
@@ -17182,6 +17202,10 @@ async def admin_add_a2a_agent(
             status_code=200,
         )
 
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except CoreValidationError as ex:
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
     except A2AAgentNameConflictError as ex:
@@ -17396,6 +17420,7 @@ async def admin_edit_a2a_agent(
             agent_update.protocol_version = str(form["protocol_version"])
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await a2a_service.update_agent(
             db=db,
             agent_id=agent_id,
@@ -17405,6 +17430,7 @@ async def admin_edit_a2a_agent(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse({"message": "A2A agent updated successfully", "success": True}, status_code=200)
@@ -17470,7 +17496,8 @@ async def admin_set_a2a_agent_state(
         is_inactive_checked = str(form.get("is_inactive_checked", "false"))
         team_id = str(form.get("team_id", "") or "")
 
-        await a2a_service.set_agent_state(db, agent_id, activate, user_email=user_email)
+        _, token_teams = get_scoped_resource_access_context(request, user)
+        await a2a_service.set_agent_state(db, agent_id, activate, user_email=user_email, token_teams=token_teams)
 
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {user_email} setting A2A agent state {agent_id}: {e}")
@@ -17491,7 +17518,7 @@ async def admin_set_a2a_agent_state(
 @require_permission("a2a.delete", allow_admin_bypass=False)
 async def admin_delete_a2a_agent(
     agent_id: str,
-    request: Request,  # pylint: disable=unused-argument
+    request: Request,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
 ) -> RedirectResponse:
@@ -17522,7 +17549,8 @@ async def admin_delete_a2a_agent(
         is_inactive_checked = str(form.get("is_inactive_checked", "false"))
         team_id = str(form.get("team_id", "") or "")
         user_email = get_user_email(user)
-        await a2a_service.delete_agent(db, agent_id, user_email=user_email, purge_metrics=purge_metrics)
+        _, token_teams = get_scoped_resource_access_context(request, user)
+        await a2a_service.delete_agent(db, agent_id, user_email=user_email, purge_metrics=purge_metrics, token_teams=token_teams)
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {get_user_email(user)} deleting A2A agent {agent_id}: {e}")
         error_code = "permission_denied"
@@ -18315,30 +18343,45 @@ async def admin_create_a2a_plugin_binding(
                 status_code=400,
             )
 
-        if mode not in {"enforce", "report", "disabled"}:
-            return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid mode: {html.escape(mode)}</div>',
-                status_code=400,
+        try:
+            binding_request = A2AAgentPluginBindingRequest(
+                agent_name=agent_name,
+                plugin_id=plugin_id,
+                mode=mode,
+                priority=priority,
+                config=config,
+                on_error=on_error,
             )
-        if on_error not in {"fail", "ignore", "disable", None}:
+        except ValidationError as exc:
+            parts = []
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                field = loc[-1] if loc else "request"
+                parts.append(f"Invalid {field}: {err.get('msg', 'validation error')}")
             return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid on_error: {html.escape(on_error)}</div>',
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape("; ".join(parts) or "Invalid request")}</div>',
                 status_code=400,
             )
 
         caller_email = get_user_email(user)
         service = A2AAgentPluginBindingService()
-        service.upsert_binding(
-            db=db,
-            team_id=team_id,
-            agent_name=agent_name,
-            plugin_id=plugin_id,
-            mode=mode,
-            priority=priority,
-            config=config,
-            on_error=on_error,
-            caller_email=caller_email,
-        )
+        try:
+            service.upsert_binding(
+                db=db,
+                team_id=team_id,
+                agent_name=binding_request.agent_name,
+                plugin_id=binding_request.plugin_id,
+                mode=binding_request.mode,
+                priority=binding_request.priority,
+                config=binding_request.config,
+                on_error=binding_request.on_error,
+                caller_email=caller_email,
+            )
+        except ValueError as exc:
+            return HTMLResponse(
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape(str(exc))}</div>',
+                status_code=400,
+            )
         db.commit()
 
     except Exception as e:

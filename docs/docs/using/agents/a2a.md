@@ -148,6 +148,20 @@ curl -X POST "http://localhost:4444/servers" \
   }'
 ```
 
+Server reads return IDs of attached agents that are enabled and within the caller's scope.
+An explicit `associated_a2a_agents` update replaces the caller-visible associations, including disabled ones.
+Associations outside the caller's scope stay attached. Omit the field or send `null` to preserve all associations.
+Omit it during unrelated edits because a read can omit disabled agents.
+
+To clear all caller-visible associations, send an empty list:
+
+```bash
+curl -X PUT "http://localhost:4444/servers/$SERVER_ID" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"associated_a2a_agents": []}'
+```
+
 ### 5. Use Agent via MCP Protocol
 
 ```bash
@@ -300,7 +314,7 @@ Common error codes:
 - `SubscribeToTask` - Subscribe to task updates
 - `GetExtendedAgentCard` - Get agent capabilities
 
-**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
+**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. When a card is imported, an authorization-code-only `securitySchemes` entry is not mapped to `oauth_config` (a warning is recorded). An OIDC (`openIdConnectSecurityScheme`) card is mapped to `client_credentials` with `discovery.openIdConnectUrl`. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
 
 **Features:**
 - ✅ Full RBAC and token scoping
@@ -470,6 +484,7 @@ Notes on the suggested mapping:
 - OAuth `scopes` hold only the scopes the requirement names. A requirement with no scopes requests none.
 - The suggestion never contains credential values, team, visibility or tags.
 - `tokenUrl` and `authorizationUrl` come from the remote card. A warning appears when either points to a host other than the agent host, or does not use `https`. Verify the URL before entering a client secret.
+- An authorization-code-only card is not mapped to `oauth_config`; the suggestion leaves OAuth unset and adds a warning. An OIDC (`openIdConnectSecurityScheme`) card maps to `grant_type: client_credentials` with `discovery.openIdConnectUrl`.
 - A requirement that only a skill declares cannot be mapped, because ContextForge stores one authentication configuration per agent. A warning names up to three such skills. Configure their authentication manually.
 
 The fetch applies the SSRF settings (`SSRF_ALLOW_LOCALHOST`, `SSRF_ALLOW_PRIVATE_NETWORKS`, `SSRF_BLOCKED_NETWORKS`, `SSRF_ALLOWED_NETWORKS`), does not follow redirects,
@@ -488,6 +503,48 @@ When the card declares an extended card and the registration carries credentials
 Stored cards share one version counter per agent. A public card and an extended card stored together take two consecutive numbers, so the public versions can run 1, 3, 5. Each stored card has a `kind` of `public` or `extended`. For an `extended` card, `detectedVersion` and `sourceUrl` describe the public card the extended card belongs to, not the JSON-RPC interface. Each read of the stored extended card writes an audit entry.
 
 `GET /a2a/{agent_id}/stored-card/extended` returns the stored extended card. The extended card is content that the agent shows only to credentialed callers, so the route needs `a2a.update`, not `a2a.read`. The caller must also own the agent, as for task and push config routes: the agent owner, a team owner for team agents, or a platform admin. Other callers get 404. The route also returns 404 when the agent has no stored extended card.
+
+`POST /a2a/{agent_id}/card` fetches the card again. It needs `a2a.update` and agent ownership. The gateway uses the first available URL:
+
+1. `base_url` from the request body. This also needs `a2a.create`. Optional `headers` apply to this request only and are never stored.
+2. The `source_url` of the stored card, with its `ETag` in `If-None-Match`.
+3. The URLs derived from the agent `endpoint_url`.
+
+The gateway sends the agent credential only to a URL with the scheme, host, and port of `endpoint_url`, and applies the outbound URL policy on every call. The response `status` is:
+
+- `unchanged`: no new version. `checked_at` is set and any pending version is dropped.
+- `pending`: the card changed. The gateway stores it as a pending version, `pendingVersion`. The current card and the agent endpoint, auth and card fields stay as they are until a caller applies the pending version.
+- `created`: the first card, applied at once.
+
+`changedKeys` lists dotted paths, for example `capabilities.streaming` and `capabilities.extensions`, so a client can tell a behaviour change from a display change. `drifted` shows the agent flag after the check. A failed fetch stores nothing. The route never changes the agent endpoint, auth or card fields. It clears `unverified` and `drifted` as described below. One agent allows one call per `A2A_CARD_REFRESH_MIN_INTERVAL` seconds per worker (default 30). An early call returns 429 with `Retry-After`. When the agent credential unlocks an extended card, the refresh stores it as the next version with `kind` `extended`, only when it changed. The response describes the public card only.
+
+### Confirm or reject a changed card
+
+A newer pending version replaces an older one. All routes need `a2a.update` and agent ownership.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /a2a/{agent_id}/stored-card/pending` | The pending card beside the current card, with `changedKeys`. Returns 404 when none is pending. |
+| `POST /a2a/{agent_id}/card/apply` with `{"version": N}` | Make the pending card current and update the agent fields the gateway calls the agent with: `endpoint_url`, `protocol_version`, `capabilities` and `skills`. |
+| `POST /a2a/{agent_id}/card/reject` with `{"version": N}` | Keep the current card. The agent keeps working and `drifted` becomes `true`. |
+
+`version` must match the pending version. A newer pending version returns 409. A failed database write returns 500. Apply never changes the agent name, auth type or credentials. `warnings` lists the security schemes of the pending card that the gateway cannot map, a non-JSONRPC interface, and skills that do not fit. Apply does not compare the schemes with the current card. For a UAID agent, apply runs the same endpoint allowlist check as an agent update. Apply also updates the linked tool. When the agent has credentials, apply refuses an endpoint on another origin with 400. Update the endpoint directly in that case.
+
+`drifted` on the agent read is `true` after a reject. It returns to `false` when a caller applies a version, or when a re-fetch finds that the remote card matches the current card again. A re-fetch that finds the rejected card again creates no new pending version. It drops any other pending version and sets `drifted` to `true`.
+
+`GET /a2a/{agent_id}/stored-card?version=N` reads an earlier applied version. `GET /a2a/{agent_id}/stored-card/versions` lists the applied versions. Pending versions only appear on the pending route. Rejected and superseded versions have no read route.
+
+### Scheduled re-sync
+
+Set `A2A_CARD_SYNC_ENABLED=true` to re-fetch the card of every enabled agent with a stored card every `A2A_CARD_SYNC_INTERVAL` seconds (default 3600, range 60 to 604800). Only the primary worker runs the re-sync. The per-agent minimum interval of the on-demand route applies. A changed card becomes a pending version and is never applied.
+
+### Card history
+
+Every distinct card the agent serves is stored as a version. Applied versions stay. `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10) sets how many versions each agent keeps. Each agent keeps its newest superseded versions, its newest rejected versions and its newest extended cards, up to that number each, and deletes older ones. Applied and pending public versions are never deleted. The extended card is outside the pending flow: the gateway stores a changed extended card at once and never applies it to the agent. A value outside the range stops the gateway at startup.
+
+### Unverified agents
+
+An agent saved with a `basic`, `bearer` or `authheaders` credential has `unverified` set to `true`. A card re-fetch clears it only when the agent accepts the credential on the extended card request. A public card endpoint ignores credentials, so a fetch that only reads the public card does not clear it, and neither does a rejected request. An agent whose card declares no extended card stays `unverified`. Changing the credential sets it again.
 
 **Visibility of stored cards.** The route does not check how the card was fetched. A card fetched with registration credentials is readable by every caller who has `a2a.read` and can see the agent. For a `team` or `public` agent, that includes every team member or every user. Do not register a card behind credentials with a `team` or `public` agent if its content is confidential. Use `private` visibility instead.
 
@@ -541,7 +598,7 @@ For agents that expect standard JSONRPC format:
 |-----------|-------------|---------|
 | `api_key` | API key in Authorization header | `Authorization: Bearer your-key` |
 | `bearer` | Bearer token authentication | `Authorization: Bearer your-token` |
-| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
+| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token. The token endpoint may be a typed `token_url` or a same-origin `token_endpoint` discovered from `discovery.openIdConnectUrl`; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
 | `none` | No authentication required | - |
 
 When `auth_type` is `api_key`, the configured API key is sent as the outbound `Authorization` header. If a base or passthrough request header also contains `Authorization`, the configured A2A agent API key takes precedence for the outbound agent call.

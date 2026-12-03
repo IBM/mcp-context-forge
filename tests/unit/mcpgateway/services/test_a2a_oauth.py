@@ -12,6 +12,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
+import httpx
 import jwt
 from pydantic import ValidationError
 import pytest
@@ -23,6 +24,7 @@ from mcpgateway.services.a2a_oauth import A2AOAuthError, resolve_a2a_agent_oauth
 from mcpgateway.services.a2a_protocol import prepare_a2a_invocation
 from mcpgateway.services.a2a_service import A2AAgentError
 from mcpgateway.services.gateway_service_token_cache import GatewayServiceTokenCache
+from mcpgateway.utils.ssrf_pinning import PinnedTarget
 
 ENDPOINT = "https://agent.example.com/a2a"
 CONFIG = {"grant_type": "client_credentials", "client_id": "c", "client_secret": "s", "token_url": "https://idp.example.com/token"}  # pragma: allowlist secret
@@ -55,6 +57,82 @@ async def test_sends_derived_resource_and_returns_bearer():
     sent = manager.get_client_credentials_token_response.call_args
     assert sent.args[0]["resource"] == "https://agent.example.com"
     assert sent.kwargs["send_resource"] is True
+
+
+@pytest.mark.asyncio
+async def test_discovery_only_config_opts_into_oidc_discovery():
+    """A discovery-only A2A config must opt into OIDC token-endpoint discovery."""
+    token = _jwt("https://agent.example.com")
+    manager = _manager(token)
+    cfg = {
+        "grant_type": "client_credentials",
+        "client_id": "c",
+        "client_secret": "s",  # pragma: allowlist secret
+        "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+    }
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=manager)
+    sent = manager.get_client_credentials_token_response.call_args
+    assert sent.kwargs["allow_oidc_discovery"] is True
+    assert sent.kwargs["send_resource"] is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_headers_discovers_token_endpoint_with_real_manager(monkeypatch, fresh_cache):
+    """resolve_a2a_oauth_headers uses a real OAuthManager to read token_endpoint from openIdConnectUrl."""
+    # Standard
+    from contextlib import asynccontextmanager
+    import json
+
+    # First-Party
+    from mcpgateway.services.oauth_manager import clear_oidc_token_endpoint_cache, OAuthManager
+
+    discovery_url = "https://idp.example.com/.well-known/openid-configuration"
+    token_url = "https://idp.example.com/oauth/v2/token"
+    token = _jwt("https://agent.example.com")
+    discovery_body = json.dumps({"token_endpoint": token_url, "issuer": "https://idp.example.com"}).encode("utf-8")
+
+    async def aiter_bytes(chunk_size=65536):
+        for index in range(0, len(discovery_body), chunk_size):
+            yield discovery_body[index : index + chunk_size]
+
+    discovery_response = MagicMock()
+    discovery_response.status_code = 200
+    discovery_response.headers = {"content-type": "application/json", "content-length": str(len(discovery_body))}
+    discovery_response.aiter_bytes = aiter_bytes
+    discovery_response.content = discovery_body
+
+    token_response = MagicMock()
+    token_response.status_code = 200
+    token_response.json = MagicMock(return_value={"access_token": token, "expires_in": 300})
+    token_response.headers = {"content-type": "application/json"}
+    token_response.raise_for_status = MagicMock()
+
+    mock_client = AsyncMock()
+    mock_client.get = AsyncMock(return_value=discovery_response)
+    mock_client.post = AsyncMock(return_value=token_response)
+
+    @asynccontextmanager
+    async def _cm(*_args, **_kwargs):
+        yield mock_client
+
+    clear_oidc_token_endpoint_cache()
+    monkeypatch.setattr("mcpgateway.services.oauth_manager.get_isolated_http_client", _cm)
+    cfg = {
+        "grant_type": "client_credentials",
+        "client_id": "c",
+        "client_secret": "s",  # pragma: allowlist secret
+        "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": discovery_url},
+    }
+    try:
+        headers = await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=OAuthManager())
+    finally:
+        clear_oidc_token_endpoint_cache()
+
+    assert headers == {"Authorization": f"Bearer {token}"}
+    mock_client.get.assert_awaited()
+    mock_client.post.assert_awaited()
+    assert mock_client.post.await_args.args[0].endswith("/oauth/v2/token")
+    assert mock_client.post.await_args.kwargs["headers"]["Host"] == "idp.example.com"
 
 
 @pytest.mark.asyncio
@@ -172,6 +250,60 @@ def test_fingerprint_covers_audience():
     assert a2a_oauth._cache_fingerprint({**base, "audience": "a"}) != a2a_oauth._cache_fingerprint({**base, "audience": "b"})
 
 
+def test_fingerprint_covers_discovery_url():
+    base = {"grant_type": "client_credentials", "client_id": "c", "client_secret": "s"}  # pragma: allowlist secret
+    first = {**base, "discovery": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}
+    second = {**base, "discovery": {"openIdConnectUrl": "https://idp2.example.com/.well-known/openid-configuration"}}
+    assert a2a_oauth._cache_fingerprint(first) != a2a_oauth._cache_fingerprint(second)
+    assert a2a_oauth._cache_fingerprint(first) == a2a_oauth._cache_fingerprint(dict(first))
+
+
+def test_fingerprint_without_discovery_keeps_prior_formula():
+    import hashlib
+    from mcpgateway.services.gateway_service_token_cache import service_token_fingerprint
+
+    base = {"grant_type": "client_credentials", "client_id": "c", "client_secret": "s", "resource": "r", "audience": "a"}  # pragma: allowlist secret
+    expected = hashlib.sha256(f"{service_token_fingerprint(base)}|r|a".encode("utf-8")).hexdigest()
+    assert a2a_oauth._cache_fingerprint(base) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {}}) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {"openIdConnectUrl": ""}}) == expected
+    assert a2a_oauth._cache_fingerprint({**base, "discovery": {"openIdConnectUrl": "https://idp.example.com/a"}}) != expected
+
+
+@pytest.mark.asyncio
+async def test_discovery_url_change_does_not_serve_the_old_token():
+    first_cfg = {
+        "grant_type": "client_credentials",
+        "client_id": "c",
+        "client_secret": "s",  # pragma: allowlist secret
+        "discovery": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+    }
+    second_cfg = {
+        **first_cfg,
+        "discovery": {"openIdConnectUrl": "https://idp2.example.com/.well-known/openid-configuration"},
+    }
+    first = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, first_cfg, oauth_manager=first)
+    second = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, second_cfg, oauth_manager=second)
+    second.get_client_credentials_token_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_same_discovery_url_reuses_cached_token():
+    cfg = {
+        "grant_type": "client_credentials",
+        "client_id": "c",
+        "client_secret": "s",  # pragma: allowlist secret
+        "discovery": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+    }
+    first = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=first)
+    second = _manager(_jwt("https://agent.example.com"))
+    await resolve_a2a_oauth_headers("a1", "agent", ENDPOINT, cfg, oauth_manager=second)
+    second.get_client_credentials_token_response.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_audience_change_does_not_serve_the_old_token():
     first = _manager(_jwt("https://agent.example.com"))
@@ -258,12 +390,15 @@ class TestA2AOAuthConfigSchema:
 
 
 @pytest.mark.asyncio
-async def test_repeated_resource_is_sent_as_an_encoded_form_body(monkeypatch):
-    """A list of pairs becomes a form-encoded body, because httpx fails on a list as ``data``."""
+@pytest.mark.parametrize("custom_tls", [False, True])
+@pytest.mark.parametrize("form_type", [list, tuple])
+async def test_repeated_resource_is_sent_as_an_encoded_form_body(monkeypatch, custom_tls, form_type):
+    """Preserve repeated form parameters and TLS hostname across pinned address fallback."""
     # First-Party
     from mcpgateway.services.oauth_manager import OAuthManager
 
     sent = {}
+    attempted_urls = []
 
     class _Client:
         async def __aenter__(self):
@@ -273,17 +408,34 @@ async def test_repeated_resource_is_sent_as_an_encoded_form_body(monkeypatch):
             return False
 
         async def post(self, url, **kwargs):
+            attempted_urls.append(url)
+            if len(attempted_urls) == 1:
+                raise httpx.ConnectError("Connection refused")
             sent.update(kwargs)
             return MagicMock()
 
-    pinned = MagicMock()
-    pinned.pin = lambda url: url
-    pinned.apply_headers = lambda headers: dict(headers)
-    pinned.extensions = {}
+    pinned = PinnedTarget(
+        validated_url="https://idp.example.com/token",
+        hostname="idp.example.com",
+        original_authority="idp.example.com",
+        resolved_ips=("203.0.113.1", "203.0.113.2"),
+    )
     monkeypatch.setattr("mcpgateway.services.oauth_manager.resolve_pinned_target", AsyncMock(return_value=pinned))
     monkeypatch.setattr("mcpgateway.services.oauth_manager.get_isolated_http_client", lambda **_kwargs: _Client())
 
-    await OAuthManager()._post_token_request("https://idp.example.com/token", [("grant_type", "client_credentials"), ("resource", "https://a"), ("resource", "https://b")])
+    if custom_tls:
+        monkeypatch.setattr("mcpgateway.services.oauth_manager.get_cached_ssl_context", lambda *_args, **_kwargs: object())
+        monkeypatch.setattr("mcpgateway.services.oauth_manager.httpx.AsyncClient", lambda **_kwargs: _Client())
+
+    await OAuthManager()._post_token_request(
+        "https://idp.example.com/token",
+        form_type([("grant_type", "client_credentials"), ("resource", "https://a"), ("resource", "https://b")]),
+        ca_certificate="custom-ca" if custom_tls else None,
+    )
+
+    assert attempted_urls == ["https://203.0.113.1/token", "https://203.0.113.2/token"]
+    assert sent["headers"]["Host"] == "idp.example.com"
+    assert sent["extensions"] == {"sni_hostname": "idp.example.com"}
 
     assert sent["content"] == "grant_type=client_credentials&resource=https%3A%2F%2Fa&resource=https%3A%2F%2Fb"
     assert sent["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
