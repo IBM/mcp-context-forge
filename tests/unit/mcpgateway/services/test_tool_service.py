@@ -3017,7 +3017,7 @@ class TestToolService:
 
     @pytest.mark.asyncio
     async def test_invoke_tool_rest_post_form_urlencoded_with_query_mapping(self, tool_service, mock_tool, mock_global_config_obj, test_db):
-        """Form-urlencoded POST with query_mapping should send mapped params in the form body, not as query string."""
+        """Form-urlencoded POST with query_mapping sends mapped params on the query string and the other arguments in the form body."""
         mock_tool.integration_type = "REST"
         mock_tool.request_type = "POST"
         mock_tool.jsonpath_filter = ""
@@ -3042,14 +3042,11 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
             patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
         ):
-            await tool_service.invoke_tool(test_db, "test_tool", {"search": "hello"}, request_headers=None)
+            await tool_service.invoke_tool(test_db, "test_tool", {"search": "hello", "comment": "body"}, request_headers=None)
 
             call_kwargs = tool_service._http_client.request.call_args
-            # query_mapping renames "search" -> "q"; mapped payload is form-encoded in the body
-            # along with the URL's static query params (merged via apply_mapping_into_target)
-            assert call_kwargs.kwargs.get("data") == {"q": "hello", "static_key": "preserved"}
-            # When query_mapping is set, _url_query_params is None (params not forwarded separately)
-            assert call_kwargs.kwargs.get("params") is None
+            assert call_kwargs.kwargs.get("data") == {"comment": "body"}
+            assert call_kwargs.kwargs.get("params") == {"static_key": "preserved", "q": "hello"}
 
     @pytest.mark.asyncio
     async def test_invoke_tool_rest_decrypts_encrypted_custom_headers(self, tool_service, mock_tool, mock_global_config_obj, test_db):
@@ -6730,11 +6727,12 @@ class TestToolService:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("tool_query_mapping", "tool_header_mapping", "expected_json", "expected_headers"),
+        ("tool_query_mapping", "tool_header_mapping", "expected_json", "expected_params", "expected_headers"),
         [
             (
                 {"query": "mapped_query"},
                 {"query": "X-Mapped-Query"},
+                {},
                 {"existing": "1", "mapped_query": "test"},
                 {"Content-Type": "application/json", "X-Mapped-Query": "test"},
             ),
@@ -6744,18 +6742,21 @@ class TestToolService:
                 None,
                 None,
                 {"query": "test"},  # Only input args, URL query params stay in URL
+                None,
                 {"Content-Type": "application/json"},
             ),
             (
                 {"query": "mapped_query"},
                 None,
+                {},
                 {"existing": "1", "mapped_query": "test"},
                 {"Content-Type": "application/json"},
             ),
             (
                 None,
                 {"query": "X-Query"},
-                {"query": "test", "existing": "1"},
+                {},
+                {"existing": "1"},
                 {"Content-Type": "application/json", "X-Query": "test"},
             ),
             # Empty dict mappings also preserve query params in URL (same as None)
@@ -6763,6 +6764,7 @@ class TestToolService:
                 {},
                 {},
                 {"query": "test"},  # Only input args, URL query params stay in URL
+                None,
                 {"Content-Type": "application/json"},
             ),
         ],
@@ -6776,6 +6778,7 @@ class TestToolService:
         tool_query_mapping,
         tool_header_mapping,
         expected_json,
+        expected_params,
         expected_headers,
     ):
         """invoke_tool should apply query_mapping and header_mapping through apply_mapping_into_target."""
@@ -6803,7 +6806,7 @@ class TestToolService:
             await tool_service.invoke_tool(test_db, "test_tool", {"query": "test"}, request_headers=None)
 
         # When both mappings are None or empty dict, query params stay in URL (signed URL support)
-        # When mappings have actual values, query params are extracted and merged into body
+        # When mappings have actual values, query params go to params= and mapped arguments leave the body
         has_query_mapping = tool_query_mapping is not None and tool_query_mapping != {}
         has_header_mapping = tool_header_mapping is not None and tool_header_mapping != {}
 
@@ -6816,12 +6819,12 @@ class TestToolService:
                 headers=expected_headers,
             )
         else:
-            # Mappings present - query params extracted and merged into body
             tool_service._http_client.request.assert_called_once_with(
                 "POST",
                 "http://example.com/tools/test",
                 json=expected_json,
                 headers=expected_headers,
+                params=expected_params,
             )
 
     @pytest.mark.asyncio
@@ -6885,9 +6888,109 @@ class TestToolService:
         tool_service._http_client.request.assert_called_once_with(
             "POST",
             "http://example.com/tools/42/detail",
-            json={"other": "val", "existing": "1"},
+            json={"other": "val"},
             headers={"Content-Type": "application/json", "X-Resource-Id": "42"},
+            params={"existing": "1"},
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("request_type", ["POST", "PUT", "PATCH", "DELETE"])
+    async def test_invoke_tool_rest_mapped_arguments_leave_body(self, tool_service, mock_tool, mock_global_config_obj, test_db, request_type):
+        """Non-GET calls send path, query, header and body arguments each to their own location."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = request_type
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+        mock_tool.url = "http://example.com/users/{user_id}/items?static=1"
+        mock_tool.query_mapping = {"dry_run": "dryRun"}
+        mock_tool.header_mapping = {"tenant": "X-Tenant"}
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"result": "ok"})
+        tool_service._http_client.request.return_value = mock_response
+
+        with (
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
+        ):
+            arguments = {"user_id": "7", "dry_run": True, "tenant": "t1", "name": "n", "qty": 2}
+            await tool_service.invoke_tool(test_db, "test_tool", arguments, request_headers=None)
+
+        tool_service._http_client.request.assert_called_once_with(
+            request_type,
+            "http://example.com/users/7/items",
+            json={"name": "n", "qty": 2},
+            headers={"Content-Type": "application/json", "X-Tenant": "t1"},
+            params={"static": "1", "dryRun": True},
+        )
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_rest_get_header_mapping_keeps_argument_out_of_query(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A GET argument mapped to a header is not also sent on the query string."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "GET"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+        mock_tool.url = "http://example.com/search?existing=1"
+        mock_tool.query_mapping = None
+        mock_tool.header_mapping = {"tenant": "X-Tenant"}
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"result": "ok"})
+        tool_service._http_client.get.return_value = mock_response
+
+        with (
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
+        ):
+            await tool_service.invoke_tool(test_db, "test_tool", {"tenant": "t1", "q": "beds"}, request_headers=None)
+
+        tool_service._http_client.get.assert_called_once_with(
+            "http://example.com/search",
+            params={"q": "beds", "existing": "1"},
+            headers={"Content-Type": "application/json", "X-Tenant": "t1"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_rest_multipart_query_mapping_keeps_body_arguments(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """Multipart POST with query_mapping sends mapped params on the query string and the other arguments as form parts."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+        mock_tool.url = "http://example.com/upload"
+        mock_tool.headers = {"Content-Type": "multipart/form-data"}
+        mock_tool.query_mapping = {"overwrite": "overwrite"}
+        mock_tool.header_mapping = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"ok": True})
+        tool_service._http_client.request = AsyncMock(return_value=mock_response)
+
+        with (
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
+        ):
+            await tool_service.invoke_tool(test_db, "test_tool", {"overwrite": "true", "title": "doc"}, request_headers=None)
+
+        call_kwargs = tool_service._http_client.request.call_args
+        assert call_kwargs.kwargs.get("files") == {"title": (None, "doc")}
+        assert call_kwargs.kwargs.get("params") == {"overwrite": "true"}
 
 
 # --------------------------------------------------------------------------- #

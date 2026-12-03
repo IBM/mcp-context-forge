@@ -51,6 +51,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Changed
+
+- **Breaking: REST tools send mapped arguments to their mapped location** ([#7781](https://github.com/IBM/mcp-context-forge/issues/7781)) - Behavior change for `POST`, `PUT`, `PATCH` and `DELETE` tools with `query_mapping` or `header_mapping`. Before, the gateway put the mapped query values and the tool URL query string into the request body, and dropped every unmapped argument. Now mapped query values and the URL query string go to the query string, mapped header values go only to headers, and the other arguments form the body. JSON, form-urlencoded and multipart bodies follow the same rule. A `GET` argument mapped to a header is no longer also sent on the query string. Tools without mappings do not change, so signed URLs still work. This is deliberate: the old behavior dropped the request body, and the docs describe `query_mapping` as a mapping for query parameters. Tools that used `query_mapping` to rename body fields must move those fields out of `query_mapping`.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
