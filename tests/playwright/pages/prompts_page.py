@@ -228,7 +228,7 @@ class PromptsPage(BasePage):
             Number of visible prompt rows
         """
         self.page.wait_for_selector("#prompts-table-body", state="attached")
-        return self.prompt_rows.locator(":visible").count()
+        return self.prompt_rows.filter(visible=True).count()
 
     # ==================== Prompt Modal Interactions ====================
 
