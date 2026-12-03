@@ -1825,6 +1825,8 @@ async def test_handshake_uses_gateway_tls_credentials(user_ctx, db_session, ca_c
     gateway = _mock_gateway(transport="STREAMABLEHTTP", ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
     if encrypted:
         gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret("key-pem")
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials"}
     db_session.execute.return_value.scalars.return_value.first.return_value = gateway
 
     request = GatewayHandshakeRequest(base_url="https://example.com", path="/mcp", headers={})
@@ -1832,19 +1834,39 @@ async def test_handshake_uses_gateway_tls_credentials(user_ctx, db_session, ca_c
     transport_cm, session = _mock_sdk_session()
     ssl_context = ssl.create_default_context()
 
-    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient:
-        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl:
-            with patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm):
-                with patch("mcpgateway.services.gateway_service.ClientSession", return_value=session):
-                    with patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport:
-                        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient,
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl,
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+        patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token", new_callable=AsyncMock, return_value="test-token") as get_token,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
 
     assert result.success is True
+    assert result.credential_source == "stored"
+    if encrypted:
+        get_token.assert_awaited_once_with(gateway.oauth_config, ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
     mock_ssl.assert_called_once_with(ca_certificate, client_cert="client-pem", client_key="key-pem")
     assert mock_transport.call_args.kwargs["verify"] is ssl_context
     # The stateless discover probe runs first, so it needs the same TLS settings or it fails
     # the handshake before the SDK client is ever built.
     assert mock_resilient.call_args.kwargs["client_args"]["verify"] is ssl_context
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_allowlist")
+async def test_handshake_reports_invalid_tls_material(user_ctx, db_session):
+    """Return a transport failure when the stored key cannot load."""
+    db_session.execute.return_value.scalars.return_value.first.return_value = _mock_gateway(client_cert="client-pem", client_key="key-pem")
+    request = GatewayHandshakeRequest(base_url="https://example.com")
+    with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", side_effect=ValueError("private diagnostic")), patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failure_class == "transport"
+    assert "private diagnostic" not in result.error
+    client.assert_not_called()
 
 
 @pytest.mark.asyncio

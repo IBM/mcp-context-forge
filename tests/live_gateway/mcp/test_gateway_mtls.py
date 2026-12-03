@@ -88,11 +88,11 @@ def certificates(tmp_path):
 
 
 @pytest.fixture
-def gateway_environment(certificates, tmp_path):
+def gateway_environment(certificates, tmp_path, request):
     """Trust the test CA through the process trust store, without gateway CA configuration."""
     return {
         "TMPDIR": str(tmp_path),
-        "SSL_CERT_FILE": str(certificates[0]),
+        **({"SSL_CERT_FILE": str(certificates[0])} if getattr(request, "param", True) else {}),
         "ARGON2ID_TIME_COST": "1",
         "ARGON2ID_MEMORY_COST": "1024",
         "MCP_CLIENT_CONNECT_MODE": "legacy",
@@ -186,6 +186,7 @@ def test_mtls_without_gateway_ca(isolated_gateway, upstream, certificates):
     response = client.post("/v1/mcp-servers/test-handshake", json=handshake)
     assert response.status_code == 200, response.text
     assert response.json()["success"], response.text
+    assert response.json()["credentialSource"] == "stored"
     response = client.post("/v1/mcp-servers/test-handshake", json={**handshake, "credential_mode": "candidate_only"})
     assert response.status_code == 200, response.text
     assert not response.json()["success"], response.text
@@ -196,3 +197,14 @@ def test_mtls_without_gateway_ca(isolated_gateway, upstream, certificates):
         assert "error" not in response.json(), response.text
         assert not response.json()["result"].get("isError"), response.text
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("gateway_environment", [False], indirect=True)
+def test_registration_rejects_untrusted_server(isolated_gateway, gateway_environment, upstream, certificates):
+    """Reject the server when its CA is absent from the gateway trust store."""
+    client, _, _, _ = isolated_gateway
+    url, calls = upstream
+    _, _, _, cert, key = certificates
+    result = client.post("/gateways", json={"name": "untrusted", "url": url, "transport": "STREAMABLEHTTP", "client_cert": cert.read_text(), "client_key": key.read_text()})
+    assert result.status_code == 502, result.text
+    assert not calls

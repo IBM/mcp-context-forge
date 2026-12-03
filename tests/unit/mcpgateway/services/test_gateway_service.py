@@ -12715,6 +12715,20 @@ class TestGatewayHandshakeLegacyDiscoverSkip:
 
 class TestMtlsWithoutCustomCa:
     @pytest.mark.asyncio
+    async def test_health_check_records_invalid_tls_material(self, gateway_service):
+        """Count a TLS setup failure before opening a connection."""
+        gateway = _make_gateway(id="mtls-health", reachable=True, url="https://example.com/mcp", client_cert="client-pem", client_key=None)
+        with (
+            patch.object(gateway_service, "_handle_gateway_failure", new_callable=AsyncMock) as failure,
+            patch("mcpgateway.services.gateway_service.build_client_ssl_context", side_effect=ValueError("private diagnostic")),
+            patch("mcpgateway.services.gateway_service.get_isolated_http_client") as client,
+        ):
+            await gateway_service._check_single_gateway_health(gateway)
+        failure.assert_awaited_once()
+        assert str(failure.await_args.kwargs["error"]) == "The gateway TLS configuration could not be loaded"
+        client.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_health_check_sends_client_cert_without_custom_ca(self, gateway_service, monkeypatch):
         """Health check presents the client identity even with no custom CA configured."""
         encryption = get_encryption_service(settings.auth_encryption_secret)

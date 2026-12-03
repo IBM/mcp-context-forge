@@ -6784,9 +6784,10 @@ class ToolService(BaseService):
 
                         ctx = build_client_ssl_context(
                             gateway_url,
-                            gateway_ca_cert if valid else None,
+                            gateway_ca_cert,
                             client_cert=client_cert_value,
                             client_key=client_key_value,
+                            ca_signature_valid=valid,
                         )
 
                         # Use effective_timeout for read operations if not explicitly overridden by caller

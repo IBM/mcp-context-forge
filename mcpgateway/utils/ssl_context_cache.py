@@ -249,6 +249,8 @@ def build_client_ssl_context(
     ca_certificate: str | bytes | None,
     client_cert: str | None = None,
     client_key: str | None = None,
+    *,
+    ca_signature_valid: bool = True,
 ) -> ssl.SSLContext | None:
     """Build the SSL context for an outbound connection, or None to use the caller's default.
 
@@ -261,13 +263,14 @@ def build_client_ssl_context(
         ca_certificate: Optional custom CA certificate in PEM format.
         client_cert: Optional client certificate path or PEM for mTLS.
         client_key: Optional client private key path or PEM for mTLS.
+        ca_signature_valid: Whether the configured CA passed the caller's signature check.
 
     Returns:
         A configured SSL context, or None when the caller's default verification
         behaviour should apply.
 
     Raises:
-        ValueError: If an HTTPS connection has an incomplete client certificate and key pair.
+        ValueError: If the credential pair is incomplete or its configured CA failed signature verification.
 
     Examples:
         Plaintext targets and targets with no TLS material configured need no context:
@@ -295,6 +298,10 @@ def build_client_ssl_context(
     if url and url.lower().startswith("http://"):
         return None
 
+    if ca_certificate and not ca_signature_valid:
+        if client_cert or client_key:
+            raise ValueError("Cannot use client credentials with an unverified CA certificate")
+        return None
     if not (ca_certificate or client_cert or client_key):
         return None
 

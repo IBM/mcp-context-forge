@@ -6208,12 +6208,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 except Exception:
                     logger.debug("client_key decryption skipped during health check")
 
-            ssl_context = build_client_ssl_context(
-                gateway_url,
-                gateway_ca_certificate if valid else None,
-                client_cert=health_client_cert,
-                client_key=_hc_client_key,
-            )
+            try:
+                ssl_context = build_client_ssl_context(gateway_url, gateway_ca_certificate, client_cert=health_client_cert, client_key=_hc_client_key, ca_signature_valid=valid)
+            except (OSError, ValueError):
+                error = GatewayCredentialError("The gateway TLS configuration could not be loaded")
+                if span:
+                    set_span_attribute(span, "health.status", "unhealthy")
+                    set_span_error(span, error)
+                await self._handle_gateway_failure(gateway, error=error, auth_query_params=auth_query_params_decrypted)
+                return
 
             def get_httpx_client_factory(
                 headers: dict[str, str] | None = None,
@@ -6303,7 +6306,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                     gateway_name=gateway_name,
                                     ca_certificate=gateway.ca_certificate,
                                     client_cert=gateway.client_cert,
-                                    client_key=gateway.client_key,
+                                    client_key=_hc_client_key,
                                 )
                             except Exception as e:
                                 if span:
@@ -6324,7 +6327,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             # For Client Credentials flow, get token directly
                             try:
                                 access_token = await self.oauth_manager.get_access_token(
-                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key
+                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=_hc_client_key
                                 )
                                 headers["Authorization"] = f"Bearer {access_token}"
                             except Exception as e:
@@ -10349,6 +10352,19 @@ async def _test_gateway_handshake(
     # A form-supplied Authorization header replaces stored credentials, so don't fail the
     # handshake on an unobtainable stored OAuth token the caller is not going to use.
     form_supplies_authorization = any(key.lower() == "authorization" for key in form_headers)
+    handshake_verify: Any = get_default_verify()
+    handshake_client_key = None
+    if gateway:
+        try:
+            if not candidate_only and gateway.client_key and (validated_base_url.lower().startswith("https://") or gateway.auth_type == "oauth"):
+                handshake_client_key = await get_encryption_service(settings.auth_encryption_secret).decrypt_secret_or_plaintext_async(gateway.client_key)
+            handshake_ctx = build_client_ssl_context(validated_base_url, gateway.ca_certificate, client_cert=None if candidate_only else gateway.client_cert, client_key=handshake_client_key)
+        except (OSError, ValueError):
+            return _failure("transport", "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key.")
+        if handshake_ctx is not None:
+            handshake_verify = handshake_ctx
+            if not candidate_only and gateway.client_cert:
+                credential_source = "stored"
     if strict:
         if gateway is None or gateway.auth_type != "oauth" or not gateway.oauth_config or gateway.oauth_config.get("grant_type") != "authorization_code":
             raise _PostAuthorizationFailure("unsupported_auth", "gateway")
@@ -10392,7 +10408,7 @@ async def _test_gateway_handshake(
                 headers["Authorization"] = f"Bearer {access_token}"
             else:
                 oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
-                access_token = await oauth_manager.get_access_token(gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key)
+                access_token = await oauth_manager.get_access_token(gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=handshake_client_key)
                 headers["Authorization"] = f"Bearer {access_token}"
             credential_source = "stored"
         except Exception as e:
@@ -10433,20 +10449,6 @@ async def _test_gateway_handshake(
         headers.update(form_headers)
         if candidate_only or "authorization" in form_header_keys or overridden_stored_keys:
             credential_source = "form"
-
-    handshake_verify: Any = get_default_verify()
-    if gateway:
-        handshake_client_key = None if candidate_only else gateway.client_key
-        if handshake_client_key and not validated_base_url.lower().startswith("http://"):
-            handshake_client_key = get_encryption_service(settings.auth_encryption_secret).decrypt_secret_or_plaintext(handshake_client_key)
-        handshake_ctx = build_client_ssl_context(
-            validated_base_url,
-            gateway.ca_certificate,
-            client_cert=None if candidate_only else gateway.client_cert,
-            client_key=handshake_client_key,
-        )
-        if handshake_ctx is not None:
-            handshake_verify = handshake_ctx
 
     def get_httpx_client_factory(
         headers: Optional[Dict[str, str]] = None,

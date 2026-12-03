@@ -437,3 +437,15 @@ def test_build_client_ssl_context_rejects_incomplete_mtls(client_cert, client_ke
         with pytest.raises(ValueError, match="mTLS requires both"):
             ssl_context_cache.build_client_ssl_context("https://api.example.com", None, client_cert=client_cert, client_key=client_key)
     mock_create.assert_not_called()
+
+
+@pytest.mark.parametrize("client_cert,client_key", [(None, None), ("client-cert", "client-key")])
+def test_build_client_ssl_context_rejected_ca_signature(client_cert, client_key):
+    """Preserve default verification for plain TLS and reject client credentials if the CA signature failed."""
+    with patch.object(ssl_context_cache, "get_cached_ssl_context") as build:
+        if client_cert:
+            with pytest.raises(ValueError, match="unverified CA"):
+                ssl_context_cache.build_client_ssl_context("https://example.com", "custom-ca", client_cert, client_key, ca_signature_valid=False)
+        else:
+            assert ssl_context_cache.build_client_ssl_context("https://example.com", "custom-ca", ca_signature_valid=False) is None
+    build.assert_not_called()
