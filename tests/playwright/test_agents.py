@@ -307,11 +307,6 @@ class TestAgentsUI:
 
         # Search for a common tag (based on test data: "test", "automation", "ai")
         agents_page.search_agents("test")
-
-        # Wait for search to filter
-        agents_page.page.wait_for_timeout(1000)
-
-        # Verify search input has the value
         expect(agents_page.agents_search_input).to_have_value("test")
 
     def test_clear_search_functionality(self, agents_page: AgentsPage):
@@ -330,11 +325,9 @@ class TestAgentsUI:
         agents_page.search_agents("test")
         expect(agents_page.agents_search_input).to_have_value("test")
 
-        # Clear the search
         agents_page.clear_search()
-
-        # Verify search input is cleared
         expect(agents_page.agents_search_input).to_have_value("")
+        expect(agents_page.agent_rows).not_to_have_count(0)
 
     def test_search_with_no_results(self, agents_page: AgentsPage):
         """Test searching with a term that returns no results."""
@@ -350,12 +343,8 @@ class TestAgentsUI:
 
         # Search for something that won't match
         agents_page.search_agents("xyznonexistentag999")
-
-        # Wait for search to filter
-        agents_page.page.wait_for_timeout(1000)
-
-        # Verify search input has the value
         expect(agents_page.agents_search_input).to_have_value("xyznonexistentag999")
+        expect(agents_page.agent_rows).to_have_count(0)
 
     @pytest.mark.slow
     def test_create_agent_no_auth(self, agents_page: AgentsPage, test_agent_data: Dict[str, Any]):
