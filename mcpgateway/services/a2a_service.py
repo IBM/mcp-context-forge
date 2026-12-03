@@ -3788,10 +3788,10 @@ class A2AAgentService(BaseService):
         )
 
         # First-Party
-        from mcpgateway.plugins.gateway_plugin_manager import make_context_id  # pylint: disable=import-outside-toplevel
+        from mcpgateway.plugins.gateway_plugin_manager import make_agent_context_id, make_context_id  # pylint: disable=import-outside-toplevel
         from mcpgateway.schemas import A2A_AGENT_METADATA, PydanticA2AAgent  # pylint: disable=import-outside-toplevel
 
-        agent_context_id = make_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id
+        agent_context_id = make_agent_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id
         plugin_manager = await self._get_plugin_manager(agent_context_id)
         context_table: Dict[str, Any] = {}
         plugin_returned_headers: Optional[Dict[str, str]] = None
@@ -3799,7 +3799,7 @@ class A2AAgentService(BaseService):
         # Build GlobalContext for plugin hooks
         global_context = GlobalContext(
             request_id=correlation_id or "",
-            server_id=agent_context_id if agent_team_id else agent_id,
+            server_id=make_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id,
             tenant_id=agent_team_id if agent_team_id and isinstance(agent_team_id, str) else None,
             user=user_email,
         )
