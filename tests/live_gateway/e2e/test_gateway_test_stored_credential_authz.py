@@ -328,7 +328,7 @@ def test_developer_cannot_select_host_client_credentials(isolated_gateway: _Gate
     team = None
     try:
         team = _request_json(admin, "POST", "/teams/", json={"name": "mtls-policy", "visibility": "private"})
-        _request_json(admin, "POST", f"/teams/{team['id']}/members", json={"email": email, "role": "member"})
+        _request_json(admin, "POST", f"/teams/{team['id']}/members", json={"email": email, "role": "owner"})
         roles = _request_json(admin, "GET", "/rbac/roles")
         role = next(role for role in roles if role["name"] == "developer" and role["scope"] == "team")
         _request_json(admin, "POST", f"/rbac/users/{email}/roles", json={"role_id": role["id"], "scope": "team", "scope_id": team["id"]})
@@ -361,6 +361,25 @@ def test_developer_cannot_select_host_client_credentials(isolated_gateway: _Gate
                 stored = _request_json(developer, "GET", f"/gateways/{gateway_id}")
                 for field in ("description", "client_cert", "clientCert"):
                     assert stored.get(field) == before.get(field)
+            finally:
+                admin.delete(f"/gateways/{gateway_id}")
+
+            created = _request_json(
+                admin,
+                "POST",
+                "/gateways",
+                json={**body, "name": "retained-config", "url": upstream_url + "/retained", "client_cert": "/operator/client.crt", "client_key": "/operator/client.key"},
+                expected=(200, 202),
+            )
+            gateway_id = created["id"]
+            try:
+                before = _request_json(admin, "GET", f"/gateways/{gateway_id}")
+                for update in ({"url": upstream_url + "/replacement"}, {"ca_certificate": certificate}):
+                    response = developer.put(f"/gateways/{gateway_id}", json=update)
+                    assert response.status_code == 403, response.text
+                    assert "platform administrator" in response.text
+                stored = _request_json(admin, "GET", f"/gateways/{gateway_id}")
+                assert stored["url"] == before["url"]
             finally:
                 admin.delete(f"/gateways/{gateway_id}")
     finally:

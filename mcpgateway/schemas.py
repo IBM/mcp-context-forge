@@ -4775,8 +4775,8 @@ class GatewayRead(BaseModelWithConfigDict):
     ca_certificate: Optional[str] = Field(default=None, description="Custom CA certificate for TLS verification")
     ca_certificate_sig: Optional[str] = Field(default=None, description="Signature of the custom CA certificate")
     signing_algorithm: Optional[str] = Field(default="ed25519", description="Algorithm used for signing the CA certificate")
-    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
-    client_key: Optional[str] = Field(default=None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
+    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate as inline PEM or a filesystem reference")
+    client_key: Optional[str] = Field(default=None, description="Masked client TLS key when configured")
     # Authorizations
     auth_type: Optional[str] = Field(None, description="auth_type: basic, bearer, authheaders, oauth, query_param, or None")
     auth_value: Optional[str] = Field(None, description="auth value: username/password or token or custom headers")

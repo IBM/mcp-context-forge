@@ -1584,11 +1584,13 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             client_cert: Client certificate as inline PEM or a filesystem path.
             client_key: New client key as inline PEM or a filesystem path.
             requester_email: Authenticated actor, independent of resource ownership.
-            token_teams: Normalized token scope. Omitted scope means public-only.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Raises:
             PermissionError: If the actor cannot configure host-resident credentials.
         """
+
         if not client_credentials_use_paths(client_cert, client_key):
             return
 
@@ -2676,7 +2678,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             initialize_timeout (Optional[float]): Timeout in seconds for gateway initialization.
             user_id (Optional[str]): Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
             import_requires_credentials: Save pending until destination credentials are supplied.
-            token_teams: Normalized token scope. Omitted scope means public-only.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Created gateway information
@@ -3254,6 +3257,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 component="gateway_service",
                 user_id=user_id or created_by,
                 user_email=owner_email,
+                resource_type="gateway",
+                custom_fields={"gateway_name": gateway.name},
             )
             raise denied.exceptions[0]
         except* ValueError as ve:  # pragma: no mutate
@@ -3867,7 +3872,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             import_clear_credentials: Clear destination credentials before applying an imported origin.
             user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
             import_platform_admin: Verified unrestricted administrator for this import update.
-            token_teams: Normalized token scope. Omitted scope means public-only.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Updated gateway information
@@ -3906,14 +3912,33 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 if not await permission_service.check_resource_ownership(user_email, gateway):
                     raise PermissionError("Only the owner can update this gateway")
 
+            submitted_cert = gateway_update.client_cert
+            if submitted_cert == gateway.client_cert:
+                submitted_cert = None
+            submitted_key = gateway_update.client_key
+            if submitted_key == settings.masked_auth_value:
+                submitted_key = None
+            await self._enforce_mtls_path_admin_only(db, submitted_cert, submitted_key, user_email or modified_by, token_teams)
+
             if gateway.enabled or include_inactive:
-                submitted_cert = gateway_update.client_cert
-                if submitted_cert == gateway.client_cert:
-                    submitted_cert = None
-                submitted_key = gateway_update.client_key
-                if submitted_key == settings.masked_auth_value:
-                    submitted_key = None
-                await self._enforce_mtls_path_admin_only(db, submitted_cert, submitted_key, user_email or modified_by, token_teams)
+                destination_changed = self._is_destination_changing(
+                    gateway_update,
+                    gateway_update.url is not None and self.normalize_url(str(gateway_update.url)) != gateway.url,
+                    gateway.transport,
+                    gateway.ca_certificate,
+                    gateway.client_cert,
+                )
+                if destination_changed and not import_clear_credentials:
+                    effective_cert = gateway_update.client_cert if gateway_update.client_cert is not None else gateway.client_cert
+                    effective_key = gateway_update.client_key
+                    if effective_key is None or effective_key == settings.masked_auth_value:
+                        effective_key = gateway.client_key
+                        if effective_cert and effective_key:
+                            encryption = get_encryption_service(settings.auth_encryption_secret)
+                            effective_key = encryption.decrypt_secret_or_plaintext(effective_key)
+                    if effective_cert and effective_key:
+                        await self._enforce_mtls_path_admin_only(db, effective_cert, effective_key, user_email or modified_by, token_teams)
+
                 auth_blocked = gateway_requires_credentials(gateway)
                 if (
                     modified_via != "import"
