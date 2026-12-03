@@ -29,8 +29,9 @@ from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import Base
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
-from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService
+from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, A2ARegistrationCleanupError
 from mcpgateway.services.encryption_service import get_encryption_service
+from mcpgateway.services.tool_service import ToolNameConflictError
 
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 
@@ -236,7 +237,7 @@ class TestA2AAgentService:
             raise RuntimeError("Tool step failed")
 
         monkeypatch.setattr("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", failed_tool_creation)
-        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: MagicMock())
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", MagicMock)
         agent = A2AAgentCreate(name="Agent", endpoint_url="https://agent.example.com")
         engine = create_engine("sqlite://")
         Base.metadata.create_all(engine)
@@ -2266,9 +2267,10 @@ class TestRegisterAgentEdgeCases:
         service.convert_agent_to_read = MagicMock(return_value=MagicMock())
 
         with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=Exception("tool fail"))):
-            with pytest.raises(A2AAgentError, match="tool could not be created"):
+            with pytest.raises(A2AAgentError, match="tool could not be created") as raised:
                 await service.register_agent(mock_db, agent_data, created_by="alice")
 
+        assert "tool fail" not in str(raised.value)
         mock_db.delete.assert_called_once_with(stored_agent)
         service.convert_agent_to_read.assert_not_called()
         audit.log_action.assert_called_once()
@@ -2289,12 +2291,54 @@ class TestRegisterAgentEdgeCases:
         audit = MagicMock()
         monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
 
-        await service._abort_registration_without_tool(mock_db, agent, Exception("tool fail"), created_by=None, created_from_ip=None, created_user_agent=None)
+        removed = await service._abort_registration_without_tool(mock_db, agent, Exception("tool fail"), created_by=None, created_from_ip=None, created_user_agent=None)
 
+        assert removed is False
         assert mock_db.rollback.call_count == 2
         audit.log_action.assert_called_once()
+        assert "stays registered without a tool" in audit.log_action.call_args.kwargs["error_message"]
         assert audit.log_action.call_args.kwargs["user_id"] == "system"
         assert audit.log_action.call_args.kwargs["team_id"] == "team-1"
+
+    async def test_register_tool_failure_never_leaks_another_teams_tool(self, service, mock_db, agent_data, monkeypatch):
+        """A name conflict with a tool of another team returns a generic message, and the log keeps the detail."""
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
+        mock_db.add = MagicMock()
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        mock_db.get.return_value = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+        conflict = ToolNameConflictError("a2a_agent", enabled=False, tool_id="secret-tool-id", visibility="team")
+
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=conflict)):
+            with pytest.raises(A2AAgentError) as raised:
+                await service.register_agent(mock_db, agent_data, created_by="alice")
+
+        message = str(raised.value)
+        assert "secret-tool-id" not in message
+        assert "Team-level" not in message
+        assert "inactive" not in message
+        assert "secret-tool-id" in audit.log_action.call_args.kwargs["error_message"]
+
+    async def test_register_reports_a_failed_cleanup_to_the_caller(self, service, mock_db, agent_data, monkeypatch):
+        """When the agent cannot be removed, the caller gets its ID and the way to repair it."""
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
+        mock_db.add = MagicMock()
+        mock_db.refresh = MagicMock()
+        mock_db.commit = MagicMock(side_effect=[None, Exception("db down")])
+        mock_db.get.return_value = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", MagicMock)
+
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=Exception("tool fail"))):
+            with pytest.raises(A2ARegistrationCleanupError, match="could not remove it"):
+                await service.register_agent(mock_db, agent_data, created_by="alice")
 
     async def test_register_query_param_disabled(self, service, mock_db, monkeypatch):
         """Query param auth disabled raises ValueError."""

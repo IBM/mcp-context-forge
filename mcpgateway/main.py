@@ -211,6 +211,7 @@ from mcpgateway.services.a2a_service import (
     A2AAgentService,
     A2ACardConflictError,
     A2ACardWriteError,
+    A2ARegistrationCleanupError,
     A2ACardRefreshThrottledError,
     A2ATaskStateError,
     raise_if_a2a_disabled,
@@ -5487,6 +5488,8 @@ async def create_a2a_agent(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except A2AAgentNameConflictError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except A2ARegistrationCleanupError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except A2AAgentError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except ValidationError as e:

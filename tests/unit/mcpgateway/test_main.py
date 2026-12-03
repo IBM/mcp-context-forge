@@ -4939,15 +4939,23 @@ class TestA2AAgentEndpoints:
         [
             ("name_conflict", 409),
             ("agent_error", 400),
+            ("tool_failure", 400),
+            ("cleanup_failure", 500),
         ],
     )
     @patch("mcpgateway.main.a2a_service")
     def test_create_a2a_agent_error_branches(self, mock_service, exc, status_code, test_client, auth_headers):
         """Test create A2A agent error handling."""
         # First-Party
-        from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError
+        from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError, A2ARegistrationCleanupError, A2ARegistrationToolError
 
-        error = A2AAgentNameConflictError("conflict") if exc == "name_conflict" else A2AAgentError("bad")
+        errors = {
+            "name_conflict": A2AAgentNameConflictError("conflict"),
+            "agent_error": A2AAgentError("bad"),
+            "tool_failure": A2ARegistrationToolError("Agent 'a' was not registered because its tool could not be created."),
+            "cleanup_failure": A2ARegistrationCleanupError("Agent 'a' (ID: 1) was registered without a tool and the gateway could not remove it."),
+        }
+        error = errors[exc]
         mock_service.register_agent = AsyncMock(side_effect=error)
         response = test_client.post("/a2a", json=_a2a_create_payload(), headers=auth_headers)
         assert response.status_code == status_code

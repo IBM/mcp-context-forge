@@ -578,6 +578,14 @@ class A2ACardWriteError(A2AAgentError):
     """Raised when the database write of a card decision fails."""
 
 
+class A2ARegistrationToolError(A2AAgentError):
+    """Raised when a registration fails because the agent tool cannot be created."""
+
+
+class A2ARegistrationCleanupError(A2ARegistrationToolError):
+    """Raised when a registration failed and the gateway could not remove the agent it had committed."""
+
+
 class A2AAgentDisabledError(A2AAgentError):
     """Raised when an invoked A2A agent is disabled."""
 
@@ -1279,8 +1287,14 @@ class A2AAgentService(BaseService):
                     db.refresh(new_agent)
                     logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
                 except Exception as tool_error:
-                    await self._abort_registration_without_tool(db, new_agent, tool_error, created_by=created_by, created_from_ip=created_from_ip, created_user_agent=created_user_agent)
-                    raise A2AAgentError(f"Agent '{new_agent.name}' was not registered because its tool could not be created: {unexpected_error_detail(tool_error)}") from tool_error
+                    agent_id, agent_name = str(new_agent.id), new_agent.name
+                    removed = await self._abort_registration_without_tool(db, new_agent, tool_error, created_by=created_by, created_from_ip=created_from_ip, created_user_agent=created_user_agent)
+                    if not removed:
+                        raise A2ARegistrationCleanupError(
+                            f"Agent '{agent_name}' (ID: {agent_id}) was registered without a tool and the gateway could not remove it. Update the agent to create the tool, or delete the agent."
+                        ) from tool_error
+                    # The tool error can describe a tool of another team, so the response omits it. The log and the audit entry keep it.
+                    raise A2ARegistrationToolError(f"Agent '{agent_name}' was not registered because its tool could not be created. Change the agent name or contact an administrator.") from tool_error
 
                 # Log A2A agent registration for lifecycle tracking
                 structured_logger.info(
@@ -1317,6 +1331,9 @@ class A2AAgentService(BaseService):
             except ValueError as ve:
                 set_span_error(span, ve)
                 raise ve
+            except A2ARegistrationToolError as registration_error:
+                set_span_error(span, registration_error)
+                raise
             except Exception as e:
                 set_span_error(span, e)
                 db.rollback()
@@ -1330,7 +1347,7 @@ class A2AAgentService(BaseService):
         created_by: Optional[str],
         created_from_ip: Optional[str],
         created_user_agent: Optional[str],
-    ) -> None:
+    ) -> bool:
         """Remove a committed agent whose tool creation failed and record the failure.
 
         Args:
@@ -1340,15 +1357,20 @@ class A2AAgentService(BaseService):
             created_by: Username that requested the registration.
             created_from_ip: IP address of the requester.
             created_user_agent: User agent of the requester.
+
+        Returns:
+            ``True`` when the agent was removed, ``False`` when the removal failed and the agent stays registered.
         """
         agent_id, agent_name, team_id, owner_email = str(agent.id), agent.name, agent.team_id, agent.owner_email
         logger.warning("Failed to create tool for A2A agent %s: %s", agent_name, tool_error)
         db.rollback()
+        removed = True
         try:
             db.delete(db.get(DbA2AAgent, agent_id))
             db.commit()
         except Exception as cleanup_error:
             db.rollback()
+            removed = False
             logger.error("Failed to remove A2A agent %s after tool creation failed; the agent has no tool: %s", agent_id, cleanup_error)
         try:
             a2a_stats_cache.invalidate()
@@ -1367,8 +1389,9 @@ class A2AAgentService(BaseService):
             client_ip=created_from_ip,
             user_agent=created_user_agent,
             success=False,
-            error_message=f"Tool creation failed: {tool_error}",
+            error_message=f"Tool creation failed: {tool_error}" + ("" if removed else ". The agent could not be removed and stays registered without a tool."),
         )
+        return removed
 
     @staticmethod
     async def _fetch_registration_card(
