@@ -474,6 +474,23 @@ class TestUpsertBinding:
 
 
 class TestListBindings:
+    def test_filter_by_agent_name(self, service, db_session):
+        for name in ("agent_a", "agent_b", "*"):
+            service.upsert_binding(
+                db=db_session,
+                team_id="team-a",
+                agent_name=name,
+                plugin_id="OutputLengthGuardPlugin",
+                mode="enforce",
+                priority=50,
+                config={},
+                on_error=None,
+                caller_email="admin@example.com",
+            )
+        result, total = service.list_bindings(db_session, agent_name="agent_a")
+        assert [b.agent_name for b in result] == ["agent_a"]
+        assert total == 1
+
     def test_list_all_when_empty(self, service, db_session):
         result, total = service.list_bindings(db_session)
         assert result == []

@@ -500,6 +500,46 @@ class TestA2APluginBindingsAdmin:
         assert remaining_total == 0
 
     @pytest.mark.asyncio
+    async def test_create_invalidates_agent_cache_after_commit(self, mock_request, user_ctx, db_session):
+        mock_request.form = AsyncMock(
+            return_value={"team_id": "team-a", "agent_name": "agent_x", "plugin_id": "OutputLengthGuardPlugin", "mode": "enforce", "priority": "50", "on_error": "", "config": "{}"}
+        )
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock) as invalidate:
+            response = await admin_create_a2a_plugin_binding(request=mock_request, db=db_session, user=user_ctx)
+
+        assert response.status_code == 200
+        (bindings,) = invalidate.await_args.args
+        assert [(b.team_id, b.agent_name) for b in bindings] == [("team-a", "agent_x")]
+
+    @pytest.mark.asyncio
+    async def test_create_succeeds_when_invalidation_fails(self, mock_request, user_ctx, db_session):
+        mock_request.form = AsyncMock(
+            return_value={"team_id": "team-a", "agent_name": "agent_x", "plugin_id": "OutputLengthGuardPlugin", "mode": "enforce", "priority": "50", "on_error": "", "config": "{}"}
+        )
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock, side_effect=RuntimeError("redis down")):
+            response = await admin_create_a2a_plugin_binding(request=mock_request, db=db_session, user=user_ctx)
+
+        assert response.status_code == 200
+        _, total = A2AAgentPluginBindingService().list_bindings(db_session)
+        assert total == 1
+
+    @pytest.mark.asyncio
+    async def test_delete_invalidates_agent_cache_and_survives_failure(self, mock_request, user_ctx, db_session):
+        svc = A2AAgentPluginBindingService()
+        svc.upsert_binding(
+            db=db_session, team_id="team-a", agent_name="*", plugin_id="OutputLengthGuardPlugin", mode="enforce", priority=50, config={}, on_error=None, caller_email="admin@example.com"
+        )
+        binding = svc.list_bindings(db_session)[0][0]
+
+        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock, side_effect=RuntimeError("redis down")) as invalidate:
+            response = await admin_delete_a2a_plugin_binding(request=mock_request, binding_id=binding.id, db=db_session, user=user_ctx)
+
+        assert response.status_code == 200
+        (deleted,) = invalidate.await_args.args
+        assert [(b.team_id, b.agent_name) for b in deleted] == [("team-a", "*")]
+        assert svc.list_bindings(db_session)[1] == 0
+
+    @pytest.mark.asyncio
     async def test_delete_not_found(self, mock_request, user_ctx, db_session):
         response = await admin_delete_a2a_plugin_binding(
             request=mock_request,

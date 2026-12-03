@@ -603,6 +603,49 @@ class TestA2AInvokePreHook:
                 )
 
 
+class TestA2AInvokePluginContext:
+    """The invoke path resolves plugins through the agent context, never the tool context."""
+
+    @pytest.mark.parametrize("team_id", ["team-a", None])
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    async def test_invoke_uses_agent_context_id(
+        self,
+        mock_get_for_update,
+        mock_get_client,
+        mock_fresh_db,
+        mock_metrics_buffer_fn,
+        team_id,
+        service,
+        mock_db,
+        mock_agent,
+    ):
+        """A team agent uses the agent-prefixed ID; a teamless agent uses its bare ID. server_id keeps its shape."""
+        mock_agent.team_id = team_id
+        pm = _make_plugin_manager()
+        mock_get_for_update.return_value = mock_agent
+        mock_client = AsyncMock()
+        mock_response = MagicMock(status_code=200)
+        mock_response.json.return_value = {"result": "ok"}
+        mock_client.post.return_value = mock_response
+        mock_get_client.return_value = mock_client
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_buffer_fn.return_value = MagicMock()
+        mock_db.execute.return_value.scalar_one_or_none.return_value = mock_agent.id
+        get_pm = AsyncMock(return_value=pm)
+
+        with patch.object(service, "_get_plugin_manager", get_pm), patch("mcpgateway.services.a2a_service.get_correlation_id", return_value="test-req-id"):
+            await service.invoke_agent(mock_db, mock_agent.name, {"query": "hello"})
+
+        expected = f"a2a-agent::{team_id}::{mock_agent.name}" if team_id else mock_agent.id
+        get_pm.assert_awaited_once_with(expected)
+        global_context = pm.invoke_hook.await_args_list[0].kwargs["global_context"]
+        assert global_context.server_id == (f"{team_id}::{mock_agent.name}" if team_id else mock_agent.id)
+
+
 class TestA2AInvokePostHook:
     """Tests for the AGENT_POST_INVOKE hook in invoke_agent."""
 
