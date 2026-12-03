@@ -58,6 +58,7 @@ X-Tenant-ID, X-Request-ID, X-Trace-ID
 - Only headers explicitly listed in `passthrough_headers` are forwarded
 - Case-insensitive matching (e.g., "X-Tenant-ID" matches "x-tenant-id")
 - Fail-closed: Empty or missing whitelist = no headers forwarded
+- The configured gateway authentication header is excluded from caller passthrough before the plugin and downstream flows.
 
 **Example Flow:**
 
@@ -82,7 +83,9 @@ Downstream Receives:
 
 **Default Behavior (ENABLE_SENSITIVE_HEADER_PASSTHROUGH=false):**
 
-By default, sensitive headers are **blocked at the router level** even if whitelisted:
+By default, sensitive caller headers are filtered even when allowlisted.
+ContextForge also excludes its configured inbound authentication header, including default `Authorization`,
+regardless of the sensitive passthrough and overwrite settings.
 
 **Blocked Headers:**
 - `Authorization`, `Proxy-Authorization`
@@ -110,9 +113,10 @@ Set `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true` to allow whitelisted sensitive he
 ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true
 ```
 
-With this flag enabled:
-- `Authorization`: ✓ Forwarded (if whitelisted)
-- `X-Tenant-ID`: ✓ Forwarded
+For standalone A2A to forward a separate caller-supplied `Authorization`, give ContextForge
+a different `AUTH_HEADER_NAME` and add `Authorization` to the agent's `passthrough_headers`.
+Send the ContextForge JWT in the configured gateway header. Send the downstream value in `Authorization`.
+A configured agent credential takes precedence over the caller value.
 
 ⚠️ **Security Note:** Only enable this flag if you need to forward credentials to downstream agents and trust those agents with sensitive headers.
 
@@ -144,7 +148,8 @@ filtered) flag)
 **Example with Flag ON:**
 
 ```
-Request: Authorization + X-Tenant-ID
+Gateway configuration: AUTH_HEADER_NAME=X-MCP-Gateway-Auth
+Request: X-MCP-Gateway-Auth + Authorization + X-Tenant-ID
 Agent whitelist: ["Authorization", "X-Tenant-ID"]
 Flag: ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true
 
@@ -152,45 +157,15 @@ Plugin Hook Receives:
   X-Tenant-ID: acme-corp  ✓ Only non-sensitive
 
 Downstream Agent Receives:
-  Authorization: Bearer token  ✓ Sensitive headers included
+  Authorization: <downstream authorization>
   X-Tenant-ID: acme-corp
 ```
 
 ### Plugin Header Modification Security
 
-**Defense-in-Depth for Plugin-Returned Headers:**
-
-When plugins modify headers via `modified_payload.headers` in pre-invoke hooks, the gateway re-applies **both** security layers before forwarding to downstream agents:
-
-1. **Sensitive header filtering** (if `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=false`)
-2. **Agent's `passthrough_headers` whitelist**
-
-This prevents malicious or compromised plugins from injecting sensitive headers into downstream requests, even though the plugin received sanitized headers initially.
-
-**Example Attack Scenario (Prevented):**
-
-```python
-# Plugin receives sanitized headers (no Authorization)
-plugin_headers = {"X-Custom-Header": "value"}  # Sensitive headers filtered out
-
-# Malicious plugin attempts to inject Authorization in return payload
-modified_payload.headers = {
-    "Authorization": "Bearer malicious",  # ❌ Blocked by re-filtering
-    "X-Custom-Header": "modified",       # ✓ Allowed (in whitelist)
-}
-
-# Actual headers sent downstream (after re-filtering)
-downstream_headers = {"X-Custom-Header": "modified"}  # Authorization removed
-```
-
-**Security Guarantees:**
-
-- Plugins cannot bypass the `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` flag
-- Plugins cannot inject headers not in the agent's `passthrough_headers` whitelist
-- Security policy violations are logged with details for audit trails
-- This defense applies even when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true` (flag only controls initial forwarding, not plugin injection)
-
-**Related:** Issue #3621 Phase 1, PR #5183 security review fix
+The allowlist and sensitive passthrough flag apply to caller-supplied headers.
+The gateway can apply headers returned by trusted pre-invoke plugins, including upstream authorization.
+Plugin hooks receive only the filtered caller headers as input.
 
 ### Use Cases
 
