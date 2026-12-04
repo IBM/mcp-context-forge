@@ -14,6 +14,7 @@ import uuid
 
 # Third-Party
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 # First-Party
@@ -1160,10 +1161,11 @@ class TestTokenCatalogService:
             await token_service.update_token(
                 token_id="token-123",
                 user_email="test@example.com",
+                description="Only the description changes",
                 scope=token_scope,
-                caller_permissions=["tools.read", "resources.read"],
             )
 
+            assert mock_api_token.description == "Only the description changes"
             assert mock_api_token.server_id == "server-123"
             assert mock_api_token.resource_scopes == ["tools.read", "resources.read"]
             mock_db.add.assert_not_called()
@@ -1185,7 +1187,6 @@ class TestTokenCatalogService:
                 token_id="token-123",
                 user_email="test@example.com",
                 scope=reordered,
-                caller_permissions=["tools.read", "resources.read"],
             )
 
             assert mock_api_token.resource_scopes == ["tools.read", "resources.read"]
@@ -1204,7 +1205,7 @@ class TestTokenCatalogService:
         ],
     )
     async def test_update_token_rejects_scope_change(self, token_service, mock_db, mock_api_token, changed_field, new_value):
-        """Scope is bound into the issued JWT, so in-place changes are rejected."""
+        """Every scope field is fixed once issued, so an in-place change is rejected."""
         stored = {
             "server_id": "server-123",
             "permissions": ["tools.read", "resources.read"],
@@ -1227,16 +1228,33 @@ class TestTokenCatalogService:
                     token_id="token-123",
                     user_email="test@example.com",
                     scope=new_scope,
-                    caller_permissions=["*"],
                 )
 
             mock_db.commit.assert_not_called()
             assert mock_api_token.server_id == stored["server_id"]
 
     @pytest.mark.asyncio
+    async def test_update_token_resent_scope_does_not_check_containment(self, token_service, mock_db, mock_api_token, token_scope):
+        """Resending the issued scope while editing the description is accepted, whatever the caller holds."""
+        mock_api_token.server_id = "server-123"
+        mock_api_token.resource_scopes = ["tools.read", "resources.read"]
+        mock_api_token.ip_restrictions = ["192.168.1.0/24"]
+        mock_api_token.time_restrictions = {"business_hours_only": True}
+        mock_api_token.usage_limits = {"max_requests_per_hour": 100}
+
+        with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get, patch.object(token_service, "_validate_scope_containment") as mock_containment:
+            mock_get.return_value = mock_api_token
+
+            await token_service.update_token(token_id="token-123", user_email="test@example.com", description="edited", scope=token_scope)
+
+            mock_containment.assert_not_called()
+            assert mock_api_token.description == "edited"
+
+    @pytest.mark.asyncio
     async def test_update_token_deactivate_revokes_jti(self, token_service, mock_db, mock_api_token):
         """Deactivating a token revokes its JTI and invalidates the auth cache."""
         mock_api_token.is_active = True
+        mock_api_token.expires_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
 
         with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = mock_api_token
@@ -1254,22 +1272,64 @@ class TestTokenCatalogService:
             assert isinstance(revocation, TokenRevocation)
             assert revocation.jti == "jti-123"
             assert revocation.revoked_by == "test@example.com"
+            assert revocation.token_expiry == datetime(2030, 1, 1, tzinfo=timezone.utc)
             mock_db.commit.assert_called_once()
             mock_invalidate.assert_awaited_once_with("jti-123")
 
     @pytest.mark.asyncio
-    async def test_update_token_deactivate_cache_failure_is_swallowed(self, token_service, mock_db, mock_api_token):
-        """A cache invalidation failure does not undo the revocation."""
+    async def test_update_token_deactivate_cache_failure_is_logged_and_does_not_undo_revocation(self, token_service, mock_db, mock_api_token, caplog):
+        """A cache invalidation failure is logged at warning, and the committed revocation stands."""
         mock_api_token.is_active = True
 
         with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = mock_api_token
 
-            with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock, side_effect=RuntimeError("error")):
-                await token_service.update_token(token_id="token-123", user_email="test@example.com", is_active=False)
+            with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock, side_effect=RuntimeError("redis down")):
+                with caplog.at_level("WARNING", logger="mcpgateway.services.token_catalog_service"):
+                    await token_service.update_token(token_id="token-123", user_email="test@example.com", is_active=False)
 
             assert mock_api_token.is_active is False
             mock_db.commit.assert_called_once()
+            assert any(record.levelname == "WARNING" and "Failed to invalidate auth cache" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_update_token_deactivate_already_inactive_adds_no_revocation(self, token_service, mock_db, mock_api_token):
+        """Deactivating an already inactive token takes the plain commit path and adds no revocation row."""
+        mock_api_token.is_active = False
+
+        with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = mock_api_token
+
+            with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as mock_invalidate:
+                await token_service.update_token(token_id="token-123", user_email="test@example.com", is_active=False)
+
+        mock_db.add.assert_not_called()
+        mock_db.begin_nested.assert_not_called()
+        mock_db.commit.assert_called_once()
+        mock_invalidate.assert_not_awaited()
+        assert mock_api_token.is_active is False
+
+    @pytest.mark.asyncio
+    async def test_revoke_record_losing_the_insert_race_is_treated_as_revoked(self, token_service, mock_db, mock_api_token):
+        """A concurrent revocation of the same JTI is not an error. The commit and the cache invalidation still run."""
+        mock_api_token.is_active = True
+        mock_db.get.return_value = None
+        savepoint = MagicMock()
+        savepoint.__enter__ = MagicMock(return_value=savepoint)
+        savepoint.__exit__ = MagicMock(side_effect=IntegrityError("INSERT", {}, Exception("duplicate key value violates unique constraint")))
+        mock_db.begin_nested.return_value = savepoint
+
+        with patch.object(token_service, "get_token", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = mock_api_token
+
+            with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as mock_invalidate:
+                await token_service.update_token(token_id="token-123", user_email="test@example.com", description="kept", is_active=False)
+
+        assert mock_api_token.is_active is False
+        assert mock_api_token.description == "kept"
+        mock_db.rollback.assert_not_called()
+        mock_db.commit.assert_called_once()
+        mock_invalidate.assert_awaited_once_with("jti-123")
 
     @pytest.mark.asyncio
     async def test_revoke_token_after_deactivation_adds_no_second_revocation(self, token_service, mock_db, mock_api_token):

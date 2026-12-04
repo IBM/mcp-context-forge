@@ -23,6 +23,7 @@ import uuid
 
 # Third-Party
 from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 # First-Party
@@ -886,20 +887,23 @@ class TokenCatalogService:
         description: Optional[str] = None,
         scope: Optional[TokenScope] = None,
         tags: Optional[List[str]] = None,
-        caller_permissions: Optional[List[str]] = None,
         is_active: Optional[bool] = None,
     ) -> Optional[EmailApiToken]:
-        """Update an existing token with scope containment validation.
+        """Update the name, description, tags or active state of a token.
+
+        The scope of an issued token is fixed. ``scope`` is accepted only so a client can resend
+        the scope it was issued with.
 
         Args:
             token_id: Token ID to update
             user_email: Owner's email for security
             name: New token name
             description: New description
-            scope: New scoping configuration
+            scope: Scope to compare with the issued scope. It must match, and a different scope
+                raises ``PublicValidationError``
             tags: New tags
-            caller_permissions: Caller's effective permissions for scope containment
-            is_active: New token active status
+            is_active: ``False`` deactivates and revokes the token. ``True`` is accepted only for a
+                token that is still active
 
         Returns:
             Optional[EmailApiToken]: Updated token if found
@@ -908,7 +912,7 @@ class TokenCatalogService:
             ValueError: If token not found or name conflicts
             PublicValidationError: If ``is_active`` is True for a deactivated token (a deactivated token
                 is revoked and cannot be reactivated), or if ``scope`` differs from the scope the token
-                was issued with (the scope is signed into the issued JWT and cannot be changed).
+                was issued with. Every scope field, including ``usage_limits``, is fixed once issued.
 
         Examples:
             >>> service = TokenCatalogService(None)  # Would use real DB session
@@ -918,15 +922,13 @@ class TokenCatalogService:
         if not token:
             raise ValueError("Token not found or not authorized")
 
-        # Validate scope containment for scope changes
-        if scope and scope.permissions:
-            self._validate_scope_containment(scope.permissions, caller_permissions)
-
         # A disabled token is revoked, and a revoked JTI stays revoked.
         if is_active and not token.is_active:
             raise PublicValidationError("A deactivated token cannot be reactivated. Create a new token instead.")
 
-        # Scope is signed into the issued JWT, so it cannot be changed in place.
+        # Every scope field is fixed once issued, so a caller can only resend the scope it has.
+        # Permissions, server and the IP and time restrictions are signed into the JWT. Usage limits
+        # are stored on the record only, and are held fixed by policy.
         if scope and self._scope_differs(token, scope):
             raise PublicValidationError("The scope of an issued token cannot be changed. Create a new token with the required scope and revoke this one.")
 
@@ -961,8 +963,10 @@ class TokenCatalogService:
     async def _revoke_token_record(self, token: EmailApiToken, revoked_by: str, reason: Optional[str]) -> None:
         """Mark a token inactive, blacklist its JTI and invalidate the auth cache.
 
-        Idempotent: a JTI that is already blacklisted is not added again, since ``TokenRevocation.jti``
-        is the primary key. The cache is invalidated on every call. Commits the session, including any
+        Idempotent, including under concurrency: a JTI that is already blacklisted is not added again,
+        and a racing insert that loses on the ``TokenRevocation.jti`` primary key is treated as already
+        revoked. The insert runs in a savepoint, so losing the race does not discard the token's own
+        pending changes. The cache is invalidated on every call. Commits the session, including any
         other pending changes on the session.
 
         Args:
@@ -976,7 +980,13 @@ class TokenCatalogService:
         """
         token.is_active = False
         if self.db.get(TokenRevocation, token.jti) is None:
-            self.db.add(TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason))
+            try:
+                # begin_nested() flushes the pending token changes first, then a conflicting insert
+                # rolls back only the savepoint.
+                with self.db.begin_nested():
+                    self.db.add(TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason, token_expiry=token.expires_at))
+            except IntegrityError:
+                logger.info("Token %s was revoked concurrently", SecurityValidator.sanitize_log_message(token.jti))
         self.db.commit()
 
         # Invalidate auth cache synchronously so revoked tokens are rejected immediately
@@ -988,7 +998,8 @@ class TokenCatalogService:
 
             await auth_cache.invalidate_revocation(token.jti)
         except Exception as cache_error:
-            logger.debug("Failed to invalidate auth cache for revoked token: %s", cache_error)
+            # The revocation is committed, but a cached "not revoked" result can outlive it until its TTL.
+            logger.warning("Failed to invalidate auth cache for revoked token %s: %s", SecurityValidator.sanitize_log_message(token.jti), SecurityValidator.sanitize_log_message(str(cache_error)))
 
     async def revoke_token(self, token_id: str, user_email: str, revoked_by: str, reason: Optional[str] = None) -> bool:
         """Revoke a token owned by the specified user or in a team the user belongs to.

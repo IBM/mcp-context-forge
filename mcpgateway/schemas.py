@@ -9351,9 +9351,11 @@ class TokenUpdateRequest(BaseModel):
     Attributes:
         name: New token name
         description: New token description
-        scope: Token scoping configuration. Must match the scope the token was issued with.
+        scope: Token scoping configuration. Must match the scope the token was issued with. Every scope
+            field, including usage limits, is fixed once issued.
         tags: New organizational tags
-        is_active: Set to false to deactivate (revoke) the token. Deactivation is permanent.
+        is_active: Set to false to deactivate (revoke) the token. Deactivation is permanent and requires
+            the ``tokens.revoke`` permission as well as ``tokens.update``.
 
     Examples:
         >>> request = TokenUpdateRequest(
@@ -9366,9 +9368,13 @@ class TokenUpdateRequest(BaseModel):
 
     name: Optional[str] = Field(None, description="New token name", min_length=1, max_length=255)
     description: Optional[str] = Field(None, description="New token description", max_length=1000)
-    scope: Optional[TokenScopeRequest] = Field(None, description="Token scoping configuration. Must match the scope the token was issued with; the scope of an issued token cannot be changed.")
+    scope: Optional[TokenScopeRequest] = Field(
+        None, description="Token scoping configuration. Must match the scope the token was issued with. The scope of an issued token cannot be changed, and that includes usage limits."
+    )
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="New organizational tags")
-    is_active: Optional[bool] = Field(None, description="Set to false to deactivate (revoke) the token. Deactivation is permanent; a deactivated token cannot be reactivated.")
+    is_active: Optional[bool] = Field(
+        None, description="Set to false to deactivate (revoke) the token. Requires the tokens.revoke permission. Deactivation is permanent; a deactivated token cannot be reactivated."
+    )
 
 
 class TokenResponse(BaseModel):

@@ -78,7 +78,7 @@ from cpex.framework import GlobalContext, HttpAuthResolveUserPayload, HttpHeader
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
 import redis
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -792,6 +792,7 @@ def _is_jti_revoked(db: Session, jti: str) -> bool:
     A JTI is revoked when it has a ``TokenRevocation`` row, or when it belongs to an API token
     that is marked inactive. The second case covers tokens deactivated before deactivation
     started to record a revocation: their ``is_active`` flag is the only record of the decision.
+    Both conditions are tested in one statement, so the check costs a single round trip.
 
     Args:
         db: Open database session.
@@ -803,19 +804,19 @@ def _is_jti_revoked(db: Session, jti: str) -> bool:
     Examples:
         >>> from unittest.mock import MagicMock
         >>> db = MagicMock()
-        >>> db.execute.return_value.scalar_one_or_none.return_value = "row"
+        >>> db.execute.return_value.scalar.return_value = True
         >>> _is_jti_revoked(db, "jti-1")
         True
-        >>> db.execute.return_value.scalar_one_or_none.return_value = None
+        >>> db.execute.return_value.scalar.return_value = False
         >>> _is_jti_revoked(db, "jti-1")
         False
     """
     # First-Party
     from mcpgateway.db import EmailApiToken, TokenRevocation  # pylint: disable=import-outside-toplevel
 
-    if db.execute(select(TokenRevocation.jti).where(TokenRevocation.jti == jti)).scalar_one_or_none() is not None:
-        return True
-    return db.execute(select(EmailApiToken.id).where(EmailApiToken.jti == jti, EmailApiToken.is_active.is_(False))).scalar_one_or_none() is not None
+    revoked = exists().where(TokenRevocation.jti == jti)
+    deactivated = exists().where(EmailApiToken.jti == jti, EmailApiToken.is_active.is_(False))
+    return bool(db.execute(select(or_(revoked, deactivated))).scalar())
 
 
 def _check_token_revoked_sync(jti: str) -> bool:

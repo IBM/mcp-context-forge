@@ -27,6 +27,9 @@ class DummyResult:
     def scalar_one_or_none(self):
         return self._value
 
+    def scalar(self):
+        return self._value
+
     def all(self):
         return self._value if isinstance(self._value, list) else []
 
@@ -210,7 +213,7 @@ def test_normalize_token_teams():
 
 
 def test_check_token_revoked_sync(monkeypatch):
-    session = DummySession(results=[SimpleNamespace(id="revoked")])
+    session = DummySession(results=[True])
     monkeypatch.setattr(auth, "fresh_db_session", lambda: _session_ctx(session))
     assert auth._check_token_revoked_sync("jti") is True
 
@@ -339,8 +342,8 @@ def test_get_auth_context_batched_sync(monkeypatch):
         password_change_required=False,
     )
     team = SimpleNamespace(id="team-1")
-    # Results in query execution order: user, personal_team, team_ids (.all()), revocation
-    session = DummySession(results=[user, team, [("team-1",)], SimpleNamespace(id="revoked")])
+    # Results in query execution order: user, personal_team, team_ids (.all()), revoked flag
+    session = DummySession(results=[user, team, [("team-1",)], True])
     monkeypatch.setattr(auth, "fresh_db_session", lambda: _session_ctx(session))
     result = auth._get_auth_context_batched_sync("user@example.com", "jti-1")
     assert result["user"]["email"] == "user@example.com"
@@ -394,7 +397,7 @@ def test_get_auth_context_batched_sync_revokes_stale_session(monkeypatch):
     changed_ts = int(changed.timestamp())
 
     def _run(iat):
-        session = DummySession(results=[user, None, [], None])  # user, personal team, memberships, no revocation row
+        session = DummySession(results=[user, None, [], False])  # user, personal team, memberships, not revoked
         monkeypatch.setattr(auth, "fresh_db_session", lambda: _session_ctx(session))
         return auth._get_auth_context_batched_sync("user@example.com", "jti-1", {"token_use": "session", "iat": iat})
 
