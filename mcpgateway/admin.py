@@ -11915,13 +11915,17 @@ async def admin_a2a_partial_html(
     for p in a2a_agents_db:
         p.team = team_map.get(p.team_id) if p.team_id else None
 
+    # Batch-fetch stored card versions so the list view does not fall through
+    # to card_version=null when an agent has a stored card.
+    card_version_map = a2a_service._batch_get_card_versions(db, [a.id for a in a2a_agents_db])  # pylint: disable=protected-access
+
     # Batch convert to Pydantic models using a2a service
     # This eliminates the N+1 query problem from calling get_a2a_details() in a loop
     a2a_agents_pydantic = []
     failed_count = 0
     for a in a2a_agents_db:
         try:
-            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False))
+            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False, db=db, team_map=team_map, card_version_map=card_version_map))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert a2a agent {getattr(a, 'id', 'unknown')} ({getattr(a, 'name', 'unknown')}): {e}")

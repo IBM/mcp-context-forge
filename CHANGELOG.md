@@ -49,6 +49,10 @@
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 
+### Fixed
+
+- **A2A agent reads report the stored card version** ([#7605](https://github.com/IBM/mcp-context-forge/issues/7605)) - `A2AAgentRead` now includes `card_version`, set to the highest version in `a2a_agent_cards` for that agent, or `null` when no card is stored. List requests resolve versions in one query.
+
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 
