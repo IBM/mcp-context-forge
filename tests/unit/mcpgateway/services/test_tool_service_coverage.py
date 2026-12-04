@@ -6051,7 +6051,13 @@ class TestUpdateToolBranches:
 
     @pytest.mark.asyncio
     async def test_update_tool_rename_with_divergent_custom_name(self, tool_service, mock_tool):
-        """When custom_name differs from name, renaming should check conflict against the existing custom_name (which won't change)."""
+        """A rename with no explicit custom_name is checked against the requested name.
+
+        The before_update listener stores `name` as the slug of `custom_name`, so a
+        rename that arrives as `name` alone has to apply to `custom_name` as well,
+        whatever the stored name was. The conflict check therefore looks up the name
+        the caller asked for, not the custom_name being replaced (#7770).
+        """
         tool = mock_tool
         tool.id = "t1"
         tool.name = "internal_name"
@@ -6060,26 +6066,34 @@ class TestUpdateToolBranches:
         tool.visibility = "public"
         tool.version = 1
 
-        # Rename the internal name — custom_name should stay "display_name"
         tool_update = _make_tool_update(name="new_internal_name")
 
-        # A tool with custom_name "display_name" already exists in public scope
+        # A public tool already holds the name being asked for
         existing = MagicMock()
-        existing.custom_name = "display_name"
+        existing.custom_name = "new_internal_name"
         existing.enabled = True
         existing.id = "t2"
         existing.visibility = "public"
 
         db = MagicMock()
-        # The conflict check should query for "display_name" (the unchanged custom_name),
-        # NOT "new_internal_name"
-        with patch("mcpgateway.services.tool_service.get_for_update", side_effect=[tool, existing]):
+        with patch("mcpgateway.services.tool_service.get_for_update", side_effect=[tool, existing]) as get_for_update:
             with pytest.raises(ToolNameConflictError):
                 await tool_service.update_tool(db, "t1", tool_update)
 
+        # The lookup was for the requested name, not the old custom_name
+        _, conflict_query = get_for_update.call_args_list
+        name_filters = [clause for clause in conflict_query.kwargs["where"].clauses if clause.left.name == "custom_name"]
+        assert [str(clause.right.value) for clause in name_filters] == ["new_internal_name"]
+
     @pytest.mark.asyncio
     async def test_update_tool_rename_with_divergent_custom_name_no_conflict(self, tool_service, mock_tool):
-        """When custom_name differs from name, renaming should succeed if custom_name has no conflict."""
+        """A rename with no explicit custom_name carries custom_name along with it.
+
+        `name` cannot be stored independently of `custom_name`: the listener derives
+        it on every update. So a tool whose stored name differs from its custom_name
+        is renamed in both, exactly as a tool whose name was already a slug would be
+        (#7770).
+        """
         tool = mock_tool
         tool.id = "t1"
         tool.name = "internal_name"
@@ -6100,7 +6114,7 @@ class TestUpdateToolBranches:
 
         assert result is not None
         assert tool.name == "new_internal_name"
-        assert tool.custom_name == "display_name"  # Should NOT have changed
+        assert tool.custom_name == "new_internal_name"  # follows the rename
         assert tool.version == 2
 
     def test_check_tool_name_conflict_skips_team_without_team_id(self, tool_service):
