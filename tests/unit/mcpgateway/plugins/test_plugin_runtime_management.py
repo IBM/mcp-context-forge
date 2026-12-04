@@ -955,8 +955,6 @@ class TestTeamBindingChangeRoundTrip:
     @pytest.mark.asyncio
     async def test_handler_evicts_only_agent_contexts_for_agent_frame(self):
         """A team_binding_change frame with kind=agent must leave tool contexts of the team alone."""
-        import json
-
         import mcpgateway.plugins as framework
         from mcpgateway.plugins import _handle_invalidation_message
 
@@ -966,7 +964,7 @@ class TestTeamBindingChangeRoundTrip:
         original_factory = framework._plugin_manager_factory
         framework._plugin_manager_factory = factory
         try:
-            frame = {"type": "message", "data": json.dumps({"type": "team_binding_change", "team_id": "team_a", "kind": "agent"})}
+            frame = {"type": "message", "data": _json_mod.dumps({"type": "team_binding_change", "team_id": "team_a", "kind": "agent"})}
             await _handle_invalidation_message(frame)
         finally:
             framework._plugin_manager_factory = original_factory
