@@ -907,6 +907,31 @@ class TestToolService:
         assert stored_tool.headers["X-Trace-Id"] == "trace-1"
 
     @pytest.mark.asyncio
+    async def test_register_tool_stores_body_argument(self, tool_service, test_db):
+        """register_tool stores body_argument for a REST tool."""
+        mock_scalar = Mock()
+        mock_scalar.scalar_one_or_none.return_value = None
+        test_db.execute = Mock(return_value=mock_scalar)
+        test_db.add = Mock()
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        tool_service._notify_tool_added = AsyncMock()
+        tool_service.convert_tool_to_read = Mock(return_value=MagicMock())
+
+        tool_create = ToolCreate(
+            name="list-items",
+            url="http://example.com/lists/{list_id}/items",
+            integration_type="REST",
+            request_type="POST",
+            input_schema={"type": "object", "properties": {"list_id": {"type": "string"}, "items": {"type": "array"}}},
+            body_argument="items",
+        )
+
+        await tool_service.register_tool(test_db, tool_create)
+
+        assert test_db.add.call_args.args[0].body_argument == "items"
+
+    @pytest.mark.asyncio
     async def test_update_tool_keeps_existing_sensitive_header_when_masked(self, tool_service, mock_tool, test_db):
         """Masked header values should preserve existing encrypted values on update."""
         existing_encrypted_auth = {
@@ -2191,6 +2216,25 @@ class TestToolService:
         assert result.input_schema == {"key2": "value2"}
         assert result.annotations == {"key3": "value3"}
         assert result.jsonpath_filter == "response.test"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "update_fields",
+        [{"integration_type": "REST", "request_type": "GET"}, {"input_schema": {"type": "object", "properties": {"other": {"type": "string"}}}}],
+    )
+    async def test_update_tool_rejects_change_that_breaks_body_argument(self, tool_service, mock_tool, test_db, update_fields):
+        """An update to GET, or to an input_schema without the property, is rejected while a body argument is set."""
+        mock_tool.gateway_id = None
+        mock_tool.request_type = "POST"
+        mock_tool.input_schema = {"type": "object", "properties": {"items": {"type": "array"}}}
+        mock_tool.body_argument = "items"
+        test_db.get = Mock(return_value=mock_tool)
+        test_db.commit = Mock()
+
+        with pytest.raises(ToolError, match="body_argument 'items' requires a non-GET request type"):
+            await tool_service.update_tool(test_db, "1", ToolUpdate(**update_fields))
+
+        test_db.commit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
@@ -6890,6 +6934,112 @@ class TestToolService:
         )
 
 
+    @staticmethod
+    def _set_body_argument_tool(mock_tool, url="http://example.com/lists/{list_id}/items", header_mapping=None):
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+        mock_tool.url = url
+        mock_tool.query_mapping = None
+        mock_tool.header_mapping = header_mapping
+        mock_tool.body_argument = "items"
+
+    async def _invoke_body_argument_tool(self, tool_service, test_db, arguments):
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"result": "ok"})
+        tool_service._http_client.request.return_value = mock_response
+        with (
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
+        ):
+            return await tool_service.invoke_tool(test_db, "test_tool", arguments, request_headers=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    @pytest.mark.parametrize("body", [[{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}], {"name": "box", "tags": ["a"]}])
+    async def test_invoke_tool_rest_body_argument_sends_whole_body(self, tool_service, mock_tool, mock_global_config_obj, test_db, body, method):
+        """The body argument value is the whole JSON body, and path arguments fill the URL."""
+        self._set_body_argument_tool(mock_tool)
+        mock_tool.request_type = method
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": body})
+
+        tool_service._http_client.request.assert_called_once_with(
+            method,
+            "http://example.com/lists/L1/items",
+            json=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_rest_body_argument_with_header_mapping(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A header-mapped argument goes to its header, and the URL query string stays on the query string."""
+        self._set_body_argument_tool(mock_tool, url="http://example.com/lists/{list_id}/items?mode=append", header_mapping={"trace": "X-Trace"})
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": [1, 2], "trace": "t-1"})
+
+        tool_service._http_client.request.assert_called_once_with(
+            "POST",
+            "http://example.com/lists/L1/items",
+            json=[1, 2],
+            params={"mode": "append"},
+            headers={"Content-Type": "application/json", "X-Trace": "t-1"},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "message"),
+        [
+            ({"list_id": "L1"}, "body_argument 'items' is missing"),
+            ({"list_id": "L1", "items": [1], "extra": "x"}, "arguments \\['extra'\\] have no location"),
+        ],
+    )
+    async def test_invoke_tool_rest_body_argument_rejects_bad_arguments(self, tool_service, mock_tool, mock_global_config_obj, test_db, arguments, message):
+        """A missing body argument or an argument without a location fails before the upstream call."""
+        self._set_body_argument_tool(mock_tool)
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        with pytest.raises(ToolInvocationError, match=message):
+            await self._invoke_body_argument_tool(tool_service, test_db, arguments)
+
+        tool_service._http_client.request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_rest_body_argument_rejects_form_content_type(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A whole body is JSON only, so a form Content-Type fails before the upstream call."""
+        self._set_body_argument_tool(mock_tool)
+        mock_tool.headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        with pytest.raises(ToolInvocationError, match="body_argument requires a JSON body"):
+            await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": [1]})
+
+        tool_service._http_client.request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_rest_body_argument_ignored_for_get(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A GET tool sends no body, even when a stored row has a body argument."""
+        self._set_body_argument_tool(mock_tool)
+        mock_tool.request_type = "GET"
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"result": "ok"})
+        tool_service._http_client.get = AsyncMock(return_value=mock_response)
+
+        await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": "a", "limit": 5})
+
+        tool_service._http_client.get.assert_called_once_with("http://example.com/lists/L1/items", params={"items": "a", "limit": 5}, headers={"Content-Type": "application/json"})
+        tool_service._http_client.request.assert_not_called()
+
+
 # --------------------------------------------------------------------------- #
 #                               apply_response_filter                              #
 # --------------------------------------------------------------------------- #
@@ -7485,6 +7635,67 @@ class TestSchemaHeaderMappingTargetValidation:
     def test_sensitive_pattern_rejected_at_update(self):
         with pytest.raises(Exception, match="sensitive header"):
             ToolUpdate(header_mapping={"field": "X-Auth-Token"})
+
+
+class TestSchemaBodyArgumentValidation:
+    """Tests for the body_argument rules of the ToolCreate schema."""
+
+    @staticmethod
+    def _rest_tool(**overrides):
+        fields = {
+            "name": "test_tool",
+            "integration_type": "REST",
+            "request_type": "POST",
+            "url": "http://example.com/items",
+            "input_schema": {"type": "object", "properties": {"items": {"type": "array"}}},
+            "body_argument": "items",
+        }
+        fields.update(overrides)
+        return ToolCreate(**fields)
+
+    def test_body_argument_accepted(self):
+        assert self._rest_tool().body_argument == "items"
+
+    def test_body_argument_with_header_mapping_accepted(self):
+        tool = self._rest_tool(
+            input_schema={"type": "object", "properties": {"items": {"type": "array"}, "trace": {"type": "string"}}},
+            header_mapping={"trace": "X-Trace"},
+        )
+        assert tool.header_mapping == {"trace": "X-Trace"}
+
+    def test_body_argument_rejected_for_non_rest(self):
+        with pytest.raises(ValueError, match="'body_argument' is only allowed for integration_type 'REST'"):
+            ToolCreate.enforce_passthrough_fields_for_rest({"integration_type": "MCP", "body_argument": "items"})
+
+    def test_body_argument_rejected_for_get(self):
+        with pytest.raises(Exception, match="body_argument is not allowed for GET"):
+            self._rest_tool(request_type="GET")
+
+    def test_body_argument_must_be_an_input_property(self):
+        with pytest.raises(Exception, match="body_argument 'items' is not a property of input_schema"):
+            self._rest_tool(input_schema={"type": "object", "properties": {"other": {"type": "string"}}})
+
+    def test_body_argument_rejected_with_query_mapping(self):
+        with pytest.raises(Exception, match="body_argument cannot be combined with query_mapping"):
+            self._rest_tool(query_mapping={"items": "items"})
+
+    def test_body_argument_rejected_as_header_mapping_source(self):
+        with pytest.raises(Exception, match="body_argument 'items' is also a header_mapping source"):
+            self._rest_tool(header_mapping={"items": "X-Items"})
+
+    @pytest.mark.parametrize("content_type", ["multipart/form-data", "application/x-www-form-urlencoded; charset=utf-8"])
+    def test_body_argument_rejected_for_form_content_type(self, content_type):
+        with pytest.raises(Exception, match="body_argument requires a JSON body"):
+            self._rest_tool(headers={"Content-Type": content_type})
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_body_argument_rejected(self, value):
+        with pytest.raises(Exception, match="at least 1 character"):
+            self._rest_tool(body_argument=value)
+
+    def test_empty_body_argument_rejected_on_update(self):
+        with pytest.raises(Exception, match="at least 1 character"):
+            ToolUpdate(body_argument="")
 
 
 # --------------------------------------------------------------------------- #
@@ -10154,6 +10365,7 @@ class TestToolServiceHelpers:
             visibility="team",
             query_mapping={},
             header_mapping={},
+            body_argument=None,
         )
         gateway = SimpleNamespace(
             id="gw-1",

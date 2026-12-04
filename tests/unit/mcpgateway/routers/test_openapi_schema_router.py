@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
 import httpx
+import orjson
 import pytest
 
 # Local
@@ -75,6 +76,23 @@ async def test_generate_schema_success_all_fields():
         assert b'"success":true' in content
         assert b'"message":"Schemas generated successfully from OpenAPI spec"' in content
         assert b'"spec_url":"http://api.example.com/openapi.json"' in content
+        assert b'"body_argument":null' in content
+
+
+@pytest.mark.asyncio
+async def test_generate_schema_array_body_sets_body_argument():
+    """An array request body moves into the body property, and body becomes the body_argument."""
+    body = _create_body(url="http://api.example.com/items", request_type="POST")
+    array_body = {"type": "array", "items": {"type": "string"}}
+
+    with patch("mcpgateway.routers.openapi_schema_router.fetch_and_extract_schemas", new_callable=AsyncMock) as mock_fetch:
+        mock_fetch.return_value = (array_body, None, "http://api.example.com/openapi.json")
+
+        response = await router_mod.generate_schemas_from_openapi(body, _user=_mock_user())
+
+    content = orjson.loads(response.body)
+    assert content["input_schema"] == {"type": "object", "properties": {"body": array_body}, "required": ["body"]}
+    assert content["body_argument"] == "body"
 
 
 @pytest.mark.asyncio
