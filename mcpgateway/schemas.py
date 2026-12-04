@@ -1341,6 +1341,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
     path_template: Optional[str] = Field(None, description="Path template for REST passthrough")
     query_mapping: Optional[Dict[str, str]] = Field(None, description="Query mapping for REST passthrough")
     header_mapping: Optional[Dict[str, str]] = Field(None, description="Header mapping for REST passthrough")
+    body_argument: Optional[str] = Field(None, min_length=1, max_length=255, description="Argument whose value is the whole JSON request body for REST passthrough")
     timeout_ms: Optional[int] = Field(default=None, description="Timeout in milliseconds for REST passthrough (20000 if integration_type='REST', else None)")
     expose_passthrough: Optional[bool] = Field(True, description="Expose passthrough endpoint for this tool")
     allowlist: Optional[List[str]] = Field(None, description="Allowed upstream hosts/schemes for passthrough")
@@ -1741,7 +1742,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
         Raises:
             ValueError: If passthrough fields are set for non-REST integration_type.
         """
-        passthrough_fields = ["base_url", "path_template", "query_mapping", "header_mapping", "timeout_ms", "expose_passthrough", "allowlist", "plugin_chain_pre", "plugin_chain_post"]
+        passthrough_fields = ["base_url", "path_template", "query_mapping", "header_mapping", "body_argument", "timeout_ms", "expose_passthrough", "allowlist", "plugin_chain_pre", "plugin_chain_post"]
         integration_type = values.get("integration_type")
         if integration_type != "REST":
             for field in passthrough_fields:
@@ -1892,6 +1893,28 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
         return _validate_header_mapping_targets(v)
 
     @model_validator(mode="after")
+    def validate_body_argument(self):
+        """Check that body_argument names an input property that no other location takes.
+
+        Returns:
+            self: The validated model instance.
+
+        Raises:
+            ValueError: If body_argument is set for GET, is not an input_schema property, is also a header_mapping source, or is combined with query_mapping.
+        """
+        if self.body_argument is None:
+            return self
+        if self.request_type == "GET":
+            raise ValueError("body_argument is not allowed for GET tools")
+        if self.query_mapping:
+            raise ValueError("body_argument cannot be combined with query_mapping")
+        if self.body_argument in (self.header_mapping or {}):
+            raise ValueError(f"body_argument '{self.body_argument}' is also a header_mapping source")
+        if self.body_argument not in ((self.input_schema or {}).get("properties") or {}):
+            raise ValueError(f"body_argument '{self.body_argument}' is not a property of input_schema")
+        return self
+
+    @model_validator(mode="after")
     def handle_timeout_ms_defaults(self):
         """Handle timeout_ms defaults based on integration_type and expose_passthrough.
 
@@ -1989,6 +2012,7 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     path_template: Optional[str] = Field(None, description="Path template for REST passthrough")
     query_mapping: Optional[Dict[str, str]] = Field(None, description="Query mapping for REST passthrough")
     header_mapping: Optional[Dict[str, str]] = Field(None, description="Header mapping for REST passthrough")
+    body_argument: Optional[str] = Field(None, min_length=1, max_length=255, description="Argument whose value is the whole JSON request body for REST passthrough")
     timeout_ms: Optional[int] = Field(default=None, description="Timeout in milliseconds for REST passthrough (20000 if integration_type='REST', else None)")
     expose_passthrough: Optional[bool] = Field(True, description="Expose passthrough endpoint for this tool")
     allowlist: Optional[List[str]] = Field(None, description="Allowed upstream hosts/schemes for passthrough")
@@ -2492,6 +2516,7 @@ class ToolRead(McpServerIdResponseMixin):
     path_template: Optional[str] = Field(None, description="Path template for REST passthrough")
     query_mapping: Optional[Dict[str, str]] = Field(None, description="Query mapping for REST passthrough")
     header_mapping: Optional[Dict[str, str]] = Field(None, description="Header mapping for REST passthrough")
+    body_argument: Optional[str] = Field(None, description="Argument whose value is the whole JSON request body for REST passthrough")
     timeout_ms: Optional[int] = Field(20000, description="Timeout in milliseconds for REST passthrough")
     expose_passthrough: Optional[bool] = Field(True, description="Expose passthrough endpoint for this tool")
     allowlist: Optional[List[str]] = Field(None, description="Allowed upstream hosts/schemes for passthrough")

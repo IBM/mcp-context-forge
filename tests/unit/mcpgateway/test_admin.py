@@ -1702,6 +1702,29 @@ class TestAdminToolRoutes:
         assert response_body["success"] is False
         assert "Invalid JSON" in response_body["message"]
 
+    @pytest.mark.parametrize(("form_value", "expected"), [(" items ", "items"), ("", None)])
+    @patch.object(ToolService, "register_tool")
+    async def test_admin_add_tool_passes_body_argument(self, mock_register_tool, mock_request, mock_db, form_value, expected):
+        """Test that the body_argument form field reaches register_tool, and an empty field means no body argument."""
+        form_data = FakeForm(
+            {
+                "name": "test_tool_body_argument",
+                "url": "http://example.com/items",
+                "description": "Test tool",
+                "requestType": "POST",
+                "integrationType": "REST",
+                "headers": "{}",
+                "input_schema": '{"type": "object", "properties": {"items": {"type": "array"}}}',
+                "body_argument": form_value,
+            }
+        )
+        mock_request.form = AsyncMock(return_value=form_data)
+
+        result = await admin_add_tool(mock_request, mock_db, user={"email": "test-user", "db": mock_db})
+
+        assert result.status_code == 200
+        assert mock_register_tool.call_args[0][1].body_argument == expected
+
     @patch.object(ToolService, "register_tool")
     async def test_admin_add_tool_with_tool_error(self, mock_register_tool, mock_request, mock_db):
         """Test adding tool with ToolError."""

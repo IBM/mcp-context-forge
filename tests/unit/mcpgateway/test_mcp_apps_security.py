@@ -1315,6 +1315,7 @@ class TestAppOnlyToolSecurity:
             visibility="public",
             query_mapping=None,
             header_mapping=None,
+            body_argument=None,
             gateway=None,
         )
         cache = MagicMock()
@@ -1367,6 +1368,7 @@ class TestAppOnlyToolSecurity:
             visibility="public",
             query_mapping=None,
             header_mapping=None,
+            body_argument=None,
             gateway=None,
         )
         cache = MagicMock()
@@ -1422,6 +1424,7 @@ class TestAppOnlyToolSecurity:
             visibility="public",
             query_mapping=None,
             header_mapping=None,
+            body_argument=None,
             gateway=None,
         )
 
