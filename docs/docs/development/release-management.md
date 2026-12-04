@@ -348,7 +348,14 @@ sunsets on 2027-01-18.
 
 Run the fixed-tool-list benchmark for both protocol modes on a dedicated machine and commit the results.
 
-1. Create a VM on any cloud provider with 48 vCPUs and install the requirements.
+1. Create a VM on IBM Cloud (or any other cloud provider) with these specifications, then install the requirements listed in the [developer workstation guide](developer-workstation.md) (Git, Python, Docker with Compose, `make`, and Node.js):
+
+    | Setting | Value |
+    |---------|-------|
+    | vCPUs | 48 |
+    | Operating system | Ubuntu 24.04 LTS |
+    | Network | Floating IP attached to the VM |
+
 2. Start the gateway stack:
 
     ```bash
