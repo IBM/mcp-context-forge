@@ -55,7 +55,7 @@ import socket
 import ssl
 import tempfile
 import time
-from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Set, TYPE_CHECKING, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
 
@@ -186,7 +186,7 @@ from mcpgateway.utils.safe_jsonschema import warn_unprovable_patterns
 from mcpgateway.utils.services_auth import decode_auth, encode_auth, rebuild_basic_auth_with_stored_password
 from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
-from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
+from mcpgateway.utils.ssl_context_cache import client_credentials_use_paths, get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.ssrf_pinning import SniPinningTransport as _SniPinningTransport
 from mcpgateway.utils.streamable_http_compat import REDIRECT_STATUS_CODES as _REDIRECT_STATUS_CODES
@@ -1570,6 +1570,37 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         validate_private_key_material(effective_key, signing_alg if isinstance(signing_alg, str) else None)
 
     @staticmethod
+    async def _enforce_mtls_path_admin_only(
+        db: Session,
+        client_cert: Optional[str],
+        client_key: Optional[str],
+        requester_email: Optional[str],
+        token_teams: Optional[Sequence[str]] = (),
+    ) -> None:
+        """Require platform authorization for host-resident client credentials.
+
+        Args:
+            db: Database session for permission checks.
+            client_cert: Client certificate as inline PEM or a filesystem path.
+            client_key: New client key as inline PEM or a filesystem path.
+            requester_email: Authenticated actor, independent of resource ownership.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
+
+        Raises:
+            PermissionError: If the actor cannot configure host-resident credentials.
+        """
+
+        if not client_credentials_use_paths(client_cert, client_key):
+            return
+
+        # First-Party
+        from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+        if not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None if token_teams is None else list(token_teams)):
+            raise PermissionError("Filesystem client certificate and key paths require platform administrator privileges. Supply inline PEM instead.")
+
+    @staticmethod
     async def _enforce_token_exchange_admin_only(db: Session, oauth_config: Optional[dict], requester_email: Optional[str]) -> None:
         """Restrict creating/modifying a token-exchange gateway to platform admins.
 
@@ -2630,6 +2661,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         initialize_timeout: Optional[float] = None,
         user_id: Optional[str] = None,
         import_requires_credentials: bool = False,
+        token_teams: Optional[Sequence[str]] = (),
     ) -> GatewayRead:
         """Register a new gateway.
 
@@ -2646,6 +2678,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             initialize_timeout (Optional[float]): Timeout in seconds for gateway initialization.
             user_id (Optional[str]): Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
             import_requires_credentials: Save pending until destination credentials are supplied.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Created gateway information
@@ -2654,6 +2688,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             GatewayNameConflictError: If gateway name already exists
             GatewayConnectionError: If there was an error connecting to the gateway
             ValueError: If required values are missing
+            PermissionError: If the actor cannot configure host-resident client credentials.
             RuntimeError: If there is an error during processing that is not covered by other exceptions
             IntegrityError: If there is a database integrity error
             BaseException: If an unexpected error occurs
@@ -2680,6 +2715,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         """
         visibility = "public" if visibility not in ("private", "team", "public") else visibility
         try:
+            await self._enforce_mtls_path_admin_only(db, getattr(gateway, "client_cert", None), getattr(gateway, "client_key", None), owner_email or created_by, token_teams)
             if policy_text(getattr(gateway, "tool_validation_policy", None)):
                 await check_policy_permission(db, owner_email or created_by, resource_type="gateways", team_id=team_id)
             if getattr(settings, "gateway_async_lifecycle_enabled", False) is True:
@@ -3210,6 +3246,21 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 custom_fields={"gateway_name": gateway.name},
             )
             raise guce.exceptions[0]
+        except* PermissionError as denied:
+            if TYPE_CHECKING:
+                denied: ExceptionGroup[PermissionError]
+            db.rollback()
+            structured_logger.log(
+                level="WARNING",
+                message="Gateway registration denied",
+                event_type="gateway_register_permission_denied",
+                component="gateway_service",
+                user_id=user_id or created_by,
+                user_email=owner_email,
+                resource_type="gateway",
+                custom_fields={"gateway_name": gateway.name},
+            )
+            raise denied.exceptions[0]
         except* ValueError as ve:  # pragma: no mutate
             if TYPE_CHECKING:
                 ve: ExceptionGroup[ValueError]
@@ -3803,6 +3854,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         import_clear_credentials: bool = False,
         import_requires_credentials: bool = False,
         import_platform_admin: bool = False,
+        token_teams: Optional[Sequence[str]] = (),
     ) -> Optional[GatewayRead]:
         """Update a gateway.
 
@@ -3820,13 +3872,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             import_clear_credentials: Clear destination credentials before applying an imported origin.
             user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
             import_platform_admin: Verified unrestricted administrator for this import update.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Updated gateway information
 
         Raises:
             GatewayNotFoundError: If gateway not found
-            PermissionError: If user doesn't own the gateway
+            PermissionError: If ownership or submitted client-file references exceed the actor permissions.
             GatewayError: For other update errors
             GatewayNameConflictError: If gateway name conflict occurs
             IntegrityError: If there is a database integrity error
@@ -3858,7 +3912,33 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 if not await permission_service.check_resource_ownership(user_email, gateway):
                     raise PermissionError("Only the owner can update this gateway")
 
+            submitted_cert = gateway_update.client_cert
+            if submitted_cert == gateway.client_cert:
+                submitted_cert = None
+            submitted_key = gateway_update.client_key
+            if submitted_key == settings.masked_auth_value:
+                submitted_key = None
+            await self._enforce_mtls_path_admin_only(db, submitted_cert, submitted_key, user_email or modified_by, token_teams)
+
             if gateway.enabled or include_inactive:
+                destination_changed = self._is_destination_changing(
+                    gateway_update,
+                    gateway_update.url is not None and self.normalize_url(str(gateway_update.url)) != gateway.url,
+                    gateway.transport,
+                    gateway.ca_certificate,
+                    gateway.client_cert,
+                )
+                if destination_changed and not import_clear_credentials:
+                    effective_cert = gateway_update.client_cert if gateway_update.client_cert is not None else gateway.client_cert
+                    effective_key = gateway_update.client_key
+                    if effective_key is None or effective_key == settings.masked_auth_value:
+                        effective_key = gateway.client_key
+                        if effective_cert and effective_key:
+                            encryption = get_encryption_service(settings.auth_encryption_secret)
+                            effective_key = encryption.decrypt_secret_or_plaintext(effective_key)
+                    if effective_cert and effective_key:
+                        await self._enforce_mtls_path_admin_only(db, effective_cert, effective_key, user_email or modified_by, token_teams)
+
                 auth_blocked = gateway_requires_credentials(gateway)
                 if (
                     modified_via != "import"

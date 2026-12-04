@@ -819,6 +819,7 @@ def _serialize_legacy_tool_payloads(tools: List[Any]) -> List[Dict[str, Any]]:
 
 _PUBLIC_ONLY_CREATE_DENIED = "Public-only tokens cannot create team or private resources. Use visibility='public' or obtain a team-scoped token."
 _CREATE_TEAM_DENIED = "Access issue: This API token does not have the required permissions for this team."
+_GATEWAY_WRITE_RESPONSES: dict[int | str, dict[str, Any]] = {403: {"description": "Caller cannot apply the requested gateway configuration"}}
 
 
 class _CreateScopeDenied(Exception):
@@ -8342,8 +8343,8 @@ async def list_gateways(
     return data
 
 
-@gateway_router.post("", response_model=GatewayRead)
-@gateway_router.post("/", response_model=GatewayRead)
+@gateway_router.post("", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
+@gateway_router.post("/", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
 @require_permission("gateways.create")
 async def register_gateway(
     gateway: GatewayCreate,
@@ -8401,6 +8402,7 @@ async def register_gateway(
 
         logger.debug(f"User {SecurityValidator.sanitize_log_message(user_email)} is creating a new gateway for team {team_id}")
 
+        _, scoped_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.register_gateway(
             db,
             gateway,
@@ -8412,6 +8414,7 @@ async def register_gateway(
             owner_email=user_email,
             visibility=visibility,
             user_id=get_user_id(user),
+            token_teams=scoped_teams,
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):
@@ -8512,7 +8515,7 @@ async def get_gateway_impact_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@gateway_router.put("/{gateway_id}", response_model=GatewayRead)
+@gateway_router.put("/{gateway_id}", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
 @require_permission("gateways.update")
 async def update_gateway(
     gateway_id: str,
@@ -8542,6 +8545,7 @@ async def update_gateway(
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)  # Version will be incremented in service
 
         user_email = get_user_email(user)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -8552,6 +8556,7 @@ async def update_gateway(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_user_id(user),
+            token_teams=token_teams,
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):

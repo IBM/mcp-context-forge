@@ -29183,3 +29183,30 @@ async def test_admin_a2a_plugin_binding_routes_return_typed_404_when_disabled(mo
 
     assert excinfo.value.status_code == 404
     assert excinfo.value.detail["error"] == "a2a_disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler_name,method", [("admin_add_gateway", "register_gateway"), ("admin_update_gateway_rest", "update_gateway"), ("admin_edit_gateway", "update_gateway")])
+@pytest.mark.parametrize("scope", [None, [], ["team-123"]])
+async def test_gateway_handlers_forward_scope_and_map_denial(mock_request, mock_db, monkeypatch, handler_name, method, scope):
+    """Forward the exact caller scope and preserve the service response status."""
+    from mcpgateway import admin as module
+
+    data = {"name": "gateway", "url": "http://example.com", "visibility": "private", "auth_type": ""}
+    mock_request.form = AsyncMock(return_value=FakeForm(data))
+    mock_request.json = AsyncMock(return_value=data)
+    mock_request.headers = {"content-type": "application/json" if handler_name.endswith("_rest") else "multipart/form-data"}
+    existing = MagicMock(team_id="team-123", owner_email="test-user", auth_type="", oauth_config=None, sigv4_config=None)
+    mock_db.get.return_value = existing
+    team_service = MagicMock()
+    team_service.verify_team_for_user = AsyncMock(return_value="team-123")
+    monkeypatch.setattr(module, "TeamManagementService", lambda db: team_service)
+    monkeypatch.setattr(module, "get_scoped_resource_access_context", lambda request, user: ("test-user", scope))
+    service = AsyncMock(side_effect=PermissionError("Configuration rejected"))
+    monkeypatch.setattr(module.gateway_service, method, service)
+    handler = getattr(module, handler_name)
+    args = (mock_request, mock_db) if method == "register_gateway" else ("gateway-id", mock_request, mock_db)
+    response = await handler(*args, user={"email": "test-user", "db": mock_db})
+    assert response.status_code == 403
+    service.assert_awaited_once()
+    assert service.call_args.kwargs["token_teams"] == scope

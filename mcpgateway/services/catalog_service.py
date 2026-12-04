@@ -793,6 +793,7 @@ class CatalogService:
                 created_by=created_by,
                 owner_email=owner_email,
                 team_id=resolved_team_id,
+                token_teams=token_teams,
                 initialize_timeout=settings.httpx_admin_read_timeout,
             )
 
