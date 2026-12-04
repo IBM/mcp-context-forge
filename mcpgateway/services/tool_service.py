@@ -1145,6 +1145,35 @@ def apply_mapping_into_target(data_obj: dict, mapping_obj: dict | None, target_o
     return {**target_obj, **{mapping_obj[k]: v for k, v in data_obj.items() if k in mapping_obj}}
 
 
+def _take_body_argument(payload: dict[str, Any], body_argument: str, header_mapping: dict[str, str] | None, tool_name: str) -> Any:
+    """Return the value of the argument that is the whole request body of a REST tool.
+
+    Every other argument must be a header_mapping source. Path arguments are already removed from ``payload``.
+
+    Args:
+        payload: Tool arguments after URL template substitution.
+        body_argument: Name of the argument that holds the whole body.
+        header_mapping: Header mapping of the tool, or None.
+        tool_name: Tool name for error messages.
+
+    Returns:
+        The body argument value, sent as the JSON body without changes.
+
+    Raises:
+        ToolInvocationError: If the body argument is missing, or another argument has no location.
+
+    Examples:
+        >>> _take_body_argument({"items": [1, 2], "trace": "t"}, "items", {"trace": "X-Trace"}, "list_items")
+        [1, 2]
+    """
+    if body_argument not in payload:
+        raise ToolInvocationError(f"Tool '{tool_name}': body_argument '{body_argument}' is missing from the arguments")
+    unplaced = sorted(key for key in payload if key != body_argument and key not in (header_mapping or {}))
+    if unplaced:
+        raise ToolInvocationError(f"Tool '{tool_name}': arguments {unplaced} have no location, because body_argument '{body_argument}' is the whole body")
+    return payload[body_argument]
+
+
 # Result ``_meta`` key under which the gateway reports the JSON-RPC error code of the
 # failure its upstream call raised: the code the upstream answered with, or the one the
 # SDK client made up for a transport fault (the result text says which). The failure
@@ -1629,6 +1658,7 @@ class ToolService(BaseService):
             "visibility": tool.visibility,
             "query_mapping": tool.query_mapping,
             "header_mapping": tool.header_mapping,
+            "body_argument": tool.body_argument,
         }
 
         gateway_payload = None
@@ -2816,6 +2846,7 @@ class ToolService(BaseService):
                 path_template=tool.path_template if tool.integration_type == "REST" else None,
                 query_mapping=tool.query_mapping if tool.integration_type == "REST" else None,
                 header_mapping=tool.header_mapping if tool.integration_type == "REST" else None,
+                body_argument=tool.body_argument if tool.integration_type == "REST" else None,
                 timeout_ms=tool.timeout_ms if tool.integration_type == "REST" else None,
                 expose_passthrough=(tool.expose_passthrough if tool.integration_type == "REST" and tool.expose_passthrough is not None else True) if tool.integration_type == "REST" else None,
                 allowlist=tool.allowlist if tool.integration_type == "REST" else None,
@@ -3526,6 +3557,7 @@ class ToolService(BaseService):
                         existing_tool.path_template = tool.path_template
                         existing_tool.query_mapping = tool.query_mapping
                         existing_tool.header_mapping = tool.header_mapping
+                        existing_tool.body_argument = tool.body_argument
                         existing_tool.timeout_ms = tool.timeout_ms
                         existing_tool.expose_passthrough = tool.expose_passthrough if tool.expose_passthrough is not None else True
                         existing_tool.allowlist = tool.allowlist
@@ -3653,6 +3685,7 @@ class ToolService(BaseService):
             path_template=tool.path_template if tool.integration_type == "REST" else None,
             query_mapping=tool.query_mapping if tool.integration_type == "REST" else None,
             header_mapping=tool.header_mapping if tool.integration_type == "REST" else None,
+            body_argument=tool.body_argument if tool.integration_type == "REST" else None,
             timeout_ms=tool.timeout_ms if tool.integration_type == "REST" else None,
             expose_passthrough=((tool.expose_passthrough if tool.integration_type == "REST" and tool.expose_passthrough is not None else True) if tool.integration_type == "REST" else None),
             allowlist=tool.allowlist if tool.integration_type == "REST" else None,
@@ -6034,6 +6067,7 @@ class ToolService(BaseService):
         tool_header_mapping = tool_payload.get("header_mapping") if isinstance(tool_payload.get("header_mapping"), dict) else None
         if tool_header_mapping is not None:
             tool_header_mapping = _validate_mapping_contents(tool_header_mapping, "header_mapping", name)
+        tool_body_argument = tool_payload.get("body_argument") if isinstance(tool_payload.get("body_argument"), str) else None
 
         # Get effective timeout: per-tool timeout_ms (in seconds) or global fallback
         # timeout_ms is stored in milliseconds, convert to seconds
@@ -6492,6 +6526,13 @@ class ToolService(BaseService):
                     # Supports application/x-www-form-urlencoded and multipart/form-data in addition to the default JSON.
                     _ct_base = next((v for k, v in headers.items() if k.lower() == "content-type"), "").lower().split(";")[0].strip()
 
+                    json_body: Any = payload
+                    sends_body_argument = tool_body_argument is not None and method != "GET"
+                    if sends_body_argument:
+                        if _ct_base in ("application/x-www-form-urlencoded", "multipart/form-data"):
+                            raise ToolInvocationError(f"Tool '{name}': body_argument requires a JSON body, not {_ct_base}")
+                        json_body = _take_body_argument(payload, tool_body_argument, tool_header_mapping, name)
+
                     # For non-GET form-urlencoded and multipart requests without mappings,
                     # extract URL query params so they are forwarded via params= (query string)
                     # rather than being silently embedded in the URL or lost.  GET has its own
@@ -6592,8 +6633,10 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
+                            if sends_body_argument and query_params:
+                                request_options["params"] = query_params
                             return await asyncio.wait_for(
-                                rest_http_client.request(method, final_url, json=payload, **request_options),
+                                rest_http_client.request(method, final_url, json=json_body, **request_options),
                                 timeout=effective_timeout,
                             )
 
@@ -8448,6 +8491,8 @@ class ToolService(BaseService):
                 tool.headers = _protect_tool_headers_for_storage(tool_update.headers, existing_headers=tool.headers)
             if tool_update.input_schema is not None:
                 tool.input_schema = tool_update.input_schema
+            if isinstance(tool.body_argument, str) and (tool.request_type == "GET" or tool.body_argument not in ((tool.input_schema or {}).get("properties") or {})):
+                raise PublicValidationError(f"body_argument '{tool.body_argument}' requires a non-GET request type and an input_schema property of that name")
             if tool_update.output_schema is not None:
                 tool.output_schema = tool_update.output_schema
             if tool_update.annotations is not None:

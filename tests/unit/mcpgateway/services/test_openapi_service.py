@@ -27,6 +27,7 @@ from mcpgateway.services.openapi_service import (
     extract_schemas_from_openapi,
     fetch_and_extract_schemas,
     fetch_openapi_spec,
+    wrap_non_object_body,
 )
 
 
@@ -280,6 +281,37 @@ def _mock_httpx_client(body: bytes, headers: Optional[dict] = None, raise_for_st
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
     return mock_client
+
+
+class TestWrapNonObjectBody:
+    """Tests for moving a non-object request body into the body property."""
+
+    @pytest.mark.parametrize("body_schema", [{"type": "array", "items": {"type": "string"}}, {"type": "string"}, {"oneOf": [{"type": "array"}, {"type": "string"}]}, True])
+    def test_non_object_body_is_wrapped(self, body_schema):
+        input_schema, body_argument = wrap_non_object_body(body_schema, "POST")
+        assert input_schema == {"type": "object", "properties": {"body": body_schema}, "required": ["body"]}
+        assert body_argument == "body"
+
+    @pytest.mark.parametrize(
+        "body_schema",
+        [
+            {"type": "object", "properties": {"a": {"type": "number"}}},
+            {"properties": {"a": {"type": "number"}}},
+            {"allOf": [{"$ref": "#/components/schemas/Base"}, {"properties": {"a": {"type": "number"}}}]},
+            {"oneOf": [{"$ref": "#/components/schemas/Cat"}, {"$ref": "#/components/schemas/Dog"}]},
+            {"anyOf": [{"properties": {"a": {"type": "number"}}}]},
+            {"type": ["object", "null"], "properties": {"a": {"type": "number"}}},
+        ],
+    )
+    def test_object_body_is_unchanged(self, body_schema):
+        assert wrap_non_object_body(body_schema, "POST") == (body_schema, None)
+
+    def test_get_is_unchanged(self):
+        body_schema = {"type": "array"}
+        assert wrap_non_object_body(body_schema, "get") == (body_schema, None)
+
+    def test_no_body_is_unchanged(self):
+        assert wrap_non_object_body(None, "POST") == (None, None)
 
 
 class TestFetchOpenAPISpec:

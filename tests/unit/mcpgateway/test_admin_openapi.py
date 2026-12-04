@@ -69,6 +69,24 @@ class TestGenerateSchemasFromOpenAPI:
         assert content["input_schema"] == input_schema
         assert content["output_schema"] == output_schema
         assert content["spec_url"] == "http://example.com/openapi.json"
+        assert content["body_argument"] is None
+
+    @pytest.mark.asyncio
+    async def test_array_request_body_becomes_body_argument(self):
+        """An array request body moves into the body property, and body becomes the body_argument."""
+        array_body = {"type": "array", "items": {"type": "object"}}
+
+        with patch("mcpgateway.admin.fetch_and_extract_schemas") as mock_fetch:
+            mock_fetch.return_value = (array_body, None, "http://example.com/openapi.json")
+
+            response = await generate_schemas_from_openapi(
+                request=_mock_request({"url": "http://example.com/items", "request_type": "POST"}),
+                _user=_USER,
+            )
+
+        content = orjson.loads(response.body)
+        assert content["input_schema"] == {"type": "object", "properties": {"body": array_body}, "required": ["body"]}
+        assert content["body_argument"] == "body"
 
     @pytest.mark.asyncio
     async def test_with_openapi_url(self):
