@@ -27,6 +27,8 @@ from mcpgateway.services.a2a_reachability import apply_observation, is_transport
         (asyncio.TimeoutError(), True),
         (ValueError("Out of range float values are not JSON compliant"), False),
         (RuntimeError("boom"), False),
+        (httpx.LocalProtocolError("Illegal header value"), False),
+        (httpx.UnsupportedProtocol("Request URL is missing an 'http://' or 'https://' protocol."), False),
     ],
 )
 def test_is_transport_failure(error, expected):
@@ -45,8 +47,10 @@ def test_apply_observation_sets_both_fields():
 def _session(agent):
     """Return a patched fresh_db_session yielding a session, and a patched get_for_update returning ``agent``."""
     db = MagicMock()
-    return db, patch("mcpgateway.services.a2a_reachability.fresh_db_session", return_value=MagicMock(__enter__=MagicMock(return_value=db), __exit__=MagicMock(return_value=False))), patch(
-        "mcpgateway.services.a2a_reachability.get_for_update", return_value=agent
+    return (
+        db,
+        patch("mcpgateway.services.a2a_reachability.fresh_db_session", return_value=MagicMock(__enter__=MagicMock(return_value=db), __exit__=MagicMock(return_value=False))),
+        patch("mcpgateway.services.a2a_reachability.get_for_update", return_value=agent),
     )
 
 
