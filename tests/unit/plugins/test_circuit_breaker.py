@@ -308,6 +308,44 @@ class TestCircuitBreakerHalfOpenState:
         # In-flight flag should be cleared
         assert st.half_open_in_flight is False
 
+    @pytest.mark.asyncio
+    async def test_successful_probe_closes_when_cooldown_shorter_than_window(self, plugin):
+        """A successful probe must close the circuit even if pre-trip failures are still in the window."""
+        tool = "test_tool"
+        clock = [1000.0]
+
+        async def invoke(is_error):
+            ctx = PluginContext(plugin_id="test-cb", global_context=GlobalContext(request_id="req"))
+            pre = await plugin.tool_pre_invoke(ToolPreInvokePayload(name=tool, args={}), ctx)
+            if not pre.continue_processing:
+                return pre
+            return await plugin.tool_post_invoke(ToolPostInvokePayload(name=tool, result={"is_error": is_error}), ctx)
+
+        with patch("plugins.circuit_breaker.circuit_breaker._now", lambda: clock[0]):
+            # Trip the breaker (cooldown 30s < window 60s, so these failures stay in the window)
+            for _ in range(3):
+                result = await invoke(True)
+                clock[0] += 1
+            assert result.metadata["circuit_open_until"] > 0
+
+            # Cooldown elapses; the half-open probe succeeds and closes the circuit
+            clock[0] += 31
+            result = await invoke(False)
+            assert result.metadata["circuit_open_until"] == 0.0
+
+            # The circuit is closed, so the next call is allowed through
+            clock[0] += 1
+            result = await invoke(False)
+            assert result.continue_processing is True
+            assert result.metadata["circuit_open_until"] == 0.0
+
+            # New failures after the probe still trip the breaker on error rate
+            for _ in range(2):
+                clock[0] += 1
+                result = await invoke(True)
+            assert result.metadata["circuit_failure_rate"] == 0.5
+            assert result.metadata["circuit_open_until"] > 0
+
 
 class TestTimeoutIntegration:
     """Test timeout integration with circuit breaker."""
