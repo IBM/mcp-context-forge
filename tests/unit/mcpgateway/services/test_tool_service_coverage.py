@@ -8945,8 +8945,9 @@ class TestInvokeToolA2A:
             (httpx.ConnectError("refused"), False, ToolInvocationError),
             (httpx.ReadTimeout("slow"), False, ToolTimeoutError),
             (asyncio.TimeoutError(), False, ToolTimeoutError),
+            (httpx.LocalProtocolError("Illegal header value"), None, ToolInvocationError),
         ],
-        ids=["success", "http-500", "connect-failure", "httpx-timeout", "asyncio-timeout"],
+        ids=["success", "http-500", "connect-failure", "httpx-timeout", "asyncio-timeout", "local-protocol-error"],
     )
     async def test_a2a_tool_call_records_reachability(self, tool_service, monkeypatch, post_effect, expected_reachable, raises):
         """An A2A tool call records what the call shows about the agent."""
@@ -8993,7 +8994,10 @@ class TestInvokeToolA2A:
             else:
                 await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
 
-        record.assert_called_once_with("agent-uuid-1", expected_reachable)
+        if expected_reachable is None:
+            record.assert_not_called()
+        else:
+            record.assert_called_once_with("agent-uuid-1", expected_reachable)
 
     @pytest.mark.asyncio
     async def test_a2a_agent_not_found(self, tool_service):

@@ -20,7 +20,7 @@ import sqlalchemy as sa
 
 MODULE_NAME = "mcpgateway.alembic.versions.c3e5a7b9d1f2_add_last_seen_to_a2a_agents"
 REVISION = "c3e5a7b9d1f2"  # pragma: allowlist secret
-DOWN_REVISION = "b9d2f4a6c8e1"  # pragma: allowlist secret
+DOWN_REVISION = "c4e8a1d7f2b9"  # pragma: allowlist secret
 ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
 
 

@@ -3175,8 +3175,9 @@ class TestInvokeAgentEdgeCases:
             (None, httpx.ConnectError("refused"), False),
             (None, httpx.ReadTimeout("slow"), False),
             (None, ValueError("Out of range float values are not JSON compliant"), None),
+            (None, httpx.LocalProtocolError("Illegal header value"), None),
         ],
-        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error"],
+        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error", "local-protocol-error"],
     )
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")

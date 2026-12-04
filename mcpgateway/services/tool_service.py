@@ -7420,8 +7420,9 @@ class ToolService(BaseService):
                                 await self._run_timeout_post_invoke(name, effective_timeout, global_context, context_table, plugin_manager, ctl_acc=_ctl_acc)
 
                             raise ToolTimeoutError(f"Tool invocation timed out after {effective_timeout}s")
-                        except httpx.TransportError:
-                            record_a2a_reachability(a2a_agent_id_value, False)
+                        except httpx.TransportError as transport_error:
+                            if is_transport_failure(transport_error):
+                                record_a2a_reachability(a2a_agent_id_value, False)
                             raise
                         if status_code == 200:
                             if isinstance(response_data, dict) and "response" in response_data:

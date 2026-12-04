@@ -34,7 +34,8 @@ def is_transport_failure(error: BaseException) -> bool:
 
     Returns:
         True for a connection failure or a timeout. False for an error raised before
-        the gateway sent the request, such as a serialization error.
+        the gateway sent the request, such as a serialization error, a malformed
+        header (``httpx.LocalProtocolError``), or an unsupported URL scheme.
 
     Examples:
         >>> import httpx
@@ -44,7 +45,11 @@ def is_transport_failure(error: BaseException) -> bool:
         True
         >>> is_transport_failure(ValueError("Out of range float values are not JSON compliant"))
         False
+        >>> is_transport_failure(httpx.LocalProtocolError("Illegal header value"))
+        False
     """
+    if isinstance(error, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
+        return False
     return isinstance(error, (httpx.TransportError, asyncio.TimeoutError))
 
 

@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 Add last_seen to a2a_agents and clear stored reachability.
 
 Revision ID: c3e5a7b9d1f2
-Revises: b9d2f4a6c8e1
+Revises: c4e8a1d7f2b9
 
 NULL in reachable means the gateway made no observation. Every existing value
 came from a column default, not from an observation, so the upgrade clears them.
@@ -21,7 +21,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "c3e5a7b9d1f2"  # pragma: allowlist secret
-down_revision: Union[str, Sequence[str], None] = "b9d2f4a6c8e1"  # pragma: allowlist secret
+down_revision: Union[str, Sequence[str], None] = "c4e8a1d7f2b9"  # pragma: allowlist secret
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
