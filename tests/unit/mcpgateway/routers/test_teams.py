@@ -664,6 +664,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
 
     @pytest.mark.asyncio
@@ -781,6 +782,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
             # Verify skip_limits=True was passed
             mock_service.create_team_with_members.assert_called_once()
@@ -815,6 +817,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
             # Verify skip_limits=True was passed
             mock_service.update_team.assert_called_once()

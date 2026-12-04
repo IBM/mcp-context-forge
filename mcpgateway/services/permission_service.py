@@ -40,6 +40,20 @@ GLOBAL_ONLY_PERMISSIONS: frozenset[str] = frozenset(
 )
 
 
+def restricted_platform_permission(permission: str, token_teams: Optional[List[str]], token_use: Optional[str]) -> bool:
+    """Check whether API or legacy token scope excludes a platform permission.
+
+    Args:
+        permission: Permission under evaluation.
+        token_teams: Normalized token team scope.
+        token_use: Verified token provenance.
+
+    Returns:
+        True if the token scope excludes the requested permission.
+    """
+    return token_teams is not None and token_use != "session" and (permission in GLOBAL_ONLY_PERMISSIONS or (permission.startswith("admin.") and permission != Permissions.ADMIN_DASHBOARD))
+
+
 class PermissionService:
     """Service for checking and managing user permissions.
 
@@ -92,6 +106,7 @@ class PermissionService:
         user_agent: Optional[str] = None,
         allow_admin_bypass: bool = True,
         check_any_team: bool = False,
+        token_use: Optional[str] = None,
     ) -> bool:
         """Check if user has specific permission.
 
@@ -115,6 +130,7 @@ class PermissionService:
                                Default is True for backward compatibility.
             check_any_team: If True, check permission across ALL team-scoped roles
                            (used for list/read endpoints with multi-team session tokens)
+            token_use: Verified token provenance.
 
         ``team_id`` and ``check_any_team`` are ignored for ``GLOBAL_ONLY_PERMISSIONS``.
 
@@ -136,6 +152,8 @@ class PermissionService:
             True
         """
         try:
+            if restricted_platform_permission(permission, token_teams, token_use):
+                return False
             # SECURITY: Public-only tokens (teams=[]) must never satisfy ANY permissions
             # via admin bypass or team-scoped roles, even when the backing user identity is an admin.
             # This enforces strict isolation: token_teams=[] means public-only access at both Layer 1 and Layer 2.
@@ -144,7 +162,7 @@ class PermissionService:
                 if allow_admin_bypass and await self._is_user_admin(user_email):
                     logger.warning(f"[RBAC] Admin bypass suppressed for public-only token: user={SecurityValidator.sanitize_log_message(user_email)}, permission={permission}")
                 # Continue to permission check without admin bypass
-            elif allow_admin_bypass and await self._is_user_admin(user_email):
+            elif allow_admin_bypass and (token_teams is None or token_use == "session") and await self._is_user_admin(user_email):
                 # Check if user is admin (bypass all permission checks if allowed)
                 return True
 
@@ -188,7 +206,7 @@ class PermissionService:
             # Default to deny on error
             return False
 
-    async def has_admin_permission(self, user_email: str, team_id: Optional[str] = None, token_teams: Optional[List[str]] = None) -> bool:
+    async def has_admin_permission(self, user_email: str, team_id: Optional[str] = None, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has any admin-level permission.
 
         This is used by AdminAuthMiddleware to allow access to /admin/* routes
@@ -198,6 +216,7 @@ class PermissionService:
         When team_id is provided (team-scoped request), team-scoped roles are
         included in the permission check.  When team_id is None, only global
         and personal roles are evaluated (original behavior).
+        Scoped API and legacy tokens require dashboard access in their team scope.
 
         Args:
             user_email: Email of the user to check
@@ -205,11 +224,24 @@ class PermissionService:
                 Must be pre-validated against the user's DB-resolved teams
                 before passing here.
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
-            bool: True if user is an admin OR has any admin.* permission
+            bool: True if the user can access Admin UI routes.
         """
         try:
+            if token_teams is not None and token_use != "session":
+                if not token_teams or (team_id is not None and team_id not in token_teams):
+                    return False
+                return await self.check_permission(
+                    user_email,
+                    Permissions.ADMIN_DASHBOARD,
+                    team_id=team_id,
+                    token_teams=token_teams,
+                    token_use=token_use,
+                    allow_admin_bypass=False,
+                    check_any_team=team_id is None,
+                )
             # SECURITY: Public-only tokens (token_teams=[]) suppress admin bypass
             if token_teams is not None and len(token_teams) == 0:
                 user_permissions = await self.get_user_permissions(user_email, team_id=team_id, token_teams=token_teams)
@@ -422,12 +454,13 @@ class PermissionService:
 
         return False
 
-    async def check_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None) -> bool:
+    async def check_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has any admin permissions.
 
         Args:
             user_email: Email of the user
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
             bool: True if user has admin permissions
@@ -440,6 +473,8 @@ class PermissionService:
             >>> asyncio.iscoroutinefunction(service.check_admin_permission)
             True
         """
+        if token_teams is not None and token_use != "session":
+            return False
         # SECURITY: Public-only tokens (token_teams=[]) suppress admin bypass
         if token_teams is not None and len(token_teams) == 0:
             # Public-only token: check permissions without admin bypass
@@ -456,20 +491,20 @@ class PermissionService:
         user_permissions = await self.get_user_permissions(user_email, token_teams=token_teams)
         return any(perm in user_permissions for perm in admin_permissions)
 
-    async def check_platform_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None) -> bool:
+    async def check_platform_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has platform-admin privileges (DB flag or global * role).
 
-        Public-only tokens (token_teams=[]) suppress admin bypass.
+        Team-restricted API and legacy tokens cannot use platform-admin privileges.
 
         Args:
             user_email: Email of the user
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
             bool: True if user is a platform admin
         """
-        # SECURITY: Public-only tokens suppress admin bypass
-        if token_teams is not None and len(token_teams) == 0:
+        if token_teams is not None and (not token_teams or token_use != "session"):
             return False
 
         # First check if user is admin (handles DB is_admin and platform_admin_email)
