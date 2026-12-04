@@ -678,6 +678,12 @@ describe("handleAddPassthrough", () => {
     expect(document.getElementById("header-mapping-field")).not.toBeNull();
   });
 
+  test("adds body-argument-field on first show", () => {
+    addPassthroughContainer("");
+    handleAddPassthrough();
+    expect(document.getElementById("body-argument-field")).not.toBeNull();
+  });
+
   test("adds timeout-ms-field on first show", () => {
     addPassthroughContainer("");
     handleAddPassthrough();
@@ -719,6 +725,7 @@ describe("handleAddPassthrough", () => {
 
     expect(document.querySelectorAll("#query-mapping-field").length).toBe(1);
     expect(document.querySelectorAll("#header-mapping-field").length).toBe(1);
+    expect(document.querySelectorAll("#body-argument-field").length).toBe(1);
     expect(document.querySelectorAll("#timeout-ms-field").length).toBe(1);
   });
 });

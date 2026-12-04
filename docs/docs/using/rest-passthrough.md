@@ -20,6 +20,7 @@ REST passthrough fields provide comprehensive control over how REST tools intera
 | `path_template` | `string` | Path template for URL construction (auto-extracted) | - |
 | `query_mapping` | `object` | JSON mapping for query parameters | `{}` |
 | `header_mapping` | `object` | JSON mapping for headers | `{}` |
+| `body_argument` | `string` | Input property sent as the whole JSON request body | - |
 | `timeout_ms` | `integer` | Request timeout in milliseconds | `20000` |
 | `expose_passthrough` | `boolean` | Enable/disable passthrough endpoint | `true` |
 | `allowlist` | `array` | Allowed upstream hosts/schemes | `[]` |
@@ -111,6 +112,43 @@ X-API-Key: secret123
 X-Client-ID: client-456
 X-Request-ID: req-789
 ```
+
+### Whole Request Body
+
+Some APIs expect a JSON array or another value as the whole request body. A tool's arguments always form one JSON object, so name the input property that holds the body:
+
+```json
+{
+  "url": "https://api.example.com/lists/{list_id}/items",
+  "request_type": "POST",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "list_id": {"type": "string"},
+      "items": {"type": "array", "items": {"type": "object"}}
+    },
+    "required": ["list_id", "items"]
+  },
+  "body_argument": "items"
+}
+```
+
+Invoked with `{"list_id": "L1", "items": [{"ip": "10.0.0.1"}]}`, the gateway sends:
+
+```
+POST https://api.example.com/lists/L1/items
+[{"ip": "10.0.0.1"}]
+```
+
+Rules:
+
+- `body_argument` must be a property of `input_schema`.
+- Path arguments fill the URL, and `header_mapping` arguments go to headers. Any other argument fails the call before the upstream request.
+- The body is JSON. Tools with a form-urlencoded or multipart `Content-Type` cannot use `body_argument`.
+- `GET` tools and tools with `query_mapping` cannot use `body_argument`.
+- `PUT /tools/{id}` does not change `body_argument`. Delete and register the tool again to change it.
+
+Schema generation from an OpenAPI spec (`POST /tools/generate-schemas-from-openapi` and the Admin UI endpoint) applies this automatically. When an operation's JSON request body is not an object, the generated `input_schema` holds the body in a required `body` property, and the response returns `"body_argument": "body"`. Pass both values when you register the tool.
 
 ### Timeout Configuration
 
@@ -211,6 +249,7 @@ Configure pre and post-request plugin processing:
 
    - **Query Mapping (JSON)**: `{"userId": "user_id"}`
    - **Header Mapping (JSON)**: `{"apiKey": "X-API-Key"}`
+   - **Body Argument**: `items` (see [Whole Request Body](#whole-request-body))
    - **Timeout MS**: `30000`
    - **Expose Passthrough**: `true` or `false`
    - **Allowlist**: `["api.example.com"]`

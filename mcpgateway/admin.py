@@ -201,7 +201,7 @@ from mcpgateway.services.import_service import ImportError as ImportServiceError
 from mcpgateway.services.import_service import import_service, ImportValidationError, REKEY_SECRET_REMOVED
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.observability_service import ensure_timezone_aware
-from mcpgateway.services.openapi_service import fetch_and_extract_schemas
+from mcpgateway.services.openapi_service import fetch_and_extract_schemas, wrap_non_object_body
 from mcpgateway.services.password_policy_service import PasswordPolicyService
 from mcpgateway.services.performance_service import get_performance_service
 from mcpgateway.services.permission_service import PermissionService
@@ -12759,6 +12759,7 @@ async def admin_add_tool(
         "owner_email": user_email,
         "query_mapping": query_mapping,
         "header_mapping": header_mapping,
+        "body_argument": str(form.get("body_argument") or "").strip() or None,
         "timeout_ms": int(form.get("timeout_ms")) if form.get("timeout_ms") and form.get("timeout_ms").strip() else None,
         "expose_passthrough": form.get("expose_passthrough", "true"),
         "allowlist": allowlist,
@@ -13080,6 +13081,7 @@ async def generate_schemas_from_openapi(
             status_code=500,
         )
 
+    input_schema, body_argument = wrap_non_object_body(input_schema, request_type)
     warn_unprovable_patterns(input_schema, source=f"openapi:{spec_url}")
     warn_unprovable_patterns(output_schema, source=f"openapi:{spec_url}")
 
@@ -13089,6 +13091,7 @@ async def generate_schemas_from_openapi(
             "success": True,
             "input_schema": input_schema,
             "output_schema": output_schema,
+            "body_argument": body_argument,
             "spec_url": spec_url,
         },
         status_code=200,

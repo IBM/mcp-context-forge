@@ -382,6 +382,15 @@ export const handleAddPassthrough = function () {
       `;
       passthroughContainer.appendChild(headerDiv);
     }
+    if (!safeGetElement("body-argument-field")) {
+      const bodyArgumentDiv = document.createElement("div");
+      bodyArgumentDiv.className = "mb-4";
+      bodyArgumentDiv.innerHTML = `
+          <label class="block text-sm font-medium text-gray-700 dark:text-gray-400 mb-1">Body Argument (input property sent as the whole JSON body)</label>
+          <input type="text" id="body-argument-field" name="body_argument" class="mt-1 px-3 py-2 block w-full rounded-md border border-gray-300 dark:border-gray-700 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 dark:bg-gray-900 dark:text-gray-300" placeholder="items" />
+      `;
+      passthroughContainer.appendChild(bodyArgumentDiv);
+    }
     if (!safeGetElement("timeout-ms-field")) {
       const timeoutDiv = document.createElement("div");
       timeoutDiv.className = "mb-4";
