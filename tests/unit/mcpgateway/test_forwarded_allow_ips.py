@@ -15,10 +15,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # First-Party
 from mcpgateway.config import Settings, settings
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.header_size_middleware import HeaderSizeMiddleware
 from mcpgateway.middleware.rate_limit_middleware import RateLimitMiddleware
 from mcpgateway.middleware.token_scoping import token_scoping_middleware, TokenScopingMiddleware
@@ -37,7 +37,7 @@ def _client(trusted_hosts: str, peer: str = UNTRUSTED_PEER) -> TestClient:
         return JSONResponse({"host": request.client.host, "scheme": request.url.scheme, "ip": ip, "allowed": allowed})
 
     app = Starlette(routes=[Route("/", whoami)])
-    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=trusted_hosts)
+    app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=trusted_hosts)
     return TestClient(app, client=(peer, 1234))
 
 
@@ -71,14 +71,14 @@ def _registered_middleware(monkeypatch) -> list:
 
 
 def test_app_registers_proxy_headers_with_setting(monkeypatch):
-    proxy = [m for m in _registered_middleware(monkeypatch) if m.cls is ProxyHeadersMiddleware]
+    proxy = [m for m in _registered_middleware(monkeypatch) if m.cls is ForwardedOriginMiddleware]
     assert len(proxy) == 1
     assert proxy[0].kwargs["trusted_hosts"] == "10.1.2.0/24"
 
 
 def test_proxy_headers_wraps_ip_consumers(monkeypatch):
     middleware = _registered_middleware(monkeypatch)
-    proxy_index = next(i for i, m in enumerate(middleware) if m.cls is ProxyHeadersMiddleware)
+    proxy_index = next(i for i, m in enumerate(middleware) if m.cls is ForwardedOriginMiddleware)
     consumers = {
         "TokenScoping": [i for i, m in enumerate(middleware) if m.kwargs.get("dispatch") is token_scoping_middleware],
         "RateLimit": [i for i, m in enumerate(middleware) if m.cls is RateLimitMiddleware],
@@ -86,7 +86,7 @@ def test_proxy_headers_wraps_ip_consumers(monkeypatch):
     }
     for name, indices in consumers.items():
         assert indices, f"{name} middleware not registered"
-        assert proxy_index < min(indices), f"ProxyHeadersMiddleware must be outside {name}"
+        assert proxy_index < min(indices), f"ForwardedOriginMiddleware must be outside {name}"
 
 
 def test_untrusted_peer_xff_ignored():

@@ -70,6 +70,13 @@ def _make_fake_server() -> SimpleNamespace:
     return SimpleNamespace(log=MagicMock())
 
 
+def test_gateway_worker_disables_proxy_headers():
+    """Keep Uvicorn worker defaults and normalize proxy headers in the gateway."""
+    worker = gunicorn_config.worker_class
+    uvicorn_worker = worker.__bases__[0]
+    assert worker.CONFIG_KWARGS == {**uvicorn_worker.CONFIG_KWARGS, "proxy_headers": False}
+
+
 @pytest.fixture
 def fake_worker() -> SimpleNamespace:
     """A gunicorn-worker stand-in with a stable PID."""

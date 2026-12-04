@@ -67,7 +67,6 @@ from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as starletteRequest
 from starlette.responses import Response as starletteResponse
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # First-Party
 # Import the admin routes from the new module
@@ -108,7 +107,7 @@ from mcpgateway.middleware.auth_context_stack import register_auth_context_middl
 from mcpgateway.middleware.client_disconnect import ClientDisconnectMiddleware
 from mcpgateway.middleware.compression import SSEAwareCompressMiddleware
 from mcpgateway.middleware.correlation_id import CorrelationIDMiddleware
-from mcpgateway.middleware.forwarded_host import ForwardedHostMiddleware
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.header_size_middleware import HeaderSizeMiddleware
 from mcpgateway.middleware.http_auth_middleware import HttpAuthMiddleware
 from mcpgateway.middleware.protocol_version import MCPProtocolVersionMiddleware
@@ -3369,22 +3368,6 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     # This ensures all /admin/* routes (except login/logout) require admin status
     app.add_middleware(AdminAuthMiddleware)
 
-    # Rewrite Host header from X-Forwarded-Host when behind a reverse proxy.
-    # Uvicorn's ProxyHeadersMiddleware handles X-Forwarded-Proto and X-Forwarded-For
-    # but not X-Forwarded-Host (upstream issue encode/uvicorn#965).
-    # This ensures request.base_url reflects the proxy's public host, fixing the
-    # OAuth redirect_uri hint and other URL construction throughout the admin UI.
-    # It does not apply the FORWARDED_ALLOW_IPS peer check below.
-    #
-    # Registered BEFORE ProxyHeadersMiddleware so that it is inner (executes after
-    # ProxyHeadersMiddleware in the ASGI call chain) and can rely on the scheme
-    # already being corrected when deriving the default port for scope["server"].
-    app.add_middleware(ForwardedHostMiddleware)
-
-    # Honor X-Forwarded-For/Proto only from peers in FORWARDED_ALLOW_IPS; any other
-    # peer could otherwise spoof the client IP that IP restrictions and rate limits use.
-    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips)
-
     # Add correlation ID middleware if enabled
     # Note: Registered AFTER RequestLoggingMiddleware so correlation ID is available when RequestLoggingMiddleware executes
     if settings.correlation_id_enabled:
@@ -3467,6 +3450,8 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
         logger.info("Client disconnect middleware enabled - cancels handlers on nginx timeout")
     else:
         logger.debug("Client disconnect middleware disabled (enable with CLIENT_DISCONNECT_MIDDLEWARE_ENABLED=true)")
+
+    app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=settings.forwarded_allow_ips)
 
     return observability_service, sso_user_provisioning_registered, resolved_origins
 
