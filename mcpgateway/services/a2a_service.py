@@ -66,6 +66,7 @@ from mcpgateway.services.a2a_card_import import apply_extended_result, changed_c
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.a2a_reachability import apply_observation, is_transport_failure
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
 from mcpgateway.services.gateway_service_token_cache import get_service_token_cache
@@ -3014,8 +3015,12 @@ class A2AAgentService(BaseService):
                         raise PermissionError("Only the owner can activate the Agent" if activate else "Only the owner can deactivate the Agent")
 
                 agent.enabled = activate
-                if reachable is not None:
+                if not activate:
+                    agent.reachable = None
+                    agent.last_seen = None
+                elif reachable is not None:
                     agent.reachable = reachable
+                    agent.last_seen = datetime.now(timezone.utc)
 
                 db.commit()
                 db.refresh(agent)
@@ -3555,6 +3560,7 @@ class A2AAgentService(BaseService):
         start_time = datetime.now(timezone.utc)
         success = False
         error_message = None
+        reachable_observation: Optional[bool] = None
         response = None
 
         # ═══════════════════════════════════════════════════════════════════════════
@@ -3764,8 +3770,14 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError(error_message) from validation_error
 
                 # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-                async with get_isolated_http_client(follow_redirects=False) as client:
-                    http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                try:
+                    async with get_isolated_http_client(follow_redirects=False) as client:
+                        http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                except Exception as post_error:
+                    if is_transport_failure(post_error):
+                        reachable_observation = False
+                    raise
+                reachable_observation = True
                 status_code = http_response.status_code
                 response_json = http_response.json() if status_code == 200 else None
                 response_text = http_response.text
@@ -3932,6 +3944,8 @@ class A2AAgentService(BaseService):
                         db_agent = get_for_update(ts_db, DbA2AAgent, agent_id)
                         if db_agent and getattr(db_agent, "enabled", False):
                             db_agent.last_interaction = end_time
+                            if reachable_observation is not None:
+                                apply_observation(db_agent, reachable_observation, end_time)
                             ts_db.commit()
                 except Exception as ts_error:
                     logger.warning("Failed to update last_interaction for '%s': %s", agent_name, ts_error)
