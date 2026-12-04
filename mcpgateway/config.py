@@ -625,7 +625,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     proxy_user_header: str = Field(default="X-Authenticated-User", description="Header containing authenticated username from proxy")
     forwarded_allow_ips: str = Field(
         default="127.0.0.1,::1",
-        description="Comma-separated proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto. '*' trusts every peer and lets clients spoof their IP.",
+        description="Comma-separated proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto/Host. '*' trusts every peer and lets clients spoof their IP.",
     )
 
     @field_validator("forwarded_allow_ips")

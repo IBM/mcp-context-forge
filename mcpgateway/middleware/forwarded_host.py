@@ -20,27 +20,66 @@ Starlette builds ``request.base_url`` from the ``host`` header, not from
 ``scope["server"]``.  The host header rewrite is therefore the critical
 change; ``scope["server"]`` is updated as well for other ASGI consumers.
 
-Register this middleware **before** ``ProxyHeadersMiddleware`` in the
-``add_middleware`` stack (which means it is inner / executes **after**
-``ProxyHeadersMiddleware`` in the ASGI call chain, ensuring the scheme is
-already corrected when we derive the default port for ``scope["server"]``).
-
-This middleware makes no trust decision: it acts whenever
-``X-Forwarded-Host`` is present.  The gateway registers it unconditionally,
-and it does not apply the ``FORWARDED_ALLOW_IPS`` peer check that
-``ProxyHeadersMiddleware`` applies.
-
-When Uvicorn merges upstream support, this middleware can be removed.
+The outer boundary checks the direct peer before Uvicorn resolves client IPs.
 """
 
 # Future
 from __future__ import annotations
 
 # Standard
+import ipaddress
 import logging
-from typing import Any, Awaitable, Callable, MutableMapping
+from typing import cast
+
+# Third-Party
+from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn._types import ASGI3Application
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 logger = logging.getLogger(__name__)
+
+
+class ForwardedOriginMiddleware:
+    """Normalize forwarded origin headers from trusted direct peers."""
+
+    def __init__(self, app: ASGIApp, trusted_hosts: str) -> None:
+        """Configure the middleware chain.
+
+        Args:
+            app: The application to call after normalization.
+            trusted_hosts: Comma-separated IP addresses or CIDRs, or the wildcard.
+        """
+        trusted_hosts = trusted_hosts.strip()
+        self.trust_all = trusted_hosts == "*"
+        self.networks = [] if self.trust_all else [ipaddress.ip_network(entry.strip()) for entry in trusted_hosts.split(",") if entry.strip()]
+        proxy = ProxyHeadersMiddleware(cast(ASGI3Application, ForwardedHostMiddleware(app)), trusted_hosts=trusted_hosts)
+        self.app = cast(ASGIApp, proxy)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Filter origin headers before resolving the forwarded client address.
+
+        Args:
+            scope: The ASGI connection scope.
+            receive: The ASGI receive callable.
+            send: The ASGI send callable.
+        """
+        if scope["type"] in ("http", "websocket"):
+            client = scope.get("client")
+            try:
+                peer = ipaddress.ip_address(client[0]) if client else None
+            except ValueError:
+                peer = None
+            trusted = self.trust_all or (peer is not None and any(peer in network for network in self.networks))
+            headers = scope.get("headers", [])
+            protocols = [value for name, value in headers if name.lower() == b"x-forwarded-proto"]
+            blocked_headers: set[bytes] = set()
+            if not trusted:
+                blocked_headers.update((b"x-forwarded-host", b"x-forwarded-proto"))
+            elif scope["type"] == "http" and protocols and (len(protocols) > 1 or protocols[0].strip() not in (b"http", b"https")):
+                blocked_headers.add(b"x-forwarded-proto")
+            if blocked_headers:
+                scope["headers"] = [(name, value) for name, value in headers if name.lower() not in blocked_headers]
+        await self.app(scope, receive, send)
 
 
 def _parse_forwarded_host(value: str, scheme: str) -> tuple[str, int, str] | None:
@@ -136,15 +175,15 @@ class ForwardedHostMiddleware:
     default for the scheme (80 for http/ws, 443 for https/wss).
     """
 
-    def __init__(self, app: Callable[..., Awaitable[None]]) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         """Initialise middleware with the inner ASGI app."""
         self.app = app
 
     async def __call__(
         self,
-        scope: MutableMapping[str, Any],
-        receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
-        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+        scope: Scope,
+        receive: Receive,
+        send: Send,
     ) -> None:
         """Rewrite host header from X-Forwarded-Host if present."""
         if scope["type"] in ("http", "websocket"):

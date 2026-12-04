@@ -293,6 +293,34 @@ class TestDeprecatedServerScopedEndpoint:
         app.dependency_overrides.pop(get_db, None)
 
 
+@pytest.mark.parametrize(
+    "headers,origin",
+    [
+        ({}, "http://gateway.example:8080"),
+        ({"X-Forwarded-Host": "gateway.example:8443", "X-Forwarded-Proto": "https"}, "https://gateway.example:8443"),
+    ],
+)
+def test_metadata_and_redirect_share_public_origin(app, mock_server, monkeypatch, headers, origin):
+    """Use the normalized origin and application prefix in both discovery routes."""
+    server_path = f"/servers/{mock_server.id}"
+    metadata_path = f"/.well-known/oauth-protected-resource{server_path}/mcp"
+    client = TestClient(app, base_url="http://gateway.example:8080", root_path="/edge", client=("127.0.0.1", 1234))
+
+    def override_get_db():
+        db = MagicMock()
+        db.get.return_value = mock_server
+        yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    metadata = client.get(metadata_path, headers=headers)
+    redirect = client.get(f"{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
+
+    assert metadata.status_code == 200
+    assert metadata.json()["resource"] == f"{origin}/edge{server_path}/mcp"
+    assert redirect.status_code == 301
+    assert redirect.headers["location"] == f"{origin}/edge{metadata_path}"
+
+
 class TestServiceLayerRFC9728Compliance:
     """Tests for server_service.py RFC 9728 compliance."""
 

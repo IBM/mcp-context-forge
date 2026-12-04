@@ -19,8 +19,8 @@ Features
 * Adds sensible default host/port (127.0.0.1:4444) unless the user passes
   ``--host``/``--port`` or overrides them via the environment variables
   ``HOST`` and ``PORT`` (legacy aliases: ``MCG_HOST`` and ``MCG_PORT``).
-* Forwards *all* remaining arguments verbatim to Uvicorn's own CLI, so
-  `--reload`, `--workers`, etc. work exactly the same.
+* Forwards arguments to Uvicorn's CLI. For the gateway app, it disables
+  Uvicorn's proxy middleware so the gateway can check the direct peer.
 
 Typical usage
 ─────────────
@@ -130,6 +130,10 @@ def _insert_defaults(raw_args: List[str]) -> List[str]:
             args.extend(["--host", ListenerHostSettings().host])
         if not has_option("--port"):
             args.extend(["--port", str(ListenerPortSettings().port)])
+
+    if args[0] == DEFAULT_APP:
+        args = [arg for arg in args if arg not in ("--proxy-headers", "--no-proxy-headers")]
+        args.append("--no-proxy-headers")
 
     return args
 
