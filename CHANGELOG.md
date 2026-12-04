@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- **A2A agent plugin bindings now apply at invoke time** ([#7589](https://github.com/IBM/mcp-context-forge/issues/7589)) - An agent invocation read `tool_plugin_bindings`, so agent bindings never ran, and a tool binding with the same name (or a `*` tool binding) applied to the agent. Agent contexts now use the ID `a2a-agent::<team_id>::<agent_name>`. They read `a2a_agent_plugin_bindings` and keep their own cached managers. Binding writes evict only the agent contexts. The `GlobalContext.server_id` value does not change. The list routes accept an `agent_name` filter. An agent with no team still has no bindings, because the binding table requires a team.
 - **Outbound DNS address fallback** ([#7407](https://github.com/IBM/mcp-context-forge/issues/7407)) - OAuth token requests, LLM completions, cross-gateway A2A calls, and SSE health checks try all validated addresses after connection failures. Each attempt preserves the validated Host header and TLS hostname. Certificate verification failures stop immediately. Streaming requests retry connection setup only, without replaying caller, response-read, or cleanup failures. Each helper requires a client isolated to one validated hostname. A2A invocation through `a2a_protocol.py`, dynamic client registration, OpenAPI fetching, and REST tool invocation remain single-address paths. `PinnedTarget.pin()` now emits `DeprecationWarning`.
 
 - **Gateway authentication header passthrough** - ContextForge excludes its inbound authentication header from caller passthrough.

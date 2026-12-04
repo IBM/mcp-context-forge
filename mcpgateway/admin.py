@@ -174,6 +174,7 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
 )
+from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
 from mcpgateway.services.a2a_service import a2a_enabled, A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, raise_if_a2a_disabled, require_a2a_registration_scope
 from mcpgateway.services.argon2_service import Argon2PasswordService
@@ -18285,7 +18286,7 @@ async def admin_create_a2a_plugin_binding(
         caller_email = get_user_email(user)
         service = A2AAgentPluginBindingService()
         try:
-            service.upsert_binding(
+            saved_binding = service.upsert_binding(
                 db=db,
                 team_id=team_id,
                 agent_name=binding_request.agent_name,
@@ -18310,6 +18311,7 @@ async def admin_create_a2a_plugin_binding(
             status_code=500,
         )
 
+    await invalidate_committed_bindings([saved_binding])
     return await _render_a2a_plugin_bindings_partial(request, db)
 
 
@@ -18343,7 +18345,7 @@ async def admin_delete_a2a_plugin_binding(
         allowed_teams = None if (is_admin and token_teams is None) else set(token_teams or [])
 
         service = A2AAgentPluginBindingService()
-        service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
+        deleted_binding = service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
 
     except A2AAgentPluginBindingNotFoundError as e:
@@ -18363,6 +18365,7 @@ async def admin_delete_a2a_plugin_binding(
             status_code=500,
         )
 
+    await invalidate_committed_bindings([deleted_binding])
     return await _render_a2a_plugin_bindings_partial(request, db)
 
 
