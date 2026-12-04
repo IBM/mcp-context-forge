@@ -322,11 +322,14 @@ _ADMIN_PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     ("GET", re.compile(r"^/admin/tokens(?:$|/)"), Permissions.TOKENS_READ),
     ("GET", re.compile(r"^/admin/tags(?:$|/)"), Permissions.TAGS_READ),
     # A2A management
+    ("GET", re.compile(r"^/admin/a2a/plugin-bindings/partial/?$"), Permissions.ADMIN_PLUGINS),
+    ("POST", re.compile(r"^/admin/a2a/plugin-bindings/?$"), Permissions.ADMIN_PLUGINS),
+    ("POST", re.compile(r"^/admin/a2a/plugin-bindings/[^/]+/delete/?$"), Permissions.ADMIN_PLUGINS),
     ("POST", re.compile(r"^/admin/a2a/?$"), Permissions.A2A_CREATE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/delete(?:$|/)"), Permissions.A2A_DELETE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/(?:edit|state)(?:$|/)"), Permissions.A2A_UPDATE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/test(?:$|/)"), Permissions.A2A_INVOKE),
-    ("GET", re.compile(r"^/admin/a2a(?:$|/)"), Permissions.A2A_READ),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/delete(?:$|/)"), Permissions.A2A_DELETE),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/(?:edit|state)(?:$|/)"), Permissions.A2A_UPDATE),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/test(?:$|/)"), Permissions.A2A_INVOKE),
+    ("GET", re.compile(r"^/admin/a2a(?:$|/(?!plugin-bindings(?:$|/)))"), Permissions.A2A_READ),
     # Section partials
     ("GET", re.compile(r"^/admin/sections/resources(?:$|/)"), Permissions.RESOURCES_READ),
     ("GET", re.compile(r"^/admin/sections/prompts(?:$|/)"), Permissions.PROMPTS_READ),

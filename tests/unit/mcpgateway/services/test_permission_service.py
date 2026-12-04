@@ -816,7 +816,11 @@ async def test_global_only_permission_ignores_team_context(svc, permission, team
     """Global-only permissions are evaluated without team-scoped roles."""
     svc._is_user_admin = AsyncMock(return_value=False)
     svc.get_user_permissions = AsyncMock(return_value=set())
-    assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"]) is False
+    for token_use in (None, "api"):
+        assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"], token_use=token_use) is False
+    svc._is_user_admin.assert_not_awaited()
+    svc.get_user_permissions.assert_not_awaited()
+    assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"], token_use="session") is False
     svc.get_user_permissions.assert_awaited_once_with("u@example.com", None, include_all_teams=False, token_teams=["team-a"])
 
 

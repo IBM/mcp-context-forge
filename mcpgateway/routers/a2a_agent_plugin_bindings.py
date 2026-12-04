@@ -27,6 +27,7 @@ from mcpgateway.middleware.rbac import get_current_user_with_permissions, requir
 from mcpgateway.plugins import get_plugin_manager_factory, publish_binding_change, publish_team_binding_change, reload_plugin_context
 from mcpgateway.plugins.gateway_plugin_manager import CONTEXT_ID_SEPARATOR, make_context_id
 from mcpgateway.schemas import A2AAgentPluginBindingListResponse, A2AAgentPluginBindingRequest, A2AAgentPluginBindingResponse
+from mcpgateway.services.a2a_agent_plugin_binding_service import a2a_binding_team_scope as _allowed_teams_from_ctx
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
 from mcpgateway.services.logging_service import LoggingService
 
@@ -36,17 +37,6 @@ logger = logging_service.get_logger(__name__)
 router = APIRouter(prefix="/v1/a2a-agents/plugin-bindings", tags=["A2A Agent Plugin Bindings"])
 
 _service = A2AAgentPluginBindingService()
-
-
-def _allowed_teams_from_ctx(ctx: Dict[str, Any]) -> Optional[set[str]]:
-    """Derive the set of teams a caller is allowed to access (read/write).
-
-    Returns ``None`` for unrestricted admins (full bypass).
-    Returns an empty set for public-only callers (nothing allowed).
-    """
-    is_admin: bool = ctx.get("is_admin", False)
-    token_teams = ctx.get("token_teams")
-    return None if (is_admin and token_teams is None) else set(token_teams or [])
 
 
 async def _invalidate_and_broadcast(bindings: List[A2AAgentPluginBindingResponse]) -> None:
