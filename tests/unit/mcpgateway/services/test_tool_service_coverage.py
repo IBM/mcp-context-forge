@@ -1766,7 +1766,7 @@ class TestA2AMethods:
 
     @pytest.mark.asyncio
     async def test_update_tool_from_a2a_agent_no_tool_id_creates_tool(self, tool_service):
-        """An agent without a tool gets one, and the agent links to it."""
+        """An agent without a tool gets one, created with the caller scope and identity."""
         db = MagicMock()
         agent = MagicMock()
         agent.tool_id = None
@@ -1775,30 +1775,33 @@ class TestA2AMethods:
         tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=created)
         tool_service.convert_tool_to_read = MagicMock(return_value="tool-read")
 
-        result = await tool_service.update_tool_from_a2a_agent(db, agent, modified_by="alice")
+        result = await tool_service.update_tool_from_a2a_agent(db, agent, modified_by="alice", token_teams=["team-1"], user_email="alice@example.com")
 
         assert result == "tool-read"
-        assert agent.tool is created
-        assert tool_service.create_tool_from_a2a_agent.await_args.kwargs["created_by"] == "alice"
-        db.commit.assert_called()
+        kwargs = tool_service.create_tool_from_a2a_agent.await_args.kwargs
+        assert (kwargs["created_by"], kwargs["token_teams"], kwargs["user_email"]) == ("alice", ["team-1"], "alice@example.com")
 
     @pytest.mark.asyncio
     async def test_update_tool_from_a2a_agent_tool_not_found_creates_tool(self, tool_service):
-        """A dangling tool_id leads to a new tool."""
+        """A dangling tool_id is cleared before the new tool is created."""
         db = MagicMock()
         agent = MagicMock()
         agent.tool_id = "tool-99"
         agent.id = "agent-1"
         db.get.return_value = None
-        created = MagicMock()
-        tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=created)
+        seen = {}
+
+        async def create(_db, created_agent, **_kwargs):
+            seen["tool_id"] = created_agent.tool_id
+            return MagicMock()
+
+        tool_service.create_tool_from_a2a_agent = create
         tool_service.convert_tool_to_read = MagicMock(return_value="tool-read")
 
         result = await tool_service.update_tool_from_a2a_agent(db, agent)
 
         assert result == "tool-read"
-        assert agent.tool is created
-        db.commit.assert_called()
+        assert seen["tool_id"] is None
 
     @pytest.mark.asyncio
     async def test_update_tool_from_a2a_agent_creation_failure_propagates(self, tool_service):
@@ -2867,16 +2870,19 @@ class TestCreateToolFromA2AAgent:
     async def test_create_tool_from_a2a_existing_other_owner_conflicts(self, tool_service, tool_team, tool_owner):
         """A same-named tool of another team or owner is never bound to the agent."""
         db = MagicMock()
-        existing_tool = MagicMock(team_id=tool_team, owner_email=tool_owner)
+        agent = SimpleNamespace(id="agent-1", slug="my-agent", tool_id=None, visibility="team", team_id="team-1", owner_email="owner@example.com")
+        existing_tool = SimpleNamespace(
+            id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="team", team_id=tool_team, owner_email=tool_owner, enabled=True
+        )
+        db.get.return_value = agent
         db.execute.return_value.scalar_one_or_none.return_value = existing_tool
 
-        agent = MagicMock()
-        agent.slug = "my-agent"
-        agent.team_id = "team-1"
-        agent.owner_email = "owner@example.com"
+        with patch("mcpgateway.services.tool_service.agent_visible_to", return_value=True):
+            with pytest.raises(ToolNameConflictError):
+                await tool_service.create_tool_from_a2a_agent(db, agent)
 
-        with pytest.raises(ToolNameConflictError):
-            await tool_service.create_tool_from_a2a_agent(db, agent)
+        assert agent.tool_id is None
+        db.commit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_tool_from_a2a_normalizes_tags(self, tool_service):
