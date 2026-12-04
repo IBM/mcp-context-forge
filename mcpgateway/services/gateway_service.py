@@ -10417,15 +10417,11 @@ async def _test_gateway_handshake(
     # pinned address, and a differently-cased key would be sent as a second Host header.
     form_headers = {key: value for key, value in (request.headers or {}).items() if key.lower() != "host"}
     candidate_only = request.credential_mode == "candidate_only"
+    uses_oauth_client = gateway is not None and gateway.auth_type == "oauth" and gateway.oauth_config and gateway.oauth_config.get("grant_type", "client_credentials") != "authorization_code"
     uses_stored_credential = (
         not candidate_only
         and gateway is not None
-        and (
-            (gateway.auth_type == "oauth" and gateway.oauth_config and gateway.oauth_config.get("grant_type", "client_credentials") != "authorization_code")
-            or (gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value)
-            or (gateway.auth_type == "sigv4" and gateway.sigv4_config)
-            or gateway.client_cert
-        )
+        and (uses_oauth_client or (gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value) or (gateway.auth_type == "sigv4" and gateway.sigv4_config) or gateway.client_cert)
     )
     if uses_stored_credential and (path_suffix or form_headers):
         await _require_stored_credential_authority(user, gateway, db)
@@ -10434,14 +10430,26 @@ async def _test_gateway_handshake(
     form_supplies_authorization = any(key.lower() == "authorization" for key in form_headers)
     handshake_verify: Any = get_default_verify()
     handshake_client_key = None
-    if gateway:
+    ca_signature_valid = True
+    gateway_uses_tls = validated_base_url.lower().startswith("https://")
+    # OAuth can use a TLS token endpoint even when the MCP endpoint uses HTTP.
+    fetches_oauth_token = uses_oauth_client and not (strict or candidate_only or form_supplies_authorization)
+    if gateway and (gateway_uses_tls or fetches_oauth_token):
         try:
-            if not candidate_only and gateway.client_key and (validated_base_url.lower().startswith("https://") or gateway.auth_type == "oauth"):
+            if gateway.ca_certificate and settings.enable_ed25519_signing:
+                ca_signature_valid = validate_signature(gateway.ca_certificate.encode(), gateway.ca_certificate_sig or "", settings.ed25519_public_key or "")
+            if not candidate_only and gateway.client_key:
                 handshake_client_key = await get_encryption_service(settings.auth_encryption_secret).decrypt_secret_or_plaintext_async(gateway.client_key)
-            handshake_ctx = build_client_ssl_context(validated_base_url, gateway.ca_certificate, client_cert=None if candidate_only else gateway.client_cert, client_key=handshake_client_key)
+            handshake_ctx = build_client_ssl_context(
+                validated_base_url if gateway_uses_tls else None,
+                gateway.ca_certificate,
+                client_cert=None if candidate_only else gateway.client_cert,
+                client_key=handshake_client_key,
+                ca_signature_valid=ca_signature_valid,
+            )
         except (OSError, ValueError):
             return _failure("transport", "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key.")
-        if handshake_ctx is not None:
+        if gateway_uses_tls and handshake_ctx is not None:
             handshake_verify = handshake_ctx
             if not candidate_only and gateway.client_cert:
                 credential_source = "stored"
@@ -10488,7 +10496,9 @@ async def _test_gateway_handshake(
                 headers["Authorization"] = f"Bearer {access_token}"
             else:
                 oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
-                access_token = await oauth_manager.get_access_token(gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=handshake_client_key)
+                access_token = await oauth_manager.get_access_token(
+                    gateway.oauth_config, ca_certificate=gateway.ca_certificate if ca_signature_valid else None, client_cert=gateway.client_cert, client_key=handshake_client_key
+                )
                 headers["Authorization"] = f"Bearer {access_token}"
             credential_source = "stored"
         except Exception as e:

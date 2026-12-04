@@ -3,7 +3,7 @@
 Copyright contributors to the MCP-CONTEXT-FORGE project
 SPDX-License-Identifier: Apache-2.0
 
-Verify mTLS without a gateway CA through real TLS and MCP connections.
+Verify gateway trust and client credentials through real TLS and MCP connections.
 """
 
 # Standard
@@ -19,7 +19,7 @@ from typing import Any
 # Third-Party
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import httpx
 import pytest
@@ -88,9 +88,17 @@ def certificates(tmp_path):
 
 
 @pytest.fixture
-def gateway_environment(certificates, tmp_path, request):
-    """Trust the test CA through the process trust store, without gateway CA configuration."""
+def ca_signing_key():
+    """Generate the signing key for the gateway CA."""
+    return ed25519.Ed25519PrivateKey.generate()
+
+
+@pytest.fixture
+def gateway_environment(certificates, ca_signing_key, tmp_path, request):
+    """Configure CA signature verification and optional trust through the process trust store."""
     return {
+        "ENABLE_ED25519_SIGNING": "true",
+        "ED25519_PUBLIC_KEY": ca_signing_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode(),
         "TMPDIR": str(tmp_path),
         **({"SSL_CERT_FILE": str(certificates[0])} if getattr(request, "param", True) else {}),
         "ARGON2ID_TIME_COST": "1",
@@ -197,6 +205,32 @@ def test_mtls_without_gateway_ca(isolated_gateway, upstream, certificates):
         assert "error" not in response.json(), response.text
         assert not response.json()["result"].get("isError"), response.text
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("gateway_environment", [False], indirect=True)
+def test_handshake_accepts_signed_gateway_ca(isolated_gateway, gateway_environment, upstream, certificates, ca_signing_key):
+    """Use a signed gateway CA for mTLS when the system trust store lacks the CA."""
+    client, _, _, _ = isolated_gateway
+    url, _ = upstream
+    ca, _, _, cert, key = certificates
+    ca_pem = ca.read_text().strip()
+    response = client.post(
+        "/gateways",
+        json={
+            "name": "signed-ca",
+            "url": url,
+            "transport": "STREAMABLEHTTP",
+            "ca_certificate": ca_pem,
+            "ca_certificate_sig": ca_signing_key.sign(ca_pem.encode()).hex(),
+            "client_cert": cert.read_text(),
+            "client_key": key.read_text(),
+        },
+    )
+    assert response.status_code in (200, 201), response.text
+    handshake = client.post("/v1/mcp-servers/test-handshake", json={"gateway_id": response.json()["id"], "base_url": url})
+    assert handshake.status_code == 200, handshake.text
+    assert handshake.json()["success"], handshake.text
+    assert handshake.json()["credentialSource"] == "stored"
 
 
 @pytest.mark.parametrize("gateway_environment", [False], indirect=True)
