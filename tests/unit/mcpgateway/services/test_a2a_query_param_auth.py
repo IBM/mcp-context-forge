@@ -41,6 +41,9 @@ def _make_execute_result(*, scalar=None, scalars_list=None):
     return result
 
 
+pytestmark = pytest.mark.usefixtures("stub_a2a_tool_sync")
+
+
 @pytest.fixture
 def a2a_service():
     """Create an A2AAgentService instance."""
@@ -138,43 +141,38 @@ class TestA2AQueryParamAuthRegistration:
         mock_read.masked.return_value = mock_read
         monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-        # Mock tool_service.create_tool_from_a2a_agent using the singleton
-        # First-Party
-        from mcpgateway.services.tool_service import tool_service
+        agent_create = A2AAgentCreate(
+            name="tavily_agent",
+            endpoint_url="https://api.tavily.com/a2a",
+            agent_type="task",
+            protocol_version="1.0",
+            capabilities={},
+            config={},
+            auth_type="query_param",
+            auth_query_param_key="tavilyApiKey",
+            auth_query_param_value="secret-api-key-123",
+        )
 
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
-            agent_create = A2AAgentCreate(
-                name="tavily_agent",
-                endpoint_url="https://api.tavily.com/a2a",
-                agent_type="task",
-                protocol_version="1.0",
-                capabilities={},
-                config={},
-                auth_type="query_param",
-                auth_query_param_key="tavilyApiKey",
-                auth_query_param_value="secret-api-key-123",
-            )
+        await a2a_service.register_agent(test_db, agent_create)
 
-            await a2a_service.register_agent(test_db, agent_create)
+        # Verify the agent was added to the database
+        test_db.add.assert_called_once()
+        added_agent = test_db.add.call_args[0][0]
 
-            # Verify the agent was added to the database
-            test_db.add.assert_called_once()
-            added_agent = test_db.add.call_args[0][0]
+        # Verify auth_type is set correctly
+        assert added_agent.auth_type == "query_param"
 
-            # Verify auth_type is set correctly
-            assert added_agent.auth_type == "query_param"
+        # Verify auth_query_params is encrypted (stored as dict with encrypted values)
+        assert added_agent.auth_query_params is not None
+        assert "tavilyApiKey" in added_agent.auth_query_params
 
-            # Verify auth_query_params is encrypted (stored as dict with encrypted values)
-            assert added_agent.auth_query_params is not None
-            assert "tavilyApiKey" in added_agent.auth_query_params
+        # The value should be encrypted, not plaintext
+        encrypted_value = added_agent.auth_query_params["tavilyApiKey"]
+        assert encrypted_value != "secret-api-key-123"
 
-            # The value should be encrypted, not plaintext
-            encrypted_value = added_agent.auth_query_params["tavilyApiKey"]
-            assert encrypted_value != "secret-api-key-123"
-
-            # Verify decryption yields original value
-            decrypted = decode_auth(encrypted_value)
-            assert decrypted.get("tavilyApiKey") == "secret-api-key-123"
+        # Verify decryption yields original value
+        decrypted = decode_auth(encrypted_value)
+        assert decrypted.get("tavilyApiKey") == "secret-api-key-123"
 
     @pytest.mark.asyncio
     async def test_register_agent_query_param_clears_auth_value(self, a2a_service, test_db, monkeypatch):
@@ -189,28 +187,23 @@ class TestA2AQueryParamAuthRegistration:
         mock_read.masked.return_value = mock_read
         monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-        # Mock tool_service.create_tool_from_a2a_agent using the singleton
-        # First-Party
-        from mcpgateway.services.tool_service import tool_service
+        agent_create = A2AAgentCreate(
+            name="test_agent",
+            endpoint_url="https://api.example.com/a2a",
+            agent_type="task",
+            protocol_version="1.0",
+            capabilities={},
+            config={},
+            auth_type="query_param",
+            auth_query_param_key="api_key",
+            auth_query_param_value="secret123",
+        )
 
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
-            agent_create = A2AAgentCreate(
-                name="test_agent",
-                endpoint_url="https://api.example.com/a2a",
-                agent_type="task",
-                protocol_version="1.0",
-                capabilities={},
-                config={},
-                auth_type="query_param",
-                auth_query_param_key="api_key",
-                auth_query_param_value="secret123",
-            )
+        await a2a_service.register_agent(test_db, agent_create)
 
-            await a2a_service.register_agent(test_db, agent_create)
-
-            added_agent = test_db.add.call_args[0][0]
-            # Query param auth should not use auth_value
-            assert added_agent.auth_value is None
+        added_agent = test_db.add.call_args[0][0]
+        # Query param auth should not use auth_value
+        assert added_agent.auth_value is None
 
 
 class TestA2AQueryParamAuthUpdate:
@@ -245,24 +238,19 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # Mock tool_service.update_tool_from_a2a_agent using the singleton
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
+            agent_update = A2AAgentUpdate(
+                auth_type="query_param",
+                auth_query_param_key="tavilyApiKey",
+                auth_query_param_value="new-secret-key",
+            )
 
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                agent_update = A2AAgentUpdate(
-                    auth_type="query_param",
-                    auth_query_param_key="tavilyApiKey",
-                    auth_query_param_value="new-secret-key",
-                )
+            await a2a_service.update_agent(test_db, "agent-123", agent_update)
 
-                await a2a_service.update_agent(test_db, "agent-123", agent_update)
-
-                # Verify auth_type was updated
-                assert mock_agent.auth_type == "query_param"
-                # Verify auth_query_params was set with encrypted value
-                assert mock_agent.auth_query_params is not None
-                assert "tavilyApiKey" in mock_agent.auth_query_params
+            # Verify auth_type was updated
+            assert mock_agent.auth_type == "query_param"
+            # Verify auth_query_params was set with encrypted value
+            assert mock_agent.auth_query_params is not None
+            assert "tavilyApiKey" in mock_agent.auth_query_params
 
     @pytest.mark.asyncio
     async def test_update_agent_clear_query_param_auth_when_switching(self, a2a_service, test_db, monkeypatch):
@@ -292,20 +280,15 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # Mock tool_service.update_tool_from_a2a_agent using the singleton
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
+            agent_update = A2AAgentUpdate(
+                auth_type="bearer",
+                auth_token="my-bearer-token",
+            )
 
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                agent_update = A2AAgentUpdate(
-                    auth_type="bearer",
-                    auth_token="my-bearer-token",
-                )
+            await a2a_service.update_agent(test_db, "agent-123", agent_update)
 
-                await a2a_service.update_agent(test_db, "agent-123", agent_update)
-
-                # Verify auth_query_params was cleared
-                assert mock_agent.auth_query_params is None
+            # Verify auth_query_params was cleared
+            assert mock_agent.auth_query_params is None
 
     @pytest.mark.asyncio
     async def test_update_agent_value_only_rotation_reuses_existing_key(self, a2a_service, test_db, monkeypatch):
@@ -332,13 +315,9 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
-
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                with patch("mcpgateway.services.a2a_service.encode_auth", return_value="encrypted_new") as enc:
-                    update = A2AAgentUpdate.model_construct(auth_query_param_value="rotated-secret")
-                    await a2a_service.update_agent(test_db, "agent-123", update)
+            with patch("mcpgateway.services.a2a_service.encode_auth", return_value="encrypted_new") as enc:
+                update = A2AAgentUpdate.model_construct(auth_query_param_value="rotated-secret")
+                await a2a_service.update_agent(test_db, "agent-123", update)
 
         enc.assert_called_once_with({"api_key": "rotated-secret"})  # pragma: allowlist secret
         assert mock_agent.auth_query_params == {"api_key": "encrypted_new"}  # pragma: allowlist secret
@@ -368,13 +347,9 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
-
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                with patch("mcpgateway.services.a2a_service.encode_auth") as enc:
-                    update = A2AAgentUpdate.model_construct(auth_query_param_key="api_key")
-                    await a2a_service.update_agent(test_db, "agent-123", update)
+            with patch("mcpgateway.services.a2a_service.encode_auth") as enc:
+                update = A2AAgentUpdate.model_construct(auth_query_param_key="api_key")
+                await a2a_service.update_agent(test_db, "agent-123", update)
 
         enc.assert_not_called()
         assert mock_agent.auth_query_params == {"api_key": "encrypted_old"}  # pragma: allowlist secret
@@ -404,14 +379,10 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
-
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                with patch("mcpgateway.services.a2a_service.decode_auth", return_value={"old_key": "secret"}):
-                    with patch("mcpgateway.services.a2a_service.encode_auth", return_value="encrypted_new"):
-                        update = A2AAgentUpdate(auth_query_param_key="new_key", auth_query_param_value="*****")
-                        await a2a_service.update_agent(test_db, "agent-123", update)
+            with patch("mcpgateway.services.a2a_service.decode_auth", return_value={"old_key": "secret"}):
+                with patch("mcpgateway.services.a2a_service.encode_auth", return_value="encrypted_new"):
+                    update = A2AAgentUpdate(auth_query_param_key="new_key", auth_query_param_value="*****")
+                    await a2a_service.update_agent(test_db, "agent-123", update)
 
         assert mock_agent.auth_query_params == {"new_key": "encrypted_new"}
 
@@ -443,12 +414,8 @@ class TestA2AQueryParamAuthUpdate:
             mock_read.masked.return_value = mock_read
             monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-            # First-Party
-            from mcpgateway.services.tool_service import tool_service
-
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                update = A2AAgentUpdate(endpoint_url="https://api.example.com/changed")
-                await a2a_service.update_agent(test_db, "agent-123", update)
+            update = A2AAgentUpdate(endpoint_url="https://api.example.com/changed")
+            await a2a_service.update_agent(test_db, "agent-123", update)
 
         assert str(mock_agent.endpoint_url) == "https://api.example.com/changed"
 

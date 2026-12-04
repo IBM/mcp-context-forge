@@ -175,7 +175,16 @@ from mcpgateway.schemas import (
     ToolUpdate,
 )
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
-from mcpgateway.services.a2a_service import a2a_enabled, A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService, raise_if_a2a_disabled, require_a2a_registration_scope
+from mcpgateway.services.a2a_service import (
+    a2a_enabled,
+    A2AAgentError,
+    A2AAgentNameConflictError,
+    A2AAgentNotFoundError,
+    A2AAgentService,
+    A2ARegistrationToolConflictError,
+    raise_if_a2a_disabled,
+    require_a2a_registration_scope,
+)
 from mcpgateway.services.argon2_service import Argon2PasswordService
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.catalog_service import catalog_service, CatalogRegistrationPermissionError
@@ -17141,7 +17150,7 @@ async def admin_add_a2a_agent(
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except CoreValidationError as ex:
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
-    except A2AAgentNameConflictError as ex:
+    except (A2AAgentNameConflictError, A2ARegistrationToolConflictError) as ex:
         LOGGER.error(f"A2A agent name conflict: {ex}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
     except A2AAgentError as ex:
