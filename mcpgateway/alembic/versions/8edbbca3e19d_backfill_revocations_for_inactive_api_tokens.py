@@ -60,7 +60,7 @@ def upgrade() -> None:
         tokens.c.jti,
         # No bound parameter for the timestamp, and a cast on the reason, so PostgreSQL can type
         # every value in the INSERT ... SELECT. CAST(... AS DATETIME) would break SQLite.
-        sa.func.now(),
+        sa.func.now(),  # pylint: disable=not-callable
         tokens.c.user_email,
         sa.cast(sa.literal(REASON), sa.String),
         tokens.c.expires_at,
