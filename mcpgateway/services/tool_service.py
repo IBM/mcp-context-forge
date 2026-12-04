@@ -1562,7 +1562,8 @@ class ToolService(BaseService):
                 "slug": gateway.slug,
                 "transport": gateway.transport,
                 "capabilities": gateway.capabilities or {},
-                "passthrough_headers": gateway.passthrough_headers or [],
+                # Preserve None for inheritance and [] for an empty gateway allowlist.
+                "passthrough_headers": gateway.passthrough_headers,
                 "auth_type": gateway.auth_type,
                 "ca_certificate": getattr(gateway, "ca_certificate", None),
                 "ca_certificate_sig": getattr(gateway, "ca_certificate_sig", None),
@@ -6678,6 +6679,8 @@ class ToolService(BaseService):
 
                     # Use cached passthrough headers (no DB query needed)
                     if request_headers:
+                        if gateway_passthrough is None and not settings.enable_sensitive_header_passthrough:
+                            passthrough_allowed = [name for name in passthrough_allowed if not is_tool_credential_header_name(name)]
                         # B3: when the gateway uses token-exchange, the exchanged Authorization header
                         # must win over any inbound user JWT that the passthrough config would otherwise
                         # forward verbatim.

@@ -52,6 +52,7 @@
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 
+- **Global passthrough header inheritance** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)) - MCP gateway tool calls inherit the global allowlist when the gateway allowlist is unset. Inherited credential headers require `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`. An explicit gateway list replaces the global list, and an empty list blocks ordinary forwarding.
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 

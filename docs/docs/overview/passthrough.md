@@ -214,11 +214,15 @@ to supply separate upstream authorization across the internal hop. The outbound 
 
 ### Configuration Hierarchy
 
-For gateways, the system follows this priority order:
+With `ENABLE_HEADER_PASSTHROUGH=true`, the gateway's `passthrough_headers` field controls ordinary header forwarding for MCP tool calls.
 
-1. **Gateway-specific headers** (highest priority)
-2. **Global configuration** (from database)
-3. **Environment variable defaults** (lowest priority)
+- An omitted or `null` field inherits the global allowlist. `PASSTHROUGH_HEADERS_SOURCE` selects the database, environment, or merged list.
+- By default, inherited lists forward ordinary headers such as `X-Trace-Id` and exclude credential headers such as `Cookie` and `X-API-Key`.
+- Set `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true` to allow eligible credential headers in the inherited list. ContextForge warns at startup when the global list contains credential headers and this setting is false.
+- An explicit gateway list replaces the global list. It can include eligible credential headers even when sensitive header passthrough is disabled.
+- An empty gateway list (`[]`) disables ordinary header forwarding for that gateway.
+
+ContextForge always excludes the client's gateway authentication header (`AUTH_HEADER_NAME`) from passthrough. The rules below for upstream authorization apply independently.
 
 For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted. The configured gateway authentication header is excluded in either case.
 
