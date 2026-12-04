@@ -215,6 +215,56 @@ Typical use case: the user authenticates to ContextForge once (JWT/SSO), and eve
 - **`inbound_user_jwt`** (default): The ContextForge JWT presented by the calling user on the current request is used as the `subject_token` in the exchange. This requires the inbound request to carry a verifiable JWT (not an opaque API key).
 - **`user_oauth_token`**: The user's previously stored per-gateway OAuth access token (obtained via the Authorization Code flow described above) is used as the `subject_token` instead. This is supported on the tool-invocation path; gateway connection/health-check paths fail closed for `token-exchange` because they have no per-request user context.
 
+### Microsoft Entra On-Behalf-Of profile
+
+Microsoft Entra ID does not implement RFC 8693. Its equivalent is the [On-Behalf-Of flow](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-on-behalf-of-flow), which uses the RFC 7523 `jwt-bearer` grant. Set `token_exchange_profile: "entra_obo"` on a `token-exchange` gateway to use it. Without the key, the gateway uses RFC 8693.
+
+Use this profile when a virtual server authenticates users with Entra ID and the upstream MCP server is an Entra-protected API. The gateway exchanges the user's inbound Entra access token for a token with the upstream audience and the same user identity.
+
+For each exchange, the gateway sends this form to `token_url`:
+
+| Field | Value |
+|-------|-------|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:jwt-bearer` | <!-- pragma: allowlist secret -->
+| `assertion` | The user's inbound Entra access token |
+| `requested_token_use` | `on_behalf_of` |
+| `scope` | The configured `scopes`, joined by spaces |
+| Client authentication | `client_id` with `client_secret` (`client_secret_post` or `client_secret_basic`), or a signed `client_assertion` (`private_key_jwt`) |
+
+The gateway never sends `subject_token`, `subject_token_type`, `requested_token_type`, `audience`, or `actor_token` to Entra.
+
+```json
+{
+  "grant_type": "token-exchange",
+  "token_exchange_profile": "entra_obo",
+  "token_url": "https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token",
+  "client_id": "<gateway-app-client-id>",
+  "scopes": ["api://<upstream-app>/<scope>"]
+}
+```
+
+| Key | Required | Description |
+|-----|----------|-------------|
+| `token_url` | yes | The tenant's v2.0 token endpoint. The gateway derives the trusted token issuer from it. |
+| `client_id` | yes | The gateway app registration. |
+| `client_secret` or `private_key_jwt` keys | yes | The gateway app credential. `token_endpoint_auth_method: "none"` is rejected. |
+| `scopes` | yes | The upstream API scopes. The gateway app needs delegated permission for them, with admin consent. |
+| `subject_token_audience` | no | Extra accepted `aud` values for the inbound token (string or list). The gateway always accepts the `client_id` and `api://<client_id>`. |
+
+The profile rejects `target_audience`, `audience`, `subject_token_type`, `requested_token_type`, `actor_token_source`, `actor_token_type`, and `actor`. The `discovery` credential stays available for catalog discovery and health checks.
+
+#### Fail-closed rules
+
+- Before the gateway sends the assertion, it verifies that the inbound token `iss` matches the issuer of `token_url` and that `aud` names the gateway app. The public cloud also accepts the `https://sts.windows.net/<tenant>/` v1 issuer.
+- A ContextForge-issued JWT, an Admin UI cookie, an API token, and an opaque bearer fail with `Entra OBO requires an Entra-issued user token`. The gateway sends no request to Entra. `OAuthManager.entra_obo_exchange()` repeats the check as the last defense.
+- The gateway reads the subject only from the `Authorization: Bearer` header. It does not read the `jwt_token` cookie.
+- An Entra `invalid_grant` response with `AADSTS65001` returns a fixed message that tells the administrator to grant consent for the upstream scope. Provider error text never reaches the caller. The assertion and the OBO token never appear in logs. The security log entry carries a `failure_code` and the `correlation_id`.
+- The `assertion` field is redacted in all logs.
+
+#### Caching
+
+The exchanged token uses the same `token_exchange_cache` as RFC 8693. The cache key holds the gateway, the user, the space-joined scopes, and a hash of the subject token. A second call from the same user and inbound token makes no request to Entra. A `401` from the upstream evicts the entry, and the next call performs a new exchange.
+
 ### Tool discovery for token-exchange gateways
 
 A token-exchange gateway needs a credential to run `initialize`, `tools/list`,
