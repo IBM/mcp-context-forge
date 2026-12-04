@@ -74,6 +74,35 @@ DEFAULT_ACTOR_TOKEN_TYPES: dict[str, str] = {
     ACTOR_TOKEN_SOURCE_CLIENT_ASSERTION: "urn:ietf:params:oauth:token-type:jwt",  # nosec B105 - RFC 8693 URI  # pragma: allowlist secret
 }
 
+# Token-exchange request profiles. ``rfc8693`` is the default and sends the RFC 8693
+# request. ``entra_obo`` sends the Microsoft Entra On-Behalf-Of request (RFC 7523
+# ``jwt-bearer`` grant with ``requested_token_use=on_behalf_of``).
+TOKEN_EXCHANGE_PROFILE_RFC8693: str = "rfc8693"
+TOKEN_EXCHANGE_PROFILE_ENTRA_OBO: str = "entra_obo"
+TOKEN_EXCHANGE_PROFILES: tuple[str, ...] = (TOKEN_EXCHANGE_PROFILE_RFC8693, TOKEN_EXCHANGE_PROFILE_ENTRA_OBO)
+
+
+def token_exchange_profile(oauth_config: Optional[dict[str, Any]]) -> str:
+    """Return the token-exchange profile of a config, defaulting to ``rfc8693``.
+
+    Args:
+        oauth_config: Gateway ``oauth_config``, or ``None``.
+
+    Returns:
+        The configured profile, or ``rfc8693`` when the key is absent or empty.
+
+    Examples:
+        >>> token_exchange_profile({"token_exchange_profile": "entra_obo"})
+        'entra_obo'
+        >>> token_exchange_profile({}), token_exchange_profile(None)
+        ('rfc8693', 'rfc8693')
+        >>> token_exchange_profile({"token_exchange_profile": ""})
+        'rfc8693'
+    """
+    if not isinstance(oauth_config, dict):
+        return TOKEN_EXCHANGE_PROFILE_RFC8693
+    return oauth_config.get("token_exchange_profile") or TOKEN_EXCHANGE_PROFILE_RFC8693
+
 
 # Method used when ``token_endpoint_auth_method`` is absent, null, empty, or
 # whitespace-only (RFC 6749 Section 2.3.1). Configurations written before this
