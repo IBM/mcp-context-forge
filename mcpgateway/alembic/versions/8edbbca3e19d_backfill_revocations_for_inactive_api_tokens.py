@@ -15,7 +15,6 @@ revocation row are skipped, so it is safe to run more than once.
 """
 
 # Standard
-from datetime import datetime, timezone
 from typing import Sequence, Union
 
 # Third-Party
@@ -31,7 +30,12 @@ REASON = "Backfill: token deactivated before deactivation revoked the JTI"
 
 
 def upgrade() -> None:
-    """Add a revocation row for each inactive API token that has none."""
+    """Add a revocation row for each inactive API token that has none.
+
+    Both tables and their columns come from earlier migrations in this chain
+    (``cfc3d6aa0fb2`` and ``aa1b2c3d4e5f``), so only table presence is checked. A database
+    without the token tables has no tokens to backfill.
+    """
     tables = sa.inspect(op.get_bind()).get_table_names()
     if "email_api_tokens" not in tables or "token_revocations" not in tables:
         return
@@ -54,9 +58,11 @@ def upgrade() -> None:
 
     missing = sa.select(
         tokens.c.jti,
-        sa.literal(datetime.now(timezone.utc), sa.DateTime(timezone=True)),
+        # No bound parameter for the timestamp, and a cast on the reason, so PostgreSQL can type
+        # every value in the INSERT ... SELECT. CAST(... AS DATETIME) would break SQLite.
+        sa.func.now(),
         tokens.c.user_email,
-        sa.literal(REASON, sa.String),
+        sa.cast(sa.literal(REASON), sa.String),
         tokens.c.expires_at,
     ).where(tokens.c.is_active.is_(False), tokens.c.jti.not_in(sa.select(revocations.c.jti)))
 
