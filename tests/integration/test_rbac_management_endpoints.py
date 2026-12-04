@@ -37,7 +37,7 @@ from mcpgateway.middleware.rbac import PermissionService
 from mcpgateway.utils.verify_credentials import require_auth
 
 
-def _create_user_context(email: str, is_admin: bool = False, session_factory=None, team_id=None):
+def _create_user_context(email: str, is_admin: bool = False, session_factory=None, team_id=None, *, token_use="session", token_teams=None):
     """Create a mock user context generator for dependency override."""
 
     async def mock_user_with_permissions():
@@ -51,7 +51,8 @@ def _create_user_context(email: str, is_admin: bool = False, session_factory=Non
                 "user_agent": "test-client",
                 "auth_method": "jwt",
                 "db": db_session,
-                "token_use": "session",
+                "token_use": token_use,
+                "token_teams": token_teams,
                 "team_id": team_id,
             }
         finally:
@@ -151,7 +152,7 @@ def rbac_test_env():
     db.commit()
     db.close()
 
-    def setup_user(email, is_admin=False, team_id=None):
+    def setup_user(email, is_admin=False, team_id=None, *, token_use="session", token_teams=None):
         """Set the authenticated user for the test."""
         mock_user = MagicMock()
         mock_user.email = email
@@ -160,7 +161,9 @@ def rbac_test_env():
 
         app.dependency_overrides[require_auth] = lambda: email
         app.dependency_overrides[get_current_user] = lambda: mock_user
-        app.dependency_overrides[get_current_user_with_permissions] = _create_user_context(email, is_admin=is_admin, session_factory=TestSessionLocal, team_id=team_id)
+        app.dependency_overrides[get_current_user_with_permissions] = _create_user_context(
+            email, is_admin=is_admin, session_factory=TestSessionLocal, team_id=team_id, token_use=token_use, token_teams=token_teams
+        )
 
     yield TestSessionLocal, engine, setup_user
 
@@ -287,16 +290,24 @@ class TestPermissionDenialPropagation:
     """Verify that RBAC 403 responses have correct format."""
 
     def test_403_response_includes_detail(self, rbac_test_env):
-        """403 responses should include detail about the required permission."""
+        """Return the generic denial detail."""
         TestSessionLocal, engine, setup_user = rbac_test_env
         setup_user("user@test.local", is_admin=False)
         client = TestClient(app)
 
         response = client.get("/rbac/roles", headers={"Authorization": "Bearer test"})
         assert response.status_code == 403
-        data = response.json()
-        assert "detail" in data
-        assert "permission" in data["detail"].lower() or "admin" in data["detail"].lower()
+        assert response.json() == {"detail": "Access denied"}
+
+    @pytest.mark.parametrize("endpoint", ["/rbac/roles", "/v1/rbac/roles", "/auth/email/admin/users", "/v1/auth/email/admin/users"])
+    @pytest.mark.parametrize("token_use", [None, "api"])
+    def test_scoped_tokens_deny_platform_reads(self, rbac_test_env, endpoint, token_use):
+        """Deny platform reads for scoped tokens on both route versions."""
+        _, _, setup_user = rbac_test_env
+        setup_user("admin@test.local", is_admin=True, token_use=token_use, token_teams=["team-a"])
+        response = TestClient(app).get(endpoint, headers={"Authorization": "Bearer test"})
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Access denied"}
 
     def test_admin_bypass_works_for_api_endpoints(self, rbac_test_env):
         """Admin should bypass permission checks on API endpoints (not 403)."""

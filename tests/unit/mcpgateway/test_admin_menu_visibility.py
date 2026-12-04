@@ -343,8 +343,9 @@ async def test_batch_permission_path_used_when_available():
 
 
 @pytest.mark.asyncio
-async def test_batch_permission_path_wildcard_grants_all():
-    """When get_user_permissions() returns '*', all sections are visible."""
+@pytest.mark.parametrize("team_scope", [None, ["team1"]])
+async def test_batch_permission_path_wildcard_respects_scope(team_scope):
+    """Keep eligible team sections visible and protect platform sections."""
     db = Mock()
     static_hidden = set()
 
@@ -358,12 +359,15 @@ async def test_batch_permission_path_wildcard_grants_all():
             db=db,
             user_email="admin@example.com",
             is_admin=False,
-            token_teams=["team1"],
+            token_teams=team_scope,
             static_hidden=static_hidden,
         )
 
-    # Wildcard should grant all permissions - no sections hidden
-    assert result == set()
+    if team_scope is None:
+        assert result == set()
+    else:
+        assert {"users", "overview", "plugins", "settings"} <= result
+        assert result.isdisjoint({"teams", "tools", "servers", "agents"})
 
 
 @pytest.mark.asyncio
