@@ -5124,6 +5124,107 @@ class TestInvokeResourceCoverage:
         assert second == "ok"
         assert resource_service.oauth_manager.get_client_credentials_token_response.await_count == 1
 
+    @staticmethod
+    def _entra_obo_config():
+        """Build an Entra OBO oauth_config for resource read tests.
+
+        Returns:
+            dict: Gateway oauth_config using the ``entra_obo`` profile.
+        """
+        return {
+            "grant_type": "token-exchange",
+            "token_exchange_profile": "entra_obo",
+            "token_url": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+            "client_id": "gateway-app",
+            "scopes": ["api://upstream/mcp.access"],
+        }
+
+    @staticmethod
+    def _entra_user_jwt(**claims):
+        """Build an Entra-shaped user JWT.
+
+        Args:
+            **claims: Claim overrides.
+
+        Returns:
+            str: Signed JWT.
+        """
+        # Third-Party
+        import jwt
+
+        payload = {"iss": "https://login.microsoftonline.com/contoso/v2.0", "aud": "gateway-app", "oid": "user-oid"}
+        payload.update(claims)
+        return jwt.encode(payload, "k" * 32, algorithm="HS256")  # pragma: allowlist secret
+
+    @pytest.mark.asyncio
+    async def test_entra_obo_read_exchanges_entra_subject_token(self, resource_service, monkeypatch):
+        """A read on an Entra OBO gateway passes the Entra user JWT to the exchange and sends the exchanged token."""
+        # First-Party
+        from mcpgateway.services import gateway_service_token_cache
+
+        monkeypatch.setattr(gateway_service_token_cache, "_shared_cache", gateway_service_token_cache.GatewayServiceTokenCache())
+        inbound_jwt = self._entra_user_jwt()
+        resource_service.oauth_manager.get_access_token = AsyncMock(return_value="exchanged-tok")
+
+        outcome, captured_headers, _ = await self._invoke_delegation_read(resource_service, self._entra_obo_config(), inbound_jwt)
+
+        assert outcome == "ok"
+        assert resource_service.oauth_manager.get_access_token.call_args.kwargs["subject_token"] == inbound_jwt
+        assert captured_headers.get("Authorization") == "Bearer exchanged-tok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inbound_jwt", ["opaque-token", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1QGUifQ.sig"])  # pragma: allowlist secret
+    async def test_entra_obo_read_rejects_non_entra_subject(self, resource_service, monkeypatch, inbound_jwt):
+        """A ContextForge-style or opaque bearer fails closed: no exchange and no upstream request."""
+        # First-Party
+        from mcpgateway.services import gateway_service_token_cache
+
+        monkeypatch.setattr(gateway_service_token_cache, "_shared_cache", gateway_service_token_cache.GatewayServiceTokenCache())
+        resource_service.oauth_manager.get_access_token = AsyncMock(return_value="exchanged-tok")
+
+        outcome, _, mock_sse = await self._invoke_delegation_read(resource_service, self._entra_obo_config(), inbound_jwt)
+
+        assert isinstance(outcome, ResourceError)
+        assert "Entra OBO requires an Entra-issued user token" in str(outcome)
+        assert inbound_jwt not in str(outcome)
+        resource_service.oauth_manager.get_access_token.assert_not_awaited()
+        mock_sse.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_entra_obo_read_consent_failure_returns_guidance(self, resource_service, monkeypatch):
+        """A consent-required Entra failure tells the administrator to grant consent without leaking provider text."""
+        # First-Party
+        from mcpgateway.services import gateway_service_token_cache
+        from mcpgateway.services.oauth_manager import OAuthTokenExchangeError
+
+        monkeypatch.setattr(gateway_service_token_cache, "_shared_cache", gateway_service_token_cache.GatewayServiceTokenCache())
+        provider_text = "AADSTS65001: The user or administrator has not consented"
+        resource_service.oauth_manager.get_access_token = AsyncMock(side_effect=OAuthTokenExchangeError("denied", status_code=400, error_code="invalid_grant", error_description=provider_text))
+
+        outcome, _, mock_sse = await self._invoke_delegation_read(resource_service, self._entra_obo_config(), self._entra_user_jwt())
+
+        assert isinstance(outcome, ResourceError)
+        assert "consent" in str(outcome).lower()
+        assert "AADSTS65001" not in str(outcome)
+        mock_sse.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_token_exchange_opaque_bearer_requires_user_jwt(self, resource_service, monkeypatch):
+        """An opaque inbound bearer on an RFC 8693 gateway fails closed without an exchange."""
+        # First-Party
+        from mcpgateway.services import gateway_service_token_cache
+
+        monkeypatch.setattr(gateway_service_token_cache, "_shared_cache", gateway_service_token_cache.GatewayServiceTokenCache())
+        oauth_config = {"grant_type": "token-exchange", "target_audience": "aud", "token_url": "https://as.example.com/token", "client_id": "cf"}
+        resource_service.oauth_manager.get_access_token = AsyncMock(return_value="exchanged-tok")
+
+        outcome, _, mock_sse = await self._invoke_delegation_read(resource_service, oauth_config, "opaque-token")
+
+        assert isinstance(outcome, ResourceError)
+        assert "User authentication required" in str(outcome)
+        resource_service.oauth_manager.get_access_token.assert_not_awaited()
+        mock_sse.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_sse_auth_value_string_decode_returns_none_defaults_authentication_to_empty_dict(self, resource_service):
         """Cover non-OAuth auth decode returning None which triggers authentication defaulting in connect_to_sse_session()."""

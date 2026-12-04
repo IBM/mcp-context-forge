@@ -24,6 +24,7 @@ import {
   bindDiscoveryToggle,
   toggleActorClientFields,
   bindActorClientToggle,
+  bindTokenExchangeProfileToggle,
 } from "../../../mcpgateway/admin_ui/auth.js";
 import { showErrorMessage, showSuccessMessage } from "../../../mcpgateway/admin_ui/utils.js";
 
@@ -1384,6 +1385,78 @@ describe("token-exchange required flags follow the auth type", () => {
 
     expect(audience("gw").required).toBe(false);
     expect(group("gw").style.display).toBe("none");
+  });
+});
+
+describe("token-exchange profile selector", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  function render(prefix) {
+    document.body.innerHTML = `
+      <form>
+        <select id="oauth-grant-type-${prefix}">
+          <option value="token-exchange" selected>TE</option>
+        </select>
+        <input name="oauth_token_url" />
+        <div id="oauth-token-exchange-fields-${prefix}" style="display:none">
+          <select id="oauth-token-exchange-profile-${prefix}">
+            <option value="">RFC 8693</option>
+            <option value="entra_obo">Entra OBO</option>
+          </select>
+          <div class="oauth-rfc8693-only"><input id="oauth-target-audience-${prefix}" /></div>
+          <div class="oauth-entra-obo-only" style="display:none"><input id="oauth-subject-token-audience-${prefix}" /></div>
+        </div>
+      </form>
+    `;
+  }
+
+  const rfcBlock = () => document.querySelector(".oauth-rfc8693-only");
+  const entraBlock = () => document.querySelector(".oauth-entra-obo-only");
+  const audience = (prefix) => document.getElementById(`oauth-target-audience-${prefix}`);
+
+  test("RFC 8693 profile shows the RFC 8693 fields and requires the audience", () => {
+    render("gw");
+    toggleTokenExchangeFields("gw", "token-exchange");
+
+    expect(rfcBlock().style.display).toBe("");
+    expect(entraBlock().style.display).toBe("none");
+    expect(audience("gw").required).toBe(true);
+  });
+
+  test("Entra OBO profile hides the RFC 8693 fields and drops the audience requirement", () => {
+    render("gw");
+    document.getElementById("oauth-token-exchange-profile-gw").value = "entra_obo";
+    toggleTokenExchangeFields("gw", "token-exchange");
+
+    expect(rfcBlock().style.display).toBe("none");
+    expect(entraBlock().style.display).toBe("");
+    expect(audience("gw").required).toBe(false);
+    expect(document.querySelector('input[name="oauth_token_url"]').required).toBe(true);
+  });
+
+  test("changing the profile select refreshes the group", () => {
+    render("gw-edit");
+    toggleTokenExchangeFields("gw-edit", "token-exchange");
+    bindTokenExchangeProfileToggle("gw-edit");
+    const select = document.getElementById("oauth-token-exchange-profile-gw-edit");
+    select.value = "entra_obo";
+    select.dispatchEvent(new Event("change"));
+    expect(rfcBlock().style.display).toBe("none");
+  });
+
+  test("another grant type hides both profile blocks' parent group", () => {
+    render("gw");
+    document.getElementById("oauth-token-exchange-profile-gw").value = "entra_obo";
+    toggleTokenExchangeFields("gw", "client_credentials");
+
+    expect(document.getElementById("oauth-token-exchange-fields-gw").style.display).toBe("none");
+  });
+
+  test("bind is a no-op when the profile select is not rendered", () => {
+    document.body.innerHTML = "";
+    expect(() => bindTokenExchangeProfileToggle("gw")).not.toThrow();
   });
 });
 

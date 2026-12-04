@@ -73,3 +73,15 @@ def test_actor_client_field_group(fragments, name, suffix):
         assert f'name="{field}"' in group_html
     assert re.search(r'<input type="password" name="oauth_actor_client_secret"', group_html)
     assert "oauth_actor_client_id" not in _render(fragments[name], is_admin=False)
+
+
+@pytest.mark.parametrize(("name", "suffix"), [("add_group", "gw"), ("edit_group", "gw-edit")])
+def test_entra_obo_profile_controls(fragments, name, suffix):
+    admin_html = _render(fragments[name], is_admin=True)
+    assert f'id="oauth-token-exchange-profile-{suffix}"' in admin_html
+    assert 'name="oauth_token_exchange_profile"' in admin_html
+    assert 'value="entra_obo"' in admin_html
+    assert 'name="oauth_subject_token_audience"' in admin_html
+    assert 'class="oauth-entra-obo-only' in admin_html
+    assert "oauth-rfc8693-only" in admin_html
+    assert "oauth_token_exchange_profile" not in _render(fragments[name], is_admin=False)

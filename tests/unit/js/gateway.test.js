@@ -2240,6 +2240,11 @@ describe("editGateway - token-exchange", () => {
           <option value="client_assertion" disabled>client_assertion</option>
         </select>
         <input id="oauth-actor-token-type-gw-edit" />
+        <select id="oauth-token-exchange-profile-gw-edit">
+          <option value=""></option>
+          <option value="entra_obo">entra_obo</option>
+        </select>
+        <input id="oauth-subject-token-audience-gw-edit" />
         <input type="checkbox" id="oauth-discovery-enabled-gw-edit" />
         <input id="oauth-discovery-scopes-gw-edit" />
         <input id="oauth-discovery-token-url-gw-edit" />
@@ -2275,6 +2280,18 @@ describe("editGateway - token-exchange", () => {
         }),
     });
   }
+
+  test("populates the Entra OBO profile and a list of subject token audiences", async () => {
+    window.ROOT_PATH = "";
+    document.body.innerHTML = createTokenExchangeEditHTML();
+    mockGateway({ ...TE_CONFIG, token_exchange_profile: "entra_obo", subject_token_audience: ["api://one", "api://two"] });
+
+    await editGateway("gw-te");
+
+    const value = (id) => document.getElementById(id).value;
+    expect(value("oauth-token-exchange-profile-gw-edit")).toBe("entra_obo");
+    expect(value("oauth-subject-token-audience-gw-edit")).toBe("api://one api://two");
+  });
 
   test("populates every stored token-exchange value and the masked secret", async () => {
     window.ROOT_PATH = "";
