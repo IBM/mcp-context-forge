@@ -13,6 +13,7 @@ cannot reveal which hosts the gateway can or cannot reach.
 
 # Standard
 import asyncio
+import json
 import logging
 import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
@@ -452,7 +453,7 @@ def _suggest_auth(card: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
             elif fields:
                 warnings.append(f"Security scheme '{name}' is an alternative that was not selected.")
             else:
-                warnings.append(f"Security scheme '{name}' is not supported and was ignored.")
+                warnings.append(_unsupported_scheme_warning(name, key, body))
     return chosen, warnings
 
 
@@ -482,6 +483,33 @@ def _skill_auth_warnings(card: Dict[str, Any]) -> List[str]:
     return [f"{subject} {own} security requirements. ContextForge stores one authentication configuration per agent, so configure authentication for {pronoun} manually."]
 
 
+def _unsupported_scheme_warning(name: str, key: str, body: Dict[str, Any]) -> str:
+    """Explain why a required scheme produced no auth suggestion.
+
+    Authorization-code is named when it is the card's only OAuth flow, because A2A
+    agents accept only ``client_credentials`` (#7592).
+
+    Args:
+        name: Security scheme name from the card.
+        key: Oneof key such as ``oauth2SecurityScheme``.
+        body: The scheme body.
+
+    Returns:
+        A warning that names an unsupported authorization_code flow, or a generic skip.
+
+    Examples:
+        >>> _unsupported_scheme_warning("s", "oauth2SecurityScheme", {"flows": {"authorizationCode": {}}})
+        "Security scheme 's' only offers the authorization_code flow, which A2A agents do not support, and was ignored."
+        >>> _unsupported_scheme_warning("s", "mtlsSecurityScheme", {})
+        "Security scheme 's' is not supported and was ignored."
+    """
+    if key == "oauth2SecurityScheme":
+        flows = body.get("flows") or {}
+        if "clientCredentials" not in flows and "authorizationCode" in flows:
+            return f"Security scheme '{name}' only offers the authorization_code flow, which A2A agents do not support, and was ignored."
+    return f"Security scheme '{name}' is not supported and was ignored."
+
+
 def _auth_fields(key: str, body: Dict[str, Any], scopes: Any) -> Dict[str, Any]:
     """Map one 1.0 security scheme to ``A2AAgentCreate`` auth fields.
 
@@ -509,17 +537,20 @@ def _auth_fields(key: str, body: Dict[str, Any], scopes: Any) -> Dict[str, Any]:
         if "clientCredentials" in flows:
             flow = flows["clientCredentials"]
             return {"auth_type": "oauth", "oauth_config": {"grant_type": "client_credentials", "token_url": flow.get("tokenUrl"), "scopes": required_scopes}}
-        if "authorizationCode" in flows:
-            flow = flows["authorizationCode"]
-            return {
-                "auth_type": "oauth",
-                "oauth_config": {
-                    "grant_type": "authorization_code",
-                    "authorization_url": flow.get("authorizationUrl"),
-                    "token_url": flow.get("tokenUrl"),
-                    "scopes": required_scopes,
+        return {}
+    if key == "openIdConnectSecurityScheme" and body.get("openIdConnectUrl"):
+        required_scopes = list(scopes.get("list") or []) if isinstance(scopes, dict) else []
+        return {
+            "auth_type": "oauth",
+            "oauth_config": {
+                "grant_type": "client_credentials",
+                "discovery": {
+                    "grant_type": "client_credentials",
+                    "openIdConnectUrl": body["openIdConnectUrl"],
                 },
-            }
+                "scopes": required_scopes,
+            },
+        }
     return {}
 
 
@@ -542,8 +573,12 @@ def _oauth_host_warnings(fields: Dict[str, Any], endpoint_url: str) -> List[str]
     """
     agent_host = urlparse(endpoint_url).hostname
     warnings = []
-    for key in ("authorization_url", "token_url"):
-        url = (fields.get("oauth_config") or {}).get(key)
+    cfg = fields.get("oauth_config") or {}
+    urls: Dict[str, Any] = {key: cfg.get(key) for key in ("authorization_url", "token_url")}
+    discovery = cfg.get("discovery")
+    if isinstance(discovery, dict):
+        urls["openIdConnectUrl"] = discovery.get("openIdConnectUrl")
+    for key, url in urls.items():
         parsed = urlparse(url) if isinstance(url, str) else None
         if not parsed or not parsed.hostname:
             continue
@@ -664,7 +699,7 @@ async def _read_body(client: Any, url: str, target: Any, request_headers: Dict[s
     Returns:
         A ``CardResponse`` as described by ``_get_json``.
     """
-    async with client.stream(method, target.pin(target.validated_url), headers=request_headers, content=body, extensions=target.extensions) as response:
+    async with target.stream_async(client, method, target.validated_url, headers=request_headers, content=body) as response:
         if response.status_code == 304:
             return CardResponse(304, etag=response.headers.get("etag"), max_age=parse_max_age(response.headers.get("cache-control")))
         if response.status_code != 200:
@@ -941,6 +976,59 @@ def extended_card_additions(public: Dict[str, Any], extended: Dict[str, Any], pr
         elif isinstance(value, dict) and isinstance(public[key], dict):
             paths.extend(extended_card_additions(public[key], value, f"{path}."))
         elif value != public[key]:
+            paths.append(path)
+    return sorted(paths)
+
+
+def same_json(first: Any, second: Any) -> bool:
+    """Return whether two JSON values are equal, without treating ``true`` as ``1``.
+
+    Args:
+        first: First JSON value.
+        second: Second JSON value.
+
+    Returns:
+        ``True`` when both serialize to the same JSON.
+
+    Examples:
+        >>> same_json({"a": [1, 2]}, {"a": [1, 2]})
+        True
+        >>> same_json(True, 1)
+        False
+    """
+    return json.dumps(first, sort_keys=True, separators=(",", ":")) == json.dumps(second, sort_keys=True, separators=(",", ":"))
+
+
+def changed_card_paths(previous: Dict[str, Any], current: Dict[str, Any], prefix: str = "") -> List[str]:
+    """List the dotted paths where two cards differ, including keys that one card lacks.
+
+    Nested objects are compared key by key, as ``extended_card_additions`` does. Lists and
+    scalars are compared whole. ``true`` and ``1`` count as different values.
+
+    Args:
+        previous: Card before the change.
+        current: Card after the change.
+        prefix: Path prefix for nested calls.
+
+    Returns:
+        Sorted dotted paths that exist in only one card or hold a different value.
+
+    Examples:
+        >>> changed_card_paths({"capabilities": {"streaming": True, "extensions": []}}, {"capabilities": {"streaming": False, "extensions": []}})
+        ['capabilities.streaming']
+        >>> changed_card_paths({"name": "a", "version": "1"}, {"name": "a", "iconUrl": "x"})
+        ['iconUrl', 'version']
+        >>> changed_card_paths({"flag": True}, {"flag": 1})
+        ['flag']
+    """
+    paths: List[str] = []
+    for key in set(previous) | set(current):
+        path = f"{prefix}{key}"
+        if key not in previous or key not in current:
+            paths.append(path)
+        elif isinstance(previous[key], dict) and isinstance(current[key], dict):
+            paths.extend(changed_card_paths(previous[key], current[key], f"{path}."))
+        elif not same_json(previous[key], current[key]):
             paths.append(path)
     return sorted(paths)
 

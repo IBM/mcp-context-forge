@@ -17,15 +17,15 @@ required-version = ">=0.6.9"
 exclude-newer = "10 days"
 
 [tool.uv.exclude-newer-package]
-cpex = "2026-11-20T23:59:59Z"
-cpex-url-reputation = "2026-11-20T23:59:59Z"
-cpex-rate-limiter = "2026-11-20T23:59:59Z"
-cpex-encoded-exfil-detection = "2026-11-20T23:59:59Z"
-cpex-pii-filter = "2026-11-20T23:59:59Z"
-cpex-retry-with-backoff = "2026-11-20T23:59:59Z"
-cpex-output-length-guard = "2026-11-20T23:59:59Z"
-cpex-secrets-detection = "2026-11-20T23:59:59Z"
-cpex-sql-sanitizer = "2026-11-20T23:59:59Z"
+cpex = "2026-12-03T23:59:59Z"
+cpex-url-reputation = "2026-12-03T23:59:59Z"
+cpex-rate-limiter = "2026-12-03T23:59:59Z"
+cpex-encoded-exfil-detection = "2026-12-03T23:59:59Z"
+cpex-pii-filter = "2026-12-03T23:59:59Z"
+cpex-retry-with-backoff = "2026-12-03T23:59:59Z"
+cpex-output-length-guard = "2026-12-03T23:59:59Z"
+cpex-secrets-detection = "2026-12-03T23:59:59Z"
+cpex-sql-sanitizer = "2026-12-03T23:59:59Z"
 
 # ----------------------------------------------------------------
 # 📦 Core project metadata (PEP 621)
@@ -78,7 +78,7 @@ dependencies = [
     "cpex>=0.1.4", # first PyPI release built for mcp 2.x
     "certifi>=2026.10.19", # Transitive pin; drops eMudhra/emSign roots removed by Mozilla 2026-10-18
     "cryptography>=50.0.0",
-    "fastapi>=0.140.0",
+    "fastapi>=0.142.0",
     "filelock>=4.2.1",
     "gunicorn>=26.0.0",
     "h2>=4.4.1", # Transitive pin (httpx[http2]); CVE-2026-71554 fixed in 4.4.1
@@ -137,7 +137,7 @@ dev = [
     "diff-cover>=10.3.0",
     "dodgy>=0.2.1",
     "faker>=40.28.1",
-    "fakeredis[lua]>=2.36.2",
+    "fakeredis[lua]>=2.41.0",
     "fawltydeps>=0.20.0",
     "gprof2dot>=2025.4.14",
     "hypothesis>=6.152.1",

@@ -8,16 +8,12 @@ By default, ContextForge uses the standard `Authorization` header for JWT authen
 
 The `AUTH_HEADER_NAME` configuration option lets ContextForge read its own JWT from a different header (for example `X-MCP-Gateway-Auth`), so the standard `Authorization` header is left untouched on the inbound request and remains available for downstream forwarding.
 
-!!! warning "Authorization is not auto-forwarded to every downstream server"
-    Setting `AUTH_HEADER_NAME` only changes which header the *gateway* reads on the inbound request. Whether `Authorization` reaches a particular downstream MCP server depends on **how that gateway is registered**:
+!!! note "Upstream authorization"
+    ContextForge excludes its inbound authentication header from passthrough. This includes default `Authorization`, even with an allowlist,
+    sensitive passthrough, or base-header overwrite enabled.
 
-    * `auth_type=none` registered gateways forward the inbound `Authorization` header as-is.
-    * `auth_type=basic`, `auth_type=bearer`, or `auth_type=oauth` registered gateways **replace** `Authorization` with the configured server credentials. The client's `Authorization` is not forwarded.
-    * `auth_type=sigv4` registered gateways sign each upstream request with the stored AWS credentials. The client's `Authorization` never replaces the signature. See [AWS SigV4 Gateway Authentication](../using/sigv4-gateway-auth.md).
-    * For all gateway auth types, clients can opt into explicit downstream passthrough by sending `X-Upstream-Authorization: Bearer <token>`. ContextForge renames it to `Authorization` on the upstream request. This is the recommended mechanism when the registered gateway already uses its own auth.
-    * Internal gateway-to-gateway loopback never forwards `Authorization` (loop-prevention).
-
-    Use `AUTH_HEADER_NAME` together with `X-Upstream-Authorization` (or `auth_type=none` registrations) when you need a downstream-bound `Authorization` header.
+    For eligible calls through the shared merge, send upstream authorization as `X-Upstream-Authorization`.
+    See [Header Passthrough](#header-passthrough) for precedence and transport rules.
 
 ## Configuration
 
@@ -55,7 +51,7 @@ While you can use any header name, these are commonly used alternatives:
 AUTH_HEADER_NAME=X-MCP-Gateway-Auth
 ```
 
-**Client Request (recommended — works regardless of gateway auth_type)**:
+**Client request for an eligible MCP gateway using the shared merge**
 ```http
 POST /mcp HTTP/1.1
 Host: contextforge.example.com
@@ -64,7 +60,7 @@ X-Upstream-Authorization: Bearer <downstream-server-jwt>
 Content-Type: application/json
 ```
 
-**Client Request (alternative — only when the registered gateway has `auth_type=none`)**:
+**Client request for a distinct, allowlisted downstream `Authorization` header**
 ```http
 POST /mcp HTTP/1.1
 Host: contextforge.example.com
@@ -75,8 +71,10 @@ Content-Type: application/json
 
 **Result**:
 - ContextForge authenticates using `X-MCP-Gateway-Auth`.
-- With `X-Upstream-Authorization`: the gateway renames it to `Authorization` on the upstream request, regardless of how the gateway is registered.
-- With raw `Authorization` and `auth_type=none`: the gateway forwards it as-is. With other auth types, the gateway will replace it with the registered credentials.
+- With `X-Upstream-Authorization`: the gateway renames it to `Authorization` when no stored upstream credential takes precedence.
+- A distinct, allowlisted `Authorization` can pass through when your gateway has no base or managed upstream authorization.
+  Existing REST tools stored with `auth_type=none` can also forward that distinct value without general passthrough.
+  New tool writes normalize `none` to no auth. Use the explicit alias on paths that support it.
 
 ### Scenario 2: Multi-Tenant Deployments
 
@@ -116,9 +114,14 @@ X-Mcp-Gateway-Auth: Bearer token
 `AUTH_HEADER_NAME` only changes how the gateway reads its own JWT on the inbound request. Downstream forwarding is governed by the gateway registration and the existing passthrough machinery:
 
 1. **Custom Auth Header (inbound)**: ContextForge extracts its JWT from `AUTH_HEADER_NAME`. The configured header and the standard `Authorization` header are both protected from plugin overrides on the inbound request.
-2. **Authorization to a downstream server**: forwarded only when the gateway is registered with `auth_type=none`, or when the client explicitly opts in via `X-Upstream-Authorization` (recommended).
-3. **Loopback (internal gateway-to-gateway)**: `Authorization` is never forwarded, regardless of `AUTH_HEADER_NAME`.
-4. **Other Headers**: subject to the standard passthrough allowlist (`enable_header_passthrough`, per-gateway overrides).
+2. The shared merge reserves base `Authorization` and the slot for managed authentication. This includes basic, bearer, authheaders,
+   OAuth, token exchange, and [SigV4](../using/sigv4-gateway-auth.md).
+3. If authorization is available for caller use, the shared merge consumes `X-Upstream-Authorization` and sends it as `Authorization`.
+   The alias works without general passthrough and requires a different name for `AUTH_HEADER_NAME`.
+4. The loopback passthrough bundle omits raw `Authorization`. Send the explicit alias to carry a separate upstream value on supported paths.
+   The gateway provides internal authentication separately.
+5. Standalone A2A supports a distinct `Authorization` through the agent allowlist with sensitive passthrough enabled.
+   See [A2A sensitive header handling](../architecture/a2a-agents.md#sensitive-header-handling).
 
 ### Security Considerations
 
@@ -247,22 +250,23 @@ curl -v -H "X-MCP-Gateway-Auth: Bearer token" ...
 
 **Symptom**: Downstream servers don't receive the `Authorization` header even though `AUTH_HEADER_NAME` is set.
 
-**Likely cause**: The registered gateway's `auth_type` is `basic`, `bearer`, or `oauth`. ContextForge replaces the inbound `Authorization` with those configured credentials. `AUTH_HEADER_NAME` only frees up the inbound side — it does not override gateway-credential injection.
+Check whether a base header or managed authentication reserves upstream `Authorization`.
+Check whether the request goes through a loopback passthrough bundle, which omits raw `Authorization`.
 
 **Solutions** (pick the one that matches your deployment):
 
 ```http
-# Send the downstream-bound token via X-Upstream-Authorization (recommended)
+# Send the downstream-bound token via X-Upstream-Authorization when no stored credential is configured
 X-MCP-Gateway-Auth: Bearer <gateway-jwt>
 X-Upstream-Authorization: Bearer <downstream-jwt>
 ```
 
 ```text
-# Or register the upstream gateway with auth_type=none, in which case the
-# client's inbound Authorization header is forwarded as-is.
+# Existing REST tools stored with auth_type=none can forward distinct Authorization.
+# New tool writes normalize none to no auth. Use the alias on supported paths.
 ```
 
-If the request is going through internal loopback (gateway-to-gateway) the `Authorization` header is intentionally dropped to prevent loops; use `X-Upstream-Authorization` instead.
+Internal loopback filters gateway authentication headers to prevent loops.
 
 ### Plugin Conflicts
 

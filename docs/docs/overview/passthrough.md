@@ -67,8 +67,8 @@ DEFAULT_PASSTHROUGH_HEADERS=["X-Tenant-Id", "X-Trace-Id"]
 
 **Security Notes**:
 
-- `Authorization` header is **not included in defaults** for security
-- Only add `Authorization` if you fully understand the token leakage risks
+- ContextForge excludes its inbound authentication header, including the default `Authorization`.
+- Use a distinct `AUTH_HEADER_NAME` before allowlisting downstream `Authorization`. See [Conflict Prevention](#conflict-prevention).
 - Header names are validated against pattern: `^[A-Za-z0-9-]+$`
 - Header values are sanitized (newlines removed, length limited to 4KB)
 
@@ -97,7 +97,8 @@ DEFAULT_PASSTHROUGH_HEADERS=["X-Tenant-Id"]
 
 ### Base Headers Override (Advanced)
 
-By default, passthrough headers **cannot override** existing base headers set by the gateway (like `Content-Type`, `Authorization`, etc.). This prevents conflicts with essential gateway functionality.
+The shared merge preserves existing base headers by default. It always preserves base `Authorization` and reserves that header for managed authentication.
+`ENABLE_OVERWRITE_BASE_HEADERS` applies only to eligible headers.
 
 ```bash
 # Enable overwriting of base headers (⚠️ Advanced usage only)
@@ -112,8 +113,7 @@ ENABLE_OVERWRITE_BASE_HEADERS=true
 
 **Use Cases**:
 
-- Custom authentication schemes that require client-provided `Authorization` headers
-- Specialized content negotiation requiring client `Content-Type` override
+- Specialized content negotiation using eligible client headers
 - Advanced proxy scenarios with specific header requirements
 
 **Conflicts Still Prevented**:
@@ -146,7 +146,7 @@ When creating or editing gateways:
    ```
    X-Tenant-Id, X-Trace-Id, X-Request-Id
    ```
-   **⚠️ Avoid including `Authorization` unless absolutely necessary**
+   Add `Authorization` only for a distinct downstream value and a gateway with eligible upstream authentication.
 
 4. Gateway-specific headers override global defaults
 5. The UI validates headers in real-time and shows security warnings
@@ -208,7 +208,9 @@ Passthrough headers are forwarded consistently across all transports:
 | Streamable HTTP (affinity) | Loopback | Headers extracted per request and forwarded to the affinity target |
 | A2A tools | Direct | Headers are filtered by the agent `passthrough_headers` allowlist. When it is unset or empty, no request headers are forwarded. `TOOL_PRE_INVOKE` receives only non-sensitive headers; outbound A2A invocation receives sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`. |
 
-For loopback transports (SSE, WebSocket, Streamable HTTP affinity), gateway-internal headers (`Authorization`, `Content-Type`, session IDs, proxy-user identity) are never forwarded — they are filtered at both extraction and merge time for defense-in-depth.
+SSE, WebSocket, and Streamable HTTP affinity omit `Authorization`, `Content-Type`, session IDs, and proxy-user identity from the passthrough header bundle.
+The transport supplies internal authentication and routing fields separately. Use the explicit alias on paths that use the shared merge
+to supply separate upstream authorization across the internal hop. The outbound merge still excludes the configured gateway authentication header.
 
 ### Configuration Hierarchy
 
@@ -218,7 +220,7 @@ For gateways, the system follows this priority order:
 2. **Global configuration** (from database)
 3. **Environment variable defaults** (lowest priority)
 
-For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted.
+For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted. The configured gateway authentication header is excluded in either case.
 
 ### Example Flow
 
@@ -259,12 +261,16 @@ graph LR
 
 ### Conflict Prevention
 
-The system automatically prevents header conflicts:
-
-- **Basic Auth**: Skips `Authorization` header if gateway uses basic authentication
-- **Bearer Auth**: Skips `Authorization` header if gateway uses bearer token authentication
-- **Existing Headers**: Won't override pre-existing headers in base request
-- **Warnings**: Logs warnings when headers are skipped due to conflicts
+- The configured `AUTH_HEADER_NAME` stays out of caller passthrough, even when allowlisted or when sensitive passthrough or overwrite is enabled.
+- The shared merge reserves base `Authorization` and managed authentication. Managed modes include basic, bearer, authheaders, OAuth, token exchange, and SigV4.
+- For eligible calls through the shared merge, `X-Upstream-Authorization` becomes upstream `Authorization` even with general passthrough disabled.
+  The merge consumes the alias to send one logical authorization header. A stored or managed credential takes precedence.
+  Choose a different gateway authentication header if you use the alias.
+- When ContextForge uses a custom authentication header, an eligible allowlist can forward a distinct inbound `Authorization`.
+  Existing REST tools stored with `auth_type=none` can also forward that distinct value without general passthrough.
+  New tool writes normalize `none` to no auth. Use the explicit alias on supported paths.
+- Direct-proxy tool calls use their per-gateway allowlist. They preserve base `Authorization` and reserve the header for managed authentication.
+  The direct-proxy tool path does not rename the explicit alias.
 
 ### Header Validation
 
@@ -339,13 +345,16 @@ DEFAULT_PASSTHROUGH_HEADERS=["X-Tenant-Id", "X-Trace-Id", "X-Request-Id"]
   "name": "hello_world_agent",
   "endpoint_url": "http://localhost:9999/",
   "agent_type": "jsonrpc",
-  "passthrough_headers": ["Authorization", "X-Tenant-Id"],
+  "passthrough_headers": ["X-Tenant-Id"],
   "auth_type": "api_key",
   "auth_value": "your-api-key"
 }
 ```
 
-A2A `passthrough_headers` is an explicit per-agent allowlist. Set it to the headers that may be forwarded; leaving it unset (`null`) or setting it to `[]` blocks request-header forwarding. `TOOL_PRE_INVOKE` plugins receive the non-sensitive filtered request headers as `payload.headers`. The outbound A2A call uses the same filtered base headers, and can include sensitive headers such as `Authorization` only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`. If `auth_type` is `api_key`, the configured API key supplies the outbound `Authorization` header and takes precedence over a base or passthrough `Authorization` value.
+A2A uses an explicit per-agent allowlist. To send a distinct `Authorization` through standalone A2A invocation,
+configure a different `AUTH_HEADER_NAME`, allowlist `Authorization`, and set `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`.
+The configured gateway authentication header stays excluded. A configured agent API key supplies outbound authorization
+and takes precedence over caller authorization. See [A2A sensitive header handling](../architecture/a2a-agents.md#sensitive-header-handling).
 
 ## Usage with One-Time Auth
 
@@ -394,9 +403,6 @@ Authorization: Bearer <your-gateway-token>
   "url": "http://localhost:8005/mcp",
   "description": "Authenticated MCP server with one-time auth",
   "transport": "STREAMABLEHTTP",
-  "passthrough_headers": [
-    "X-Upstream-Authorization"
-  ],
   "auth_type": "bearer",
   "auth_token": "super-secret-123",
   "one_time_auth": true
@@ -410,7 +416,7 @@ Authorization: Bearer <your-gateway-token>
 | `name` | Yes | Unique identifier for the gateway |
 | `url` | Yes | MCP server endpoint URL |
 | `transport` | Yes | Transport protocol (`STREAMABLEHTTP` or `SSE`) |
-| `passthrough_headers` | Yes | Use include `X-Upstream-Authorization` for `Authorization` headers, for other headers, use as it is |
+| `passthrough_headers` | No | Optional allowlist for ordinary passthrough headers |
 | `auth_type` | Yes | Authentication scheme (`bearer` or `basic`, etc) |
 | `auth_token` | Yes | Token used **only once** for initial connection |
 | `one_time_auth` | Yes | Set to `true` to enable one-time authentication |
@@ -456,7 +462,7 @@ The API returns the virtual server details including its unique ID (e.g., `aa998
 Connect any MCP-compatible client to the virtual server, providing authentication via passthrough headers. The client must supply:
 
 1. **Gateway Authentication** - Token to authenticate with ContextForge Gateway (`Authorization` header)
-2. **MCP Server Authentication** - Token forwarded to the upstream MCP server (`X-Upstream-Authorization` header)
+2. **MCP Server Authentication** - Token sent as `X-Upstream-Authorization` and renamed to `Authorization` on eligible shared-merge paths
 
 #### Example: Claude Desktop Configuration
 
@@ -492,7 +498,7 @@ Add the following configuration to Claude Desktop's MCP settings:
 | `mcp-remote` | NPM package for remote MCP connections |
 | `http://localhost:4444/servers/...` | Virtual server endpoint URL |
 | `Authorization` header | Authenticates with ContextForge Gateway |
-| `X-Upstream-Authorization` header | Forwarded to the upstream MCP server |
+| `X-Upstream-Authorization` header | Renamed to `Authorization` on eligible shared-merge paths |
 | `GATEWAY_AUTH_TOKEN` | JWT or Bearer token for gateway access |
 | `MCP_SERVER_AUTH_TOKEN` | Bearer token for the authenticated MCP server |
 
@@ -544,7 +550,7 @@ sequenceDiagram
 - ✅ **Check**: Did you restart the gateway after setting the flag?
 - ✅ **Check**: Are you seeing "Header passthrough is disabled" in debug logs?
 
-**Note**: `X-Upstream-Authorization` is renamed regardless of the `ENABLE_HEADER_PASSTHROUGH` flag, except for gateways with a gateway-managed credential (`oauth`, `bearer`, `basic`, `authheaders`). If only `X-Upstream-Authorization` is missing, check the transport-specific notes below.
+For paths that use the shared merge, check the [authorization precedence rules](#conflict-prevention).
 
 **Other Causes**:
 
@@ -555,7 +561,9 @@ sequenceDiagram
 
 **Transport-Specific Notes**:
 
-All transports (REST, SSE, WebSocket, Streamable HTTP) forward passthrough headers consistently. For SSE and WebSocket, headers are captured once at connection/handshake time and reused for the lifetime of the session. If you change passthrough header configuration, existing SSE/WebSocket connections will not pick up the new configuration until the client reconnects.
+For SSE and WebSocket, headers are captured once at connection or handshake time and reused for the session.
+Reconnect to apply new passthrough configuration to an existing SSE or WebSocket session.
+See [Transport Coverage](#transport-coverage) for the loopback header rules.
 
 #### Authentication Conflicts
 If you see warnings like:
@@ -563,11 +571,8 @@ If you see warnings like:
 Skipping passthrough header 'Authorization' - conflicts with existing basic auth
 ```
 
-**Solution**: Either:
-
-1. Remove `Authorization` from passthrough headers for that gateway
-2. Change the gateway to not use basic/bearer authentication
-3. Use a different header name for custom auth tokens
+Remove `Authorization` from the allowlist when the gateway manages upstream authentication.
+For an eligible caller-supplied value, follow the [configurable authentication header guide](../manage/configurable-auth-header.md#header-passthrough).
 
 #### Configuration Not Taking Effect
 - Restart the gateway after environment variable changes
