@@ -24,6 +24,9 @@ from cpex.framework import PluginError, PluginErrorModel, PluginViolation, Plugi
 from cpex.framework.models import PluginResult
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceService
 
+# Local
+from tests.unit.mcpgateway.plugins.fixtures.plugins.extension_headers import CALLER_HEADERS, pre_fetch_plugin, start_manager
+
 
 @pytest.fixture
 def mock_db():
@@ -735,3 +738,138 @@ class TestResourceServicePluginIntegration:
         global_context = first_call[0][2]  # Third positional arg is global_context
         assert global_context.request_id is not None
         assert len(global_context.request_id) > 0
+
+
+class TestResourcePreFetchExtensionHeaders:
+    """resource_pre_fetch plugins set upstream headers through extensions.http."""
+
+    @pytest.fixture
+    def gateway_resource(self, mock_db):
+        """A gateway-backed resource whose content the gateway fetches upstream."""
+        resource = MagicMock(id="res-1", uri="test://remote", gateway_id="gw-1", visibility="public", owner_email=None, team_id=None, extension_metadata=None)
+        resource.content = ResourceContent(type="resource", id="res-1", uri="test://remote", text="test://remote")
+        mock_db.execute.return_value.scalar_one_or_none.return_value = resource
+        mock_db.get.return_value = resource
+        return resource
+
+    @staticmethod
+    def _service(monkeypatch, manager):
+        """Return a ResourceService that uses the given manager and a mocked upstream read."""
+        monkeypatch.setattr("mcpgateway.services.resource_service.PLUGINS_AVAILABLE", True)
+        with patch.dict(os.environ, {"PLUGINS_ENABLED": "false"}):
+            service = ResourceService()
+        service._get_plugin_manager = AsyncMock(return_value=manager)
+        service.invoke_resource = AsyncMock(return_value="upstream content")
+        return service
+
+    @pytest.mark.asyncio
+    async def test_write_headers_plugin_header_reaches_upstream_call(self, monkeypatch, mock_db, gateway_resource):
+        """A plugin with write_headers sends its header to the upstream read."""
+        manager = await start_manager(pre_fetch_plugin(capabilities=("write_headers",)))
+        service = self._service(monkeypatch, manager)
+        try:
+            result = await service.read_resource(mock_db, "test://remote")
+        finally:
+            await manager.shutdown()
+        assert result.text == "upstream content"
+        assert service.invoke_resource.await_args.kwargs["extension_headers"] == CALLER_HEADERS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "plugins",
+        [
+            pytest.param([pre_fetch_plugin()], id="plugin-without-write-headers"),
+            pytest.param(
+                [pre_fetch_plugin("writer", capabilities=("write_headers",), priority=10), pre_fetch_plugin("passthrough", priority=20, passthrough=True)],
+                id="later-plugin-removes-headers",
+            ),
+        ],
+    )
+    async def test_rejected_header_write_fails_the_read_closed(self, monkeypatch, mock_db, gateway_resource, caplog, plugins):
+        """A rejected header write raises a generic PluginError, logs the plugin, and makes no upstream call."""
+        manager = await start_manager(*plugins)
+        service = self._service(monkeypatch, manager)
+        try:
+            with pytest.raises(PluginError) as exc_info:
+                await service.read_resource(mock_db, "test://remote")
+        finally:
+            await manager.shutdown()
+        assert exc_info.value.error.message == "A plugin error occurred."
+        assert exc_info.value.error.plugin_name == ""
+        assert not exc_info.value.error.details
+        assert "Rejected extension headers from plugin" in caplog.text
+        service.invoke_resource.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_pre_fetch_hook_leaves_headers_unchanged(self, monkeypatch, mock_db, gateway_resource):
+        """Without a resource_pre_fetch hook the upstream read gets no extension headers."""
+        manager = await start_manager(pre_fetch_plugin(capabilities=("write_headers",), hooks=["resource_post_fetch"]))
+        service = self._service(monkeypatch, manager)
+        try:
+            await service.read_resource(mock_db, "test://remote")
+        finally:
+            await manager.shutdown()
+        assert service.invoke_resource.await_args.kwargs["extension_headers"] == {}
+
+    @pytest.mark.asyncio
+    async def test_refusing_pre_fetch_raises_and_skips_upstream(self, monkeypatch, mock_db, gateway_resource):
+        """A refusing resource_pre_fetch plugin raises PluginViolationError before any upstream call."""
+        manager = await start_manager(pre_fetch_plugin(refuse=True))
+        service = self._service(monkeypatch, manager)
+        try:
+            with pytest.raises(PluginViolationError):
+                await service.read_resource(mock_db, "test://remote")
+        finally:
+            await manager.shutdown()
+        service.invoke_resource.assert_not_awaited()
+
+
+class TestDirectProxyExtensionHeaders:
+    """The direct_proxy read sends resource_pre_fetch plugin headers upstream."""
+
+    @pytest.mark.asyncio
+    async def test_direct_proxy_read_sends_plugin_header(self, monkeypatch, mock_db):
+        """The plugin Authorization header replaces the stored gateway header on the proxied read."""
+        monkeypatch.setattr("mcpgateway.services.resource_service.PLUGINS_AVAILABLE", True)
+        monkeypatch.setattr("mcpgateway.services.resource_service.settings.mcpgateway_direct_proxy_enabled", True)
+        gateway = MagicMock(
+            id="gw-1",
+            url="http://gw.test/mcp",
+            transport="STREAMABLEHTTP",
+            auth_type="bearer",
+            auth_value={"Authorization": "Bearer stored"},
+            gateway_mode="direct_proxy",
+            ca_certificate=None,
+            client_cert=None,
+            client_key=None,
+            sigv4_config=None,
+        )
+        resource = MagicMock(id="res-1", uri="test://remote", gateway=gateway, gateway_id="gw-1", visibility="public", owner_email=None, team_id=None)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = resource
+        mock_db.get.return_value = None
+        upstream = MagicMock(contents=[MagicMock(text="proxied", mime_type="text/plain")])
+        client = MagicMock(session=MagicMock())
+        captured = {}
+
+        def fake_proxy_client(**kwargs):
+            captured.update(kwargs)
+            context = MagicMock()
+            context.__aenter__ = AsyncMock(return_value=client)
+            context.__aexit__ = AsyncMock(return_value=False)
+            return context
+
+        manager = await start_manager(pre_fetch_plugin(capabilities=("write_headers",)))
+        with patch.dict(os.environ, {"PLUGINS_ENABLED": "false"}):
+            service = ResourceService()
+        service._get_plugin_manager = AsyncMock(return_value=manager)
+        try:
+            with (
+                patch("mcpgateway.services.resource_service.check_gateway_access", AsyncMock(return_value=True)),
+                patch("mcpgateway.services.resource_service.mcp_proxy_client", side_effect=fake_proxy_client),
+                patch("mcpgateway.services.resource_service._read_resource_with_meta", AsyncMock(return_value=upstream)),
+            ):
+                result = await service.read_resource(mock_db, resource_uri="test://remote")
+        finally:
+            await manager.shutdown()
+        assert result.text == "proxied"
+        assert captured["headers"] == CALLER_HEADERS
