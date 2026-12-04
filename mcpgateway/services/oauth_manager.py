@@ -38,6 +38,8 @@ from mcpgateway.common.oauth import (
     normalize_token_endpoint_auth_method,
     SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
     SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
+    token_exchange_profile,
+    TOKEN_EXCHANGE_PROFILE_ENTRA_OBO,
     validate_loaded_private_key,
 )
 from mcpgateway.common.validators import SecurityValidator, validate_core_url
@@ -54,6 +56,7 @@ from mcpgateway.utils.oauth_errors import oauth_failure, response_oauth_code
 from mcpgateway.utils.redis_client import get_redis_client as _get_shared_redis_client
 from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
+from mcpgateway.utils.subject_token import ENTRA_SUBJECT_TOKEN_ERROR, is_entra_issued_subject
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +307,16 @@ class OAuthManager:
             if not subject_token:
                 raise OAuthError("Token exchange requires a subject token; the user must be authenticated.")
             scopes = credentials.get("scopes") or []
+            if token_exchange_profile(credentials) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+                obo_response = await self.entra_obo_exchange(
+                    credentials,
+                    subject_token,
+                    " ".join(scopes),
+                    ca_certificate=ca_certificate,
+                    client_cert=client_cert,
+                    client_key=client_key,
+                )
+                return obo_response["access_token"]
             response = await self.token_exchange(
                 oauth_config=credentials,
                 subject_token=subject_token,
@@ -457,7 +470,7 @@ class OAuthManager:
             return await pinned_target.connect_async(client, "POST", url, headers=pinned_headers, timeout=self.request_timeout, follow_redirects=False, **body)
 
     # Keys whose values must never be echoed in error messages or logs.
-    _SENSITIVE_TOKEN_KEYS = frozenset({"access_token", "refresh_token", "id_token", "client_secret", "password", "subject_token", "actor_token", "client_assertion"})
+    _SENSITIVE_TOKEN_KEYS = frozenset({"access_token", "refresh_token", "id_token", "client_secret", "password", "subject_token", "actor_token", "client_assertion", "assertion"})
 
     # Cap on raw_response excerpts and any other string values surfaced via
     # OAuthError / logs (defense-in-depth against unbounded provider bodies).
@@ -472,7 +485,7 @@ class OAuthManager:
     # secrets embedded in HTML error pages or stack traces don't survive the
     # length cap (the value can fit entirely inside the truncation window).
     _LEAKY_PARAM_RE = re.compile(
-        r"(?i)\b(access_token|refresh_token|id_token|subject_token|actor_token|token|code|secret|key|password|api[_-]?key|client_assertion)=[^&\s\"'<>]+",
+        r"(?i)\b(access_token|refresh_token|id_token|subject_token|actor_token|token|code|secret|key|password|api[_-]?key|client_assertion|assertion)=[^&\s\"'<>]+",
     )
 
     @staticmethod
@@ -1374,6 +1387,107 @@ class OAuthManager:
         headers: Dict[str, str] = {}
         await self._apply_token_endpoint_auth(token_data, headers, runtime_credentials, require_client_id=False)
 
+        return await self._post_exchange_request(token_data, headers, runtime_credentials, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key)
+
+    async def entra_obo_exchange(
+        self,
+        oauth_config: Dict[str, Any],
+        subject_token: str,
+        scope: str,
+        ca_certificate: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Microsoft Entra On-Behalf-Of exchange (RFC 7523 ``jwt-bearer`` grant).
+
+        Exchanges the inbound Entra access token of the user for a token that Entra issues
+        for the upstream API, for the same user. The request carries ``grant_type``,
+        ``assertion``, ``requested_token_use=on_behalf_of``, ``scope`` and the client
+        authentication of ``oauth_config``. It never carries the RFC 8693 fields.
+
+        The subject token must carry the Entra tenant ``iss`` and the gateway app ``aud``
+        of ``oauth_config``. A ContextForge-issued token never leaves the gateway.
+
+        Args:
+            oauth_config: Complete stored OAuth configuration with ``token_exchange_profile`` ``entra_obo``.
+            subject_token: The inbound Entra access token of the user.
+            scope: Space-separated upstream scopes.
+            ca_certificate: Optional custom CA certificate for SSL verification (PEM format).
+            client_cert: Optional client certificate for mTLS (PEM format or file path).
+            client_key: Optional client private key for mTLS (PEM format or file path).
+
+        Returns:
+            Dict with ``access_token``, ``token_type``, and optionally ``expires_in`` and ``scope``.
+
+        Raises:
+            OAuthError: If the subject token is not Entra-issued, ``token_url`` or ``scope`` is missing,
+                or the response is not a bearer access token.
+            OAuthTokenExchangeError: If the token endpoint rejects the request or is unreachable.
+        """
+        if not is_entra_issued_subject(subject_token, oauth_config):
+            raise OAuthError(ENTRA_SUBJECT_TOKEN_ERROR)
+        if not scope:
+            raise OAuthError("Entra OBO requires at least one upstream scope")
+
+        runtime_credentials = await self._prepare_runtime_credentials(oauth_config, "entra-obo")
+        resolved_token_url = runtime_credentials.get("token_url")
+        if not isinstance(resolved_token_url, str) or not resolved_token_url:
+            raise OAuthError("OAuth configuration missing valid token_url for Entra OBO")
+
+        token_data: Dict[str, str] = {
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": subject_token,
+            "requested_token_use": "on_behalf_of",
+            "scope": scope,
+        }
+        headers: Dict[str, str] = {}
+        await self._apply_token_endpoint_auth(token_data, headers, runtime_credentials)
+        return await self._post_exchange_request(
+            token_data,
+            headers,
+            runtime_credentials,
+            ca_certificate=ca_certificate,
+            client_cert=client_cert,
+            client_key=client_key,
+            label="Entra OBO",
+            bearer_rule="RFC 6750",
+            retry_client_errors=False,
+        )
+
+    async def _post_exchange_request(
+        self,
+        token_data: Dict[str, str],
+        headers: Dict[str, str],
+        runtime_credentials: Dict[str, Any],
+        *,
+        ca_certificate: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        label: str = "RFC 8693",
+        bearer_rule: str = "RFC 8693 §2.2.1",
+        retry_client_errors: bool = True,
+    ) -> Dict[str, Any]:
+        """Post a prepared token-exchange request with retries and validate the bearer response.
+
+        Args:
+            token_data: Form body with the client authentication already applied.
+            headers: Request headers with the client authentication already applied.
+            runtime_credentials: Runtime-ready OAuth configuration that supplies ``token_url``.
+            ca_certificate: Optional custom CA certificate for SSL verification (PEM format).
+            client_cert: Optional client certificate for mTLS (PEM format or file path).
+            client_key: Optional client private key for mTLS (PEM format or file path).
+            label: Name of the exchange flow, used in the success log.
+            bearer_rule: Specification that requires a ``Bearer`` token type, used in the error text.
+            retry_client_errors: Retry on a 4xx response. False for flows where a 4xx is final
+                (for example missing consent). A 429 response is always retried.
+
+        Returns:
+            The parsed token response.
+
+        Raises:
+            OAuthError: If the response has no ``access_token`` or its ``token_type`` is not ``Bearer``.
+            OAuthTokenExchangeError: If the request fails after all attempts, or at once on a final 4xx.
+        """
         for attempt in range(self.max_retries):
             await self._refresh_client_assertion(token_data, runtime_credentials)
             try:
@@ -1398,17 +1512,19 @@ class OAuthManager:
                 # so fail closed rather than mislabel a non-bearer token.
                 token_type = token_response.get("token_type")
                 if not isinstance(token_type, str) or token_type.lower() != "bearer":
-                    raise OAuthError(f"Unsupported or missing token_type '{token_type}' in token exchange response; RFC 8693 §2.2.1 requires 'Bearer'")
+                    raise OAuthError(f"Unsupported or missing token_type '{token_type}' in token exchange response; {bearer_rule} requires 'Bearer'")
 
-                logger.info("Successfully performed RFC 8693 token exchange")
+                logger.info("Successfully performed %s token exchange", label)
                 return token_response
 
             except httpx.HTTPError as e:
                 logger.debug("Token exchange attempt %s failed: %s", attempt + 1, self._LEAKY_PARAM_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", str(e)))
-                if attempt == self.max_retries - 1:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+                final_client_error = not retry_client_errors and status is not None and 400 <= status < 500 and status != 429
+                if attempt == self.max_retries - 1 or final_client_error:
                     status_code, error_code, error_description = self._token_error_fields(e)
                     raise OAuthTokenExchangeError(
-                        f"Token exchange failed after {self.max_retries} attempts: {unexpected_error_detail(e)}",
+                        f"Token exchange failed after {attempt + 1} attempts: {unexpected_error_detail(e)}",
                         status_code=status_code,
                         error_code=error_code,
                         error_description=error_description,

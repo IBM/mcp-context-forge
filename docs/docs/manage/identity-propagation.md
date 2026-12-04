@@ -226,6 +226,30 @@ Existing gateways configured with `grant_type: "client_credentials"`, `"authoriz
 
 See the [worked configuration example](../architecture/oauth-design.md#example-configuration) in the OAuth design doc.
 
+#### Using Microsoft Entra On-Behalf-Of
+
+Microsoft Entra ID does not implement RFC 8693. For an Entra-protected upstream, set `"token_exchange_profile": "entra_obo"` and omit `target_audience`. The gateway then sends the user's inbound Entra access token to Entra with the `jwt-bearer` grant and `requested_token_use=on_behalf_of`.
+
+1. Protect the virtual server with Entra ID, so that MCP clients send an Entra access token with the gateway app as audience.
+2. In Entra, grant the gateway app delegated permission to the upstream API scope, and give admin consent.
+3. Register the upstream gateway with this `oauth_config`:
+
+```json
+{
+  "grant_type": "token-exchange",
+  "token_exchange_profile": "entra_obo",
+  "token_url": "https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token",
+  "client_id": "<gateway-app-client-id>",
+  "scopes": ["api://<upstream-app>/<scope>"]
+}
+```
+
+Add the gateway app `client_secret` to this object. The gateway stores it encrypted. Use `token_endpoint_auth_method: "private_key_jwt"` with the key fields to authenticate with a signed assertion instead. If the gateway app uses a custom Application ID URI, add it as `subject_token_audience`.
+
+The gateway accepts only an Entra-issued user token from the `Authorization` header. A ContextForge JWT, an API token, or the Admin UI cookie fails with `Entra OBO requires an Entra-issued user token`, and the gateway sends nothing to Entra. If Entra reports that consent is missing (`AADSTS65001`), the tool call fails with a message that tells the administrator to grant consent for the upstream scope. See [Microsoft Entra On-Behalf-Of profile](../architecture/oauth-design.md#microsoft-entra-on-behalf-of-profile) for the request format, validation rules, and caching.
+
+To discover tools, add a [discovery credential](#adding-a-discovery-credential), or call `POST /gateways/{id}/tools/refresh` with an Entra bearer token for the gateway app.
+
 #### Adding a discovery credential
 
 Without a discovery credential, registration, health checks, and scheduled auto-refresh skip a token-exchange gateway, and every tool refresh needs a user token that the Authorization Server accepts. Add a `discovery` object to let ContextForge discover tools with a service token:
@@ -336,7 +360,7 @@ See [Actor client override](../architecture/oauth-design.md#actor-client-overrid
 
 #### Configuring token exchange in the Admin UI
 
-Platform admins can create and edit token-exchange gateways from the Admin UI. Select **OAuth 2.0** as the authentication type and **Token Exchange (RFC 8693 On-Behalf-Of)** as the grant type. The option is rendered only for platform admins; the server also rejects a token-exchange submission from any other user with `403`, including a `team_admin` of the gateway's own team.
+Platform admins can create and edit token-exchange gateways from the Admin UI. Select **OAuth 2.0** as the authentication type and **Token Exchange (RFC 8693 On-Behalf-Of)** as the grant type. To call an Entra-protected upstream, select the **Microsoft Entra On-Behalf-Of** profile. The form then shows the token URL, client ID, client secret, scopes, and an optional gateway app audience, and hides the RFC 8693-only fields. The option is rendered only for platform admins; the server also rejects a token-exchange submission from any other user with `403`, including a `team_admin` of the gateway's own team.
 
 | Field | Required | Default |
 |-------|----------|---------|

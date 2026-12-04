@@ -255,6 +255,8 @@ const TOKEN_EXCHANGE_EDIT_FIELDS = {
   "oauth-subject-token-source-gw-edit": "subject_token_source",
   "oauth-actor-token-source-gw-edit": "actor_token_source",
   "oauth-actor-token-type-gw-edit": "actor_token_type",
+  "oauth-token-exchange-profile-gw-edit": "token_exchange_profile",
+  "oauth-subject-token-audience-gw-edit": "subject_token_audience",
 };
 
 const TOKEN_EXCHANGE_EDIT_DEFAULTS = { actor_token_source: "none" };
@@ -272,9 +274,10 @@ export function populateTokenExchangeEditFields(config) {
     if (!field) {
       return;
     }
-    const value = isTokenExchange
+    const stored = isTokenExchange
       ? config[key] || TOKEN_EXCHANGE_EDIT_DEFAULTS[key] || ""
       : "";
+    const value = Array.isArray(stored) ? stored.join(" ") : stored;
     if (field.tagName === "SELECT" && value) {
       const option = Array.from(field.options).find((o) => o.value === value);
       if (option) {

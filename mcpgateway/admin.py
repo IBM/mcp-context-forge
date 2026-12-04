@@ -87,6 +87,7 @@ from mcpgateway.auth_user_helpers import is_passwordless_user
 from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import LogLevel
+from mcpgateway.common.oauth import TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
 from mcpgateway.common.query_params import (
     QueryEntityType,
     QueryEntityTypes,
@@ -1031,7 +1032,11 @@ _TOKEN_EXCHANGE_FORM_FIELDS: Dict[str, str] = {
     "oauth_token_endpoint_auth_method": "token_endpoint_auth_method",
     "oauth_actor_token_source": "actor_token_source",
     "oauth_actor_token_type": "actor_token_type",
+    "oauth_token_exchange_profile": "token_exchange_profile",
+    "oauth_subject_token_audience": "subject_token_audience",
 }
+
+_ENTRA_OBO_IGNORED_FORM_KEYS = ("target_audience", "subject_token_type", "requested_token_type", "actor_token_source", "actor_token_type")
 
 _OAUTH_REGISTRATION_METHODS = ("auto", "cimd", "dcr")
 
@@ -1183,6 +1188,16 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
     oauth_registration_method = str(fields.get("oauth_registration_method", "")).strip()
     oauth_resource = parse_oauth_resource_form(fields.get("oauth_resource")) if include_resource else None
     token_exchange_values = {config_key: str(fields.get(form_key, "")).strip() for form_key, config_key in _TOKEN_EXCHANGE_FORM_FIELDS.items()} if oauth_grant_type == "token-exchange" else {}
+    is_entra_obo = token_exchange_values.get("token_exchange_profile") == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
+    if is_entra_obo:
+        # The form submits the hidden RFC 8693 inputs with their defaults; Entra OBO has no use for them.
+        for key in _ENTRA_OBO_IGNORED_FORM_KEYS:
+            token_exchange_values.pop(key, None)
+        oauth_audience = ""
+        audiences = token_exchange_values.get("subject_token_audience", "").replace(",", " ").split()
+        token_exchange_values["subject_token_audience"] = audiences[0] if len(audiences) == 1 else audiences
+    else:
+        token_exchange_values.pop("subject_token_audience", None)
 
     if not any([oauth_grant_type, oauth_issuer, oauth_token_url, oauth_authorization_url, oauth_client_id, oauth_resource]):
         return None
@@ -1235,7 +1250,7 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
         discovery = await _assemble_discovery_from_fields(fields, encrypt_secret=encrypt_secret)
         if discovery is not None:
             oauth_config["discovery"] = discovery
-        actor = await _assemble_actor_from_fields(fields, encrypt_secret=encrypt_secret)
+        actor = None if is_entra_obo else await _assemble_actor_from_fields(fields, encrypt_secret=encrypt_secret)
         if actor is not None:
             oauth_config["actor"] = actor
     return oauth_config
@@ -1306,6 +1321,9 @@ def _merge_token_exchange_edit(submitted: Dict[str, Any], existing: Any, form: A
         {'grant_type': 'client_credentials'}
         >>> _merge_token_exchange_edit({"grant_type": "token-exchange", "client_secret": settings.masked_auth_value}, {"grant_type": "client_credentials"}, form)
         {'grant_type': 'token-exchange'}
+        >>> obo = {"grant_type": "token-exchange", "token_exchange_profile": "entra_obo"}
+        >>> sorted(_merge_token_exchange_edit(obo, stored, {"oauth_grant_type": "token-exchange"}).items())
+        [('grant_type', 'token-exchange'), ('private_key', 'enc'), ('token_exchange_profile', 'entra_obo')]
     """
     if not isinstance(existing, dict) or existing.get("grant_type") != "token-exchange" or submitted.get("grant_type") != "token-exchange":
         if submitted.get("client_secret") == settings.masked_auth_value:
@@ -1318,6 +1336,9 @@ def _merge_token_exchange_edit(submitted: Dict[str, Any], existing: Any, form: A
             merged.pop(config_key, None)
     _merge_discovery_edit(merged, submitted, existing, form)
     _merge_actor_edit(merged, submitted, existing, form)
+    if submitted.get("token_exchange_profile") == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+        for key in (*_ENTRA_OBO_IGNORED_FORM_KEYS, "audience", "actor"):
+            merged.pop(key, None)
     return merged
 
 

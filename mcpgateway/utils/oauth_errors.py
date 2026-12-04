@@ -39,8 +39,11 @@ _FAILURES = {
     "token_exchange_failed": OAuthFailure("token_exchange_failed", "OAuth token exchange fails. Check the configuration and authorize again.", True),
     "token_url_unreachable": OAuthFailure("token_url_unreachable", "The token endpoint is unreachable. Check its URL and network access."),
     "access_denied": OAuthFailure("access_denied", "The provider denies authorization. Authorize this gateway again.", True),
+    "consent_required": OAuthFailure("consent_required", "Entra consent is missing for the upstream scope. An administrator must grant consent for the scope."),
     "oauth_error": OAuthFailure("oauth_error", "OAuth authorization failed. Check the configuration and try again."),
 }
+
+_ENTRA_CONSENT_REQUIRED_MARKER = "AADSTS65001"
 
 
 def oauth_failure(code: Any) -> OAuthFailure:
@@ -79,4 +82,30 @@ def response_oauth_code(response: Any) -> str | None:
         match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge, re.IGNORECASE)
         if match:
             return match.group(1).lower()
+    return None
+
+
+def entra_obo_failure_code(error_code: Any, error_description: Any) -> str | None:
+    """Classify a failed Entra OBO response from explicit provider evidence.
+
+    Entra reports missing consent as ``invalid_grant`` with ``AADSTS65001`` in the
+    description. Only this fixed code leaves the function. The description text never does.
+
+    Args:
+        error_code: RFC 6749 ``error`` value of the token endpoint response.
+        error_description: ``error_description`` value of the token endpoint response.
+
+    Returns:
+        ``consent_required``, or None when the evidence does not match.
+
+    Examples:
+        >>> entra_obo_failure_code("invalid_grant", "AADSTS65001: The user or administrator has not consented")
+        'consent_required'
+        >>> entra_obo_failure_code("invalid_grant", "AADSTS50013: bad assertion") is None
+        True
+        >>> entra_obo_failure_code(None, None) is None
+        True
+    """
+    if error_code == "invalid_grant" and isinstance(error_description, str) and _ENTRA_CONSENT_REQUIRED_MARKER in error_description:
+        return "consent_required"
     return None

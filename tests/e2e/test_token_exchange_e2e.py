@@ -51,3 +51,35 @@ async def test_transparent_exchange_emits_audit_without_token(caplog):
     assert rec.token_exchange["target_audience"] == "https://svc"
     assert "EXCHANGED" not in " ".join(r.getMessage() for r in caplog.records)
     assert _FAKE_JWT not in " ".join(r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_entra_obo_exchange_emits_audit_without_token(caplog):
+    """A successful Entra OBO exchange logs an audit event without leaking token material."""
+    # Third-Party
+    import jwt
+
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    user_jwt = jwt.encode({"iss": "https://login.microsoftonline.com/contoso/v2.0", "aud": "gateway-app", "oid": "u1"}, "k" * 32, algorithm="HS256")  # pragma: allowlist secret
+    svc = ToolService()
+    svc.oauth_manager = MagicMock()
+    svc.oauth_manager.entra_obo_exchange = AsyncMock(return_value={"access_token": "OBO-TOKEN", "expires_in": 1200})
+    cfg = {
+        "grant_type": "token-exchange",
+        "token_exchange_profile": "entra_obo",
+        "token_url": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+        "client_id": "gateway-app",
+        "scopes": ["api://upstream/mcp.access"],
+    }
+    await svc._token_exchange_cache.invalidate("gw-obo", "u@e", "api://upstream/mcp.access", subject_token=user_jwt)
+
+    with caplog.at_level(logging.INFO):
+        header = await svc._resolve_token_exchange_header(cfg, "gw-obo", "gw", "u@e", {"authorization": f"Bearer {user_jwt}"})
+
+    assert header == {"Authorization": "Bearer OBO-TOKEN"}
+    svc.oauth_manager.entra_obo_exchange.assert_awaited_once()
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "OBO-TOKEN" not in messages
+    assert user_jwt not in messages

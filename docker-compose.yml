@@ -323,6 +323,8 @@ services:
       # Accept bearer tokens from a trusted_for_api_auth SSO provider on API/MCP endpoints
       - SSO_API_TOKEN_AUTH_ENABLED=${SSO_API_TOKEN_AUTH_ENABLED:-false}
       - SSO_AUTO_CREATE_USERS=${SSO_AUTO_CREATE_USERS:-true}
+      - SSO_ALLOW_PROVIDER_LINKING=${SSO_ALLOW_PROVIDER_LINKING:-true}
+      - SSO_AUTO_ADMIN_DOMAINS=${SSO_AUTO_ADMIN_DOMAINS:-test-tenant-12345.com,example.com}
       - SSO_PRESERVE_ADMIN_AUTH=${SSO_PRESERVE_ADMIN_AUTH:-true}  # pragma: allowlist secret
       # Security defaults (tokens require expiration and JTI for revocation)
       - REQUIRE_TOKEN_EXPIRATION=${REQUIRE_TOKEN_EXPIRATION:-true}

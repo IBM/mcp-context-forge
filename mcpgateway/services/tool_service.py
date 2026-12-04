@@ -68,6 +68,7 @@ from mcpgateway.common.models import Gateway as PydanticGateway
 from mcpgateway.common.models import TextContent
 from mcpgateway.common.models import Tool as PydanticTool
 from mcpgateway.common.models import ToolAnnotations, ToolResult
+from mcpgateway.common.oauth import token_exchange_profile, TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
@@ -113,7 +114,7 @@ from mcpgateway.services.performance_tracker import get_performance_tracker
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
 from mcpgateway.services.token_backends.vault_backend import VaultAuthError, VaultConnectionError
-from mcpgateway.services.token_exchange_actor import exchange_cache_variant, exchange_mode, invalidate_actor_token, resolve_actor_token
+from mcpgateway.services.token_exchange_actor import exchange_cache_audience, exchange_cache_variant, exchange_mode, invalidate_actor_token, resolve_actor_token
 from mcpgateway.services.token_exchange_cache import TokenExchangeCache
 from mcpgateway.services.tool_validation_policy import admit_stored_tool, admit_tool, apply_refusal, check_policy_permission, policy_changed, policy_text, record_policy_change
 from mcpgateway.services.upstream_session_registry import downstream_session_id_from_request_context, get_upstream_session_registry, RegistryNotInitializedError, TransportType
@@ -130,6 +131,7 @@ from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTi
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
+from mcpgateway.utils.oauth_errors import entra_obo_failure_code, oauth_failure
 from mcpgateway.utils.pagination import decode_cursor, encode_cursor, unified_paginate
 from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached, GATEWAY_MANAGED_AUTH_TYPES
 from mcpgateway.utils.portable_credentials import without_file_credentials
@@ -141,7 +143,7 @@ from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.streamable_http_compat import UpstreamSessionInfo
-from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt
+from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt, resolve_entra_subject_token, SubjectTokenError
 from mcpgateway.utils.token_exchange_audit import audit_token_exchange
 from mcpgateway.utils.trace_context import format_trace_team_scope
 from mcpgateway.utils.trace_redaction import is_input_capture_enabled, is_output_capture_enabled, serialize_trace_payload
@@ -4803,7 +4805,8 @@ class ToolService(BaseService):
         Raises:
             ToolInvocationError: If no usable subject token exists or the exchange fails.
         """
-        audience = oauth_config.get("target_audience")
+        is_entra_obo = token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
+        audience = exchange_cache_audience(oauth_config) if is_entra_obo else oauth_config.get("target_audience")
         # Fail closed: cache key is (gateway_id, user, audience, subject JWT). Without a user
         # identity there is no "behalf" to act on, and an empty key component
         # would let unrelated principals share one delegated token.
@@ -4812,9 +4815,16 @@ class ToolService(BaseService):
         user_key = app_user_email
         # Resolve and validate the inbound JWT before any cache access. Opaque
         # credentials must neither receive nor influence a cached exchange.
-        subject_token = extract_inbound_bearer(request_headers)
-        if subject_token and not looks_like_jwt(subject_token):
-            subject_token = None
+        if is_entra_obo:
+            try:
+                subject_token = resolve_entra_subject_token(request_headers, oauth_config)
+            except SubjectTokenError as e:
+                logger.warning("Entra OBO rejected a subject token that is not Entra-issued for gateway %s", gateway_name, extra={"gateway_id": gateway_id})
+                raise ToolInvocationError(f"{e} for gateway '{gateway_name}'.") from None
+        else:
+            subject_token = extract_inbound_bearer(request_headers)
+            if subject_token and not looks_like_jwt(subject_token):
+                subject_token = None
         if not subject_token:
             raise ToolInvocationError(f"User authentication required for token-exchange gateway '{gateway_name}'.")
         # L3: forensic correlation. Pull request/correlation ids from inbound headers when present.
@@ -4862,27 +4872,38 @@ class ToolService(BaseService):
             scopes = oauth_config.get("scopes") or []
             started = time.monotonic()
             try:
-                # Inside the try block: an actor acquisition failure takes the same negative-cache and audit path.
-                actor_token, actor_token_type = await resolve_actor_token(
-                    self.oauth_manager, oauth_config, gateway_id=gateway_id, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key
-                )
-                response = await self.oauth_manager.token_exchange(
-                    oauth_config=oauth_config,
-                    subject_token=subject_token,
-                    audience=audience,
-                    scope=" ".join(scopes) if scopes else None,
-                    requested_token_type=oauth_config.get("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
-                    subject_token_type=oauth_config.get("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
-                    ca_certificate=ca_certificate,
-                    client_cert=client_cert,
-                    client_key=client_key,
-                    actor_token=actor_token,
-                    actor_token_type=actor_token_type,
-                )
+                if is_entra_obo:
+                    response = await self.oauth_manager.entra_obo_exchange(
+                        oauth_config,
+                        subject_token,
+                        " ".join(scopes),
+                        ca_certificate=ca_certificate,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                    )
+                else:
+                    # Inside the try block: an actor acquisition failure takes the same negative-cache and audit path.
+                    actor_token, actor_token_type = await resolve_actor_token(
+                        self.oauth_manager, oauth_config, gateway_id=gateway_id, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key
+                    )
+                    response = await self.oauth_manager.token_exchange(
+                        oauth_config=oauth_config,
+                        subject_token=subject_token,
+                        audience=audience,
+                        scope=" ".join(scopes) if scopes else None,
+                        requested_token_type=oauth_config.get("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+                        subject_token_type=oauth_config.get("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+                        ca_certificate=ca_certificate,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                        actor_token=actor_token,
+                        actor_token_type=actor_token_type,
+                    )
             except Exception as e:
                 latency_ms = int((time.monotonic() - started) * 1000)
                 # H1: caller gets a generic message; AS detail never echoed out.
                 safe_reason = SecurityValidator.sanitize_log_message(str(e))
+                failure_code = entra_obo_failure_code(getattr(e, "error_code", None), getattr(e, "error_description", None)) if is_entra_obo else None
                 await invalidate_actor_token(gateway_id, oauth_config, e)
                 await self._token_exchange_cache.set_failure(gateway_id, user_key, audience, subject_token=subject_token, variant=variant)  # P4
                 audit_token_exchange(
@@ -4909,6 +4930,7 @@ class ToolService(BaseService):
                         "mode": mode,
                         "latency_ms": latency_ms,
                         "error": safe_reason,
+                        "failure_code": failure_code,
                         "correlation_id": correlation_id,
                         "request_id": request_id,
                     },
@@ -4918,7 +4940,8 @@ class ToolService(BaseService):
                 # final line renders str(e) unredacted regardless of how sanitized safe_reason is,
                 # which would re-leak AS response content into the log record (CWE-532).
                 logger.warning("Token exchange failed for gateway %s: %s", gateway_name, safe_reason, extra={"gateway_id": gateway_id, "correlation_id": correlation_id})
-                raise ToolInvocationError(f"Token exchange failed for gateway '{gateway_name}'. Contact your administrator.") from None
+                guidance = f" {oauth_failure(failure_code).message}" if failure_code else ""
+                raise ToolInvocationError(f"Token exchange failed for gateway '{gateway_name}'.{guidance} Contact your administrator.") from None
 
             exchanged = response["access_token"]
             expires_in = _coerce_ttl(response.get("expires_in"))  # L8/L1/B1
@@ -5004,7 +5027,9 @@ class ToolService(BaseService):
         subject_token = extract_inbound_bearer(request_headers)
         if not looks_like_jwt(subject_token):
             return
-        await self._token_exchange_cache.invalidate(gateway_id, app_user_email, oauth_config.get("target_audience"), subject_token=subject_token, variant=exchange_cache_variant(oauth_config))
+        is_entra_obo = token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
+        audience = exchange_cache_audience(oauth_config) if is_entra_obo else oauth_config.get("target_audience")
+        await self._token_exchange_cache.invalidate(gateway_id, app_user_email, audience, subject_token=subject_token, variant=exchange_cache_variant(oauth_config))
 
     async def _send_with_token_exchange_retry(
         self,
