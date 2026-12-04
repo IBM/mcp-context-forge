@@ -57,9 +57,19 @@ def card_gateway(tmp_path_factory):
     db_path = tmp_path / "gateway.db"
     gateway_port = _free_port()
     signing_key = secrets.token_urlsafe(48)
-    env = {
+    env = os.environ.copy()
+    env.update({
         "PATH": os.environ["PATH"],
-        "PYTHONPATH": os.pathsep.join([str(_REPO_ROOT), *[str(Path(path).resolve()) for path in os.getenv("PYTHONPATH", "").split(os.pathsep) if path]]),
+        "PYTHONPATH": os.pathsep.join(
+            [
+                str(_REPO_ROOT),
+                *[
+                    str(Path(path).resolve())
+                    for path in os.getenv("PYTHONPATH", "").split(os.pathsep)
+                    if path
+                ],
+            ]
+        ),
         "DATABASE_URL": f"sqlite:///{db_path}",
         "CACHE_TYPE": "memory",
         "REDIS_URL": "",
@@ -78,7 +88,8 @@ def card_gateway(tmp_path_factory):
         "OBSERVABILITY_ENABLED": "false",
         "LOG_LEVEL": "ERROR",
         "PYTHONUNBUFFERED": "1",
-    }
+        "PYTHONIOENCODING": "utf-8",
+    })
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log_file:
         process = subprocess.Popen(
@@ -230,6 +241,55 @@ def _create_agent(client, name, **fields):
     response = client.post("/v1/a2a", json={"agent": body, "visibility": "public"})
     assert response.status_code in (200, 201), response.text
     return response.json()
+
+
+def test_get_agent_by_id_includes_tool_id(card_gateway):
+    """GET /v1/a2a/{agent_id} exposes the associated tool ID."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-detail-{uuid.uuid4().hex[:8]}")
+        response = client.get(f"/v1/a2a/{agent['id']}")
+
+    assert response.status_code == 200, response.text
+    assert response.json().get("toolId") is not None
+
+
+def test_list_agents_includes_tool_id(card_gateway):
+    """GET /v1/a2a exposes the associated tool ID in each agent."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-list-{uuid.uuid4().hex[:8]}")
+        response = client.get("/v1/a2a")
+
+    assert response.status_code == 200, response.text
+    listed_agent = next(
+        (item for item in response.json() if item["id"] == agent["id"]),
+        None,
+    )
+    assert listed_agent is not None
+    assert listed_agent.get("toolId") is not None
+
+
+def test_tool_id_becomes_null_after_tool_deletion(card_gateway):
+    """Agent detail and list responses expose None after its tool is deleted."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-delete-{uuid.uuid4().hex[:8]}")
+        tool_id = agent.get("toolId")
+        assert tool_id is not None
+
+        delete_response = client.delete(f"/tools/{tool_id}")
+        assert delete_response.status_code == 200, delete_response.text
+
+        detail_response = client.get(f"/v1/a2a/{agent['id']}")
+        assert detail_response.status_code == 200, detail_response.text
+        assert detail_response.json().get("toolId") is None
+
+        list_response = client.get("/v1/a2a")
+        assert list_response.status_code == 200, list_response.text
+        listed_agent = next(
+            (item for item in list_response.json() if item["id"] == agent["id"]),
+            None,
+        )
+        assert listed_agent is not None
+        assert listed_agent.get("toolId") is None
 
 
 def test_create_with_skills_publishes_them_on_card(card_gateway):
