@@ -37,6 +37,7 @@ from starlette.routing import Mount
 # First-Party
 from mcpgateway.auth import TokenValidationError
 from mcpgateway.auth_context import _expected_internal_mcp_runtime_auth_header
+from mcpgateway.cache.global_config_cache import GlobalConfigCache
 from mcpgateway.config import settings
 import mcpgateway.db as db_mod
 from mcpgateway.main import (
@@ -3764,6 +3765,7 @@ class TestPassthroughHeaderSetup:
     @pytest.mark.parametrize("overwrite", [True, False])
     async def test_setup_passthrough_headers(self, monkeypatch, overwrite):
         monkeypatch.setattr(settings, "enable_overwrite_base_headers", overwrite)
+        monkeypatch.setattr(settings, "passthrough_headers_source", "env")
 
         mock_db = MagicMock()
 
@@ -3775,6 +3777,34 @@ class TestPassthroughHeaderSetup:
             patch("mcpgateway.main.set_global_passthrough_headers", new=AsyncMock()),
         ):
             await setup_passthrough_headers()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "source, env_headers, db_headers, sensitive_enabled, expect_warning",
+        [
+            ("env", ["Cookie"], ["X-Trace-Id"], False, True),
+            ("env", ["X-Trace-Id"], ["Cookie"], False, False),
+            ("db", ["X-Trace-Id"], ["x-aPi-kEy"], False, True),
+            ("db", ["Cookie"], ["X-Trace-Id"], False, False),
+            ("merge", ["X-Trace-Id"], ["Cookie"], False, True),
+            ("merge", ["Cookie"], ["X-Trace-Id"], True, False),
+        ],
+    )
+    async def test_warn_on_inherited_credential_headers(self, monkeypatch, source, env_headers, db_headers, sensitive_enabled, expect_warning):
+        """Warn when MCP tools skip credential headers from the effective global list."""
+        monkeypatch.setattr(settings, "passthrough_headers_source", source)
+        monkeypatch.setattr(settings, "default_passthrough_headers", env_headers)
+        monkeypatch.setattr(settings, "enable_sensitive_header_passthrough", sensitive_enabled)
+        db = MagicMock()
+        db.query.return_value.first.return_value.passthrough_headers = db_headers
+        with (
+            patch("mcpgateway.main.get_db", return_value=iter([db])),
+            patch("mcpgateway.main.global_config_cache", GlobalConfigCache()),
+            patch("mcpgateway.main.logger.warning") as warning,
+        ):
+            await setup_passthrough_headers()
+
+        assert any("global passthrough allowlist contains credential headers" in call.args[0] for call in warning.call_args_list) == expect_warning
 
 
 class TestSecurityConfiguration:

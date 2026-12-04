@@ -5650,25 +5650,17 @@ class TestToolService:
         session_mock.call_tool.assert_awaited_once()
 
     @pytest.mark.parametrize(
-        "gateway_allowlist, expected_forwarded, expected_dropped",
+        "gateway_allowlist, sensitive_enabled, expected",
         [
-            # Unset per-gateway allowlist: the global allowlist applies.
-            (None, ["X-Tenant-Id"], ["X-Other"]),
-            # Explicit empty per-gateway allowlist: still an override that forwards nothing.
-            ([], [], ["X-Tenant-Id", "X-Other"]),
-            # Explicit per-gateway allowlist: replaces the global one.
-            (["X-Other"], ["X-Other"], ["X-Tenant-Id"]),
+            (None, False, {"X-Tenant-Id"}),
+            (None, True, {"X-Tenant-Id", "Cookie", "X-API-Key"}),
+            ([], True, set()),
+            (["X-Other", "Cookie", "X-API-Key", "Authorization"], False, {"X-Other", "Cookie", "X-API-Key"}),
         ],
+        ids=["inherited", "inherited-sensitive", "empty", "explicit-sensitive"],
     )
-    async def test_invoke_tool_mcp_applies_global_passthrough_when_gateway_allowlist_unset(
-        self, tool_service, mock_tool, mock_gateway, test_db, gateway_allowlist, expected_forwarded, expected_dropped
-    ):
-        """Global passthrough headers reach an MCP gateway tool unless the gateway sets its own allowlist.
-
-        Regression: the tool cache payload coerced an unset ``gateway.passthrough_headers`` to ``[]``,
-        which ``compute_passthrough_headers_cached`` reads as an explicit empty per-gateway allowlist,
-        so the global allowlist was never applied to tools served by an MCP gateway.
-        """
+    async def test_invoke_tool_mcp_applies_global_passthrough_when_gateway_allowlist_unset(self, tool_service, mock_tool, mock_gateway, test_db, gateway_allowlist, sensitive_enabled, expected):
+        """Apply the credential policy to the inherited MCP gateway allowlist."""
         mock_tool.integration_type = "MCP"
         mock_tool.request_type = "sse"
         mock_gateway.auth_value = None
@@ -5693,7 +5685,7 @@ class TestToolService:
         client_session_cm.__aexit__.return_value = AsyncMock()
         mcp_proxy_client_mock = Mock(return_value=client_session_cm)
 
-        request_headers = {"X-Tenant-Id": "tenant-1", "X-Other": "other", "Authorization": "Bearer test"}
+        request_headers = dict.fromkeys(["X-Tenant-Id", "X-Other", "Cookie", "X-API-Key", "Authorization"], "fixture")
 
         # First-Party
         import mcpgateway.utils.passthrough_headers as passthrough_headers_module
@@ -5702,19 +5694,17 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.mcp_proxy_client", mcp_proxy_client_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
             patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
-            # The real compute_passthrough_headers_cached runs; only its configuration is pinned.
-            patch("mcpgateway.services.tool_service.global_config_cache.get_passthrough_headers", return_value=["X-Tenant-Id"]),
+            patch("mcpgateway.services.tool_service.global_config_cache.get_passthrough_headers", return_value=["X-Tenant-Id", "Cookie", "X-API-Key", "Authorization"]),
             patch.object(passthrough_headers_module.settings, "enable_header_passthrough", True),
+            patch.object(passthrough_headers_module.settings, "enable_sensitive_header_passthrough", sensitive_enabled),
             patch.object(passthrough_headers_module.settings, "enable_overwrite_base_headers", False),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=request_headers)
 
         session_mock.call_tool.assert_awaited_once()
         forwarded = mcp_proxy_client_mock.call_args.kwargs["headers"]
-        for header in expected_forwarded:
-            assert forwarded.get(header) == request_headers[header], f"{header} not forwarded: {forwarded}"
-        for header in expected_dropped:
-            assert header not in forwarded, f"{header} forwarded unexpectedly: {forwarded}"
+        for name, value in request_headers.items():
+            assert forwarded.get(name) == (value if name in expected else None)
 
     @pytest.mark.parametrize(
         ("gateway_setting", "expect_identity"),

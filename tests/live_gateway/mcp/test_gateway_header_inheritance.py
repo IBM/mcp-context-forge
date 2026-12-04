@@ -24,14 +24,16 @@ pytestmark = pytest.mark.e2e
 isolated_gateway = handshake_fixtures.isolated_gateway
 
 
-@pytest.fixture(params=[True, False], ids=["enabled", "disabled"])
+@pytest.fixture
 def gateway_environment(request, tmp_path):
     """Configure global forwarding independently of each gateway allowlist."""
+    passthrough_enabled, sensitive_enabled = request.param
     return {
         "TMPDIR": str(tmp_path),
-        "ENABLE_HEADER_PASSTHROUGH": str(request.param).lower(),
+        "ENABLE_HEADER_PASSTHROUGH": str(passthrough_enabled).lower(),
+        "ENABLE_SENSITIVE_HEADER_PASSTHROUGH": str(sensitive_enabled).lower(),
         "PASSTHROUGH_HEADERS_SOURCE": "env",
-        "DEFAULT_PASSTHROUGH_HEADERS": '["X-Tenant-Id"]',
+        "DEFAULT_PASSTHROUGH_HEADERS": '["X-Tenant-Id", "Cookie", "X-API-Key"]',
         "MCP_CLIENT_CONNECT_MODE": "legacy",
         "GATEWAY_ASYNC_LIFECYCLE_ENABLED": "false",
     }
@@ -90,8 +92,21 @@ def upstream():
         worker.join(timeout=5)
 
 
-@pytest.mark.parametrize("allowlist", [None, [], ["X-Other"]], ids=["inherited", "empty", "explicit"])
-def test_gateway_header_inheritance(isolated_gateway, gateway_environment, upstream, allowlist):
+@pytest.mark.parametrize(
+    "gateway_environment, allowlist, expected",
+    [
+        ((True, False), None, {"x-tenant-id"}),
+        ((True, True), None, {"x-tenant-id", "cookie", "x-api-key"}),
+        ((True, False), ["X-Other", "Cookie", "X-API-Key"], {"x-other", "cookie", "x-api-key"}),
+        ((True, True), [], set()),
+        ((False, False), None, set()),
+        ((False, False), ["X-Other", "Cookie", "X-API-Key"], set()),
+        ((False, False), [], set()),
+    ],
+    indirect=["gateway_environment"],
+    ids=["inherited", "inherited-sensitive", "explicit-sensitive", "empty", "disabled-inherited", "disabled-explicit", "disabled-empty"],
+)
+def test_gateway_header_inheritance(isolated_gateway, gateway_environment, upstream, allowlist, expected):
     """Preserve allowlist semantics across cold and warm tool lookups."""
     client, _, _, signing_key = isolated_gateway
     url, calls = upstream
@@ -99,9 +114,8 @@ def test_gateway_header_inheritance(isolated_gateway, gateway_environment, upstr
     assert response.status_code in (200, 201), response.text
     tool = wait_for_gateway_tools(client, response.json()["id"])[0]
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool["name"], "arguments": {}}}
-    headers = {"X-Tenant-Id": "tenant-1", "X-Other": "other", "X-Unlisted": "blocked"}
-    enabled = gateway_environment["ENABLE_HEADER_PASSTHROUGH"] == "true"
-    expected = (allowlist if allowlist is not None else ["X-Tenant-Id"]) if enabled else []
+    headers = dict.fromkeys(["X-Tenant-Id", "X-Other", "X-Unlisted", "x-aPi-kEy"], "fixture")
+    headers["Cookie"] = "probe=fixture"
     for _ in range(2):
         response = client.post("/rpc", json=payload, headers=headers)
         assert response.status_code == 200, response.text
@@ -109,7 +123,7 @@ def test_gateway_header_inheritance(isolated_gateway, gateway_environment, upstr
         assert not response.json()["result"].get("isError"), response.text
         forwarded = json.loads(response.json()["result"]["content"][0]["text"])
         for header, value in headers.items():
-            assert forwarded.get(header.lower()) == (value if header in expected else None)
+            assert forwarded.get(header.lower()) == (value if header.lower() in expected else None)
     assert len(calls) == 2
     for authorization in ("", "Bearer " + make_test_jwt("admin@example.com", is_admin=True, teams=None, secret=signing_key, scopes={"permissions": ["tools.read"]})):
         response = client.post("/rpc", json=payload, headers={**headers, "Authorization": authorization})
