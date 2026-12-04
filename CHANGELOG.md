@@ -49,6 +49,10 @@
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 
+### Fixed
+
+- **Catalog OAuth authorization leaves the server enabled** ([#7398](https://github.com/IBM/mcp-context-forge/issues/7398)) - After a successful authorization-code callback stores tokens, a catalog-registered gateway created with `enabled=False` pending OAuth is enabled in the callback. Users without `gateways.update` no longer depend on a follow-up UI enable request. Non-catalog gateways are left unchanged.
+
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 
