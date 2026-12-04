@@ -169,7 +169,8 @@ curl -s -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
     ```powershell
     # 1️⃣  Isolated env + install from PyPI
     mkdir mcpgateway ; cd mcpgateway
-    python3 -m venv .venv ; .\.venv\Scripts\Activate.ps1
+    py -3 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
     pip install --upgrade pip
     pip install mcp-contextforge-gateway
 
@@ -268,7 +269,7 @@ docker compose ps
 # View logs
 docker compose logs -f gateway
 
-# Access Admin UI: http://localhost:4444/admin
+# Access Admin UI: http://localhost:8080/admin
 # Generate API token
 docker compose exec gateway python3 -m mcpgateway.utils.create_jwt_token \
   --username admin@example.com --exp 10080 --secret my-test-key-but-now-longer-than-32-bytes
@@ -367,7 +368,16 @@ Browse to **[http://localhost:4444/admin](http://localhost:4444/admin)** and log
 
 ```bash
 podman run -d --name mcpgateway \
-  -p 4444:4444 -e HOST=0.0.0.0 -e DATABASE_URL=sqlite:///./mcp.db \
+  -p 4444:4444 \
+  -e HOST=0.0.0.0 \
+  -e DATABASE_URL=sqlite:///./mcp.db \
+  -e JWT_SECRET_KEY="replace-with-a-secure-32-plus-character-secret" \
+  -e AUTH_ENCRYPTION_SECRET="replace-with-a-secure-encryption-secret" \
+  -e MCPGATEWAY_UI_ENABLED=true \
+  -e MCPGATEWAY_ADMIN_API_ENABLED=true \
+  -e PLATFORM_ADMIN_EMAIL=admin@example.com \
+  -e PLATFORM_ADMIN_PASSWORD="replace-with-a-strong-password" \
+  -e PLATFORM_ADMIN_FULL_NAME="Platform Administrator" \
   ghcr.io/ibm/mcp-context-forge:1.0.0
 ```
 
@@ -496,7 +506,7 @@ For the complete list of 300+ environment variables organized by category (authe
 ```bash
 make dev                 # Uvicorn on :8000 with auto-reload and SQLite
 # or
-./run.sh --reload --log debug --workers 2
+./run.sh --reload --log debug
 ```
 
 > `run.sh` is a wrapper around `uvicorn` that loads `.env`, supports reload, and passes arguments to the server.
