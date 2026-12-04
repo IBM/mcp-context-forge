@@ -3993,6 +3993,24 @@ class TestRPCEndpoints:
         assert "error" in body
         assert body["error"]["code"] == -32601  # Method not found (Tool not found)
 
+    @pytest.mark.parametrize("method", ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"])
+    @patch("mcpgateway.main.tool_service.invoke_tool", new_callable=AsyncMock)
+    def test_rpc_tasks_methods_return_method_not_found(self, mock_invoke, method, test_client, auth_headers):
+        """The gateway does not advertise ``tasks``, so every ``tasks/*`` method returns -32601."""
+        # First-Party
+        from mcpgateway.services.tool_service import ToolNotFoundError
+
+        mock_invoke.side_effect = ToolNotFoundError(f"Tool not found: {method}")
+
+        req = {"jsonrpc": "2.0", "id": f"{method}-unsupported", "method": method, "params": {"id": "task-1"}}
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["jsonrpc"] == "2.0"
+        assert body["id"] == f"{method}-unsupported"
+        assert body["error"]["code"] == -32601
+
     def test_rpc_elicitation_disabled(self, test_client, auth_headers, monkeypatch):
         """Test elicitation/create JSON-RPC when feature disabled."""
         monkeypatch.setattr(settings, "mcpgateway_elicitation_enabled", False)
