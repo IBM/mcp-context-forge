@@ -62,6 +62,19 @@ def _is_pem(value: str) -> bool:
     return value.lstrip().startswith("-----BEGIN ")
 
 
+def client_credentials_use_paths(client_cert: str | None, client_key: str | None) -> bool:
+    """Return whether either client credential refers to a filesystem path.
+
+    Args:
+        client_cert: Client certificate as inline PEM or a filesystem path.
+        client_key: Plaintext client key as inline PEM or a filesystem path.
+
+    Returns:
+        True when either nonempty credential lacks a PEM header.
+    """
+    return any(value and not _is_pem(value) for value in (client_cert, client_key))
+
+
 def _load_client_cert_chain(ctx: ssl.SSLContext, client_cert: str, client_key: str) -> None:
     """Load client cert/key into an SSL context, handling both file paths and PEM strings.
 

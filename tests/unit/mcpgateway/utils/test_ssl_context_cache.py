@@ -449,3 +449,19 @@ def test_build_client_ssl_context_rejected_ca_signature(client_cert, client_key)
         else:
             assert ssl_context_cache.build_client_ssl_context("https://example.com", "custom-ca", ca_signature_valid=False) is None
     build.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cert,key,expected",
+    [
+        (None, None, False),
+        ("", "", False),
+        ("  " + "-----BEGIN CERTIFICATE-----", _fake_pem_key(), False),
+        ("/operator/cert.pem", _fake_pem_key(), True),
+        ("-----BEGIN CERTIFICATE-----", "/operator/key.pem", True),
+        (None, "/operator/key.pem", True),
+    ],
+)
+def test_client_credentials_use_paths(cert, key, expected):
+    """Classify each optional input independently."""
+    assert ssl_context_cache.client_credentials_use_paths(cert, key) is expected

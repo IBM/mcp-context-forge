@@ -22233,3 +22233,47 @@ async def test_listen_over_modern_wire_ignores_same_uri_from_another_gateway(mon
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event.uri == "file:///a"
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_rejects_jsonrpc_batch_array():
+    """A JSON-RPC batch POSTed to the streamable HTTP app is rejected with HTTP 400 and a JSON-RPC error envelope."""
+    # Third-Party
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # pylint: disable=import-outside-toplevel
+
+    manager = StreamableHTTPSessionManager(app=tr.mcp_app, event_store=None, json_response=True, stateless=True)
+    body = orjson.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/",
+        "raw_path": b"/mcp/",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream")],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+        "scheme": "http",
+        "http_version": "1.1",
+    }
+    sent: list[dict] = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(5)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async with manager.run():
+        await manager.handle_request(scope, receive, send)
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    payload = orjson.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+    assert start["status"] == 400
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["error"]["code"] in (-32600, -32602)
