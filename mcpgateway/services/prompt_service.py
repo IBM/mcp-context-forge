@@ -48,7 +48,7 @@ from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import PromptMetric, PromptMetricsHourly, server_prompt_association
 from mcpgateway.observability import create_span, set_span_attribute, set_span_error
-from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
+from mcpgateway.plugins.utils import accepted_extension_headers, build_request_extensions, merge_extension_headers, record_plugin_metrics
 from mcpgateway.schemas import PromptCreate, PromptMetrics, PromptRead, PromptUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
@@ -491,6 +491,7 @@ class PromptService(BaseService):
         progress_callback: ProgressFnT | None = None,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        extension_headers: Optional[Dict[str, str]] = None,
     ) -> PromptResult:
         """Fetch a rendered prompt from the upstream MCP gateway.
 
@@ -501,6 +502,8 @@ class PromptService(BaseService):
             progress_callback: Optional callback that receives upstream progress notifications.
             input_responses: Answers to a prior input-required result, echoed on the retry.
             request_state: Opaque state from a prior input-required result, echoed on the retry.
+            extension_headers: Headers that a ``prompt_pre_fetch`` plugin set in ``extensions.http``.
+                They replace gateway headers with the same name on the upstream request.
 
         Returns:
             Prompt result normalized into ContextForge models.
@@ -514,7 +517,7 @@ class PromptService(BaseService):
             raise PromptError(f"Prompt '{prompt.name}' is gateway-backed but missing gateway metadata")
 
         gateway_url = str(gateway.url)
-        headers = build_gateway_auth_headers(gateway)
+        headers = merge_extension_headers(build_gateway_auth_headers(gateway), extension_headers)
         auth_query_params_decrypted: Optional[Dict[str, str]] = None
         try:
             signing_auth = build_gateway_sigv4_auth(getattr(gateway, "auth_type", None), getattr(gateway, "sigv4_config", None))
@@ -2190,16 +2193,19 @@ class PromptService(BaseService):
                             request_id = uuid.uuid4().hex
                         global_context = GlobalContext(request_id=request_id, user=user, server_id=server_id, tenant_id=tenant_id)
 
+                extension_headers: Dict[str, str] = {}
                 if has_pre_fetch:
+                    pre_extensions = build_request_extensions()
                     pre_result, context_table = await plugin_manager.invoke_hook(
                         PromptHookType.PROMPT_PRE_FETCH,
                         payload=PromptPrehookPayload(prompt_id=prompt_id, args=arguments),
                         global_context=global_context,
                         local_contexts=context_table,  # Pass context from previous hooks
                         violations_as_exceptions=True,
-                        extensions=build_request_extensions(),
+                        extensions=pre_extensions,
                     )
                     record_plugin_metrics(current_trace_id.get(), pre_result.metadata)
+                    extension_headers = accepted_extension_headers(plugin_manager, pre_result, pre_extensions)
 
                     # Use modified payload if provided
                     if pre_result.modified_payload:
@@ -2262,7 +2268,13 @@ class PromptService(BaseService):
                     # Release the read transaction before any remote network I/O.
                     db.commit()
                     result = await self._fetch_gateway_prompt_result(
-                        prompt, arguments, meta_data=_meta_data, progress_callback=progress_callback, input_responses=input_responses, request_state=request_state
+                        prompt,
+                        arguments,
+                        meta_data=_meta_data,
+                        progress_callback=progress_callback,
+                        input_responses=input_responses,
+                        request_state=request_state,
+                        extension_headers=extension_headers,
                     )
                 elif arguments is None:
                     # No arguments at all means "show the template", as the REST view does.

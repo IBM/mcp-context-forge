@@ -58,7 +58,7 @@ from mcpgateway.db import Gateway as DbGateway
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import ResourceSubscription as DbSubscription
 from mcpgateway.observability import create_span, set_span_attribute, set_span_error
-from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
+from mcpgateway.plugins.utils import accepted_extension_headers, build_request_extensions, merge_extension_headers, record_plugin_metrics
 from mcpgateway.schemas import ResourceCreate, ResourceMetrics, ResourceRead, ResourceSubscription, ResourceUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
@@ -1903,6 +1903,7 @@ class ResourceService(BaseService):
         progress_callback: ProgressFnT | None = None,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        extension_headers: Optional[Dict[str, str]] = None,
     ) -> Any:
         """
         Invoke a resource via its configured gateway using SSE or StreamableHTTP transport.
@@ -1952,6 +1953,9 @@ class ResourceService(BaseService):
                 Answers to a prior input-required result, echoed to the upstream on the retry.
             request_state (Optional[str]):
                 Opaque state from a prior input-required result, echoed to the upstream on the retry.
+            extension_headers (Optional[Dict[str, str]]):
+                Headers that a ``resource_pre_fetch`` plugin set in ``extensions.http``.
+                They replace gateway headers with the same name on the upstream request.
 
         Returns:
             Any: The text content returned by the remote resource, or ``None`` when
@@ -2313,6 +2317,8 @@ class ResourceService(BaseService):
                                 except IdentitySigningError as signing_exc:
                                     logger.error("Identity claim signing is misconfigured for gateway %s: %s", gateway_audience, signing_exc)
                                     raise ResourceError(IDENTITY_SIGNING_RESOURCE_ERROR_MESSAGE) from signing_exc
+
+                        headers = merge_extension_headers(headers, extension_headers)
 
                         async def _read_resource_content_with_retry(session: "ClientSession", uri: str, transport_name: str) -> str | types.BlobResourceContents:
                             """Retry remote resource reads on an already established MCP session."""
@@ -2711,6 +2717,7 @@ class ResourceService(BaseService):
 
                 original_uri = uri
                 contexts = None
+                extension_headers: Dict[str, str] = {}
 
                 # Check if plugin manager is available and eligible for this request
                 plugin_manager = await self._get_plugin_manager(server_id)
@@ -2754,6 +2761,7 @@ class ResourceService(BaseService):
                 if has_pre_fetch:
                     # Create pre-fetch payload
                     pre_payload = ResourcePreFetchPayload(uri=uri, metadata={})
+                    pre_extensions = build_request_extensions()
 
                     # Execute pre-fetch hooks with context from previous hooks
                     pre_result, contexts = await plugin_manager.invoke_hook(
@@ -2762,9 +2770,10 @@ class ResourceService(BaseService):
                         global_context,
                         local_contexts=plugin_context_table,  # Pass context from previous hooks
                         violations_as_exceptions=True,
-                        extensions=build_request_extensions(),
+                        extensions=pre_extensions,
                     )
                     record_plugin_metrics(current_trace_id.get(), pre_result.metadata)
+                    extension_headers = accepted_extension_headers(plugin_manager, pre_result, pre_extensions)
                     # Use modified URI if plugin changed it
                     if pre_result.modified_payload:
                         uri = pre_result.modified_payload.uri
@@ -2827,6 +2836,7 @@ class ResourceService(BaseService):
                             # Inject identity propagation headers
                             if plugin_global_context and plugin_global_context.user_context:
                                 headers.update(build_identity_headers(plugin_global_context.user_context, gateway))
+                            headers = merge_extension_headers(headers, extension_headers)
 
                             # Use MCP v2 Client to connect and read resource (auto-initializes)
                             async with mcp_proxy_client(
@@ -3062,6 +3072,7 @@ class ResourceService(BaseService):
                             progress_callback=progress_callback,
                             input_responses=input_responses,
                             request_state=request_state,
+                            extension_headers=extension_headers,
                         )
                     except ResourceInputRequired:
                         raise
