@@ -16,9 +16,13 @@
       Client → OCP Router → Route → NGINX → Gateway
       TLS is handled by the Route. Two modes:
 
-      Edge termination (simple):
+      Edge termination:
         Set route.tls.termination: edge, nginxProxy.tls.enabled: false
         OCP Router handles TLS. Traffic to NGINX is plain HTTP.
+        Bundled NGINX forwards the scheme of this HTTP connection.
+        Use re-encrypt for HTTPS discovery URLs with bundled NGINX.
+        For edge termination, use a custom NGINX configuration that accepts
+        origin headers only from identified OCP routers that replace client values.
 
       Re-encrypt (encrypted inside cluster):
         Set route.tls.termination: reencrypt, nginxProxy.tls.enabled: true

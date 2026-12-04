@@ -32,10 +32,10 @@ If you don't need HA or automated backups (dev/test, POCs, teams without cluster
 │                                                                           │
 │  ┌─────────────────────────────────────────────────────────────────────┐  │
 │  │  OCP Router (HAProxy)                                                │  │
-│  │  TLS termination: edge (simple) or re-encrypt (encrypted in cluster)│  │
+│  │  TLS termination: re-encrypt (encrypted in cluster)                  │  │
 │  │  Certs auto-managed by OCP Service CA in re-encrypt mode            │  │
 │  └────────────────────────────────┬────────────────────────────────────┘  │
-│                                   │ HTTP (:80) or HTTPS (:8443)           │
+│                                   │ HTTPS to nginx (:8443)                │
 │                                   ▼                                       │
 │  ┌─────────────────────────────────────────────────────────────────────┐  │
 │  │  NGINX Proxy                                                         │  │
@@ -612,6 +612,15 @@ The `profiles/ocp/values-pgo.yaml` file includes these OCP-specific settings:
 | `route.enabled` | `true` | OpenShift Route for external access |
 | `MCP_SESSION_POOL_ENABLED` | `true` | Reuse MCP sessions to backends (critical for performance) |
 | `TRANSPORT_TYPE` | `streamablehttp` | MCP Streamable HTTP transport |
+
+With edge termination, the OpenShift router forwards plain HTTP to nginx even when the public request uses HTTPS.
+Bundled nginx forwards the scheme of the connection it receives, so OAuth discovery URLs use HTTP in this configuration.
+To preserve HTTPS discovery URLs with bundled nginx, use `route.tls.termination=reencrypt` and
+`nginxProxy.tls.enabled=true`. Allowlist the direct nginx peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
+
+To keep edge termination, use a custom nginx configuration that accepts forwarded origin headers only from
+identified OpenShift router peers. Restrict access to that listener to those peers.
+Configure the routers to replace all client-supplied forwarded origin values.
 
 ---
 

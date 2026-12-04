@@ -257,7 +257,8 @@ mcpContextForge:
     APP_NAME: ContextForge            # public-facing name of the gateway
     HOST: 0.0.0.0                    # address the server binds to
     PORT: "4444"                     # internal container port
-    FORWARDED_ALLOW_IPS: "127.0.0.1,::1"  # proxies allowed to set X-Forwarded-For/Proto; set to your ingress/proxy CIDR to keep client IPs
+    # Allowlist direct ingress peers only if they replace client-supplied origin headers.
+    FORWARDED_ALLOW_IPS: "127.0.0.1,::1"  # proxies allowed to set X-Forwarded-For/Proto/Host
     APP_ROOT_PATH: ""                # e.g. "/gateway" when deploying under sub-path
     CLIENT_MODE: "false"             # gateway-as-client mode (true/false)
 
