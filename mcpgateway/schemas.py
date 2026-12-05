@@ -6702,6 +6702,29 @@ class A2AAgentCreate(BaseModel):
         """
         return _validate_a2a_oauth_config(v)
 
+    @model_validator(mode="after")
+    def require_oauth_client_credentials(self) -> "A2AAgentCreate":
+        """Require client credentials for an OAuth agent, unless the token auth method sends none.
+
+        ``none`` sends no secret and needs no client_id; ``private_key_jwt`` signs with a key, so it needs a client_id only.
+        Runs only for ``auth_type == "oauth"`` so a partial ``oauth_config`` on another auth type is not rejected.
+
+        Returns:
+            The validated model.
+
+        Raises:
+            ValueError: If a required credential is missing or blank.
+        """
+        if self.auth_type != "oauth" or not self.oauth_config:
+            return self
+        method = normalize_token_endpoint_auth_method(self.oauth_config.get("token_endpoint_auth_method"))
+        required = [] if method == "none" else ["client_id"] if method == "private_key_jwt" else ["client_id", "client_secret"]
+        for field in required:
+            value = self.oauth_config.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"oauth_config.{field} is required for the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type")
+        return self
+
     @field_validator("passthrough_headers")
     @classmethod
     def validate_passthrough_headers(cls, v: Optional[List[str]]) -> Optional[List[str]]:
