@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 
 # Third-Party
 import httpx
@@ -43,7 +44,6 @@ from mcpgateway.utils.identity_propagation import (
     build_identity_meta,
     filter_sensitive_attributes,
 )
-
 
 JWT_SECRET = "jwt-secret-for-tests-only-0123456789abcdef"  # pragma: allowlist secret
 CLAIMS_SECRET = "identity-claims-secret-for-tests-0123456789"  # pragma: allowlist secret
@@ -117,6 +117,7 @@ class TestUserContext:
         uc2 = UserContext(**data)
         assert uc2.user_id == uc.user_id
         assert uc2.groups == uc.groups
+
 
 # ---------------------------------------------------------------------------
 # build_identity_headers tests
@@ -219,6 +220,146 @@ class TestBuildIdentityHeaders:
         headers = build_identity_headers(uc, gateway=MockGateway())
         assert "X-GW-User-Id" in headers
 
+
+# ---------------------------------------------------------------------------
+# Non-ASCII header value encoding tests
+# ---------------------------------------------------------------------------
+class TestNonAsciiHeaderValues:
+    """Header values that are not ASCII are sent percent-encoded as UTF-8.
+
+    HTTP header values travel as ASCII bytes and httpx encodes them as such, so a
+    raw ``full_name`` like ``José Núñez`` makes the outbound request impossible to
+    build (``UnicodeEncodeError``) and every tool call for that user fails. Values
+    containing non-ASCII characters are therefore percent-encoded as UTF-8 with
+    ``urllib.parse.quote(value, safe="")``; pure ASCII values are sent unchanged so
+    existing deployments see byte-identical headers.
+    """
+
+    @staticmethod
+    def _headers(mock_settings, sign_claims=False, **user_context_fields):
+        """Build headers for a user context under a headers-mode configuration.
+
+        Args:
+            mock_settings: Patched settings object used by ``build_identity_headers``.
+            sign_claims: Whether to sign the identity claims.
+            **user_context_fields: Fields forwarded to ``UserContext``.
+
+        Returns:
+            Dict of propagated identity headers.
+        """
+        mock_settings.identity_propagation_enabled = True
+        mock_settings.identity_propagation_mode = "headers"
+        mock_settings.identity_propagation_headers_prefix = "X-Forwarded-User"
+        mock_settings.identity_sign_claims = sign_claims
+        mock_settings.identity_sensitive_attributes = []
+        return build_identity_headers(UserContext(**user_context_fields))
+
+    @patch("mcpgateway.utils.identity_propagation.settings")
+    def test_non_ascii_full_name_does_not_break_request_construction(self, mock_settings):
+        """A non-ASCII full name must still yield a buildable httpx request."""
+        headers = self._headers(
+            mock_settings,
+            user_id="jose@example.com",
+            email="jose@example.com",
+            full_name="José Núñez",
+        )
+
+        # Building the outbound request is what raised UnicodeEncodeError before
+        # the fix, so assert on it first.
+        request = httpx.Request("POST", "http://upstream/mcp", headers=headers)
+        assert request.headers["x-forwarded-user-full-name"] == "Jos%C3%A9%20N%C3%BA%C3%B1ez"
+        assert unquote(headers["X-Forwarded-User-Full-Name"]) == "José Núñez"
+
+    @patch("mcpgateway.utils.identity_propagation.settings")
+    def test_non_ascii_groups_keep_the_comma_separator(self, mock_settings):
+        """Each list element is encoded on its own so commas stay separators."""
+        headers = self._headers(
+            mock_settings,
+            user_id="alice@co.com",
+            groups=["engineering", "研究開発", "équipe"],
+            teams=["team-é"],
+            roles=["développeur"],
+        )
+
+        httpx.Request("POST", "http://upstream/mcp", headers=headers)
+
+        assert headers["X-Forwarded-User-Groups"] == "engineering,%E7%A0%94%E7%A9%B6%E9%96%8B%E7%99%BA,%C3%A9quipe"
+        assert headers["X-Forwarded-User-Teams"] == "team-%C3%A9"
+        assert headers["X-Forwarded-User-Roles"] == "d%C3%A9veloppeur"
+        assert [unquote(group) for group in headers["X-Forwarded-User-Groups"].split(",")] == ["engineering", "研究開発", "équipe"]
+
+    @patch("mcpgateway.utils.identity_propagation.settings")
+    def test_ascii_values_are_byte_identical(self, mock_settings):
+        """ASCII identity values are not re-encoded, so existing deployments are unaffected."""
+        headers = self._headers(
+            mock_settings,
+            user_id="alice@co.com",
+            email="alice@co.com",
+            full_name="Alice Test",
+            groups=["engineering", "platform"],
+            teams=["team-alpha"],
+            roles=["developer"],
+            auth_method="bearer",
+            service_account="ci-bot",
+            delegation_chain=["ci-bot", "alice@co.com"],
+        )
+
+        assert headers["X-Forwarded-User-Full-Name"] == "Alice Test"
+        assert headers["X-Forwarded-User-Groups"] == "engineering,platform"
+        assert headers["X-Forwarded-User-Delegation-Chain"] == "ci-bot,alice@co.com"
+        for value in headers.values():
+            assert value.isascii(), value
+            assert "%" not in value, value
+
+    @patch("mcpgateway.utils.identity_propagation.settings")
+    def test_signed_claims_verify_after_decoding(self, mock_settings):
+        """The signed token carries the decoded values, so an upstream can verify it."""
+        mock_settings.identity_claims_secret = SecretStr("test-secret")  # pragma: allowlist secret
+        mock_settings.jwt_secret_key = SecretStr("test-jwt-secret")  # pragma: allowlist secret
+        mock_settings.identity_propagation_enabled = True
+        mock_settings.identity_propagation_mode = "headers"
+        mock_settings.identity_propagation_headers_prefix = "X-Forwarded-User"
+        mock_settings.identity_sign_claims = True
+        mock_settings.identity_sensitive_attributes = []
+        headers = build_identity_headers(
+            UserContext(user_id="josé@example.com", email="josé@example.com", full_name="José Núñez"),
+            audience="gw-1",
+        )
+
+        httpx.Request("POST", "http://upstream/mcp", headers=headers)
+
+        # Transport values are ASCII on the wire.
+        assert headers["X-Forwarded-User-Id"] == "jos%C3%A9%40example.com"
+        assert headers["X-Forwarded-User-Email"] == "jos%C3%A9%40example.com"
+
+        # An upstream decodes the headers and then verifies the signature.
+        decoded_id = unquote(headers["X-Forwarded-User-Id"])
+        decoded_email = unquote(headers["X-Forwarded-User-Email"])
+        assert decoded_id == "josé@example.com"
+        assert decoded_email == "josé@example.com"
+        claims = jwt.decode(
+            headers["X-Forwarded-User-Claims-Signature"],
+            "test-secret",
+            algorithms=["HS256"],
+            audience="gw-1",
+            issuer="mcpgateway-identity-propagation",
+        )
+        assert claims["id"] == decoded_id
+        assert claims["email"] == decoded_email
+
+    @patch("mcpgateway.utils.identity_propagation.settings")
+    def test_non_ascii_delegation_chain_is_encoded_per_hop(self, mock_settings):
+        """Delegation chain hops are encoded individually, keeping the chain readable."""
+        headers = self._headers(
+            mock_settings,
+            user_id="alice@co.com",
+            delegation_chain=["service-ü", "alice@co.com"],
+        )
+
+        httpx.Request("POST", "http://upstream/mcp", headers=headers)
+        assert headers["X-Forwarded-User-Delegation-Chain"] == "service-%C3%BC,alice@co.com"
+
+
 # ---------------------------------------------------------------------------
 # build_identity_meta tests
 # ---------------------------------------------------------------------------
@@ -278,6 +419,7 @@ class TestBuildIdentityMeta:
         meta = build_identity_meta(uc, None)
         assert "user" in meta
 
+
 # ---------------------------------------------------------------------------
 # filter_sensitive_attributes tests
 # ---------------------------------------------------------------------------
@@ -305,6 +447,7 @@ class TestFilterSensitiveAttributes:
         filtered = filter_sensitive_attributes(uc, [])
         assert filtered.attributes == {"a": 1, "b": 2}
 
+
 # ---------------------------------------------------------------------------
 # GlobalContext.user_context tests
 # ---------------------------------------------------------------------------
@@ -330,12 +473,14 @@ class TestGlobalContextUserContext:
         assert ctx.user["email"] == "alice@co.com"
         assert ctx.user_context.user_id == "alice@co.com"
 
+
 # ---------------------------------------------------------------------------
 # PluginContext convenience helpers tests
 # ---------------------------------------------------------------------------
 def _get_user_context(ctx: PluginContext):
     """Extract UserContext from plugin context, mirroring the production accessor pattern."""
     return ctx.global_context.user_context
+
 
 def _get_user_email(ctx: PluginContext):
     """Extract user email from plugin context, mirroring the production accessor pattern."""
@@ -349,12 +494,14 @@ def _get_user_email(ctx: PluginContext):
         return user.get("email")
     return None
 
+
 def _get_user_groups(ctx: PluginContext):
     """Extract user groups from plugin context, mirroring the production accessor pattern."""
     uc = ctx.global_context.user_context
     if uc is not None:
         return uc.groups
     return []
+
 
 class TestPluginContextHelpers:
     """Tests for PluginContext user identity extraction via GlobalContext.state."""
@@ -413,6 +560,7 @@ class TestPluginContextHelpers:
         gctx = GlobalContext(request_id="req-1", user_context=uc)
         ctx = PluginContext(global_context=gctx)
         assert _get_user_groups(ctx) == []
+
 
 # ---------------------------------------------------------------------------
 # _resolve_config tests
@@ -525,6 +673,7 @@ class TestResolveConfig:
 
         cfg = _resolve_config(GW())
         assert cfg["enabled"] is False  # Falls back to global
+
 
 # ---------------------------------------------------------------------------
 # Claims JWS signing tests
@@ -782,6 +931,7 @@ class TestBuildIdentityHeadersBranches:
         headers = build_identity_headers(uc, gateway=GW())
         assert headers == {}
 
+
 # ---------------------------------------------------------------------------
 # build_identity_meta — additional branch coverage
 # ---------------------------------------------------------------------------
@@ -865,6 +1015,7 @@ class TestBuildIdentityMetaBranches:
         meta = build_identity_meta(uc, None)
         assert meta == {}
 
+
 # ---------------------------------------------------------------------------
 # filter_sensitive_attributes — settings fallback
 # ---------------------------------------------------------------------------
@@ -882,6 +1033,7 @@ class TestFilterSensitiveAttributesFallback:
         assert "password_hash" not in filtered.attributes
         assert "ssn" not in filtered.attributes
         assert filtered.attributes["dept"] == "eng"
+
 
 # ---------------------------------------------------------------------------
 # _set_user_identity_from_dict tests
@@ -969,6 +1121,7 @@ class TestSetUserIdentityFromDict:
         uc = user_identity_var.get()
         assert uc.auth_method == "proxy"
         user_identity_var.set(None)
+
 
 # ---------------------------------------------------------------------------
 # _inject_userinfo_instate — UserContext population
@@ -1086,6 +1239,7 @@ class TestInjectUserInfoUserContext:
         # Should not create user_context when user is None
         gctx = mock_request.state.plugin_global_context
         assert gctx.user_context is None
+
 
 # ---------------------------------------------------------------------------
 # Audit trail service — identity fields
@@ -1206,6 +1360,7 @@ class TestAuditTrailIdentityFields:
         assert captured["auth_method"] is None
         assert captured["acting_as"] is None
         assert captured["delegation_chain"] is None
+
 
 # ---------------------------------------------------------------------------
 # OAuthManager.token_exchange() — RFC 8693
@@ -1487,6 +1642,7 @@ class TestOAuthTokenExchange:
             )
             assert result["access_token"] == "tok"
 
+
 # ---------------------------------------------------------------------------
 # Schema validation for identity_propagation field
 # ---------------------------------------------------------------------------
@@ -1518,6 +1674,7 @@ class TestSchemaIdentityPropagation:
         gw = GatewayUpdate(identity_propagation={"enabled": False})
         assert gw.identity_propagation["enabled"] is False
 
+
 # ---------------------------------------------------------------------------
 # Coverage: rbac.py lines 246-247 — UserContext construction failure in proxy auth
 # ---------------------------------------------------------------------------
@@ -1548,6 +1705,7 @@ class TestRBACProxyUserContextFailure:
                 logging.getLogger("mcpgateway.middleware.rbac").debug(f"Could not build UserContext for proxy auth: {ctx_err}")
 
             assert caught
+
 
 # ---------------------------------------------------------------------------
 # Coverage: oauth_manager.py lines 613-616 — encrypted secret decryption
@@ -1596,6 +1754,7 @@ class TestTokenExchangeEncryptedSecret:
         call_kwargs = mock_client.post.call_args
         assert call_kwargs.kwargs["data"]["client_secret"] == "decrypted-secret"
 
+
 class TestTokenExchangeZeroRetries:
 
     @pytest.mark.asyncio
@@ -1616,6 +1775,7 @@ class TestTokenExchangeZeroRetries:
                 client_id="client-1",
                 client_secret="secret",
             )
+
 
 # ---------------------------------------------------------------------------
 # Coverage: resource_service.py line 1911 — identity headers in invoke_resource
@@ -1653,6 +1813,7 @@ class TestResourceServiceIdentityInjection:
                 headers.update(build_identity_headers(uc, mock_gateway))
 
         assert "X-Forwarded-User-Id" in headers
+
 
 # ---------------------------------------------------------------------------
 # Coverage: tool_service.py lines 3472-3473, 4702, 4959-4960
@@ -1706,6 +1867,7 @@ class TestToolServiceIdentityInjection:
 
         assert "X-Forwarded-User-Id" in headers
         assert "user" in meta_data
+
 
 # ---------------------------------------------------------------------------
 # Coverage: streamablehttp_transport.py lines 1291, 1342, 1408
@@ -1771,6 +1933,7 @@ class TestTransportIdentityInjection:
             assert "X-Forwarded-User-Id" in headers
         finally:
             user_identity_var.reset(token)
+
 
 # ---------------------------------------------------------------------------
 # Coverage: audit_trail_service.py — auto-extraction of identity from user_identity_var
@@ -1850,6 +2013,7 @@ class TestAuditTrailIdentityAutoExtraction:
         finally:
             user_identity_var.reset(token)
 
+
 # ---------------------------------------------------------------------------
 # Additional coverage for identity propagation call sites
 # ---------------------------------------------------------------------------
@@ -1895,6 +2059,7 @@ class TestRBACProxyIdentityPropagationCoverage:
 
         assert result["email"] == "proxy@example.com"
         mock_debug.assert_any_call("Could not build UserContext for proxy auth: boom")
+
 
 class TestOAuthManagerAdditionalTokenExchangeCoverage:
     """Cover additional token exchange branches."""
@@ -1944,6 +2109,7 @@ class TestOAuthManagerAdditionalTokenExchangeCoverage:
                 client_id="client-id",
                 client_secret="",
             )
+
 
 class TestResourceServiceIdentityPropagationCoverage:
     """Cover resource service identity forwarding branches."""
@@ -2050,6 +2216,7 @@ class TestResourceServiceIdentityPropagationCoverage:
 
         assert getattr(result, "text") == "hello"
         mock_build_headers.assert_called_once_with(plugin_global_context.user_context, gateway)
+
 
 class TestToolServiceIdentityPropagationCoverage:
     """Cover tool service identity forwarding branches."""
@@ -2261,6 +2428,7 @@ class TestToolServiceIdentityPropagationCoverage:
         expected = None if cached_setting == "missing" else cached_setting
         mock_build_headers.assert_called_once_with(plugin_global_context.user_context, identity_propagation=expected, audience="gw-1")
         mock_build_meta.assert_called_once_with(plugin_global_context.user_context, {"existing": True}, identity_propagation=expected, audience="gw-1")
+
 
 class TestStreamableHttpTransportIdentityPropagationCoverage:
     """Cover transport identity forwarding branches."""
@@ -2493,7 +2661,18 @@ class TestIdentitySigningFailureSurfaces:
         # First-Party
         from mcpgateway.services.resource_service import ResourceError, ResourceService
 
-        gateway = MagicMock(id="gw-1", url="https://gateway.example.com/mcp", transport="streamablehttp", auth_type=None, auth_value={}, oauth_config=None, auth_query_params=None, ca_certificate=None, ca_certificate_sig=None, name="Gateway")
+        gateway = MagicMock(
+            id="gw-1",
+            url="https://gateway.example.com/mcp",
+            transport="streamablehttp",
+            auth_type=None,
+            auth_value={},
+            oauth_config=None,
+            auth_query_params=None,
+            ca_certificate=None,
+            ca_certificate_sig=None,
+            name="Gateway",
+        )
         mock_span = MagicMock()
         mock_span.__enter__.return_value = MagicMock()
         mock_span.__exit__.return_value = False
@@ -2589,20 +2768,22 @@ class TestIdentitySigningFailureSurfaces:
                     "headers": {},
                     "gateway_id": None if is_rest else "gw-1",
                 },
-                "gateway": None
-                if is_rest
-                else {
-                    "id": "gw-1",
-                    "name": "Gateway",
-                    "url": "https://gateway.example.com/mcp",
-                    "auth_type": None,
-                    "auth_value": None,
-                    "auth_query_params": None,
-                    "oauth_config": None,
-                    "ca_certificate": None,
-                    "ca_certificate_sig": None,
-                    "passthrough_headers": [],
-                },
+                "gateway": (
+                    None
+                    if is_rest
+                    else {
+                        "id": "gw-1",
+                        "name": "Gateway",
+                        "url": "https://gateway.example.com/mcp",
+                        "auth_type": None,
+                        "auth_value": None,
+                        "auth_query_params": None,
+                        "oauth_config": None,
+                        "ca_certificate": None,
+                        "ca_certificate_sig": None,
+                        "passthrough_headers": [],
+                    }
+                ),
             }
         )
         context = GlobalContext(request_id="req-1", user_context=UserContext(user_id="user-1", email="user@example.com"))
