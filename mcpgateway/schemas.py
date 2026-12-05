@@ -216,11 +216,10 @@ def _validate_oauth_discovery(discovery: Any) -> None:
     if discovery.get("grant_type") not in OAUTH_DISCOVERY_GRANT_TYPES:
         raise ValueError(f"oauth_config.discovery.grant_type must be one of: {', '.join(OAUTH_DISCOVERY_GRANT_TYPES)}")
     raw_value = discovery.get("token_url")
-    if raw_value in (None, ""):
-        return
-    if not isinstance(raw_value, str):
-        raise ValueError("oauth_config.discovery.token_url must be a string URL")
-    validate_core_url(raw_value, "OAuth config discovery.token_url")
+    if raw_value not in (None, ""):
+        if not isinstance(raw_value, str):
+            raise ValueError("oauth_config.discovery.token_url must be a string URL")
+        validate_core_url(raw_value, "OAuth config discovery.token_url")
 
 
 TOKEN_EXCHANGE_ONLY_OAUTH_KEYS = ("discovery", "actor_token_source", "actor_token_type", "actor")
@@ -458,7 +457,7 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
 _A2A_OAUTH_GRANT_TYPE = "client_credentials"
 
 
-def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]], require_credentials: bool = False) -> Optional[Dict[str, Any]]:
+def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Validate the OAuth configuration of an A2A agent.
 
     The gateway requests an agent-level token with the ``client_credentials`` grant,
@@ -466,13 +465,12 @@ def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]], require_credentials:
 
     Args:
         v: OAuth configuration dict or ``None``.
-        require_credentials: Require a non-empty ``client_id`` and ``client_secret`` (create only, an update may keep the stored ones).
 
     Returns:
         The original dict when valid.
 
     Raises:
-        ValueError: If a URL fails the core URL rules, the grant type is not supported or a required credential is missing.
+        ValueError: If a URL fails the core URL rules or the grant type is not supported.
 
     Examples:
         >>> _validate_a2a_oauth_config(None) is None
@@ -483,10 +481,6 @@ def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]], require_credentials:
         Traceback (most recent call last):
             ...
         ValueError: A2A agents support only the client_credentials OAuth grant type, got 'authorization_code'
-        >>> _validate_a2a_oauth_config({"client_id": "c"}, require_credentials=True)
-        Traceback (most recent call last):
-            ...
-        ValueError: oauth_config.client_secret is required for the client_credentials OAuth grant type
     """
     v = _validate_oauth_config_urls(v)
     if v is None:
@@ -494,11 +488,15 @@ def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]], require_credentials:
     grant_type = v.get("grant_type", _A2A_OAUTH_GRANT_TYPE)
     if grant_type != _A2A_OAUTH_GRANT_TYPE:
         raise ValueError(f"A2A agents support only the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type, got '{grant_type}'")
-    if require_credentials:
-        for field in ("client_id", "client_secret"):
-            value = v.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"oauth_config.{field} is required for the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type")
+    discovery = v.get("discovery")
+    if discovery is not None and not isinstance(discovery, dict):
+        raise ValueError("oauth_config.discovery must be an object")
+    if isinstance(discovery, dict):
+        oidc_url = discovery.get("openIdConnectUrl")
+        if oidc_url not in (None, ""):
+            if not isinstance(oidc_url, str) or not oidc_url.strip():
+                raise ValueError("oauth_config.discovery.openIdConnectUrl must be a string URL")
+            validate_core_url(oidc_url, "OAuth config discovery.openIdConnectUrl")
     return v
 
 
@@ -855,9 +853,11 @@ class AuthenticationValues(BaseModelWithConfigDict):
     @field_validator("auth_type")
     @classmethod
     def reject_oauth_auth_type(cls, v: Optional[str]) -> Optional[str]:
-        """Reject oauth as a tool auth_type — OAuth must be configured on the gateway."""
+        """Reject tool OAuth and normalize the no-auth value."""
         if v is not None and v.lower() == "oauth":
             raise ValueError("auth_type 'oauth' is not supported on tools; configure OAuth on the gateway instead")
+        if v is not None and v.lower() == "none":
+            return ""
         return v
 
     # Only For tool read and view tool
@@ -1240,7 +1240,6 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
     """
 
     model_config = ConfigDict(str_strip_whitespace=True, populate_by_name=True)
-    allow_auto: bool = False  # Internal flag to allow system-initiated A2A tool creation
 
     name: str = Field(..., description="Unique name for the tool")
     displayName: Optional[str] = Field(None, description="Display name for the tool (shown in UI)")  # noqa: N815
@@ -1323,7 +1322,7 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
                 raise ValueError("A presigned URL cannot be combined with auth_type 'sigv4'")
             if not self.sigv4_config and not self.gateway_id:
                 raise ValueError("sigv4_config is required when auth_type is 'sigv4' and the tool has no gateway")
-            if self.sigv4_config and settings.masked_auth_value in (self.sigv4_config.get("secret_access_key"), self.sigv4_config.get("session_token")):
+            if self.sigv4_config and any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
                 raise ValueError("sigv4_config must carry the real secret_access_key on registration")
         elif self.sigv4_config:
             raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
@@ -1702,27 +1701,27 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def prevent_manual_mcp_creation(cls, values: Dict[str, Any]) -> Dict[str, Any]:
+    def prevent_manual_mcp_creation(cls, values: Dict[str, Any], info: ValidationInfo) -> Dict[str, Any]:
         """
-        Prevent manual creation of MCP tools via API.
+        Prevent manual creation of MCP and A2A tools.
 
         MCP tools should only be created by the gateway service when discovering
         tools from MCP servers. Users should add MCP servers via the Gateways interface.
 
         Args:
             values: The input values
+            info: Validation context for gateway-managed A2A tools.
 
         Returns:
             Dict[str, Any]: The validated values
 
         Raises:
-            ValueError: If attempting to manually create MCP integration type
+            ValueError: If the request attempts to create a gateway-managed tool.
         """
         integration_type = values.get("integration_type")
-        allow_auto = values.get("allow_auto", False)
         if integration_type == "MCP":
             raise ValueError("Cannot manually create MCP tools. Add MCP servers via the Gateways interface - tools will be auto-discovered and registered with integration_type='MCP'.")
-        if integration_type == "A2A" and not allow_auto:
+        if integration_type == "A2A" and not (info.context or {}).get("trusted_a2a_agent"):
             raise ValueError("Cannot manually create A2A tools. Add A2A agents via the A2A interface - tools will be auto-created when agents are associated with servers.")
         return values
 
@@ -2295,8 +2294,6 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
         integration_type = values.get("integration_type")
         if integration_type == "MCP":
             raise ValueError("Cannot update tools to MCP integration type. MCP tools are managed by the gateway service.")
-        if integration_type == "A2A":
-            raise ValueError("Cannot update tools to A2A integration type. A2A tools are managed by the A2A service.")
         return values
 
     @field_validator("base_url")
@@ -3979,8 +3976,8 @@ class GatewayCreate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field("ed25519", description="Algorithm used for signing the CA certificate")
 
     # mTLS client certificate/key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway refresh configuration
     refresh_interval_seconds: Optional[int] = Field(None, ge=60, description="Per-gateway refresh interval in seconds (minimum 60); uses global default if not set")
@@ -4247,7 +4244,7 @@ class GatewayCreate(BaseModelWithConfigDict):
         if self.auth_type == "sigv4":
             if not self.sigv4_config:
                 raise ValueError("sigv4_config is required when auth_type is 'sigv4'")
-            if settings.masked_auth_value in (self.sigv4_config.get("secret_access_key"), self.sigv4_config.get("session_token")):
+            if any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
                 raise ValueError("sigv4_config must carry the real secret_access_key on registration")
         elif self.sigv4_config:
             raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
@@ -4454,8 +4451,8 @@ class GatewayUpdate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field(None, description="Algorithm used for signing the CA certificate")
 
     # mTLS client TLS certificate and key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS gateway authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS gateway authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway identity propagation configuration
     identity_propagation: Optional[Dict[str, Any]] = Field(None, description="Per-gateway identity propagation config: {enabled, mode, headers_prefix, sign_claims, allowed_attributes}")
@@ -4778,8 +4775,8 @@ class GatewayRead(BaseModelWithConfigDict):
     ca_certificate: Optional[str] = Field(default=None, description="Custom CA certificate for TLS verification")
     ca_certificate_sig: Optional[str] = Field(default=None, description="Signature of the custom CA certificate")
     signing_algorithm: Optional[str] = Field(default="ed25519", description="Algorithm used for signing the CA certificate")
-    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(default=None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate as inline PEM or a filesystem reference")
+    client_key: Optional[str] = Field(default=None, description="Masked client TLS key when configured")
     # Authorizations
     auth_type: Optional[str] = Field(None, description="auth_type: basic, bearer, authheaders, oauth, query_param, or None")
     auth_value: Optional[str] = Field(None, description="auth value: username/password or token or custom headers")
@@ -6410,12 +6407,87 @@ class A2AStoredCardRead(BaseModelWithConfigDict):
 
     version: int = Field(..., description="Stored card version, starting at 1")
     kind: Literal["public", "extended"] = Field("public", description="public for the card read without credentials, extended for the authenticated extended card")
+    status: Literal["applied", "pending", "rejected", "superseded"] = Field("applied", description="applied cards are current or earlier versions. A pending card waits for apply or reject")
     card: Dict[str, Any] = Field(..., description="Card document as fetched")
     detected_version: str = Field(..., description="Card format version detected at fetch time: 1.0 or 0.3")
     source_url: str = Field(..., description="URL the card was fetched from")
     etag: Optional[str] = Field(None, description="ETag returned with the card")
     max_age: Optional[int] = Field(None, description="Cache-Control max-age in seconds returned with the card")
     fetched_at: datetime = Field(..., description="When the card was fetched")
+    checked_at: Optional[datetime] = Field(None, description="When a re-fetch last found the card unchanged")
+
+
+class A2ACardRefreshRequest(BaseModelWithConfigDict):
+    """Request to re-fetch the Agent Card of a registered agent.
+
+    Both fields are optional. An empty request re-fetches from the stored ``source_url``,
+    or from the URLs derived from the agent ``endpoint_url`` when no card is stored.
+    """
+
+    base_url: Optional[AnyHttpUrl] = Field(None, description="Agent endpoint or card URL to fetch from instead of the stored source. Requires a2a.create")
+    headers: Optional[Dict[str, str]] = Field(None, description="Headers for this request only. Requires base_url. Never stored")
+
+    @model_validator(mode="after")
+    def validate_request(self) -> "A2ACardRefreshRequest":
+        """Validate the URL and headers with the rules of ``A2AFetchCardRequest``.
+
+        Returns:
+            The validated request.
+
+        Raises:
+            ValueError: If ``headers`` has no ``base_url``.
+        """
+        if self.headers and self.base_url is None:
+            raise ValueError("headers require base_url")
+        if self.base_url is not None:
+            A2AFetchCardRequest(base_url=self.base_url, headers=self.headers)
+        return self
+
+
+class A2ACardRefreshResponse(BaseModelWithConfigDict):
+    """Outcome of re-fetching the Agent Card of a registered agent."""
+
+    status: Literal["unchanged", "pending", "created"] = Field(..., description="Card unchanged, a changed card stored as a pending version, or the first card stored and applied")
+    version: int = Field(..., description="Current applied card version after the call")
+    pending_version: Optional[int] = Field(None, description="Version waiting for apply or reject, when status is pending")
+    changed_keys: List[str] = Field(default_factory=list, description="Dotted card paths that differ from the current card, for example capabilities.streaming")
+    drifted: bool = Field(False, description="True when the remote card differs from the card the agent runs on and the change was rejected")
+    source_url: str = Field(..., description="URL the card came from")
+    checked_at: datetime = Field(..., description="When this check ran")
+
+
+class A2APendingCardRead(BaseModelWithConfigDict):
+    """A pending Agent Card beside the current one, with the paths that differ."""
+
+    current: Optional[A2AStoredCardRead] = Field(None, description="Current applied card, or null when the agent has none")
+    pending: A2AStoredCardRead = Field(..., description="Card waiting for apply or reject")
+    changed_keys: List[str] = Field(default_factory=list, description="Dotted card paths where the pending card differs from the current card")
+
+
+class A2ACardVersionRead(BaseModelWithConfigDict):
+    """One stored version of the public Agent Card, without the card document."""
+
+    version: int = Field(..., description="Stored card version")
+    status: Literal["applied", "pending", "rejected", "superseded"] = Field(..., description="Version status")
+    source_url: str = Field(..., description="URL the card was fetched from")
+    fetched_at: datetime = Field(..., description="When the card was fetched")
+    checked_at: Optional[datetime] = Field(None, description="When a re-fetch last found this card unchanged")
+
+
+class A2ACardDecisionRequest(BaseModelWithConfigDict):
+    """Decision on the pending Agent Card version."""
+
+    version: int = Field(..., ge=1, description="Pending version the caller reviewed. A newer pending version makes the call fail")
+
+
+class A2ACardDecisionResponse(BaseModelWithConfigDict):
+    """Outcome of applying or rejecting a pending Agent Card version."""
+
+    status: Literal["applied", "rejected"] = Field(..., description="Decision taken")
+    version: int = Field(..., description="Version the decision applies to")
+    drifted: bool = Field(..., description="Agent drift flag after the decision")
+    applied_fields: List[str] = Field(default_factory=list, description="Agent fields changed by applying the card")
+    warnings: List[str] = Field(default_factory=list, description="Card changes applying did not map onto the agent")
 
 
 class A2AFetchCardRequest(BaseModelWithConfigDict):
@@ -6490,8 +6562,8 @@ class A2AFetchCardResponse(BaseModelWithConfigDict):
     """
 
     found: bool = Field(..., description="Whether a valid A2A Agent Card was found")
-    outcome: Literal["found", "no_card", "auth_required", "unreachable"] = Field(
-        ..., description="Why the fetch ended: card returned, no card at the location, credentials needed, or host blocked or unreachable"
+    outcome: Literal["found", "no_card", "auth_required", "unreachable", "not_modified"] = Field(
+        ..., description="Why the fetch ended: card returned, no card at the location, credentials needed, host blocked or unreachable, or card unchanged since the supplied ETag"
     )
     reason: Optional[str] = Field(None, description="Fixed explanation when no card was found")
     auth_scheme: Optional[str] = Field(None, description="Scheme name from the WWW-Authenticate header when outcome is auth_required")
@@ -6628,7 +6700,30 @@ class A2AAgentCreate(BaseModel):
         Returns:
             The validated configuration.
         """
-        return _validate_a2a_oauth_config(v, require_credentials=True)
+        return _validate_a2a_oauth_config(v)
+
+    @model_validator(mode="after")
+    def require_oauth_client_credentials(self) -> "A2AAgentCreate":
+        """Require client credentials for an OAuth agent, unless the token auth method sends none.
+
+        ``none`` sends no secret and needs no client_id; ``private_key_jwt`` signs with a key, so it needs a client_id only.
+        Runs only for ``auth_type == "oauth"`` so a partial ``oauth_config`` on another auth type is not rejected.
+
+        Returns:
+            The validated model.
+
+        Raises:
+            ValueError: If a required credential is missing or blank.
+        """
+        if self.auth_type != "oauth" or not self.oauth_config:
+            return self
+        method = normalize_token_endpoint_auth_method(self.oauth_config.get("token_endpoint_auth_method"))
+        required = [] if method == "none" else ["client_id"] if method == "private_key_jwt" else ["client_id", "client_secret"]
+        for field in required:
+            value = self.oauth_config.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"oauth_config.{field} is required for the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type")
+        return self
 
     @field_validator("passthrough_headers")
     @classmethod
@@ -7320,6 +7415,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     slug: Optional[str] = Field(None, description="Slug for a2a agent endpoint URL")
     description: Optional[str] = Field(None, description="a2a agent description")
     endpoint_url: str = Field(..., description="a2a agent endpoint URL")
+    tool_id: Optional[str] = Field(None, description="ID of the tool derived from this agent, or None when registration did not create one")
     agent_type: str
     protocol_binding: Optional[str] = Field(None, description="Wire binding used to invoke the agent")
     protocol_version: str
@@ -7328,6 +7424,8 @@ class A2AAgentRead(BaseModelWithConfigDict):
     config: Dict[str, Any]
     enabled: bool
     reachable: bool
+    drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
+    unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
     updated_at: datetime
     last_interaction: Optional[datetime]
@@ -7389,6 +7487,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     uaid_native_id: Optional[str] = Field(None, description="Native endpoint from UAID for cross-gateway routing")
 
     _normalize_visibility = field_validator("visibility", mode="before")(classmethod(lambda cls, v: _coerce_visibility(v)))
+    _default_card_flags = field_validator("drifted", "unverified", mode="before")(classmethod(lambda cls, v: False if v is None else v))
 
     @model_validator(mode="before")
     @classmethod
@@ -11049,24 +11148,41 @@ class PydanticA2AAgent(BaseModelWithConfigDict):
     endpoint_url: Optional[str] = Field(None, description="Registered endpoint URL for the agent, as configured at registration time")
 
 
+class A2AAgentPluginBindingMode(str, Enum):
+    """A2A plugin binding modes that the runtime can actually apply.
+
+    Only the four keys in ``_LEGACY_MODE_TO_PLUGIN_MODE`` are accepted. The
+    wider ``PluginBindingMode`` vocabulary includes values the A2A path maps
+    to ``mode=None``, which is the failure issue #7590 describes.
+    """
+
+    ENFORCE = "enforce"
+    ENFORCE_IGNORE_ERROR = "enforce_ignore_error"
+    PERMISSIVE = "permissive"
+    DISABLED = "disabled"
+
+
 class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     """Request schema for creating/updating A2A agent plugin bindings.
 
     Attributes:
         agent_name: Agent name (or "*" for team-wide policies).
         plugin_id: Plugin identifier.
-        mode: Plugin execution mode (enforce, detect).
-        priority: Execution priority (lower runs first).
+        mode: Plugin execution mode (the four values mapped at runtime).
+        priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
     """
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
     plugin_id: str = Field(..., min_length=1, max_length=64, description="Plugin identifier")
-    mode: str = Field(default="enforce", description="Plugin execution mode")
-    priority: int = Field(default=50, description="Execution priority")
+    mode: A2AAgentPluginBindingMode = Field(
+        default=A2AAgentPluginBindingMode.ENFORCE,
+        description="Execution mode: enforce, enforce_ignore_error, permissive, or disabled",
+    )
+    priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")
-    on_error: Optional[str] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    on_error: Optional[Literal["fail", "ignore", "disable"]] = Field(None, description="Error handling policy (fail, ignore, disable)")
 
 
 class A2AAgentPluginBindingResponse(BaseModelWithConfigDict):
