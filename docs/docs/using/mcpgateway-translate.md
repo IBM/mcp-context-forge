@@ -177,6 +177,7 @@ Connect to a remote streamable HTTP endpoint.
 
 | Option | Description | Default |
 |--------|-------------|---------|
+| `--response-timeout <seconds>` | How long `POST /mcp` waits for the stdio response before returning `202` | `TOOL_TIMEOUT` (60) |
 | `--stateless` | Use stateless mode (no session management) | False |
 | `--jsonResponse` | Return JSON instead of SSE streams | False |
 

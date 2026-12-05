@@ -166,10 +166,12 @@ try:
 
     DEFAULT_KEEP_ALIVE_INTERVAL = settings.sse_keepalive_interval
     DEFAULT_KEEPALIVE_ENABLED = settings.sse_keepalive_enabled
+    DEFAULT_RESPONSE_TIMEOUT = float(settings.tool_timeout)
     DEFAULT_SSL_VERIFY = not settings.skip_ssl_verify
 except ImportError:
     DEFAULT_KEEP_ALIVE_INTERVAL = 30
     DEFAULT_KEEPALIVE_ENABLED = True
+    DEFAULT_RESPONSE_TIMEOUT = 60.0
     DEFAULT_SSL_VERIFY = True  # Verify SSL by default when config unavailable
 
 KEEP_ALIVE_INTERVAL = DEFAULT_KEEP_ALIVE_INTERVAL  # seconds - from config or fallback to 30
@@ -975,6 +977,12 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         >>> args.keepAlive
         60
 
+        >>> # Test the POST /mcp response wait
+        >>> _parse_args(["--stdio", "cat"]).response_timeout == DEFAULT_RESPONSE_TIMEOUT
+        True
+        >>> _parse_args(["--stdio", "cat", "--response-timeout", "90"]).response_timeout
+        90.0
+
         >>> # Test connect-sse with stdio command
         >>> args = _parse_args(["--connect-sse", "http://example.com/sse", "--stdioCommand", "uvx mcp-server-git"])
         >>> args.stdioCommand
@@ -1059,6 +1067,13 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
 
     # For streamable HTTP mode
+    p.add_argument(
+        "--response-timeout",
+        dest="response_timeout",
+        type=float,
+        default=DEFAULT_RESPONSE_TIMEOUT,
+        help=f"Seconds POST /mcp waits for the stdio response before returning 202 (default: TOOL_TIMEOUT, {DEFAULT_RESPONSE_TIMEOUT:g})",
+    )
     p.add_argument(
         "--stateless",
         action="store_true",
@@ -1826,6 +1841,7 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
     stateless: bool = False,
     json_response: bool = False,
     header_mappings: Optional[NormalizedMappings] = None,
+    response_timeout: float = DEFAULT_RESPONSE_TIMEOUT,
 ) -> None:
     """Run a stdio server and expose it via multiple protocols simultaneously.
 
@@ -1843,6 +1859,7 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
         stateless: Whether to use stateless mode for streamable HTTP.
         json_response: Whether to return JSON responses for streamable HTTP.
         header_mappings: Optional mapping of HTTP headers to environment variables.
+        response_timeout: Seconds POST /mcp waits for the stdio response before returning 202.
     """
     LOGGER.info(f"Starting multi-protocol server for command: {cmd}")
     LOGGER.info(f"Protocols: SSE={expose_sse}, StreamableHTTP={expose_streamable_http}")
@@ -2069,8 +2086,7 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
 
                 queue = pubsub.subscribe()
                 try:
-                    timeout = 10.0  # seconds; tuneable
-                    deadline = asyncio.get_event_loop().time() + timeout
+                    deadline = asyncio.get_event_loop().time() + response_timeout
                     remaining = max(0.0, deadline - asyncio.get_event_loop().time())
                     while remaining > 0:
                         try:
@@ -2444,6 +2460,7 @@ def main(argv: Optional[Sequence[str]] | None = None) -> None:
                     stateless=getattr(args, "stateless", False),
                     json_response=getattr(args, "jsonResponse", False),
                     header_mappings=header_mappings,
+                    response_timeout=getattr(args, "response_timeout", DEFAULT_RESPONSE_TIMEOUT),
                 )
             )
 
