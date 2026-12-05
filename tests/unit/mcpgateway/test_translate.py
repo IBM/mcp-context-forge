@@ -2288,6 +2288,11 @@ def test_main_function_stdio(monkeypatch, translate):
     # Test that main() calls the right function
     translate.main(["--stdio", "echo test"])
     mock_multi_protocol.assert_called_once()
+    assert mock_multi_protocol.call_args.kwargs["response_timeout"] == translate.DEFAULT_RESPONSE_TIMEOUT
+
+    mock_multi_protocol.reset_mock()
+    translate.main(["--stdio", "echo test", "--response-timeout", "90"])
+    assert mock_multi_protocol.call_args.kwargs["response_timeout"] == 90.0
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")

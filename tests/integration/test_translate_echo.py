@@ -27,7 +27,7 @@ from collections.abc import Callable, Coroutine
 from typing import cast, Any
 
 # First-Party
-from mcpgateway.translate import _build_fastapi, _PubSub, _run_stdio_to_sse, StdIOEndpoint
+from mcpgateway.translate import _build_fastapi, _PubSub, _run_multi_protocol_server, _run_stdio_to_sse, StdIOEndpoint
 
 # Test configuration
 TEST_HOST = "127.0.0.1"
@@ -572,3 +572,50 @@ async def test_long_running_session():
     for i in range(message_count):
         expected_msg = f'{{"message": {i}}}'
         assert expected_msg in received
+
+
+SLOW_STDIO_SERVER = """
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    time.sleep(float(msg.get("params", {}).get("arguments", {}).get("delay", 0)))
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "slept"}]}}), flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("response_timeout", "delay", "expected_status"),
+    [
+        (5.0, 1.5, 200),  # answer arrives inside the configured wait
+        (0.5, 2.0, 202),  # answer arrives after the configured wait
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamable_http_post_honours_response_timeout(tmp_path, unused_tcp_port, response_timeout, delay, expected_status):
+    """POST /mcp waits for the stdio reply for the configured response timeout, not a fixed 10 s."""
+    script = tmp_path / "slow_server.py"
+    script.write_text(SLOW_STDIO_SERVER)
+    server_task = asyncio.create_task(
+        _run_multi_protocol_server(
+            cmd=f"{sys.executable} {script}",
+            port=unused_tcp_port,
+            log_level="error",
+            host=TEST_HOST,
+            expose_streamable_http=True,
+            response_timeout=response_timeout,
+        )
+    )
+    try:
+        await asyncio.sleep(1)  # let uvicorn bind
+        payload = {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "slow", "arguments": {"delay": delay}}}
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(f"http://{TEST_HOST}:{unused_tcp_port}/mcp", json=payload)
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            assert response.json()["result"]["content"][0]["text"] == "slept"
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
