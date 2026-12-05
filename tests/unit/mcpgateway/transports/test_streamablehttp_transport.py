@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import collections
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import time
 from types import SimpleNamespace
@@ -47,9 +48,12 @@ import mcp_types as types
 from mcp_types import PromptArgument
 import orjson
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 from starlette.types import Scope
 
 # First-Party
+from mcpgateway.db import A2AAgent, Base, Server, Tool
 from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 
 # ---------------------------------------------------------------------------
@@ -58,7 +62,7 @@ from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 from mcpgateway.services.oauth_manager import OAuthEnforcementUnavailableError, OAuthRequiredError
 from mcpgateway.services.prompt_service import PromptNotFoundError, PromptUpstreamError, PromptValidationError
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceUpstreamError
-from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError
+from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
 from mcpgateway.transports import streamablehttp_transport as tr  # noqa: E402
 from mcpgateway.transports.streamablehttp_transport import (
     _MCPGATEWAY_CONTEXT_KEY,
@@ -479,6 +483,68 @@ async def test_call_tool_success(monkeypatch):
     assert isinstance(result[0], types.TextContent)
     assert result[0].type == "text"
     assert result[0].text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_checks_a2a_feature_flag_for_persisted_binding(monkeypatch):
+    """Dispatch a linked tool through MCP. Recheck the feature flag on the next call."""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    endpoint = "https://agent.example.com"
+    agent = A2AAgent(name="test-agent", endpoint_url=endpoint, visibility="public")
+    tool = Tool(original_name="a2a-test-agent", url=endpoint, integration_type="A2A", request_type="POST", visibility="public", input_schema={})
+    with Session(engine) as db:
+        db.add(agent)
+        db.flush()
+        tool.annotations = {"a2a_agent_id": agent.id}
+        agent.tool = tool
+        server = Server(name="test-server", visibility="public", tools=[tool])
+        db.add(server)
+        db.commit()
+        tool_name = tool.name
+        server_id = server.id
+
+    @asynccontextmanager
+    async def get_test_db():
+        with Session(engine) as db:
+            yield db
+
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={"response": "A2A transport fixture"})
+
+    @asynccontextmanager
+    async def stub_http_client(**_kwargs):
+        yield client
+
+    service = ToolService()
+    monkeypatch.setattr(tr, "get_db", get_test_db)
+    monkeypatch.setattr(tr, "tool_service", service)
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_get_plugin_manager", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_record_tool_metric_by_id", Mock())
+    monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", stub_http_client)
+    pin = AsyncMock(return_value=SimpleNamespace(endpoint_url=endpoint, headers={}, extensions={}))
+    monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", pin)
+    monkeypatch.setattr(tr.settings, "mcpgateway_a2a_enabled", True)
+    monkeypatch.setattr(tr.settings, "mcpgateway_session_affinity_enabled", False)
+    server_token = server_id_var.set(server_id)
+    headers_token = tr.request_headers_var.set({"x-mcp-session-id": "fixture-session"})
+    context_token = user_context_var.set({"email": "user@example.com", "is_authenticated": True, "teams": [], "scoped_permissions": ["tools.execute"]})
+    try:
+        result = await call_tool(tool_name, {"query": "hello"})
+        assert result[0].text == "A2A transport fixture"
+
+        monkeypatch.setattr(tr.settings, "mcpgateway_a2a_enabled", False)
+        denied = await call_tool(tool_name, {"query": "hello"})
+        assert denied.is_error is True
+        assert denied.content[0].text == f"Unknown tool: {tool_name}"
+        client.post.assert_awaited_once()
+        pin.assert_awaited_once()
+    finally:
+        user_context_var.reset(context_token)
+        tr.request_headers_var.reset(headers_token)
+        server_id_var.reset(server_token)
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -11908,6 +11974,43 @@ async def test_streamable_http_auth_rejects_inactive_user(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_streamable_http_auth_rejects_session_issued_before_password_change(monkeypatch):
+    """Session tokens older than password_changed_at are rejected on the fallback lookup path."""
+    changed_at = datetime.now(timezone.utc)
+
+    async def fake_verify(_token):
+        return {
+            "sub": "stale@example.com",
+            "jti": "stale-jti",
+            "token_use": "session",
+            "iat": int(changed_at.timestamp()) - 60,
+            "teams": [],
+        }
+
+    stale_user = MagicMock()
+    stale_user.is_active = True
+    stale_user.password_changed_at = changed_at
+
+    monkeypatch.setattr(tr, "verify_credentials_cached", fake_verify)
+
+    scope = _make_scope("/servers/1/mcp", headers=[(b"authorization", b"Bearer token")])
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    with (
+        patch("mcpgateway.auth._check_token_revoked_sync", return_value=False),
+        patch("mcpgateway.auth._get_user_by_email_sync", return_value=stale_user),
+    ):
+        result = await streamable_http_auth(scope, None, send)
+
+    assert result is False
+    assert any(m.get("type") == "http.response.start" and m.get("status") == 401 for m in sent)
+    assert any(b"Token has been revoked" in m.get("body", b"") for m in sent)
+
+
+@pytest.mark.asyncio
 async def test_streamable_http_auth_revocation_check_exception_fails_open(monkeypatch):
     """Revocation-check backend failures should fail open and allow the request."""
 
@@ -12286,6 +12389,7 @@ class TestProxyFunctions:
 
         mock_session = AsyncMock()
         mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
 
@@ -12313,6 +12417,7 @@ class TestProxyFunctions:
         mock_result.cache_scope = "public"
         mock_session = AsyncMock()
         mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
         tr.request_headers_var.set({})
@@ -12341,6 +12446,8 @@ class TestProxyFunctions:
 
         mock_session = AsyncMock()
         mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.send_request = AsyncMock(return_value=mock_result)  # _meta goes through send_request
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
 
@@ -12353,8 +12460,9 @@ class TestProxyFunctions:
 
         assert len(result) == 1
         # Verify read_resource was called with meta kwarg
-        mock_session.read_resource.assert_called_once_with("file:///test.txt", meta=meta_data)
-        mock_session.send_request.assert_not_called()
+        request = mock_session.send_request.call_args[0][0]
+        assert request.params.uri == "file:///test.txt"
+        assert request.params.meta == meta_data
 
     @pytest.mark.asyncio
     async def test_proxy_read_resource_forwards_gateway_id_header(self):
@@ -12369,6 +12477,7 @@ class TestProxyFunctions:
 
         mock_session = AsyncMock()
         mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
 
@@ -12393,6 +12502,7 @@ class TestProxyFunctions:
 
         mock_session = AsyncMock()
         mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
 
@@ -12475,6 +12585,7 @@ class TestProxyUpstreamAuthorizationRename:
             mock_session.list_resources = AsyncMock(return_value=mock_result)
         else:
             mock_session.read_resource = AsyncMock(return_value=mock_result)
+        mock_session.session = mock_session  # the helper reads through the low-level session
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
         return mock_session
@@ -12911,6 +13022,42 @@ class TestDirectProxyMode:
                 result = await tr.list_resources()
 
         assert result == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("handler", ["list_tools", "list_resources", "read_resource"])
+    async def test_direct_proxy_identity_signing_failure_reaches_client(self, handler):
+        """A signing failure is an MCP configuration error, never an empty catalog."""
+        # Third-Party
+        from mcp.shared.exceptions import MCPError
+
+        # First-Party
+        from mcpgateway.utils.identity_propagation import IdentitySigningError
+
+        mock_gateway = MagicMock(id="gw-direct", gateway_mode="direct_proxy", url="http://remote.example.com/mcp", passthrough_headers=[], auth_type=None)
+        mock_db = MagicMock()
+        mock_db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=mock_gateway)))
+
+        @asynccontextmanager
+        async def mock_get_db():
+            yield mock_db
+
+        tr.server_id_var.set("server-123")
+        tr.request_headers_var.set({"x-context-forge-gateway-id": "gw-direct"})
+        tr.user_context_var.set({"email": "user@example.com", "teams": ["team1"], "is_authenticated": True})
+        identity_token = tr.user_identity_var.set(MagicMock())
+        call = {"list_tools": tr.list_tools, "list_resources": tr.list_resources, "read_resource": lambda: tr.read_resource("file:///test.txt")}[handler]
+
+        try:
+            with (
+                patch("mcpgateway.transports.streamablehttp_transport.get_db", mock_get_db),
+                patch("mcpgateway.transports.streamablehttp_transport.check_gateway_access", return_value=True),
+                patch("mcpgateway.transports.streamablehttp_transport.build_gateway_auth_headers", return_value={}),
+                patch("mcpgateway.transports.streamablehttp_transport.build_identity_headers", side_effect=IdentitySigningError("no secret")),
+            ):
+                with pytest.raises(MCPError, match="misconfigured"):
+                    await call()
+        finally:
+            tr.user_identity_var.reset(identity_token)
 
     @pytest.mark.asyncio
     async def test_read_resource_direct_proxy_mode_success_text(self):
@@ -14542,7 +14689,7 @@ async def test_normalize_jwt_payload_warms_cache_after_batched_miss(monkeypatch)
 
     assert first["is_admin"] is True
     assert second["is_admin"] is True
-    batch_lookup.assert_called_once_with("batched@example.com", "jti-2")
+    batch_lookup.assert_called_once_with("batched@example.com", "jti-2", {"sub": "batched@example.com", "token_use": "session", "jti": "jti-2"})
     auth_cache.set_auth_context.assert_awaited_once()
     assert isinstance(cached[("batched@example.com", "jti-2")], CachedAuthContext)
 
@@ -14728,7 +14875,7 @@ async def test_auth_jwt_session_token_keys_cache_and_lookups_by_email(monkeypatc
 
     monkeypatch.setattr(
         "mcpgateway.auth._get_auth_context_batched_sync",
-        lambda email, jti: {"user": {"email": email, "is_admin": False, "is_active": True}, "team_ids": ["team-x"], "is_token_revoked": False, "personal_team_id": None},
+        lambda email, jti, payload=None: {"user": {"email": email, "is_admin": False, "is_active": True}, "team_ids": ["team-x"], "is_token_revoked": False, "personal_team_id": None},
     )
     monkeypatch.setattr("mcpgateway.auth.resolve_session_teams", AsyncMock(return_value=["team-x"]))
     monkeypatch.setattr("mcpgateway.auth.resolve_trace_team_name", AsyncMock(return_value=None))
@@ -15459,6 +15606,8 @@ async def test_oauth_access_token_context_preserves_exp(monkeypatch):
     token_exp = 1_800_000_000
     mock_server = MagicMock()
     mock_server.oauth_enabled = True
+    mock_server.oauth_config_approved = True
+    mock_server.oauth_config_generation = "approved-generation"
     mock_server.oauth_config = {
         "authorization_servers": ["https://issuer.example.com"],
         "resource": "https://gateway.example.com/servers/oauth-server/mcp",
@@ -22084,3 +22233,47 @@ async def test_listen_over_modern_wire_ignores_same_uri_from_another_gateway(mon
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event.uri == "file:///a"
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_rejects_jsonrpc_batch_array():
+    """A JSON-RPC batch POSTed to the streamable HTTP app is rejected with HTTP 400 and a JSON-RPC error envelope."""
+    # Third-Party
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # pylint: disable=import-outside-toplevel
+
+    manager = StreamableHTTPSessionManager(app=tr.mcp_app, event_store=None, json_response=True, stateless=True)
+    body = orjson.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/",
+        "raw_path": b"/mcp/",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream")],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+        "scheme": "http",
+        "http_version": "1.1",
+    }
+    sent: list[dict] = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(5)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async with manager.run():
+        await manager.handle_request(scope, receive, send)
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    payload = orjson.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+    assert start["status"] == 400
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["error"]["code"] in (-32600, -32602)
