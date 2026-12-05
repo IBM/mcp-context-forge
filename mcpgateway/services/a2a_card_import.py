@@ -13,13 +13,15 @@ cannot reveal which hosts the gateway can or cannot reach.
 
 # Standard
 import asyncio
+import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 # Third-Party
 import orjson
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 # First-Party
 from mcpgateway.common.validators import SecurityValidator
@@ -42,6 +44,40 @@ _AUTH_SCHEME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,32}$")
 _DEFAULT_PROTOCOL_BINDING = "JSONRPC"
 
 _AUTH_TYPE_BY_HTTP_SCHEME = {"basic": "basic", "bearer": "bearer"}
+
+
+_MAX_AGE_RE = re.compile(r"(?:^|[,\s])max-age=(\d+)", re.IGNORECASE)
+
+
+class CardResponse(NamedTuple):
+    """Outcome of one guarded card GET."""
+
+    status: Optional[int]
+    document: Any = None
+    challenge: Optional[str] = None
+    etag: Optional[str] = None
+    max_age: Optional[int] = None
+
+
+def parse_max_age(cache_control: Optional[str]) -> Optional[int]:
+    """Extract ``max-age`` seconds from a ``Cache-Control`` header value.
+
+    Args:
+        cache_control: Raw header value, or ``None``.
+
+    Returns:
+        The max-age in seconds, or ``None`` when absent.
+
+    Examples:
+        >>> parse_max_age("public, max-age=300")
+        300
+        >>> parse_max_age("no-store") is None
+        True
+        >>> parse_max_age(None) is None
+        True
+    """
+    match = _MAX_AGE_RE.search(cache_control or "")
+    return int(match.group(1)) if match else None
 
 
 class CardPathError(ValueError):
@@ -417,7 +453,7 @@ def _suggest_auth(card: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
             elif fields:
                 warnings.append(f"Security scheme '{name}' is an alternative that was not selected.")
             else:
-                warnings.append(f"Security scheme '{name}' is not supported and was ignored.")
+                warnings.append(_unsupported_scheme_warning(name, key, body))
     return chosen, warnings
 
 
@@ -447,6 +483,33 @@ def _skill_auth_warnings(card: Dict[str, Any]) -> List[str]:
     return [f"{subject} {own} security requirements. ContextForge stores one authentication configuration per agent, so configure authentication for {pronoun} manually."]
 
 
+def _unsupported_scheme_warning(name: str, key: str, body: Dict[str, Any]) -> str:
+    """Explain why a required scheme produced no auth suggestion.
+
+    Authorization-code is named when it is the card's only OAuth flow, because A2A
+    agents accept only ``client_credentials`` (#7592).
+
+    Args:
+        name: Security scheme name from the card.
+        key: Oneof key such as ``oauth2SecurityScheme``.
+        body: The scheme body.
+
+    Returns:
+        A warning that names an unsupported authorization_code flow, or a generic skip.
+
+    Examples:
+        >>> _unsupported_scheme_warning("s", "oauth2SecurityScheme", {"flows": {"authorizationCode": {}}})
+        "Security scheme 's' only offers the authorization_code flow, which A2A agents do not support, and was ignored."
+        >>> _unsupported_scheme_warning("s", "mtlsSecurityScheme", {})
+        "Security scheme 's' is not supported and was ignored."
+    """
+    if key == "oauth2SecurityScheme":
+        flows = body.get("flows") or {}
+        if "clientCredentials" not in flows and "authorizationCode" in flows:
+            return f"Security scheme '{name}' only offers the authorization_code flow, which A2A agents do not support, and was ignored."
+    return f"Security scheme '{name}' is not supported and was ignored."
+
+
 def _auth_fields(key: str, body: Dict[str, Any], scopes: Any) -> Dict[str, Any]:
     """Map one 1.0 security scheme to ``A2AAgentCreate`` auth fields.
 
@@ -474,17 +537,20 @@ def _auth_fields(key: str, body: Dict[str, Any], scopes: Any) -> Dict[str, Any]:
         if "clientCredentials" in flows:
             flow = flows["clientCredentials"]
             return {"auth_type": "oauth", "oauth_config": {"grant_type": "client_credentials", "token_url": flow.get("tokenUrl"), "scopes": required_scopes}}
-        if "authorizationCode" in flows:
-            flow = flows["authorizationCode"]
-            return {
-                "auth_type": "oauth",
-                "oauth_config": {
-                    "grant_type": "authorization_code",
-                    "authorization_url": flow.get("authorizationUrl"),
-                    "token_url": flow.get("tokenUrl"),
-                    "scopes": required_scopes,
+        return {}
+    if key == "openIdConnectSecurityScheme" and body.get("openIdConnectUrl"):
+        required_scopes = list(scopes.get("list") or []) if isinstance(scopes, dict) else []
+        return {
+            "auth_type": "oauth",
+            "oauth_config": {
+                "grant_type": "client_credentials",
+                "discovery": {
+                    "grant_type": "client_credentials",
+                    "openIdConnectUrl": body["openIdConnectUrl"],
                 },
-            }
+                "scopes": required_scopes,
+            },
+        }
     return {}
 
 
@@ -507,8 +573,12 @@ def _oauth_host_warnings(fields: Dict[str, Any], endpoint_url: str) -> List[str]
     """
     agent_host = urlparse(endpoint_url).hostname
     warnings = []
-    for key in ("authorization_url", "token_url"):
-        url = (fields.get("oauth_config") or {}).get(key)
+    cfg = fields.get("oauth_config") or {}
+    urls: Dict[str, Any] = {key: cfg.get(key) for key in ("authorization_url", "token_url")}
+    discovery = cfg.get("discovery")
+    if isinstance(discovery, dict):
+        urls["openIdConnectUrl"] = discovery.get("openIdConnectUrl")
+    for key, url in urls.items():
         parsed = urlparse(url) if isinstance(url, str) else None
         if not parsed or not parsed.hostname:
             continue
@@ -615,7 +685,7 @@ def _challenge_scheme(challenge: Optional[str]) -> Optional[str]:
     return parts[0] if parts and _AUTH_SCHEME_RE.match(parts[0]) else None
 
 
-async def _read_body(client: Any, url: str, target: Any, request_headers: Dict[str, str]) -> Tuple[Optional[int], Any, Optional[str]]:
+async def _read_body(client: Any, url: str, target: Any, request_headers: Dict[str, str], method: str = "GET", body: Optional[bytes] = None) -> CardResponse:
     """Stream one response and parse it, bounding the raw (undecoded) bytes read.
 
     Args:
@@ -623,27 +693,31 @@ async def _read_body(client: Any, url: str, target: Any, request_headers: Dict[s
         url: Candidate card URL, for logging.
         target: Pinned target from the outbound policy.
         request_headers: Headers to send.
+        method: HTTP method.
+        body: Optional request body.
 
     Returns:
-        ``(status, document, challenge)`` as described by ``_get_json``.
+        A ``CardResponse`` as described by ``_get_json``.
     """
-    async with client.stream("GET", target.pin(target.validated_url), headers=request_headers, extensions=target.extensions) as response:
+    async with target.stream_async(client, method, target.validated_url, headers=request_headers, content=body) as response:
+        if response.status_code == 304:
+            return CardResponse(304, etag=response.headers.get("etag"), max_age=parse_max_age(response.headers.get("cache-control")))
         if response.status_code != 200:
-            return response.status_code, None, response.headers.get("www-authenticate")
+            return CardResponse(response.status_code, challenge=response.headers.get("www-authenticate"))
         if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
             logger.warning("A2A card from %s is content-encoded and was discarded", sanitize_url_for_logging(url))
-            return 200, None, None
-        body = bytearray()
+            return CardResponse(200)
+        received = bytearray()
         async for chunk in response.aiter_raw():
-            body.extend(chunk)
-            if len(body) > MAX_CARD_BYTES:
+            received.extend(chunk)
+            if len(received) > MAX_CARD_BYTES:
                 logger.warning("A2A card from %s exceeds %d bytes", sanitize_url_for_logging(url), MAX_CARD_BYTES)
-                return 200, None, None
-    return 200, orjson.loads(bytes(body)), None
+                return CardResponse(200)
+    return CardResponse(200, orjson.loads(bytes(received)), etag=response.headers.get("etag"), max_age=parse_max_age(response.headers.get("cache-control")))
 
 
-async def _get_json(url: str, headers: Optional[Dict[str, str]]) -> Tuple[Optional[int], Any, Optional[str]]:
-    """GET one URL under the outbound policy and parse a size-capped JSON body.
+async def _get_json(url: str, headers: Optional[Dict[str, str]], payload: Optional[Dict[str, Any]] = None, if_none_match: Optional[str] = None) -> CardResponse:
+    """GET one URL, or POST a JSON payload to it, under the outbound policy and parse a size-capped JSON body.
 
     The request asks for an identity encoding and discards a content-encoded response, so
     a small compressed body cannot expand past the size cap. DNS resolution and the read share one deadline.
@@ -651,11 +725,14 @@ async def _get_json(url: str, headers: Optional[Dict[str, str]]) -> Tuple[Option
     Args:
         url: Candidate card URL.
         headers: Optional caller headers, sent only to this URL's pinned host.
+        payload: Optional JSON body. The request is a POST when given.
+        if_none_match: Optional stored ETag, sent as ``If-None-Match`` so an unchanged card answers 304.
 
     Returns:
-        ``(status, document, challenge)``. ``status`` is ``None`` when the request was blocked or failed;
+        A ``CardResponse``. ``status`` is ``None`` when the request was blocked or failed;
         ``document`` is ``None`` unless the response was a 200 JSON body; ``challenge`` is the
-        ``WWW-Authenticate`` value of a non-200 response.
+        ``WWW-Authenticate`` value of a non-200 response; ``etag`` and ``max_age`` come from the
+        ``ETag`` and ``Cache-Control`` headers of a card response.
     """
     try:
         async with asyncio.timeout(float(settings.federation_timeout)):
@@ -663,23 +740,29 @@ async def _get_json(url: str, headers: Optional[Dict[str, str]]) -> Tuple[Option
                 target = await resolve_pinned_target(url, "A2A card URL")
             except ValueError as exc:
                 logger.warning("A2A card URL rejected by outbound policy: %s (%s)", sanitize_url_for_logging(url), SecurityValidator.sanitize_log_message(str(exc)))
-                return None, None, None
-            request_headers = target.apply_headers({"Accept": "application/json", "Accept-Encoding": "identity", **(headers or {})})
+                return CardResponse(None)
+            conditional = {"If-None-Match": if_none_match} if if_none_match else {}
+            base_headers = {"Accept": "application/json", "Accept-Encoding": "identity", **({"Content-Type": "application/json"} if payload is not None else {}), **(headers or {}), **conditional}
+            request_headers = target.apply_headers(base_headers)
             async with get_isolated_http_client(follow_redirects=False, timeout=float(settings.federation_timeout)) as client:
-                return await _read_body(client, url, target, request_headers)
+                if payload is None:
+                    return await _read_body(client, url, target, request_headers)
+                return await _read_body(client, url, target, request_headers, "POST", orjson.dumps(payload))
     except orjson.JSONDecodeError:
-        return 200, None, None
+        return CardResponse(200)
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("A2A card fetch failed for %s: %s", sanitize_url_for_logging(url), SecurityValidator.sanitize_log_message(type(exc).__name__))
-        return None, None, None
+        return CardResponse(None)
 
 
-def _build_found_response(url: str, document: Dict[str, Any]) -> Optional[A2AFetchCardResponse]:
+def _build_found_response(url: str, document: Dict[str, Any], etag: Optional[str] = None, max_age: Optional[int] = None) -> Optional[A2AFetchCardResponse]:
     """Normalize and map a fetched document.
 
     Args:
         url: URL the document came from.
         document: Parsed document that satisfies ``is_agent_card``.
+        etag: ``ETag`` the agent returned with the card.
+        max_age: ``Cache-Control`` max-age in seconds the agent returned with the card.
 
     Returns:
         The ``found`` response, or ``None`` when the document is malformed.
@@ -701,10 +784,68 @@ def _build_found_response(url: str, document: Dict[str, Any]) -> Optional[A2AFet
         raw_card=None if card is document else document,
         suggested_agent=fields,
         warnings=warnings,
+        etag=etag,
+        max_age=max_age,
     )
 
 
-async def fetch_agent_card(base_url: str, path: Optional[str], headers: Optional[Dict[str, str]]) -> A2AFetchCardResponse:
+def apply_extended_result(found: A2AFetchCardResponse, result: "ExtendedCardResult") -> None:
+    """Set the extended card fields of ``found`` from an extended card attempt.
+
+    Args:
+        found: Response for the public card. A ``not_modified`` response has no public card, so it gets no added field paths.
+        result: Outcome of the extended card request.
+    """
+    found.extended_outcome = result.outcome
+    if result.card is not None:
+        found.extended_card = result.card
+        found.extended_raw_card = None if result.card is result.document else result.document
+        found.extended_etag = result.etag
+        found.extended_max_age = result.max_age
+        if found.card:
+            found.extended_additions = extended_card_additions(found.card, result.card)
+
+
+async def fetch_stored_extended_card(document: Dict[str, Any], source_url: str, headers: Optional[Dict[str, str]]) -> Optional["ExtendedCardResult"]:
+    """Fetch the extended card for a stored public card, for example after a 304 answer.
+
+    Args:
+        document: Stored public card, as fetched.
+        source_url: URL the public card came from.
+        headers: Credential headers for the card URL.
+
+    Returns:
+        The extended card result, or ``None`` when there are no credentials or the card declares no extended card.
+    """
+    if not headers:
+        return None
+    try:
+        card, _ = normalize_card(document)
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return None
+    if not declares_extended_card(card):
+        return None
+    return await fetch_extended_card(card, source_url, headers)
+
+
+async def _with_extended_card(found: A2AFetchCardResponse, headers: Optional[Dict[str, str]]) -> A2AFetchCardResponse:
+    """Add the extended card to a found response when the card declares one and credentials exist.
+
+    Args:
+        found: The ``found`` response for the public card.
+        headers: Credential headers the caller supplied.
+
+    Returns:
+        The response, with the extended outcome, card, and added field paths set when an attempt was made.
+        The extended request has its own deadline, so a slow extended card never discards the found public card.
+    """
+    if not headers or not found.card or not declares_extended_card(found.card):
+        return found
+    apply_extended_result(found, await fetch_extended_card(found.card, str(found.source_url), headers))
+    return found
+
+
+async def fetch_agent_card(base_url: str, path: Optional[str], headers: Optional[Dict[str, str]], if_none_match: Optional[str] = None) -> A2AFetchCardResponse:
     """Fetch, validate and normalize an Agent Card from an unregistered endpoint.
 
     Tries each candidate URL in order. Any answer other than a card moves to the next
@@ -717,24 +858,215 @@ async def fetch_agent_card(base_url: str, path: Optional[str], headers: Optional
         base_url: Endpoint or direct card URL.
         path: Optional explicit card path.
         headers: Optional headers, for example credentials for an authenticated card.
+        if_none_match: Optional stored ETag. A 304 answer returns outcome ``not_modified``.
 
     Returns:
         The normalized card with a suggested agent mapping, or a response naming why no card was returned.
     """
+    found: Optional[A2AFetchCardResponse] = None
     try:
         async with asyncio.timeout(float(settings.federation_timeout)):
             for url in build_candidate_urls(base_url, path):
-                status, document, challenge = await _get_json(url, headers)
-                if status is None:
+                fetched = await (_get_json(url, headers, if_none_match=if_none_match) if if_none_match else _get_json(url, headers))
+                if fetched.status is None:
                     return _unreachable()
-                if status in (401, 403):
-                    return _auth_required(challenge)
+                if fetched.status == 304 and if_none_match:
+                    return A2AFetchCardResponse(found=False, outcome="not_modified", source_url=url, etag=fetched.etag or if_none_match, max_age=fetched.max_age)
+                if fetched.status in (401, 403):
+                    return _auth_required(fetched.challenge)
+                document = fetched.document
                 if document is None or not is_agent_card(document):
                     continue
-                found = _build_found_response(url, document)
+                found = _build_found_response(url, document, fetched.etag, fetched.max_age)
                 if found:
-                    return found
+                    break
     except TimeoutError:
         logger.warning("A2A card search for %s exceeded the total deadline", sanitize_url_for_logging(base_url))
         return _unreachable()
-    return _not_found()
+    if found is None:
+        return _not_found()
+    return await _with_extended_card(found, headers)
+
+
+def same_origin(url: AnyHttpUrl, other: Optional[str]) -> bool:
+    """Return whether a normalized URL and another URL share scheme, host, and port.
+
+    Both URLs go through the same WHATWG parser the card fetch uses, so a URL
+    that the fetch resolves to another host never matches.
+
+    Args:
+        url: Normalized URL that the card fetch uses.
+        other: Second URL, or ``None``.
+
+    Returns:
+        ``True`` when both URLs have the same origin.
+
+    Examples:
+        >>> same_origin(AnyHttpUrl("https://a.example.com/card"), "https://a.example.com:443/rpc")
+        True
+        >>> same_origin(AnyHttpUrl("https://a.example.com"), "https://b.example.com")
+        False
+        >>> same_origin(AnyHttpUrl("https://a.example.com"), None)
+        False
+        >>> same_origin(AnyHttpUrl("https://evil.example\\\\@a.example.com/card"), "https://a.example.com/rpc")
+        False
+    """
+    if not other:
+        return False
+    try:
+        endpoint = TypeAdapter(AnyHttpUrl).validate_python(other)
+    except ValidationError:
+        return False
+    return (url.scheme, url.host, url.port) == (endpoint.scheme, endpoint.host, endpoint.port)
+
+
+class ExtendedCardResult(NamedTuple):
+    """Outcome of fetching the authenticated extended Agent Card."""
+
+    outcome: str
+    document: Optional[Dict[str, Any]] = None
+    card: Optional[Dict[str, Any]] = None
+    etag: Optional[str] = None
+    max_age: Optional[int] = None
+
+
+def declares_extended_card(card: Dict[str, Any]) -> bool:
+    """Return whether a normalized card declares an authenticated extended card.
+
+    Args:
+        card: Card in the 1.0 shape.
+
+    Returns:
+        ``True`` when ``capabilities.extendedAgentCard`` is true.
+
+    Examples:
+        >>> declares_extended_card({"capabilities": {"extendedAgentCard": True}})
+        True
+        >>> declares_extended_card({"capabilities": {}})
+        False
+    """
+    capabilities = card.get("capabilities")
+    return isinstance(capabilities, dict) and capabilities.get("extendedAgentCard") is True
+
+
+def extended_card_additions(public: Dict[str, Any], extended: Dict[str, Any], prefix: str = "") -> List[str]:
+    """List the dotted field paths where the extended card adds to or changes the public card.
+
+    Nested objects are compared key by key. Lists and scalars are compared whole.
+
+    Args:
+        public: Normalized public card.
+        extended: Normalized extended card.
+        prefix: Path prefix for nested calls.
+
+    Returns:
+        Sorted dotted paths that exist only in the extended card or hold a different value.
+
+    Examples:
+        >>> extended_card_additions({"name": "a", "skills": [1]}, {"name": "a", "skills": [1, 2], "provider": {"organization": "x"}})
+        ['provider', 'skills']
+        >>> extended_card_additions({"capabilities": {"streaming": True}}, {"capabilities": {"streaming": True, "extensions": []}})
+        ['capabilities.extensions']
+    """
+    paths: List[str] = []
+    for key, value in extended.items():
+        path = f"{prefix}{key}"
+        if key not in public:
+            paths.append(path)
+        elif isinstance(value, dict) and isinstance(public[key], dict):
+            paths.extend(extended_card_additions(public[key], value, f"{path}."))
+        elif value != public[key]:
+            paths.append(path)
+    return sorted(paths)
+
+
+def same_json(first: Any, second: Any) -> bool:
+    """Return whether two JSON values are equal, without treating ``true`` as ``1``.
+
+    Args:
+        first: First JSON value.
+        second: Second JSON value.
+
+    Returns:
+        ``True`` when both serialize to the same JSON.
+
+    Examples:
+        >>> same_json({"a": [1, 2]}, {"a": [1, 2]})
+        True
+        >>> same_json(True, 1)
+        False
+    """
+    return json.dumps(first, sort_keys=True, separators=(",", ":")) == json.dumps(second, sort_keys=True, separators=(",", ":"))
+
+
+def changed_card_paths(previous: Dict[str, Any], current: Dict[str, Any], prefix: str = "") -> List[str]:
+    """List the dotted paths where two cards differ, including keys that one card lacks.
+
+    Nested objects are compared key by key, as ``extended_card_additions`` does. Lists and
+    scalars are compared whole. ``true`` and ``1`` count as different values.
+
+    Args:
+        previous: Card before the change.
+        current: Card after the change.
+        prefix: Path prefix for nested calls.
+
+    Returns:
+        Sorted dotted paths that exist in only one card or hold a different value.
+
+    Examples:
+        >>> changed_card_paths({"capabilities": {"streaming": True, "extensions": []}}, {"capabilities": {"streaming": False, "extensions": []}})
+        ['capabilities.streaming']
+        >>> changed_card_paths({"name": "a", "version": "1"}, {"name": "a", "iconUrl": "x"})
+        ['iconUrl', 'version']
+        >>> changed_card_paths({"flag": True}, {"flag": 1})
+        ['flag']
+    """
+    paths: List[str] = []
+    for key in set(previous) | set(current):
+        path = f"{prefix}{key}"
+        if key not in previous or key not in current:
+            paths.append(path)
+        elif isinstance(previous[key], dict) and isinstance(current[key], dict):
+            paths.extend(changed_card_paths(previous[key], current[key], f"{path}."))
+        elif not same_json(previous[key], current[key]):
+            paths.append(path)
+    return sorted(paths)
+
+
+async def fetch_extended_card(card: Dict[str, Any], source_url: str, headers: Optional[Dict[str, str]]) -> ExtendedCardResult:
+    """Fetch the authenticated extended card through the agent's JSON-RPC interface.
+
+    Only the JSON-RPC binding is supported, because it is the binding ContextForge invokes.
+    The headers go to the interface only when it shares an origin with the card URL they were meant for,
+    so a card cannot redirect a credential to another host.
+
+    Args:
+        card: Normalized public card that declares ``capabilities.extendedAgentCard``.
+        source_url: URL the public card came from.
+        headers: Credential headers the caller supplied for the card URL.
+
+    Returns:
+        An ``ExtendedCardResult`` whose ``outcome`` is ``found``, ``auth_rejected`` or ``unavailable``.
+    """
+    try:
+        interface = _select_interface(card)
+        source = TypeAdapter(AnyHttpUrl).validate_python(source_url)
+    except (IndexError, ValidationError):
+        return ExtendedCardResult("unavailable")
+    if str(interface.get("protocolBinding", _DEFAULT_PROTOCOL_BINDING)).upper() != _DEFAULT_PROTOCOL_BINDING:
+        return ExtendedCardResult("unavailable")
+    if headers and not same_origin(source, str(interface["url"])):
+        return ExtendedCardResult("unavailable")
+    legacy = str(interface.get("protocolVersion", "1.0")).startswith("0.")
+    payload = {"jsonrpc": "2.0", "id": "1", "method": "agent/getAuthenticatedExtendedCard" if legacy else "GetExtendedAgentCard", "params": {}}
+    fetched = await _get_json(str(interface["url"]), headers, payload)
+    if fetched.status in (401, 403):
+        return ExtendedCardResult("auth_rejected")
+    result = fetched.document.get("result") if isinstance(fetched.document, dict) else None
+    if fetched.status != 200 or not is_agent_card(result):
+        return ExtendedCardResult("unavailable")
+    try:
+        normalized, _ = normalize_card(result)
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return ExtendedCardResult("unavailable")
+    return ExtendedCardResult("found", result, normalized, fetched.etag, fetched.max_age)

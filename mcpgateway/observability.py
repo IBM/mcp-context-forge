@@ -9,16 +9,23 @@ OTEL_AVAILABLE indicates core tracing support. Baggage support remains independe
 """
 
 # Standard
+import asyncio
 import base64
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from importlib import import_module as _im
 import inspect
 import logging
 import os
 import sys
-from typing import Any, Callable, cast, Dict, Mapping, MutableMapping, Optional
+from typing import Any, Callable, cast, Dict, Generator, Mapping, MutableMapping, Optional
 from urllib.parse import urlparse
+
+# Third-Party
+from fastapi.telemetry import TelemetryConfig
+
+_UPSTREAM_LOCAL_BAGGAGE: ContextVar[Optional[Mapping[str, Any]]] = ContextVar("upstream_local_baggage", default=None)
 
 # Third-Party - Try to import OpenTelemetry core components - make them truly optional
 OTEL_AVAILABLE = False
@@ -237,7 +244,7 @@ class RequestRootFilteringSpanProcessor(_SpanProcessorBase):  # type: ignore[mis
         """
         if otel_baggage is not None:
             try:
-                for key, value in _baggage_span_attributes(otel_baggage.get_all()).items():
+                for key, value in _baggage_span_attributes(_UPSTREAM_LOCAL_BAGGAGE.get() or otel_baggage.get_all()).items():
                     set_span_attribute(span, key, value)
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 logger.debug("Failed to inject baggage into auto-instrumented span: %s", exc)
@@ -348,12 +355,14 @@ _BAGGAGE_SPAN_ATTRIBUTE_POLICY = BaggageSpanAttributePolicy()
 
 
 _LEGACY_INSTANA_COMPAT_MARKER = "_contextforge_otel_context_compat"
+_INSTANA_PARENT_NORMALIZER_MARKER = "_contextforge_instana_parent_normalizer"
+_INSTANA_NATIVE_FOREIGN_PARENT_VERSION = (3, 20)
 
 
 def _legacy_instana_span_context(context: Any, span_context_cls: Any) -> Any:
     """Translate an OpenTelemetry ``Context`` into a legacy Instana ``SpanContext``.
 
-    Mirrors the parent conversion that Instana >= 3.12 performs for ``context=``.
+    Mirrors the parent conversion that Instana >= 3.20 performs for ``context=``.
     An explicit context without a valid span yields an invalid Instana span
     context, so the new span becomes a root (standard OTel semantics) instead of
     silently inheriting the ambient current span.
@@ -423,6 +432,89 @@ def _wrap_legacy_instana_method(original: Callable[..., Any], span_context_cls: 
     return wrapper
 
 
+def _normalize_instana_parent_context(context: Any, span_context_cls: Any) -> Any:
+    """Return a context whose parent span context is an Instana ``SpanContext``.
+
+    Instana 3.12 to 3.19 raise ``TypeError`` when the parent span in ``context``
+    (or in the ambient context when ``context`` is ``None``) carries a plain
+    OpenTelemetry ``SpanContext``. Contexts without a parent, or with an Instana
+    parent, are returned unchanged. Other context values, such as baggage, are kept.
+
+    Args:
+        context: OpenTelemetry context supplied by the caller, or ``None`` for the ambient context.
+        span_context_cls: ``instana.span_context.SpanContext``.
+
+    Returns:
+        ``context`` itself when no conversion is needed, otherwise a rebuilt context.
+    """
+    # Third-Party
+    from opentelemetry import trace as otel_trace_api  # pylint: disable=import-outside-toplevel
+
+    span = otel_trace_api.get_current_span(context)
+    if span is otel_trace_api.INVALID_SPAN:
+        return context
+    if isinstance(span.get_span_context(), span_context_cls):
+        return context
+    converted = _legacy_instana_span_context(context, span_context_cls)
+    return otel_trace_api.set_span_in_context(otel_trace_api.NonRecordingSpan(converted), context)
+
+
+def _wrap_instana_parent_normalizer(original: Callable[..., Any], span_context_cls: Any) -> Callable[..., Any]:
+    """Wrap an Instana tracer method so a foreign OTel parent is converted before the call.
+
+    Args:
+        original: Unbound ``InstanaTracer`` method that accepts ``context`` (Instana 3.12 to 3.19).
+        span_context_cls: ``instana.span_context.SpanContext``.
+
+    Returns:
+        Wrapper that normalizes the parent context; all other arguments, return
+        values, and exceptions pass through unchanged.
+    """
+
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        """Normalize the parent context and delegate.
+
+        Args:
+            self: Tracer instance.
+            *args: Positional arguments; the second one is ``context``.
+            **kwargs: Keyword arguments; ``context`` is normalized when present.
+
+        Returns:
+            Whatever the original method returns.
+        """
+        if "context" in kwargs:
+            kwargs["context"] = _normalize_instana_parent_context(kwargs["context"], span_context_cls)
+        elif len(args) >= 2:
+            args = (args[0], _normalize_instana_parent_context(args[1], span_context_cls), *args[2:])
+        else:
+            normalized = _normalize_instana_parent_context(None, span_context_cls)
+            if normalized is not None:
+                kwargs["context"] = normalized
+        return original(self, *args, **kwargs)
+
+    wrapper.__name__ = getattr(original, "__name__", "wrapper")
+    wrapper.__qualname__ = getattr(original, "__qualname__", wrapper.__name__)
+    wrapper.__doc__ = getattr(original, "__doc__", None)
+    wrapper.__wrapped__ = original  # type: ignore[attr-defined]
+    setattr(wrapper, _INSTANA_PARENT_NORMALIZER_MARKER, True)
+    return wrapper
+
+
+def _instana_accepts_foreign_parent() -> bool:
+    """Return whether the loaded Instana converts foreign parent contexts itself (3.20 and later).
+
+    Returns:
+        True when ``instana.version.VERSION`` is 3.20 or later. False when it is older or unknown.
+    """
+    version_module = sys.modules.get("instana.version")
+    raw_version = str(getattr(version_module, "VERSION", ""))
+    try:
+        parsed = tuple(int(part) for part in raw_version.split(".")[:2])
+    except ValueError:
+        return False
+    return len(parsed) == 2 and parsed >= _INSTANA_NATIVE_FOREIGN_PARENT_VERSION
+
+
 def _accepts_kwarg(func: Any, name: str) -> Optional[bool]:
     """Return whether ``func`` accepts keyword ``name``; ``None`` if not introspectable.
 
@@ -441,20 +533,24 @@ def _accepts_kwarg(func: Any, name: str) -> Optional[bool]:
 
 
 def ensure_legacy_instana_context_compat() -> bool:
-    """Make legacy Instana tracers (< 3.12) accept the standard OTel ``context=`` keyword.
+    """Make Instana tracers (< 3.20) accept the standard OTel ``context=`` keyword and a foreign parent.
 
     MCP SDK 2.x, FastAPI native telemetry, and ContextForge call
     ``start_span(context=...)`` / ``start_as_current_span(context=...)``. Legacy
     ``InstanaTracer`` only accepts ``span_context=`` and raises ``TypeError``.
-    The adapter patches the ``InstanaTracer`` class once, so tracers cached by
-    third-party modules before ContextForge initializes are covered too.
+    Instana 3.12 to 3.19 accept ``context=`` but raise ``TypeError`` when the parent
+    is a plain OpenTelemetry ``SpanContext``, for example one extracted from a
+    ``traceparent`` header. The adapter converts that parent into an Instana
+    ``SpanContext`` first. It patches the ``InstanaTracer`` class once, so tracers
+    cached by third-party modules before ContextForge initializes are covered too.
 
     It is a no-op when Instana was not loaded by the process (this function never
-    imports Instana itself), when the tracer already supports ``context``
-    (Instana >= 3.12), or when it was already applied.
+    imports Instana itself), when Instana is 3.20 or later (it converts the parent
+    itself), or when it was already applied. An unreadable or unparseable Instana
+    version counts as older than 3.20, so the tracer is wrapped.
 
     Returns:
-        True if the legacy tracer is (now) adapted, False otherwise.
+        True if the Instana tracer is (now) adapted, False otherwise.
     """
     tracer_module = sys.modules.get("instana.tracer")
     span_context_module = sys.modules.get("instana.span_context")
@@ -464,19 +560,23 @@ def ensure_legacy_instana_context_compat() -> bool:
         return False
 
     adapted = False
+    native_foreign_parent = _instana_accepts_foreign_parent()
     for method_name in ("start_span", "start_as_current_span"):
         method = tracer_cls.__dict__.get(method_name)
         if method is None:
             continue
-        if getattr(method, _LEGACY_INSTANA_COMPAT_MARKER, False):
+        if getattr(method, _LEGACY_INSTANA_COMPAT_MARKER, False) or getattr(method, _INSTANA_PARENT_NORMALIZER_MARKER, False):
             adapted = True
             continue
-        # Only adapt the exact legacy capability: explicit `span_context`, no `context`.
-        if _accepts_kwarg(method, "context") is not False or _accepts_kwarg(method, "span_context") is not True:
-            continue
-        setattr(tracer_cls, method_name, _wrap_legacy_instana_method(method, span_context_cls))
-        adapted = True
-        logger.info("Adapted legacy InstanaTracer.%s to accept the OpenTelemetry `context` argument", method_name)
+        accepts_context = _accepts_kwarg(method, "context")
+        if accepts_context is False and _accepts_kwarg(method, "span_context") is True:
+            setattr(tracer_cls, method_name, _wrap_legacy_instana_method(method, span_context_cls))
+            adapted = True
+            logger.info("Adapted legacy InstanaTracer.%s to accept the OpenTelemetry `context` argument", method_name)
+        elif accepts_context is True and not native_foreign_parent:
+            setattr(tracer_cls, method_name, _wrap_instana_parent_normalizer(method, span_context_cls))
+            adapted = True
+            logger.info("Adapted InstanaTracer.%s to convert OpenTelemetry parent contexts to Instana span contexts", method_name)
     return adapted
 
 
@@ -959,6 +1059,30 @@ def set_span_error(
     _set_pre_sanitized_span_attribute(span, "langfuse.observation.status_message", error_message)
 
 
+def set_span_ok(span: Any) -> None:
+    """Mark a span as successful.
+
+    An OK status is final: OpenTelemetry ignores a later ERROR status, including the one an exiting exception sets.
+
+    Args:
+        span: Active span object.
+    """
+    if span and OTEL_AVAILABLE and Status and StatusCode:
+        span.set_status(Status(StatusCode.OK))
+
+
+def _span_status_is_ok(span: Any) -> bool:
+    """Report whether the span status is OK.
+
+    Args:
+        span: Active span object.
+
+    Returns:
+        True when the span reports an OK status code.
+    """
+    return bool(StatusCode) and getattr(getattr(span, "status", None), "status_code", None) == StatusCode.OK
+
+
 def _derive_langfuse_trace_name(name: str, attributes: Dict[str, Any]) -> str:
     """Derive a human-readable Langfuse trace name from span context.
 
@@ -1034,6 +1158,54 @@ def otel_context_active() -> bool:
         return bool(getattr(span_context, "is_valid", False))
     except Exception:
         return False
+
+
+def upstream_transport_context(span: Any) -> Context:
+    """Return lifecycle task context without request identity or baggage.
+
+    Args:
+        span: Initialization span for connection setup.
+
+    Returns:
+        A fresh task context containing only the initialization span.
+    """
+    context = Context()
+    if OTEL_AVAILABLE and trace is not None and span is not None:
+        # Third-Party
+        from opentelemetry.context import attach
+        from opentelemetry.context import Context as OTELContext
+
+        context.run(attach, trace.set_span_in_context(span, context=OTELContext()))
+    return context
+
+
+@contextmanager
+def upstream_request_context() -> Generator[None, None, None]:
+    """Limit SDK propagation to policy-approved baggage for this operation.
+
+    Yields:
+        Control with sanitized baggage and the current trace parent.
+    """
+    if not OTEL_AVAILABLE or otel_baggage is None:
+        yield
+        return
+    # Third-Party
+    from opentelemetry.context import attach, detach
+
+    # First-Party
+    from mcpgateway.baggage import parse_w3c_baggage_header
+
+    carrier = inject_trace_context_headers({})
+    context = otel_baggage.clear()
+    for key, value in parse_w3c_baggage_header(carrier.get("baggage", "")).items():
+        context = otel_baggage.set_baggage(key, value, context=context)
+    local_token = _UPSTREAM_LOCAL_BAGGAGE.set(_UPSTREAM_LOCAL_BAGGAGE.get() or otel_baggage.get_all())
+    token = attach(context)
+    try:
+        yield
+    finally:
+        detach(token)
+        _UPSTREAM_LOCAL_BAGGAGE.reset(local_token)
 
 
 # W3C propagation header names owned by trace-context injection. Pre-existing
@@ -1136,6 +1308,42 @@ def _should_trace_request_path(path: str) -> bool:
     if normalized.startswith("/_internal/mcp/"):
         return True
     return False
+
+
+def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
+    """Return whether OpenTelemetryRequestMiddleware creates the server span for the request.
+
+    FastAPI native tracing calls this predicate as ``TelemetryConfig["exclude"]``. FastAPI skips
+    its own server span when the predicate returns ``True``, so each request gets 1 server span.
+
+    Args:
+        scope: ASGI connection scope.
+
+    Returns:
+        bool: ``True`` for HTTP requests to a traced path while gateway OTEL tracing is active.
+
+    Examples:
+        >>> from unittest.mock import patch
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/tools/abc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        False
+    """
+
+    if scope.get("type") != "http" or not otel_tracing_enabled():
+        return False
+    return _should_trace_request_path(str(scope.get("path", "") or ""))
+
+
+FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"exclude": gateway_owns_request_span}
 
 
 class OpenTelemetryRequestMiddleware:
@@ -1785,10 +1993,13 @@ def create_span(name: str, attributes: Optional[Dict[str, Any]] = None) -> Any:
                     The result of the wrapped span context's __exit__ method.
                 """
                 # Record exception if one occurred
+                # An OK status set by the caller wins over a cancellation, so a cancelled call does not count as a failure.
                 if exc_type is not None and self.span:
+                    if issubclass(exc_type, asyncio.CancelledError) and _span_status_is_ok(self.span):
+                        return self.span_context.__exit__(exc_type, exc_val, exc_tb)
                     set_span_error(self.span, exc_val or exc_type.__name__, exc_type=exc_type, record_exception=True)
                 elif self.span:
-                    if OTEL_AVAILABLE and Status and StatusCode:
+                    if OTEL_AVAILABLE and Status and StatusCode and getattr(getattr(self.span, "status", None), "status_code", None) != StatusCode.ERROR:
                         self.span.set_status(Status(StatusCode.OK))
                 return self.span_context.__exit__(exc_type, exc_val, exc_tb)
 

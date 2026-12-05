@@ -32,9 +32,11 @@ Specific subsuites need additional services on top:
 |---|---|---|
 | `e2e/` | gateway with MCP transports and Playwright | `make testing-up` (default profile) |
 | `mcp/` | gateway with MCP transports registered | `make testing-up` (default profile) |
+| `mcp/test_oauth_dual_stack_live.py` | self-contained gateway and IPv4-only OAuth provider; requires IPv6-first dual-stack `localhost` | `pytest -o addopts="" tests/live_gateway/mcp/test_oauth_dual_stack_live.py` |
 | `mcp/test_oauth_status_live.py` | Postgres reachable at `localhost:5433` (the compose default) | `make testing-up` |
 | `mcp/test_private_key_jwt_e2e.py` | stub AS and upstream reachable via `host.docker.internal` (the compose default) | `make testing-up` |
 | `mcp/test_legacy_instana_e2e.py` | self-contained: boots its own gateway under legacy Instana AutoTrace; set `LEGACY_INSTANA_E2E=1` to fail instead of skip | `LEGACY_INSTANA_E2E=1 uv run --extra observability --with "instana==3.11.1" pytest tests/live_gateway/mcp/test_legacy_instana_e2e.py` |
+| `mcp/test_instana_traceparent_e2e.py` | self-contained: boots its own gateway under Instana 3.12 or later AutoTrace and sends `traceparent` on the `/health` and `/gateways` routes and on streamable-HTTP MCP `initialize` and `tools/call`; set `INSTANA_TRACEPARENT_E2E=1` to fail instead of skip | `INSTANA_TRACEPARENT_E2E=1 uv run --extra observability --with "instana==3.15.0" pytest tests/live_gateway/mcp/test_instana_traceparent_e2e.py` |
 | `sso/` | Keycloak (jwks tests) and/or Entra ID (entra tests) | `docker compose --profile sso up -d` for Keycloak; `AZURE_*` env vars for Entra |
 | `a2a/` | self-contained: each test boots its own gateway subprocess; needs the `observability` extra | `uv run --extra plugins --extra observability pytest tests/live_gateway/a2a/` |
 
@@ -302,3 +304,15 @@ It uses a temporary database and generated test secrets. No existing stack or cr
 Both request-only and system-tracing configurations run. The test verifies tenant baggage, sensitive baggage redaction,
 unsampled parents, health-cycle suppression, and the absence of empty exports.
 Gateway logs, upstream logs, and decoded collector batches remain in the pytest temporary directory after failures.
+
+## Persistent upstream session tracing
+
+```bash
+uv run --extra plugins --extra observability pytest tests/live_gateway/mcp/test_persistent_session_tracing.py -v
+```
+
+The suite starts an authenticated gateway, stateful SSE or Streamable HTTP upstream, and recording OTLP collector.
+It verifies counter state, upstream session IDs, per-call trace parents, baggage, error status, negotiation modes,
+concurrent session isolation, authorization denials, and gateway-tracing-disabled behavior.
+The HTTP `auto` case verifies fallback to a legacy stateful upstream; the SSE case uses modern negotiation.
+Temporary databases and generated secrets keep the tests independent of existing gateway deployments.
