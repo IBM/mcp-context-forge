@@ -31,7 +31,7 @@ def _trusted_internal_runtime_headers() -> dict[str, str]:
     secret = settings.auth_encryption_secret.get_secret_value()
     expected = hashlib.sha256(f"{secret}:contextforge-internal-mcp-runtime-v1".encode("utf-8")).hexdigest()
     return {
-        "x-contextforge-mcp-runtime": "rust",
+        "x-contextforge-mcp-runtime": "affinity",
         "x-contextforge-mcp-runtime-auth": expected,
         "x-contextforge-auth-context": "trusted-payload",
     }
@@ -156,7 +156,7 @@ class TestTokenScopingMiddleware:
 
     @pytest.mark.asyncio
     async def test_trusted_internal_mcp_runtime_request_bypasses_token_scoping(self, middleware, mock_request):
-        """Trusted loopback Rust sidecar hops should bypass token-scoping path checks."""
+        """Trusted loopback Python affinity hops should bypass token-scoping path checks."""
         mock_request.url.path = "/_internal/mcp/rpc"
         mock_request.scope["path"] = "/_internal/mcp/rpc"
         mock_request.method = "POST"
@@ -222,7 +222,7 @@ class TestTokenScopingMiddleware:
         mock_request.method = "POST"
         mock_request.headers = {
             "Authorization": "Bearer scoped-token",
-            "x-contextforge-mcp-runtime": "rust",
+            "x-contextforge-mcp-runtime": "affinity",
             "x-contextforge-mcp-runtime-auth": _trusted_internal_runtime_headers()["x-contextforge-mcp-runtime-auth"],
         }
 
@@ -250,6 +250,53 @@ class TestTokenScopingMiddleware:
         # Test that old non-canonical permissions would not work
         result = middleware._check_permission_restrictions("/tools", "POST", ["tools.write"])
         assert result == False, "Should reject non-canonical 'tools.write' permission"
+
+    @pytest.mark.parametrize(
+        ("method", "path", "allowed"),
+        [
+            ("GET", "/export", Permissions.ADMIN_EXPORT),
+            ("POST", "/export/selective", Permissions.ADMIN_EXPORT),
+            ("POST", "/import", Permissions.ADMIN_IMPORT),
+            ("GET", "/import/status", Permissions.ADMIN_IMPORT),
+            ("GET", "/import/status/abc", Permissions.ADMIN_IMPORT),
+            ("POST", "/import/cleanup", Permissions.ADMIN_IMPORT),
+        ],
+    )
+    def test_export_import_routes_map_to_handler_permissions(self, middleware, method, path, allowed):
+        """Scoped tokens must reach the export/import routes their handlers allow (#7436)."""
+        denied = Permissions.ADMIN_IMPORT if allowed == Permissions.ADMIN_EXPORT else Permissions.ADMIN_EXPORT
+
+        assert middleware._check_permission_restrictions(path, method, [allowed]) is True
+        assert middleware._check_permission_restrictions(path, method, [denied]) is False
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("DELETE", "/export"),
+            ("PUT", "/import"),
+            ("GET", "/import/cleanup"),
+        ],
+    )
+    def test_export_import_routes_stay_default_deny_without_a_mapping(self, middleware, method, path):
+        assert middleware._check_permission_restrictions(path, method, [Permissions.ADMIN_EXPORT, Permissions.ADMIN_IMPORT]) is False
+
+    def test_extended_card_route_denied_for_read_only_token(self, middleware):
+        """A token with only a2a.read cannot reach the stored extended card. a2a.update can."""
+        path = "/a2a/agent-1/stored-card/extended"
+        assert middleware._check_permission_restrictions(path, "GET", [Permissions.A2A_READ]) is False
+        assert middleware._check_permission_restrictions(path, "GET", [Permissions.A2A_UPDATE]) is True
+        assert middleware._check_permission_restrictions(path + "/", "GET", [Permissions.A2A_UPDATE]) is True
+
+    def test_stored_card_route_still_requires_read(self, middleware):
+        """The public stored card keeps the a2a.read mapping."""
+        path = "/a2a/agent-1/stored-card"
+        assert middleware._check_permission_restrictions(path, "GET", [Permissions.A2A_READ]) is True
+        assert middleware._check_permission_restrictions(path, "GET", [Permissions.A2A_UPDATE]) is False
+
+    def test_extended_route_pattern_rejects_a_suffix(self, middleware):
+        """A path that only starts like the extended route needs no a2a.update, so it is not the extended mapping."""
+        assert middleware._check_permission_restrictions("/a2a/agent-1/stored-card/extendedfoo", "GET", [Permissions.A2A_UPDATE]) is False
+        assert middleware._check_permission_restrictions("/a2a/agent-1/stored-card/extendedfoo", "GET", [Permissions.A2A_READ]) is True
 
     def test_tools_preview_precedes_tools_update_catchall(self, middleware):
         """POST /tools/preview/{name} must map to tools.preview, not the /tools/[^/]+/
@@ -355,7 +402,7 @@ class TestTokenScopingMiddleware:
             response = await middleware(mock_request, call_next)
 
         assert response.status_code == status.HTTP_403_FORBIDDEN
-        ownership_check.assert_called_once_with(replace_api_path_alias(path), ["team-1"], db=db, _user_email="user@example.com")
+        ownership_check.assert_called_once_with(replace_api_path_alias(path), ["team-1"], db=db, _user_email="user@example.com", method=mock_request.method)
         call_next.assert_not_called()
 
     @pytest.mark.asyncio
@@ -429,6 +476,18 @@ class TestTokenScopingMiddleware:
 
         assert middleware._check_permission_restrictions("/oauth/status/gw1", "GET", [Permissions.TOOLS_READ]) is False
         assert middleware._check_permission_restrictions("/oauth/status", "GET", [Permissions.TOOLS_READ]) is False
+
+    @pytest.mark.asyncio
+    async def test_oauth_token_path_requires_gateway_token_read(self, middleware):
+        """Scoped API tokens require gateways.token_read to retrieve an OAuth access token."""
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", ["gateways.token_read"]) is True
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", ["*"]) is True
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", ["gateways.*"]) is True
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", [Permissions.TOKENS_CREATE]) is False
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", [Permissions.GATEWAYS_READ]) is False
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", [Permissions.GATEWAYS_UPDATE]) is False
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "GET", [Permissions.TOOLS_READ]) is False
+        assert middleware._check_permission_restrictions("/oauth/token/gw1", "POST", [Permissions.TOKENS_CREATE]) is False
 
     @pytest.mark.asyncio
     async def test_other_oauth_paths_still_default_deny(self, middleware):
@@ -606,6 +665,12 @@ class TestTokenScopingMiddleware:
             ("GET", "/a2a/", Permissions.A2A_READ),
             ("GET", "/a2a/agent-1", Permissions.A2A_READ),
             ("GET", "/a2a/agent-1/card", Permissions.A2A_READ),
+            ("POST", "/a2a/agent-1/card", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card/", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card/apply", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card/reject", Permissions.A2A_UPDATE),
+            ("GET", "/a2a/agent-1/stored-card/pending", Permissions.A2A_UPDATE),
+            ("GET", "/a2a/agent-1/stored-card/versions", Permissions.A2A_READ),
             ("POST", "/a2a", Permissions.A2A_CREATE),
             ("POST", "/a2a/", Permissions.A2A_CREATE),
             ("POST", "/a2a/fetch-card", Permissions.A2A_CREATE),
@@ -632,6 +697,11 @@ class TestTokenScopingMiddleware:
         [
             ("GET", "/a2a", Permissions.A2A_CREATE),
             ("GET", "/a2a/agent-1/card", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card", Permissions.A2A_READ),
+            ("POST", "/a2a/agent-1/card", Permissions.A2A_CREATE),
+            ("POST", "/a2a/agent-1/card/apply", Permissions.A2A_READ),
+            ("POST", "/a2a/agent-1/card/reject", Permissions.A2A_CREATE),
+            ("GET", "/a2a/agent-1/stored-card/pending", Permissions.A2A_READ),
             ("POST", "/a2a", Permissions.A2A_READ),
             ("POST", "/a2a/fetch-card", Permissions.A2A_READ),
             ("POST", "/a2a/fetch-card", Permissions.A2A_INVOKE),
@@ -1331,7 +1401,7 @@ class TestTokenScopingMiddleware:
 
             assert result == "success"
             mock_membership.assert_called_once_with(api_payload, db=db)
-            mock_ownership.assert_called_once_with("/servers", ["team-1"], db=db, _user_email="user@example.com")
+            mock_ownership.assert_called_once_with("/servers", ["team-1"], db=db, _user_email="user@example.com", method=mock_request.method)
 
     @pytest.mark.asyncio
     async def test_legacy_token_without_token_use_uses_embedded_teams(self, middleware, mock_request):
@@ -1432,6 +1502,7 @@ class TestTokenScopingMiddleware:
                 ["team-1"],
                 db=db,
                 _user_email="user@example.com",
+                method=mock_request.method,
             )
 
     @pytest.mark.asyncio
@@ -2366,6 +2437,154 @@ def test_check_resource_team_ownership_exception_returns_denied():
     assert middleware._check_resource_team_ownership("/tools/a1b2c3d4", ["team-1"], db=db, _user_email="user@example.com") is ResourceOwnershipResult.DENIED
 
 
+A2A_AGENT_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("PUT", f"/a2a/{A2A_AGENT_ID}"),
+        ("DELETE", f"/a2a/{A2A_AGENT_ID}"),
+        ("POST", f"/a2a/{A2A_AGENT_ID}/state"),
+        ("POST", f"/a2a/{A2A_AGENT_ID}/toggle"),
+        ("PUT", "/a2a/a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f90"),
+        ("POST", f"/admin/a2a/{A2A_AGENT_ID}/edit"),
+        ("POST", f"/admin/a2a/{A2A_AGENT_ID}/state"),
+        ("POST", f"/admin/a2a/{A2A_AGENT_ID}/delete"),
+    ],
+)
+def test_check_resource_team_ownership_a2a_mutation_denies_other_team(method, path):
+    """A token scoped to Team A must not mutate a Team B A2A agent."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+    agent = MagicMock()
+    agent.visibility = "team"
+    agent.team_id = "team-b"
+    db.execute.return_value.scalar_one_or_none.return_value = agent
+
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="owner@example.com", method=method) is ResourceOwnershipResult.DENIED
+    assert middleware._check_resource_team_ownership(path, ["team-b"], db=db, _user_email="owner@example.com", method=method) is ResourceOwnershipResult.ALLOWED
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", f"/a2a/{A2A_AGENT_ID}"),
+        ("GET", f"/a2a/{A2A_AGENT_ID}/card"),
+        ("GET", f"/a2a/{A2A_AGENT_ID}/stored-card/extended"),
+        ("POST", f"/a2a/{A2A_AGENT_ID}/test"),
+        ("POST", f"/a2a/{A2A_AGENT_ID}/tasks/task-1/cancel"),
+        ("POST", f"/a2a/{A2A_AGENT_ID}/tasks/task-1/messages"),
+        ("POST", f"/admin/a2a/{A2A_AGENT_ID}/test"),
+    ],
+)
+def test_check_resource_team_ownership_a2a_non_mutation_routes_skip_lookup(method, path):
+    """Read, test and task routes enforce visibility in the service and keep their 404, so the middleware does not answer first."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="owner@example.com", method=method) is ResourceOwnershipResult.ALLOWED
+    db.execute.assert_not_called()
+
+
+def test_check_resource_team_ownership_a2a_without_method_checks_every_path():
+    """Callers that pass no method keep the strict check on every A2A agent path."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+    agent = MagicMock()
+    agent.visibility = "team"
+    agent.team_id = "team-b"
+    db.execute.return_value.scalar_one_or_none.return_value = agent
+
+    assert middleware._check_resource_team_ownership(f"/a2a/{A2A_AGENT_ID}/card", ["team-a"], db=db, _user_email="owner@example.com") is ResourceOwnershipResult.DENIED
+
+
+def test_check_resource_team_ownership_a2a_agent_visibility_branches():
+    """Cover public, public-only token, private, unknown visibility and missing A2A agents."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+    path = f"/a2a/{A2A_AGENT_ID}"
+    agent = MagicMock()
+    agent.team_id = "team-b"
+    agent.owner_email = "owner@example.com"
+    db.execute.return_value.scalar_one_or_none.return_value = agent
+
+    agent.visibility = "public"
+    assert middleware._check_resource_team_ownership(path, [], db=db, _user_email="user@example.com", method="PUT") is ResourceOwnershipResult.ALLOWED
+
+    agent.visibility = "team"
+    assert middleware._check_resource_team_ownership(path, [], db=db, _user_email="owner@example.com", method="PUT") is ResourceOwnershipResult.DENIED
+
+    agent.visibility = "private"
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="owner@example.com", method="PUT") is ResourceOwnershipResult.ALLOWED
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="other@example.com", method="PUT") is ResourceOwnershipResult.DENIED
+
+    agent.visibility = "mystery"
+    assert middleware._check_resource_team_ownership(path, ["team-b"], db=db, _user_email="owner@example.com", method="PUT") is ResourceOwnershipResult.DENIED
+
+    db.execute.return_value.scalar_one_or_none.return_value = None
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="owner@example.com", method="PUT") is ResourceOwnershipResult.NOT_FOUND
+
+
+@pytest.mark.parametrize("action", ["edit", "state", "delete"])
+def test_check_resource_team_ownership_admin_a2a_routes_deny_other_team(action):
+    """Admin A2A mutation routes are confined to the token's teams."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+    agent = MagicMock()
+    agent.visibility = "team"
+    agent.team_id = "team-b"
+    db.execute.return_value.scalar_one_or_none.return_value = agent
+
+    path = f"/admin/a2a/{A2A_AGENT_ID}/{action}"
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="owner@example.com", method="POST") is ResourceOwnershipResult.DENIED
+
+
+@pytest.mark.parametrize("path", ["/a2a/metrics", "/a2a/my-agent/invoke", "/a2a/invoke", "/a2a/fetch-card", "/a2a"])
+def test_check_resource_team_ownership_a2a_non_id_paths_skip_lookup(path):
+    """Name-addressed and fixed A2A routes carry no agent ID and skip the ID lookup."""
+    middleware = TokenScopingMiddleware()
+    db = MagicMock()
+
+    assert middleware._check_resource_team_ownership(path, ["team-a"], db=db, _user_email="user@example.com") is ResourceOwnershipResult.ALLOWED
+    db.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_team", "expected_status", "reaches_route"),
+    [
+        ("team-a", status.HTTP_403_FORBIDDEN, False),
+        ("team-b", status.HTTP_200_OK, True),
+    ],
+)
+async def test_a2a_update_enforces_token_team_against_agent_row(token_team, expected_status, reaches_route):
+    """PUT /a2a/{id} runs the real ownership path: only a token scoped to the agent's team reaches the route."""
+    middleware = TokenScopingMiddleware()
+    request = _make_request(f"/a2a/{A2A_AGENT_ID}")
+    request.method = "PUT"
+    payload = {"sub": "owner@example.com", "teams": [token_team], "scopes": {"permissions": ["a2a.update"]}}
+
+    agent = MagicMock()
+    agent.visibility = "team"
+    agent.team_id = "team-b"
+    agent.owner_email = "owner@example.com"
+    db = MagicMock()
+    db.execute.return_value.scalar_one_or_none.return_value = agent
+    call_next = AsyncMock(return_value=MagicMock(status_code=status.HTTP_200_OK))
+
+    with (
+        patch.object(middleware, "_extract_token_scopes", return_value=payload),
+        patch.object(middleware, "_check_team_membership", return_value=True),
+        patch("mcpgateway.db.get_db", return_value=iter([db])),
+    ):
+        response = await middleware(request, call_next)
+
+    assert response.status_code == expected_status
+    assert call_next.called is reaches_route
+    db.execute.assert_called_once()
+
+
 def _make_request(path: str = "/servers/server-123") -> MagicMock:
     request = MagicMock(spec=Request)
     request.url.path = path
@@ -2765,3 +2984,64 @@ class TestUnifiedSearchPathScoping:
 
         assert client.get("/v1/search", headers=headers).status_code == 200  # middleware lets it through
         assert client.get("/v1/other", headers=headers).status_code == 403  # control: default-deny still enforced
+
+
+class TestUserIdKeyedTeamResolution:
+    """Team resolution keys on the canonical user_id (#5890).
+
+    Duplicates the session-token truth-table cases with user_id-keyed
+    payloads: the identity passed to the DB layer comes from
+    ``get_user_id(payload)``, with the e-mail argument as fallback.
+    """
+
+    @pytest.mark.asyncio
+    async def test_resolve_session_teams_uses_canonical_user_id(self):
+        """An explicit user_id claim wins over sub/e-mail for DB team resolution."""
+        # First-Party
+        from mcpgateway.auth import resolve_session_teams  # pylint: disable=import-outside-toplevel
+
+        payload = {"user_id": "u-1", "sub": "e@x.test", "token_use": "session"}
+        with patch("mcpgateway.auth._resolve_teams_from_db", new=AsyncMock(return_value=["t1"])) as spy:
+            result = await resolve_session_teams(payload, "e@x.test", {"is_admin": False})
+
+        spy.assert_awaited_once_with("u-1", {"is_admin": False})
+        assert result == ["t1"]
+
+    @pytest.mark.asyncio
+    async def test_revoked_membership_fails_closed(self):
+        """Revoked membership (empty DB teams) yields public-only, never admin bypass."""
+        # First-Party
+        from mcpgateway.auth import resolve_session_teams  # pylint: disable=import-outside-toplevel
+
+        payload = {"user_id": "u-1", "sub": "e@x.test", "token_use": "session"}
+        with patch("mcpgateway.auth._resolve_teams_from_db", new=AsyncMock(return_value=[])) as spy:
+            result = await resolve_session_teams(payload, "e@x.test", {"is_admin": False})
+
+        spy.assert_awaited_once_with("u-1", {"is_admin": False})
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_jwt_teams_intersect(self):
+        """A JWT teams claim narrows the user_id-keyed DB teams to the intersection."""
+        # First-Party
+        from mcpgateway.auth import resolve_session_teams  # pylint: disable=import-outside-toplevel
+
+        payload = {"user_id": "u-1", "sub": "e@x.test", "token_use": "session", "teams": ["t1"]}
+        with patch("mcpgateway.auth._resolve_teams_from_db", new=AsyncMock(return_value=["t1", "t2"])) as spy:
+            result = await resolve_session_teams(payload, "e@x.test", {"is_admin": False})
+
+        spy.assert_awaited_once_with("u-1", {"is_admin": False})
+        assert result == ["t1"]
+
+    @pytest.mark.asyncio
+    async def test_missing_identity_falls_back_to_email_param(self):
+        """A payload without user_id/email/sub uses the e-mail argument (unchanged behavior)."""
+        # First-Party
+        from mcpgateway.auth import resolve_session_teams  # pylint: disable=import-outside-toplevel
+
+        payload = {"token_use": "session"}
+        with patch("mcpgateway.auth._resolve_teams_from_db", new=AsyncMock(return_value=["t1"])) as spy:
+            result = await resolve_session_teams(payload, "e@x.test", {"is_admin": False})
+
+        spy.assert_awaited_once_with("e@x.test", {"is_admin": False})
+        assert result == ["t1"]
