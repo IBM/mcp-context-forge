@@ -2823,6 +2823,18 @@ def test_ollama_provider_defaults_use_native_api():
     assert "OpenAI" not in ollama["description"]
 
 
+def test_bedrock_and_vertex_provider_defaults_use_current_models():
+    """Bedrock and Vertex AI must not prefill models their providers have retired."""
+    defaults = db.LLMProviderType.get_provider_defaults()
+
+    assert defaults[db.LLMProviderType.BEDROCK]["default_model"] == "anthropic.claude-sonnet-5"
+    assert defaults[db.LLMProviderType.GOOGLE_VERTEX]["default_model"] == "gemini-3.8-flash"
+
+    retired = {"anthropic.claude-3-sonnet-20240229-v1:0", "gemini-1.5-pro"}
+    configured = {defaults[db.LLMProviderType.BEDROCK]["default_model"], defaults[db.LLMProviderType.GOOGLE_VERTEX]["default_model"]}
+    assert not retired & configured
+
+
 def test_slug_listeners_gateway_a2a_agent_email_team(monkeypatch):
     monkeypatch.setattr(db, "slugify", lambda s: s.lower().replace(" ", "-"))
 

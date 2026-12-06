@@ -6590,14 +6590,14 @@ class LLMProviderType:
             },
             cls.BEDROCK: {
                 "api_base": "",
-                "default_model": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "default_model": "anthropic.claude-sonnet-5",
                 "supports_model_list": False,
                 "requires_api_key": False,
                 "description": "AWS Bedrock (uses IAM credentials)",
             },
             cls.GOOGLE_VERTEX: {
                 "api_base": "",
-                "default_model": "gemini-1.5-pro",
+                "default_model": "gemini-3.8-flash",
                 "supports_model_list": False,
                 "requires_api_key": False,
                 "description": "Google Vertex AI (uses service account)",
