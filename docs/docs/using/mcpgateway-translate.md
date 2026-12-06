@@ -177,9 +177,12 @@ Connect to a remote streamable HTTP endpoint.
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--response-timeout <seconds>` | How long `POST /mcp` waits for the stdio response before returning `202` | `TOOL_TIMEOUT` (60) |
+| `--response-timeout <seconds>` | How long `POST /mcp` waits for the stdio response. On expiry the request gets a JSON-RPC error carrying its own `id` (`-32603`), never a `202`, so a slow tool fails as a correlated error instead of a false success | `TOOL_TIMEOUT` minus the 10 s connect allowance (50) |
 | `--stateless` | Use stateless mode (no session management) | False |
 | `--jsonResponse` | Return JSON instead of SSE streams | False |
+
+!!! note "Shared stdio child"
+    A longer `--response-timeout` widens the window described in [#7029](https://github.com/IBM/mcp-context-forge/issues/7029): when two clients share one stdio child (stateless mode) and both use the same JSON-RPC `id`, a slower bridge can let one client take the other's response. Use distinct ids per client, or run without `--stateless`, if that matters for your deployment.
 
 ### SSE Options
 

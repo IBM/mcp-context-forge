@@ -166,12 +166,16 @@ try:
 
     DEFAULT_KEEP_ALIVE_INTERVAL = settings.sse_keepalive_interval
     DEFAULT_KEEPALIVE_ENABLED = settings.sse_keepalive_enabled
-    DEFAULT_RESPONSE_TIMEOUT = float(settings.tool_timeout)
+    # The gateway's tool_timeout covers the whole call (connect, write, tool,
+    # response read), so the bridge leaves the same 10 s connect allowance the
+    # HTTP clients below reserve; matching the budget exactly makes both timers
+    # expire together.
+    DEFAULT_RESPONSE_TIMEOUT = max(1.0, float(settings.tool_timeout) - 10.0)
     DEFAULT_SSL_VERIFY = not settings.skip_ssl_verify
 except ImportError:
     DEFAULT_KEEP_ALIVE_INTERVAL = 30
     DEFAULT_KEEPALIVE_ENABLED = True
-    DEFAULT_RESPONSE_TIMEOUT = 60.0
+    DEFAULT_RESPONSE_TIMEOUT = 50.0
     DEFAULT_SSL_VERIFY = True  # Verify SSL by default when config unavailable
 
 KEEP_ALIVE_INTERVAL = DEFAULT_KEEP_ALIVE_INTERVAL  # seconds - from config or fallback to 30
@@ -1072,7 +1076,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         dest="response_timeout",
         type=float,
         default=DEFAULT_RESPONSE_TIMEOUT,
-        help=f"Seconds POST /mcp waits for the stdio response before returning 202 (default: TOOL_TIMEOUT, {DEFAULT_RESPONSE_TIMEOUT:g})",
+        help=f"Seconds POST /mcp waits for the stdio response before returning a JSON-RPC timeout error (default: TOOL_TIMEOUT minus the 10 s connect allowance, {DEFAULT_RESPONSE_TIMEOUT:g})",
     )
     p.add_argument(
         "--stateless",
@@ -2056,16 +2060,18 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
             Returns:
                 Response: A FastAPI Response object.
                     - 200 OK with matched JSON response if correlation succeeds.
-                    - 202 Accepted if no matching response is received in time or for notifications.
+                    - 200 OK with a JSON-RPC error carrying the request id if no
+                      matching response arrives within the response timeout.
+                    - 202 Accepted for notifications.
                     - 400 Bad Request if the payload is not valid JSON.
 
             Example:
                 >>> import httpx
                 >>> response = httpx.post("http://localhost:8000/mcp", json={"id": 123, "method": "ping"})
-                >>> response.status_code in (200, 202)
-                True
-                >>> response.text  # May be the matched JSON or "accepted"
-                '{"id": 123, "result": "pong"}'  # or "accepted"
+                >>> response.status_code
+                200
+                >>> response.text  # The matched JSON or a timeout error object
+                '{"id": 123, "result": "pong"}'
             """
             # Read and validate JSON
             body = await request.body()
@@ -2077,15 +2083,15 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
             # Forward raw newline-delimited JSON to stdio
             if not stdio:
                 raise RuntimeError("Stdio endpoint not available")
-            await stdio.send(body.decode().rstrip() + "\n")
+            is_request = isinstance(obj, dict) and "id" in obj
+            queue = pubsub.subscribe() if is_request and pubsub else None
+            try:
+                # Subscribe before send: drain() can yield inside send(), and a
+                # fast reply published before anyone is listening is dropped forever.
+                await stdio.send(body.decode().rstrip() + "\n")
 
-            # If it's a request (has an id) -> attempt to correlate response from stdio
-            if isinstance(obj, dict) and "id" in obj:
-                if not pubsub:
-                    return PlainTextResponse("accepted", status_code=status.HTTP_202_ACCEPTED)
-
-                queue = pubsub.subscribe()
-                try:
+                # If it's a request (has an id) -> attempt to correlate response from stdio
+                if queue is not None:
                     deadline = asyncio.get_event_loop().time() + response_timeout
                     remaining = max(0.0, deadline - asyncio.get_event_loop().time())
                     while remaining > 0:
@@ -2110,14 +2116,25 @@ async def _run_multi_protocol_server(  # pylint: disable=too-many-positional-arg
 
                         remaining = max(0.0, deadline - asyncio.get_event_loop().time())
 
-                    # timeout -> accept and return 202
-                    return PlainTextResponse("accepted (no response yet)", status_code=status.HTTP_202_ACCEPTED)
-                finally:
-                    if pubsub:
-                        pubsub.unsubscribe(queue)
+                    # A request must never be answered with 202: that is out of
+                    # spec and reads as a successful call. Report the timeout as
+                    # a JSON-RPC error carrying the request id instead.
+                    return ORJSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": obj.get("id"),
+                            "error": {
+                                "code": -32603,
+                                "message": f"stdio did not answer within {response_timeout:g}s",
+                            },
+                        }
+                    )
 
-            # Notification -> return 202
-            return PlainTextResponse("accepted", status_code=status.HTTP_202_ACCEPTED)
+                # Notification -> return 202
+                return PlainTextResponse("accepted", status_code=status.HTTP_202_ACCEPTED)
+            finally:
+                if queue is not None and pubsub is not None:
+                    pubsub.unsubscribe(queue)
 
         # ASGI wrapper to route GET/other /mcp scopes to streamable_manager.handle_request
         async def mcp_asgi_wrapper(scope: Scope, receive: Receive, send: Send) -> None:
