@@ -100,7 +100,7 @@ from mcpgateway.common.validators import SecurityValidator, url_scheme_allowed
 from mcpgateway.config import get_settings, SecurityConfigurationError, settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import refresh_slugs_on_startup, SessionLocal
+from mcpgateway.db import fresh_db_session, refresh_slugs_on_startup, SessionLocal
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.deprecations import VALIDATION_MIDDLEWARE_DEPRECATION_MESSAGE
 from mcpgateway.handlers.sampling import SamplingError, SamplingHandler
@@ -203,6 +203,7 @@ from mcpgateway.schemas import (
     ToolUpdate,
 )
 from mcpgateway.services.a2a_card_import import fetch_agent_card
+from mcpgateway.services.a2a_protocol import format_sse_error, is_streaming_method
 from mcpgateway.services.a2a_server_service import A2AServerService
 from mcpgateway.services.a2a_service import (
     A2AAgentError,
@@ -6344,6 +6345,119 @@ async def invoke_a2a_agent_by_id(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+# A streaming A2A method answers with an event stream. A comment frame is emitted on
+# this interval while the agent is quiet, so a proxy or load balancer does not tear
+# down an idle connection in the middle of an answer.
+_A2A_STREAM_KEEPALIVE_SECONDS = 15.0
+_A2A_STREAM_QUEUE_MAX = 256
+_A2A_STREAM_DONE = object()
+
+
+def _client_accepts_a2a_stream(request: Request) -> bool:
+    """Report whether the client asked for an event stream.
+
+    A2A answers a streaming method with ``text/event-stream`` by default, so a
+    client that sends no ``Accept`` header gets a stream. ``Accept:
+    application/json`` is the explicit opt-out that keeps the previous
+    single-body behaviour for clients that cannot read SSE.
+
+    Args:
+        request: The inbound request.
+
+    Returns:
+        bool: True when the reply should be sent as an event stream.
+    """
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        return True
+    return "application/json" not in accept
+
+
+def _a2a_streaming_response(
+    *,
+    agent_name: str,
+    body: Dict[str, Any],
+    request_id: Any,
+    context: Dict[str, Any],
+) -> StreamingResponse:
+    """Relay an A2A agent's reply to the client as it is produced.
+
+    ``invoke_agent`` runs in a background task and pushes each chunk onto a queue;
+    this generator drains it. Keeping the two apart means the invocation keeps
+    running -- and keeps persisting its task and metrics -- while the client is
+    slow, and that a client disconnect cancels the upstream request instead of
+    orphaning it.
+
+    Args:
+        agent_name: Name of the agent to invoke.
+        body: The raw JSON-RPC request body.
+        request_id: JSON-RPC id to echo back on in-band errors.
+        context: Authentication and request context for the invocation.
+
+    Returns:
+        StreamingResponse: The relayed event stream.
+    """
+    queue: asyncio.Queue = asyncio.Queue(maxsize=_A2A_STREAM_QUEUE_MAX)
+
+    async def sink(chunk: bytes) -> None:
+        """Forward one chunk from the agent to the relayed stream.
+
+        Args:
+            chunk: Bytes received from the agent.
+        """
+        await queue.put(chunk)
+
+    async def pump() -> None:
+        """Invoke the agent and stream its reply into the queue."""
+        try:
+            # The request-scoped session is closed once this route returns, so
+            # the relay opens its own session for task persistence and metrics.
+            with fresh_db_session() as db:
+                await a2a_service.invoke_agent(db, agent_name, body, interaction_type="query", stream_sink=sink, **context)
+        except A2AAgentNotFoundError as e:
+            logger.warning(f"A2A agent not found while streaming: {e}")
+            await queue.put(format_sse_error(-32001, str(e), request_id))
+        except A2AAgentError as e:
+            logger.warning(f"A2A agent error while streaming: {e}")
+            await queue.put(format_sse_error(-32603, str(e), request_id))
+        except Exception as e:
+            # The response headers are already on the wire, so a failure can only
+            # be reported in-band rather than as an HTTP status.
+            logger.error(f"Unexpected error streaming from A2A agent: {e}", exc_info=True)
+            await queue.put(format_sse_error(-32603, "Internal server error", request_id))
+        finally:
+            await queue.put(_A2A_STREAM_DONE)
+
+    async def relay() -> AsyncIterator[bytes]:
+        """Yield the agent's chunks, keeping the connection alive while it is quiet.
+
+        Yields:
+            bytes: Chunks to send to the client.
+        """
+        task = asyncio.create_task(pump())
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=_A2A_STREAM_KEEPALIVE_SECONDS)
+                except asyncio.TimeoutError:
+                    yield b": keepalive\n\n"
+                    continue
+                if item is _A2A_STREAM_DONE:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    return StreamingResponse(
+        relay(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @a2a_router.post("/{agent_name}/jsonrpc", response_model=A2AJsonRpcResponse, response_model_exclude_unset=True)
 @require_permission("a2a.invoke")
 async def invoke_a2a_agent_jsonrpc(
@@ -6504,6 +6618,13 @@ async def invoke_a2a_agent_jsonrpc(
 
         # Extract authentication and request context (shared with /invoke endpoint)
         context = _extract_a2a_request_context(request, user)
+
+        # A streaming method is answered with an event stream. Relay the agent's
+        # own frames instead of buffering the whole reply and returning it as a
+        # single JSON body once the agent has finished.
+        if is_streaming_method(method) and _client_accepts_a2a_stream(request):
+            logger.debug(f"User {safe_log_user(user)} streaming A2A agent '{agent_name}' via JSON-RPC passthrough with method '{method}'")
+            return _a2a_streaming_response(agent_name=agent_name, body=body, request_id=request_id, context=context)
 
         # Wrap the JSON-RPC request in ContextForge's internal format
         # The full JSON-RPC request becomes the parameters

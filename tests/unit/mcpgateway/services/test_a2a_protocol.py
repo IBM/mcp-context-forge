@@ -24,8 +24,11 @@ from mcpgateway.services.a2a_protocol import (
     aggregate_a2a_stream,
     build_a2a_jsonrpc_request,
     decode_sse_event,
+    format_sse_error,
+    format_sse_frame,
     is_event_stream,
     is_jsonrpc_a2a_agent,
+    is_streaming_method,
     is_v1_a2a_protocol,
     normalize_a2a_method,
     normalize_a2a_params,
@@ -1337,3 +1340,45 @@ class TestAggregateA2aStream:
         ]
         result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
         assert [artifact["artifactId"] for artifact in result["artifacts"]] == ["b", "a"]
+
+
+# ── is_streaming_method ────────────────────────────────────────────────────
+
+
+class TestIsStreamingMethod:
+    """A method is streaming when the agent answers it with an event stream."""
+
+    @pytest.mark.parametrize("method", ["message/stream", "SendStreamingMessage", "tasks/resubscribe", "  Message/Stream  "])
+    def test_streaming_methods_are_recognised(self, method):
+        """Both the 0.x and 1.x spellings of a streaming method are recognised."""
+        assert is_streaming_method(method) is True
+
+    @pytest.mark.parametrize("method", ["message/send", "SendMessage", "tasks/get", "GetTask", "", None])
+    def test_single_body_methods_are_not_streaming(self, method):
+        """A method that answers with one JSON body is never treated as streaming."""
+        assert is_streaming_method(method) is False
+
+
+# ── format_sse_frame / format_sse_error ────────────────────────────────────
+
+
+class TestFormatSseFrames:
+    """Frames put a JSON payload onto the wire in SSE form."""
+
+    def test_frame_is_data_prefixed_and_blank_line_terminated(self):
+        """The frame ends with the blank line that terminates an SSE event."""
+        assert format_sse_frame({"a": 1}) == b'data: {"a":1}\n\n'
+
+    def test_frame_round_trips_through_the_parser(self):
+        """A frame the gateway emits is a frame the gateway can read back."""
+        payload = {"jsonrpc": "2.0", "id": 3, "result": {"taskId": "t-1"}}
+        assert parse_sse_events(format_sse_frame(payload).decode().splitlines()) == [payload]
+
+    def test_error_frame_carries_the_code_and_id(self):
+        """An in-band error keeps the JSON-RPC code and echoes the request id."""
+        frame = format_sse_error(-32001, "gone", 7)
+        assert frame == b'data: {"jsonrpc":"2.0","error":{"code":-32001,"message":"gone"},"id":7}\n\n'
+
+    def test_error_frame_omits_id_for_a_notification(self):
+        """A notification has no id, so the error frame must not invent one."""
+        assert b'"id"' not in format_sse_error(-32603, "boom")

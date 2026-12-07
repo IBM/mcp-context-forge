@@ -822,10 +822,12 @@ def aggregate_a2a_stream(
         Dict[str, Any]: JSON-RPC envelope wrapping the aggregated Task or Message.
 
     Examples:
-        >>> aggregate_a2a_stream([], request_id=7)["result"]["status"]["state"]
+        >>> aggregate_a2a_stream([], request_id=7)["result"]["task"]["status"]["state"]
         'completed'
         >>> aggregate_a2a_stream([], request_id=7)["id"]
         7
+        >>> aggregate_a2a_stream([], request_id=7, protocol_version="0.3")["result"]["status"]["state"]
+        'completed'
     """
     message: Optional[Dict[str, Any]] = None
     task_id: Optional[str] = None
@@ -919,3 +921,80 @@ def aggregate_a2a_stream(
         # same agent answers with two different shapes depending on the method.
         result = {"task": result}
     return {"jsonrpc": "2.0", "result": result, "id": request_id}
+
+
+# JSON-RPC methods that answer with an event stream. The A2A specification names
+# the streaming method ``message/stream``; the gRPC-derived SDKs spell it
+# ``SendStreamingMessage``, and ``tasks/resubscribe`` is the streaming
+# counterpart of ``tasks/get``. The gateway forwards whichever spelling the
+# client used, so every alias has to be recognized here.
+STREAMING_A2A_METHODS = frozenset({"message/stream", "sendstreamingmessage", "tasks/resubscribe"})
+
+
+def is_streaming_method(method: Optional[str]) -> bool:
+    """Report whether a JSON-RPC method is answered with an event stream.
+
+    Args:
+        method: The JSON-RPC ``method`` value from the inbound request.
+
+    Returns:
+        bool: True when the agent replies with ``text/event-stream``.
+
+    Examples:
+        >>> is_streaming_method("message/stream")
+        True
+        >>> is_streaming_method("SendStreamingMessage")
+        True
+        >>> is_streaming_method("tasks/resubscribe")
+        True
+        >>> is_streaming_method("message/send")
+        False
+        >>> is_streaming_method(None)
+        False
+    """
+    return str(method or "").strip().lower() in STREAMING_A2A_METHODS
+
+
+def format_sse_frame(payload: Any) -> bytes:
+    r"""Encode one JSON payload as an SSE ``data:`` frame.
+
+    Used to put a reply that arrived as a single JSON body onto a stream, and to
+    report an error once the response headers have already been sent.
+
+    Args:
+        payload: JSON-serializable object to send.
+
+    Returns:
+        bytes: The frame, terminated by the blank line that ends an SSE event.
+
+    Examples:
+        >>> format_sse_frame({"a": 1})
+        b'data: {"a":1}\n\n'
+    """
+    return b"data: " + orjson.dumps(payload) + b"\n\n"
+
+
+def format_sse_error(code: int, message: str, request_id: Any = None) -> bytes:
+    r"""Encode a JSON-RPC error as an SSE frame.
+
+    A streaming response commits its ``200`` status and headers with the first
+    byte, so a failure discovered afterwards can only be reported in-band.
+
+    Args:
+        code: JSON-RPC error code.
+        message: Human-readable error message.
+        request_id: JSON-RPC id to echo back; omitted for notifications.
+
+    Returns:
+        bytes: The frame, terminated by the blank line that ends an SSE event.
+
+    Examples:
+        >>> format_sse_error(-32001, "gone", 7)
+        b'data: {"jsonrpc":"2.0","error":{"code":-32001,"message":"gone"},"id":7}\n\n'
+        >>> b'"id"' in format_sse_error(-32603, "boom")
+        False
+    """
+    error: Dict[str, Any] = {"jsonrpc": "2.0", "error": {"code": code, "message": message}}
+    if request_id is not None:
+        error["id"] = request_id
+    return format_sse_frame(error)
