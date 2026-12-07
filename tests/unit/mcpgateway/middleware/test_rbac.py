@@ -29,7 +29,7 @@ def _restore_real_rbac_decorators():
     """Reload rbac module to restore real decorator functions from source code.
 
     e2e tests (test_main_apis.py, test_oauth_protected_resource.py) replace
-    rbac.require_permission/require_admin_permission/require_any_permission
+    rbac.require_permission/require_any_permission
     with noop_decorator at module level without cleanup.  Under xdist, when
     these e2e modules land on the same worker, the decorators stay permanently
     patched as no-ops, causing 14 test failures here (DID NOT RAISE / 0 calls).
@@ -299,22 +299,6 @@ async def test_require_permission_public_only_token_denies_admin_permission(monk
 
 
 @pytest.mark.asyncio
-async def test_require_admin_permission_granted(monkeypatch):
-    async def dummy_func(user=None):
-        return "admin-ok"
-
-    mock_db = MagicMock()
-    mock_user = {"email": "user@example.com", "db": mock_db}
-    mock_perm_service = AsyncMock()
-    mock_perm_service.check_admin_permission.return_value = True
-    monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
-
-    decorated = rbac.require_admin_permission()(dummy_func)
-    result = await decorated(user=mock_user)
-    assert result == "admin-ok"
-
-
-@pytest.mark.asyncio
 async def test_require_any_permission_granted(monkeypatch):
     async def dummy_func(user=None):
         return "any-ok"
@@ -426,27 +410,6 @@ async def test_permission_checker_has_admin_permission_passes_token_teams_fresh_
 
     assert result is True
     assert mock_perm_service.check_admin_permission.call_args.kwargs["token_teams"] == ["team-a"]
-
-
-@pytest.mark.asyncio
-async def test_require_admin_permission_forwards_token_teams(monkeypatch):
-    """require_admin_permission decorator forwards token_teams from user_context."""
-    mock_db = MagicMock()
-    mock_perm_service = AsyncMock()
-    mock_perm_service.check_admin_permission.return_value = False
-    monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
-
-    @rbac.require_admin_permission()
-    async def dummy_endpoint(user=None):
-        return "ok"
-
-    user_ctx = {"email": "user@example.com", "db": mock_db, "token_teams": []}
-
-    with pytest.raises(HTTPException) as exc_info:
-        await dummy_endpoint(user=user_ctx)
-
-    assert exc_info.value.status_code == 403
-    mock_perm_service.check_admin_permission.assert_called_once_with("user@example.com", token_teams=[])
 
 
 # ============================================================================
@@ -1375,27 +1338,6 @@ async def test_require_permission_fresh_db_session(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_require_admin_permission_fresh_db_session(monkeypatch):
-    """require_admin_permission uses fresh_db_session when no db (lines 564-566)."""
-
-    async def dummy_func(user=None):
-        return "admin-fresh-ok"
-
-    mock_user = {"email": "admin@test.com"}  # No 'db' key
-    mock_perm_service = AsyncMock()
-    mock_perm_service.check_admin_permission.return_value = True
-    monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
-
-    mock_db = MagicMock()
-    with patch("mcpgateway.middleware.rbac.fresh_db_session", _make_fresh_db(mock_db)):
-        decorated = rbac.require_admin_permission()(dummy_func)
-        result = await decorated(user=mock_user)
-
-    assert result == "admin-fresh-ok"
-    mock_perm_service.check_admin_permission.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_require_any_permission_fresh_db_session(monkeypatch):
     """require_any_permission uses fresh_db_session when no db (lines 671-686)."""
 
@@ -1785,25 +1727,6 @@ async def test_require_permission_denied(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_require_admin_permission_denied(monkeypatch):
-    """require_admin_permission raises 403 when denied (lines 569-570)."""
-
-    async def dummy_func(user=None):
-        return "should-not-reach"
-
-    mock_db = MagicMock()
-    mock_user = {"email": "user@test.com", "db": mock_db}
-    mock_perm_service = AsyncMock()
-    mock_perm_service.check_admin_permission.return_value = False
-    monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
-
-    decorated = rbac.require_admin_permission()(dummy_func)
-    with pytest.raises(HTTPException) as exc:
-        await decorated(user=mock_user)
-    assert exc.value.status_code == status.HTTP_403_FORBIDDEN
-
-
-@pytest.mark.asyncio
 async def test_require_any_permission_denied(monkeypatch):
     """require_any_permission raises 403 when all denied (lines 689-690)."""
 
@@ -1830,19 +1753,6 @@ async def test_require_permission_no_user_context():
         return "should-not-reach"
 
     decorated = rbac.require_permission("tools.read")(dummy_func)
-    with pytest.raises(HTTPException) as exc:
-        await decorated(user=None)
-    assert exc.value.status_code == status.HTTP_401_UNAUTHORIZED
-
-
-@pytest.mark.asyncio
-async def test_require_admin_permission_no_user_context():
-    """require_admin_permission raises 401 when no valid user context (line 554)."""
-
-    async def dummy_func(user=None):
-        return "should-not-reach"
-
-    decorated = rbac.require_admin_permission()(dummy_func)
     with pytest.raises(HTTPException) as exc:
         await decorated(user=None)
     assert exc.value.status_code == status.HTTP_401_UNAUTHORIZED

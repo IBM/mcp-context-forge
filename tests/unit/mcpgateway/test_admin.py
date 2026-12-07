@@ -28923,7 +28923,6 @@ class TestTransferGatewayOwnership:
     def allow_permission(self, monkeypatch):
         mock_perm_service = MagicMock()
         mock_perm_service.check_permission = AsyncMock(return_value=True)
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=True)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=True))
@@ -29009,9 +29008,9 @@ class TestTransferGatewayOwnership:
 
     @pytest.mark.asyncio
     async def test_transfer_gateway_ownership_non_admin_denied(self, monkeypatch, mock_db):
-        """require_admin_permission() must block non-admin callers with 403."""
+        """Callers without admin.user_management get 403."""
         mock_perm_service = MagicMock()
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=False)
+        mock_perm_service.check_permission = AsyncMock(return_value=False)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=False))
