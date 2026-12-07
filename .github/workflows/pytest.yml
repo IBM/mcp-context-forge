@@ -152,6 +152,11 @@ jobs:
             --compare-branch=origin/${{ github.base_ref }} \
             --fail-under=90
 
+      - name: 🧪  Run isolated REST gateway regressions
+        run: |
+          uv run --extra plugins --extra llmchat rstest -n 0 \
+            tests/live_gateway/e2e/test_rest_non_json_output_schema_e2e.py
+
       # -----------------------------------------------------------
       # 4️⃣  Run doctests (fail under 30% coverage)
       # -----------------------------------------------------------

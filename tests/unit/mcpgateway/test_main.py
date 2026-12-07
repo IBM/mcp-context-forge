@@ -348,6 +348,17 @@ def test_main_registers_otel_request_middleware_when_tracing_is_enabled():
     assert main_module.OpenTelemetryRequestMiddleware in middleware_classes
 
 
+def test_main_app_passes_fastapi_telemetry_config():
+    """The main app passes FASTAPI_TELEMETRY_CONFIG to FastAPI."""
+    # First-Party
+    import mcpgateway.main as main_module
+    from mcpgateway.observability import FASTAPI_TELEMETRY_CONFIG
+
+    telemetry = main_module.app._telemetry  # pylint: disable=protected-access
+    applied = {key: telemetry.get(key) for key in FASTAPI_TELEMETRY_CONFIG}
+    assert applied == FASTAPI_TELEMETRY_CONFIG, f"main.app does not pass FASTAPI_TELEMETRY_CONFIG to FastAPI(telemetry=...). Applied values: {applied}"
+
+
 def test_get_csp_nonce_from_request_with_none():
     """Test get_csp_nonce_from_request returns empty string when request is None."""
     # First-Party
@@ -3426,7 +3437,7 @@ class TestRPCEndpoints:
             request_headers=ANY,
             app_user_email="test_user@example.com",  # Updated: now uses email from JWT/RBAC
             user_email="test_user@example.com",
-            token_teams=[],
+            token_teams=None,
             jwt_teams_claim=None,
             server_id=None,
             plugin_context_table=None,
@@ -3981,6 +3992,24 @@ class TestRPCEndpoints:
         body = response.json()
         assert "error" in body
         assert body["error"]["code"] == -32601  # Method not found (Tool not found)
+
+    @pytest.mark.parametrize("method", ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"])
+    @patch("mcpgateway.main.tool_service.invoke_tool", new_callable=AsyncMock)
+    def test_rpc_tasks_methods_return_method_not_found(self, mock_invoke, method, test_client, auth_headers):
+        """The gateway does not advertise ``tasks``, so every ``tasks/*`` method returns -32601."""
+        # First-Party
+        from mcpgateway.services.tool_service import ToolNotFoundError
+
+        mock_invoke.side_effect = ToolNotFoundError(f"Tool not found: {method}")
+
+        req = {"jsonrpc": "2.0", "id": f"{method}-unsupported", "method": method, "params": {"id": "task-1"}}
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["jsonrpc"] == "2.0"
+        assert body["id"] == f"{method}-unsupported"
+        assert body["error"]["code"] == -32601
 
     def test_rpc_elicitation_disabled(self, test_client, auth_headers, monkeypatch):
         """Test elicitation/create JSON-RPC when feature disabled."""
@@ -8006,3 +8035,19 @@ class TestTokenExchangeActorRestDenyPaths:
         stored = self._stored_oauth_config(gateway_id)
         assert stored["actor"]["client_id"] == "contextforge"
         assert stored["actor"]["client_secret"] != "actor-plain-secret"  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize("method", ["post", "put"])
+@pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+def test_gateway_routes_forward_scope_and_map_denial(test_client, auth_headers, monkeypatch, method, scope):
+    """Forward normalized scope on both gateway write routes."""
+    from mcpgateway import main as module
+
+    monkeypatch.setattr(module, "get_scoped_resource_access_context", lambda request, user: ("test@example.com", scope))
+    service = AsyncMock(side_effect=PermissionError("Configuration rejected"))
+    monkeypatch.setattr(module.gateway_service, "register_gateway" if method == "post" else "update_gateway", service)
+    path = "/gateways/" if method == "post" else "/gateways/gateway-id"
+    response = getattr(test_client, method)(path, json={"name": "gateway", "url": "http://example.com", "visibility": "public"}, headers=auth_headers)
+    assert response.status_code == 403, response.text
+    service.assert_awaited_once()
+    assert service.call_args.kwargs["token_teams"] == scope

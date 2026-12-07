@@ -9,8 +9,32 @@
 
 ## [Unreleased]
 
-=======
+### Changed
 
+- **Breaking: a changed Agent Card waits for apply or reject** ([#7661](https://github.com/IBM/mcp-context-forge/issues/7661)) - `POST /a2a/{agent_id}/card` no longer stores a changed card as the current card. The response `status` is now `pending` instead of `updated`. `version` is the applied version, `pendingVersion` is the new version, and `changedKeys` lists dotted paths such as `capabilities.streaming` instead of top-level keys. The refresh also clears `unverified` and `drifted` as described in the A2A guide, so the route does not only read the agent row. This is deliberate: a changed card must not become current without a decision, because the card controls how the gateway calls the agent. Clients that read `updated` must read `pending` and call `POST /a2a/{agent_id}/card/apply` with `{"version": N}`, or `POST /a2a/{agent_id}/card/reject`. `GET /a2a/{agent_id}/stored-card/pending` returns the pending card beside the current card. `GET /a2a/{agent_id}/stored-card/versions` and `stored-card?version=N` read applied versions. Apply updates `endpoint_url`, `protocol_version`, `capabilities` and `skills`, runs the UAID allowlist check, updates the linked tool, and refuses an endpoint on another origin when the agent has credentials. A failed database write returns 500. The agent read has the new fields `drifted` and `unverified`. The extended card is outside the pending flow. The gateway stores it at once and keeps the newest `A2A_CARD_RETAINED_VERSIONS` rows. New settings: `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10), `A2A_CARD_SYNC_ENABLED` (default `false`) and `A2A_CARD_SYNC_INTERVAL` (60 to 604800 seconds, default 3600). Alembic revision `c4e8a1d7f2b9` adds `a2a_agent_cards.status`, a unique index for one pending public card per agent, `a2a_agents.drifted` and `a2a_agents.unverified`. Its downgrade deletes every card that is not applied.
+
+### Fixed
+
+- **Outbound DNS address fallback** ([#7407](https://github.com/IBM/mcp-context-forge/issues/7407)) - OAuth token requests, LLM completions, cross-gateway A2A calls, and SSE health checks try all validated addresses after connection failures. Each attempt preserves the validated Host header and TLS hostname. Certificate verification failures stop immediately. Streaming requests retry connection setup only, without replaying caller, response-read, or cleanup failures. Each helper requires a client isolated to one validated hostname. A2A invocation through `a2a_protocol.py`, dynamic client registration, OpenAPI fetching, and REST tool invocation remain single-address paths. `PinnedTarget.pin()` now emits `DeprecationWarning`.
+
+- **Gateway configuration handling** - New client TLS file references require platform administrator access.
+  Inline PEM remains available. Unrelated edits preserve stored configuration.
+
+- **Gateway authentication header passthrough** - ContextForge excludes its inbound authentication header from caller passthrough.
+  The shared merge preserves base `Authorization` even with overwrite enabled. For eligible calls, the merge consumes
+  `X-Upstream-Authorization` and sends it under the `Authorization` name only.
+  New REST tool writes normalize `auth_type=none` to no auth. Existing tools stored with `none` can still forward a
+  distinct downstream `Authorization` when `AUTH_HEADER_NAME` uses a different name.
+
+- **CEL sandbox rebuild no longer races the per-call timeout.** After a runaway expression gets its worker killed, the replacement pool now starts and warms its workers before taking the next call, as the pool already did at startup. The first call after a kill no longer spends its own budget on process creation, which made the recovery test flaky on loaded CI runners. The warm-up runs outside the pool's state lock, so a slow rebuild never delays shutdown or a concurrent timeout. Killing a worker no longer lets the executor fork a replacement mid-shutdown, which could leave an orphaned worker that wedged interpreter exit.
+- **Validate A2A agent plugin binding mode, priority, on_error, and plugin_id** ([#7590](https://github.com/IBM/mcp-context-forge/issues/7590)) - Behavior change: `POST /v1/a2a-agents/plugin-bindings` now rejects previously accepted inputs. `mode` is typed as `A2AAgentPluginBindingMode` (`enforce`, `enforce_ignore_error`, `permissive`, `disabled` — the four values `_LEGACY_MODE_TO_PLUGIN_MODE` can apply). `on_error` is restricted to `fail`/`ignore`/`disable`, and `priority` is bounded to 1–1000. Unknown `mode`/`on_error`/`priority` values such as `report` now return 422. When the plugin catalog is available, an unknown `plugin_id` is rejected with 400 and nothing is stored. Clients that re-POST an older binding with a free-form `mode`, an out-of-range `priority`, an invalid `on_error`, or an unknown `plugin_id` now fail instead of storing a row that cannot run. Validation is skipped when the plugin manager is not initialized or plugins are disabled. The admin form uses the same request schema and sets the priority input to `min="1"` `max="1000"`. Rows stored earlier with an unmapped `mode` are left in place and run with `mode=None`; a warning is logged when such a row is applied. Operators can find those rows with `SELECT id, team_id, agent_name, plugin_id, mode FROM a2a_agent_plugin_bindings WHERE mode NOT IN ('enforce', 'enforce_ignore_error', 'permissive', 'disabled');` and update or delete them.
+
+- **Admin UI encodes user fields in HTML fragments** - The user edit form encodes the full name, email, and update URL. Team member and join request messages encode member emails and error text.
+- **Virtual-server reads include disabled tools, resources, and prompts** - `ServerRead` (`GET /servers`, `GET /servers/{id}`, and the Admin UI) includes disabled attachments in these lists so edit forms can preserve them. Invocation listings such as `list_server_tools(include_inactive=False)` exclude disabled components. Check each component's `enabled` state before counting it as active.
+- **A2A tools and virtual servers** - Tool calls respect `MCPGATEWAY_A2A_ENABLED` and the caller's agent access.
+  Virtual server responses list enabled agents within the caller's scope. An explicit API list replaces the caller-visible associations, including disabled ones.
+  Register an agent to create its derived tool. Manual A2A tool creation is rejected.
+  An update may repeat the existing A2A integration type. Valid requests that change agent-managed tool fields receive HTTP 400. Update the agent to change those fields.
 - **Configuration imports and exports omit credentials** - Exports omit recognized credentials. Import ignores credentials in older files.
   Configure credentials again after restoring into an empty registry. A gateway that needs credentials stays pending.
   The CLI removes `--rekey-secret`, and the import API rejects `rekey_secret` with HTTP 400.
@@ -24,6 +48,9 @@
   Review each issuer with unrestricted administrator credentials, then approve the reviewed server version through
   `POST /servers/{server_id}/oauth/approve` or the Admin UI review action. Unrelated edits do not approve settings.
   See [OAuth approval and upgrade steps](docs/docs/manage/sso.md#virtual-server-oauth-approval-and-upgrades).
+- **Instana 3.12 to 3.19 no longer return HTTP 500 for `traceparent`** ([#7696](https://github.com/IBM/mcp-context-forge/issues/7696)) - Instana Python 3.12 to 3.19
+  raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
+  the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 
 ### Fixed
 
@@ -223,6 +250,7 @@ Release 1.1.2 adds **MCP subscriptions**, **A2A Agent Cards**, **AWS Signature V
 - **Stale catalog lists after writes** ([#6571](https://github.com/IBM/mcp-context-forge/issues/6571)) - Resource, prompt, and server create, gateway update, delete, and ownership transfer, import team assignment, and gRPC service tool changes now invalidate the registry cache. Before, lists stayed stale for up to the cache TTL.
 
 - **Debounced upstream `list_changed` no longer dropped** ([#6571](https://github.com/IBM/mcp-context-forge/issues/6571)) - An upstream `list_changed` notification inside the 5-second debounce window now schedules one trailing refresh. Before, the gateway dropped the notification and missed the change.
+- **One OTEL server span per request** ([#7607](https://github.com/IBM/mcp-context-forge/issues/7607)) - With FastAPI 0.142.0 or later and gateway OTEL tracing on, requests to gateway-traced paths such as `/rpc`, `/mcp`, `/servers/<id>/mcp` and A2A invoke had 2 sibling `SERVER` spans: one from `OpenTelemetryRequestMiddleware` and one from FastAPI native tracing. FastAPI now skips its span on those paths. They keep the gateway span and lose the `fastapi.dependencies`, `fastapi.endpoint` and `fastapi.serialization` child spans. Other routes, and all routes when gateway tracing is off, keep the FastAPI span. The minimum FastAPI version is now 0.142.0.
 
 - **Team scope in audit records** ([#7212](https://github.com/IBM/mcp-context-forge/pull/7212)) - Use the persisted resource team for team-scoped audit events.
 

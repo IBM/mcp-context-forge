@@ -78,6 +78,7 @@ from mcpgateway.config_sections import (
     TransportSettings,
 )
 from mcpgateway.utils.origin import is_exact_https_origin
+from mcpgateway.utils.sigv4_names import SIGV4_REDACT_NAMES
 
 # Only configure basic logging if no handlers exist yet
 # This prevents conflicts with LoggingService while ensuring config logging works
@@ -2535,19 +2536,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     siem_export_consumer_group: str = Field(default="siem-exporters", description="Redis consumer group name for SIEM workers")
     siem_export_url_allowlist: List[str] = Field(default_factory=list, description="Optional outbound destination URL allowlist (hostnames or URL prefixes)")
     siem_export_redact_fields: List[str] = Field(
-        default_factory=lambda: [
-            "user_email",
-            "authorization",
-            "token",
-            "password",
-            "secret",
-            "api_key",
-            "secret_access_key",
-            "session_token",
-            "x-amz-security-token",
-            "x-amz-signature",
-            "x-amz-credential",
-        ],
+        default_factory=lambda: ["user_email", "authorization", "token", "password", "secret", "api_key", *SIGV4_REDACT_NAMES],
         description="Fields to redact before exporting events",
     )
     siem_destinations: List[Dict[str, Any]] = Field(default_factory=list, description="SIEM destination configuration (JSON list)")
@@ -3242,6 +3231,25 @@ class Settings(  # pylint: disable=too-many-ancestors
         description="Minimum seconds between Agent Card re-fetches of one agent, per gateway worker (default: 30). 0 disables the limit",
     )
 
+    a2a_card_retained_versions: int = Field(
+        default=10,
+        ge=1,
+        le=1000,
+        description="Superseded and rejected Agent Card versions kept per agent, each status counted on its own. Older ones are deleted. Applied and pending versions are never deleted (default: 10)",
+    )
+
+    a2a_card_sync_enabled: bool = Field(
+        default=False,
+        description="Re-fetch the Agent Cards of registered agents on a schedule. A changed card becomes a pending version and is never applied (default: false)",
+    )
+
+    a2a_card_sync_interval: int = Field(
+        default=3600,
+        ge=60,
+        le=604800,
+        description="Seconds between scheduled Agent Card re-syncs, run on the primary worker (default: 3600)",
+    )
+
     # Redis Parser Configuration (ADR-026)
     # hiredis C parser provides up to 83x faster response parsing for large responses
     redis_parser: Literal["auto", "hiredis", "python"] = Field(
@@ -3385,9 +3393,26 @@ class Settings(  # pylint: disable=too-many-ancestors
     )
     otel_copy_resource_attrs_to_spans: bool = Field(default=False, description="Copy selected OTEL resource attributes onto spans")
     otel_redact_fields: str = Field(
-        default=(
-            "password,secret,token,api_key,authorization,credential,auth_value,access_token,refresh_token,auth_token,client_secret,cookie,set-cookie,private_key,session_id,sessionid,"
-            "session_token,secret_access_key,x-amz-security-token,x-amz-signature,x-amz-credential"
+        default=",".join(
+            [
+                "password",
+                "secret",
+                "token",
+                "api_key",
+                "authorization",
+                "credential",
+                "auth_value",
+                "access_token",
+                "refresh_token",
+                "auth_token",
+                "client_secret",
+                "cookie",
+                "set-cookie",
+                "private_key",
+                "session_id",
+                "sessionid",
+                *SIGV4_REDACT_NAMES,
+            ]
         ),
         description="Comma-separated trace payload field names to redact before export",
     )

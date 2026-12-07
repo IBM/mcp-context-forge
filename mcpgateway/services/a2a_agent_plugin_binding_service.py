@@ -9,7 +9,7 @@ Handles upsert, retrieval, and deletion of per-agent per-tenant plugin policy bi
 
 # Standard
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 import uuid
 
 # Third-Party
@@ -17,9 +17,55 @@ from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway.db import A2AAgentPluginBinding, utc_now
-from mcpgateway.schemas import A2AAgentPluginBindingResponse
+from mcpgateway.schemas import A2AAgentPluginBindingMode, A2AAgentPluginBindingResponse, PluginBindingMode
 
 logger = logging.getLogger(__name__)
+
+
+def _known_plugin_identifiers() -> Optional[set[str]]:
+    """Return names of plugins loaded in this process, if the catalog is available.
+
+    Runtime lookup matches ``binding.plugin_id`` against the configured plugin
+    name only. A kind or class-name suffix is not accepted, because the gateway
+    applies bindings with ``override_map.get(plugin.name)``.
+
+    Returns:
+        A set of configured plugin names, or ``None`` when the plugin manager is
+        not initialized and the catalog cannot be consulted.
+    """
+    # First-Party - lazy to avoid import cycles during startup
+    from mcpgateway.services.plugin_service import get_plugin_service  # pylint: disable=import-outside-toplevel
+
+    plugin_service = get_plugin_service()
+    if plugin_service.get_plugin_manager() is None:
+        return None
+
+    names: set[str] = set()
+    for plugin in plugin_service.get_all_plugins():
+        name = plugin.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _ensure_plugin_id_is_loaded(plugin_id: str) -> None:
+    """Reject a plugin_id that does not match a loaded plugin name.
+
+    Validation is skipped (fail-open) when the plugin manager is not
+    initialized or plugins are disabled, because the catalog cannot be
+    consulted in that state.
+
+    Args:
+        plugin_id: Plugin identifier from the binding request.
+
+    Raises:
+        ValueError: If the plugin catalog is available and ``plugin_id`` is unknown.
+    """
+    known = _known_plugin_identifiers()
+    if known is None:
+        return
+    if plugin_id not in known:
+        raise ValueError(f"Unknown plugin_id: {plugin_id}")
 
 
 class A2AAgentPluginBindingNotFoundError(Exception):
@@ -116,7 +162,7 @@ class A2AAgentPluginBindingService:
         team_id: str,
         agent_name: str,
         plugin_id: str,
-        mode: str,
+        mode: Union[str, A2AAgentPluginBindingMode, PluginBindingMode],
         priority: int,
         config: dict,
         on_error: Optional[str],
@@ -134,7 +180,7 @@ class A2AAgentPluginBindingService:
             team_id: Team owning the binding.
             agent_name: Agent name the policy applies to; ``"*"`` means all team agents.
             plugin_id: Plugin identifier.
-            mode: Execution mode string (e.g. ``"enforce"``, ``"permissive"``, etc.).
+            mode: Execution mode string or enum (``"enforce"``, ``"enforce_ignore_error"``, ``"permissive"``, or ``"disabled"``).
             priority: Execution order — lower numbers run first.
             config: Plugin-specific configuration (fully replaced on update).
             on_error: Error handling policy (``"fail"``, ``"ignore"``, ``"disable"``, or ``None``).
@@ -143,7 +189,13 @@ class A2AAgentPluginBindingService:
 
         Returns:
             A2AAgentPluginBindingResponse: The created or updated binding.
+
+        Raises:
+            ValueError: If ``plugin_id`` is unknown on create when the plugin catalog is available.
         """
+        if isinstance(mode, (A2AAgentPluginBindingMode, PluginBindingMode)):
+            mode = mode.value
+
         now = utc_now()
         existing = (
             db.query(A2AAgentPluginBinding)
@@ -181,6 +233,9 @@ class A2AAgentPluginBindingService:
                 plugin_id,
             )
         else:
+            # Validate only on create so a binding whose plugin later leaves the
+            # catalog can still be updated, including setting mode="disabled".
+            _ensure_plugin_id_is_loaded(plugin_id)
             existing = A2AAgentPluginBinding(
                 id=uuid.uuid4().hex,
                 team_id=team_id,

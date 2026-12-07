@@ -424,6 +424,12 @@ class TenantPluginManagerFactory:
         for binding in bindings:
             plugin_name = binding.plugin_id
             mapping = _LEGACY_MODE_TO_PLUGIN_MODE.get(binding.mode) if binding.mode else None
+            if binding.mode and mapping is None:
+                logger.warning(
+                    "get_config_from_db: unmapped mode=%r for binding %s; runtime mode will be None",
+                    binding.mode,
+                    binding.plugin_id,
+                )
             mode: Optional[PluginMode] = mapping[0] if mapping is not None else None
             on_error: Optional[OnError] = mapping[1] if mapping is not None else None
 
