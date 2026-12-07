@@ -1281,8 +1281,9 @@ class TestAggregateA2aStream:
             {"artifactUpdate": {"taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"text": "hi"}]}}},
         ]
         result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
-        assert result["id"] == "t1"
-        assert result["artifacts"][0]["parts"][0]["text"] == "hi"
+        # A 1.x SendMessageResponse is a oneof, so the task is named by its field.
+        assert result["task"]["id"] == "t1"
+        assert result["task"]["artifacts"][0]["parts"][0]["text"] == "hi"
 
     def test_v1_task_snapshot_supersedes_incremental_events(self):
         """A v1 `task` event is a full snapshot, so it replaces earlier artifacts."""
@@ -1291,17 +1292,17 @@ class TestAggregateA2aStream:
             {"task": {"id": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"artifactId": "a", "parts": [{"text": "new"}]}]}},
         ]
         result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
-        assert result["id"] == "t1"
-        assert result["contextId"] == "c1"
-        assert result["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert [part["text"] for part in result["artifacts"][0]["parts"]] == ["new"]
+        assert result["task"]["id"] == "t1"
+        assert result["task"]["contextId"] == "c1"
+        assert result["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert [part["text"] for part in result["task"]["artifacts"][0]["parts"]] == ["new"]
 
     def test_v1_streamed_message_is_returned_when_no_task_opens(self):
         events = [{"message": {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "hi"}]}}]
         result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
-        assert result["messageId"] == "m1"
-        # A 1.x Message carries no `kind` discriminator; the wrapper names it.
-        assert "kind" not in result
+        # A 1.x Message carries no `kind` discriminator; the oneof field names it.
+        assert result["message"]["messageId"] == "m1"
+        assert "kind" not in result["message"]
 
     def test_message_only_stream_returns_message(self):
         events = [{"kind": "message", "messageId": "m1", "role": "agent", "parts": [{"kind": "text", "text": "hi"}]}]
@@ -1319,7 +1320,7 @@ class TestAggregateA2aStream:
             {"error": {"code": -32603, "message": "transient"}},
             {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": "kept"}]}},
         ]
-        result = aggregate_a2a_stream(events, request_id=1)["result"]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
         assert result["artifacts"][0]["parts"][0]["text"] == "kept"
 
     def test_distinct_artifacts_keep_arrival_order(self):
@@ -1327,5 +1328,5 @@ class TestAggregateA2aStream:
             {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "b", "parts": []}},
             {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": []}},
         ]
-        result = aggregate_a2a_stream(events, request_id=1)["result"]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
         assert [artifact["artifactId"] for artifact in result["artifacts"]] == ["b", "a"]

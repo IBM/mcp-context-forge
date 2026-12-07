@@ -890,6 +890,8 @@ def aggregate_a2a_stream(
     if task_id is None and message is not None:
         if is_v1:
             message.pop("kind", None)
+            # A 1.x SendMessageResponse is a oneof: the payload is named by its field.
+            message = {"message": message}
         return {"jsonrpc": "2.0", "result": message, "id": request_id}
 
     result: Dict[str, Any] = {
@@ -899,9 +901,13 @@ def aggregate_a2a_stream(
         "artifacts": [artifacts[artifact_id] for artifact_id in artifact_order],
     }
     if not is_v1:
-        # A 1.x Task has no `kind`: the wrapper names the payload instead.
         result["kind"] = "task"
     history.extend(status_messages)
     if history:
         result["history"] = history
+    if is_v1:
+        # A 1.x SendMessageResponse is a oneof, so the non-streaming path returns
+        # {"task": {...}}. Wrap the aggregated task the same way, otherwise the
+        # same agent answers with two different shapes depending on the method.
+        result = {"task": result}
     return {"jsonrpc": "2.0", "result": result, "id": request_id}
