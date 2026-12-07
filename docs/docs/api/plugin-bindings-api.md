@@ -44,7 +44,30 @@ export TOKEN=$(python -m mcpgateway.utils.create_jwt_token \
 | Read (list)       | `tools.read`              |
 | Delete            | `tools.manage_plugins`    |
 
-Non-admin callers may only create bindings for teams they belong to. Attempting to configure bindings for another team returns **403**.
+Non-admin callers can create, update, or delete bindings only in teams visible to their token where they hold
+`tools.manage_plugins`. Membership alone does not permit these operations. Unauthorized upserts and deletion by ID
+return **403**. Deletion by reference skips bindings in teams where the caller cannot manage plugins.
+
+### Binding configuration visibility
+
+Binding configuration is intentionally readable with `tools.read`. A caller does not need `tools.manage_plugins`
+to read a binding, including its full `config` JSON. This lets team readers inspect the policies applied to their
+calls without permission to change those policies.
+
+Read access also requires visibility of the binding's owning team within the caller's token scope. Team membership
+alone does not bypass the `tools.read` permission check. Unrestricted admins can read bindings across all teams.
+Public-only tokens cannot read team bindings.
+
+Treat `config` as data visible to team readers. Do not store secrets in binding configuration.
+
+This policy applies to both tool and A2A agent bindings:
+
+| Binding type | List route | Team route |
+|--------------|------------|------------|
+| Tool | `GET /v1/tools/plugin_bindings/` | `GET /v1/tools/plugin_bindings/{team_id}` |
+| A2A agent | `GET /v1/a2a-agents/plugin-bindings/` | `GET /v1/a2a-agents/plugin-bindings/{team_id}` |
+
+List routes return only bindings within the caller's token scope, including when filtered by `binding_reference_id`.
 
 ---
 
@@ -57,7 +80,9 @@ Non-admin callers may only create bindings for teams they belong to. Attempting 
 - **Updated in place** if a row already exists (the `id`, `created_at`, and `created_by` are preserved).
 - **Inserted** if no matching row exists.
 
-**Stale tool pruning**: when a policy includes a `binding_reference_id`, any existing binding that shares the same `binding_reference_id` and `plugin_id` but whose `tool_name` is **not** in the incoming `tool_names` list is automatically deleted. This keeps the stored state in sync when an external system sends a full replacement tool list on an update event.
+**Stale tool pruning**: a policy with a `binding_reference_id` replaces the tool list for that reference and plugin
+within the target team. Existing bindings for tools absent from the incoming `tool_names` list are deleted.
+Bindings in other teams remain unchanged.
 
 On success, returns **all created/updated** bindings and immediately invalidates the in-process plugin cache so the new config takes effect on the very next tool call.
 
@@ -107,7 +132,7 @@ On success, returns **all created/updated** bindings and immediately invalidates
 
 ### `GET /v1/tools/plugin_bindings`
 
-List all bindings across all teams (admin use).
+List bindings within the caller's token scope. Unrestricted admins can list bindings across all teams.
 
 | Query param            | Type   | Required | Description                                          |
 |------------------------|--------|----------|------------------------------------------------------|
@@ -131,7 +156,7 @@ List all bindings for a specific team.
 
 | Query param            | Type   | Required | Description                                                                                          |
 |------------------------|--------|----------|------------------------------------------------------------------------------------------------------|
-| `binding_reference_id` | string | ❌        | If provided, **takes precedence over `team_id`** — returns all bindings with this reference ID across all teams |
+| `binding_reference_id` | string | ❌        | If provided, **takes precedence over `team_id`** — returns bindings with this reference ID within the caller's token scope |
 
 ```bash
 # All bindings for a team

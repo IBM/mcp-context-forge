@@ -67,8 +67,17 @@ def test_binding_mutations_require_target_team_permission(isolated_gateway: _Gat
     token = make_test_jwt(actor.email, teams=[actor.team_id, target], token_use=token_use, secret=actor.key, algorithm="HS256", include_email_claim=True)
     with httpx.Client(base_url=actor.base_url, headers=make_auth_headers(token), timeout=30, trust_env=False) as client:
         upsert(client, target, mode="disabled", expected=(403,))
+        readable = _api(client, "GET", f"{path}/{target}")["bindings"]
+        assert [binding["id"] for binding in readable] == [binding_id]
+        assert readable[0]["config"] == _CONFIG
+        listed = _api(client, "GET", f"{path}/")["bindings"]
+        assert [binding["id"] for binding in listed] == [binding_id]
+        assert listed[0]["config"] == _CONFIG
+        if kind == "tool":
+            filtered = _api(client, "GET", f"{path}/", params={"binding_reference_id": reference})["bindings"]
+            assert [binding["id"] for binding in filtered] == [binding_id]
+            assert filtered[0]["config"] == _CONFIG
         actor.grant(["tools.manage_plugins", "tools.read"], scope="team")
-        assert _api(client, "GET", f"{path}/{target}")["bindings"][0]["id"] == binding_id
         upsert(client, target, mode="disabled", expected=(403,))
         _api(client, "DELETE", f"{path}/{binding_id}", expected=(403,))
         _api(client, "DELETE", f"{path}/{foreign_id}", expected=(403,))

@@ -172,6 +172,9 @@ async def list_tool_plugin_bindings(
 ) -> ToolPluginBindingListResponse:
     """List all tool plugin bindings across all teams.
 
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
+
     Args:
         binding_reference_id: Optional filter — return only bindings with this reference ID.
         current_user_ctx: Authenticated user context.
@@ -204,6 +207,9 @@ async def list_tool_plugin_bindings_for_team(
     db: Session = Depends(get_db),
 ) -> ToolPluginBindingListResponse:
     """List all tool plugin bindings for a specific team.
+
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
 
     Args:
         team_id: Team identifier to filter by.
