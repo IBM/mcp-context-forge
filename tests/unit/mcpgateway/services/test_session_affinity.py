@@ -2469,6 +2469,60 @@ async def test_forward_to_owner_returns_retry_safe_error_on_error_before_publish
 
 
 @pytest.mark.asyncio
+async def test_forward_to_owner_returns_retry_safe_504_on_timeout_before_publish():
+    """A timeout before anything was published is a 504, but safe to retry: the owner never saw the request."""
+    # Standard
+    import asyncio
+
+    # First-Party
+    from mcpgateway.services.session_affinity import SessionAffinity
+
+    affinity = SessionAffinity()
+
+    async def _times_out():
+        raise asyncio.TimeoutError()
+
+    with (
+        patch("mcpgateway.services.session_affinity.settings") as mock_settings,
+        patch("mcpgateway.utils.redis_client.get_redis_client", side_effect=_times_out),
+    ):
+        mock_settings.mcpgateway_session_affinity_enabled = True
+        mock_settings.mcpgateway_pool_rpc_forward_timeout = 1.0
+        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":5,"method":"tools/call"}', auth_context="ctx")
+    assert result["status"] == 504
+    payload = _forward_error(result)
+    assert payload["id"] == 5
+    assert payload["error"]["data"] == {"reason": "forward_error", "retry_safe": True}
+    assert affinity._forwarded_request_timeouts == 1  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_id"),
+    [
+        (b"", None),
+        (b"not json", None),
+        (b'[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]', None),
+        (b'{"jsonrpc":"2.0","id":true,"method":"tools/list"}', None),
+        (b'{"jsonrpc":"2.0","id":{"nested":1},"method":"tools/list"}', None),
+        (b'{"jsonrpc":"2.0","method":"notifications/initialized"}', None),
+        (b'{"jsonrpc":"2.0","id":"abc","method":"tools/list"}', "abc"),
+        (b'{"jsonrpc":"2.0","id":0,"method":"tools/list"}', 0),
+    ],
+)
+def test_http_forward_failure_response_only_echoes_valid_jsonrpc_ids(body, expected_id):
+    """Only a string or number id from a single JSON-RPC object is echoed; anything else becomes null."""
+    # First-Party
+    from mcpgateway.services.session_affinity import http_forward_failure_response
+
+    result = http_forward_failure_response(body, 502, "forward_error", True, "failed")
+    assert result["status"] == 502
+    payload = _forward_error(result)
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["id"] == expected_id
+    assert payload["error"] == {"code": -32603, "message": "failed", "data": {"reason": "forward_error", "retry_safe": True}}
+
+
+@pytest.mark.asyncio
 async def test_forward_to_owner_returns_not_retry_safe_error_when_publish_raises():
     """A publish that raises may still have reached the owner, so the 502 is not retry-safe."""
     # First-Party
