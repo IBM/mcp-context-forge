@@ -533,6 +533,8 @@ Permissions are defined in the `Permissions` class and control what actions user
 | **Tags** | tags.read, tags.create, tags.update, tags.delete |
 | **Wildcard** | `*` (all permissions) |
 
+`PUT /tokens/{token_id}` with `is_active=false` revokes the token, so it needs both `tokens.update` and `tokens.revoke`. Callers holding only `tokens.update` get HTTP 403. Other updates need only `tokens.update`.
+
 `POST /a2a/fetch-card` needs `a2a.create`, because it makes the gateway read an Agent Card from a caller-chosen host before the agent is registered. See [Reading an Agent Card Before Registration](../using/agents/a2a.md#reading-an-agent-card-before-registration).
 
 `tools.preview` sits strictly below `tools.execute`: it authorizes `POST /tools/preview/{name}`,
