@@ -5809,7 +5809,7 @@ class SessionManagerWrapper:
             try:
                 # First-Party - lazy import to avoid circular dependencies
                 # First-Party
-                from mcpgateway.services.session_affinity import get_session_affinity, get_worker_id  # pylint: disable=import-outside-toplevel
+                from mcpgateway.services.session_affinity import get_session_affinity, get_worker_id, http_forward_failure_response  # pylint: disable=import-outside-toplevel
 
                 pool = get_session_affinity()
                 with create_span("mcp.affinity.check", {"mcp.session_id": mcp_session_id[:8], "mcp.affinity.worker_id": get_worker_id()}) as affinity_span:
@@ -5858,35 +5858,37 @@ class SessionManagerWrapper:
                             auth_context=encoded_auth_context,
                         )
 
-                    if response:
-                        # Send forwarded response back to client
-                        # Note: Content-Length is NOT manually added to allow compression
-                        # middleware to set it correctly after compression (issue #5457).
-                        # We filter out transfer-encoding, content-encoding, and content-length
-                        # from the forwarded headers to let the middleware handle them.
-                        response_headers = [(k.encode(), v.encode()) for k, v in response["headers"].items() if k.lower() not in ("transfer-encoding", "content-encoding", "content-length")]
+                    if response is None:
+                        # The body is already drained, so local SDK handling cannot serve this
+                        # request; it would only answer "Session not found" with an
+                        # uncorrelatable id while the session lives on its owner. Fail terminally.
+                        logger.warning("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarding to owner %s did not apply; returning error", get_worker_id(), mcp_session_id[:8], owner)
+                        response = http_forward_failure_response(body, 502, "forward_error", True, "Request could not be forwarded to the session owner worker; the request was not processed")
 
-                        await send(
-                            {
-                                "type": "http.response.start",
-                                "status": response["status"],
-                                "headers": response_headers,
-                            }
-                        )
-                        await send(
-                            {
-                                "type": "http.response.body",
-                                "body": response["body"],
-                            }
-                        )
-                        logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarded response sent to client", get_worker_id(), mcp_session_id[:8])
-                        return
+                    # Send forwarded response back to client
+                    # Note: Content-Length is NOT manually added to allow compression
+                    # middleware to set it correctly after compression (issue #5457).
+                    # We filter out transfer-encoding, content-encoding, and content-length
+                    # from the forwarded headers to let the middleware handle them.
+                    response_headers = [(k.encode(), v.encode()) for k, v in response["headers"].items() if k.lower() not in ("transfer-encoding", "content-encoding", "content-length")]
 
-                    # Forwarding failed - fall through to local handling
-                    # This may result in "session not found" but it's better than no response
-                    logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarding failed, falling back to local", get_worker_id(), mcp_session_id[:8])
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": response["status"],
+                            "headers": response_headers,
+                        }
+                    )
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": response["body"],
+                        }
+                    )
+                    logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarded response sent to client", get_worker_id(), mcp_session_id[:8])
+                    return
 
-                elif owner == get_worker_id() and method == "POST":
+                if owner == get_worker_id() and method == "POST":
                     # We own this session - route POST requests to /rpc to avoid SDK session issues
                     # The SDK's _server_instances gets cleared between requests, so we can't rely on it
                     logger.debug("[HTTP_AFFINITY_LOCAL] Worker %s | Session %s... | Owner is us, routing to /rpc", get_worker_id(), mcp_session_id[:8])

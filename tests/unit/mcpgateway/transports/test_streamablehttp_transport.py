@@ -10584,8 +10584,12 @@ async def test_affinity_forward_to_owner_propagates_encoded_auth_context(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_affinity_forward_failure_falls_through(monkeypatch):
-    """Test affinity forward failure falls through to local handling (line 1525-1527)."""
+async def test_affinity_forward_failure_is_terminal(monkeypatch):
+    """A forward that returns nothing must not fall through to the SDK (issue #6889).
+
+    The body is already drained, so the SDK would only answer "Session not found" with the
+    uncorrelatable id "server-error". The worker must answer with the original request id.
+    """
 
     sdk_called = False
 
@@ -10622,10 +10626,61 @@ async def test_affinity_forward_failure_falls_through(monkeypatch):
         patch("mcpgateway.services.session_affinity.get_worker_id", return_value="worker-1"),
         patch("mcpgateway.services.session_affinity.SessionAffinity", mock_session_class),
     ):
-        await wrapper.handle_streamable_http(scope, _make_receive(b'{"jsonrpc":"2.0"}'), send)
+        await wrapper.handle_streamable_http(scope, _make_receive(b'{"jsonrpc":"2.0","id":17,"method":"tools/call"}'), send)
 
     await wrapper.shutdown()
-    assert sdk_called
+    assert not sdk_called
+    assert messages[0]["status"] == 502
+    payload = orjson.loads(messages[1]["body"])
+    assert payload["id"] == 17
+    assert payload["error"]["code"] == -32603
+    assert payload["error"]["data"] == {"reason": "forward_error", "retry_safe": True}
+
+
+@pytest.mark.asyncio
+async def test_affinity_forward_error_response_is_relayed_with_request_id(monkeypatch):
+    """A terminal forward failure from the pool reaches the client unchanged, with the request id."""
+
+    class DummySessionManager:
+        @asynccontextmanager
+        async def run(self):
+            yield self
+
+        async def handle_request(self, scope, receive, send_func):
+            raise AssertionError("Should not reach SDK after a forward attempt")
+
+    monkeypatch.setattr(tr, "StreamableHTTPSessionManager", lambda **kwargs: DummySessionManager())
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcpgateway_session_affinity_enabled", True)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.use_stateful_sessions", True)
+
+    wrapper = SessionManagerWrapper()
+    await wrapper.initialize()
+
+    send, messages = _make_send_collector()
+    scope = _make_scope("/mcp", method="POST", headers=[(b"mcp-session-id", b"sess-abc")])
+    body = b'{"jsonrpc":"2.0","id":"call-1","method":"tools/call"}'
+
+    from mcpgateway.services.session_affinity import http_forward_failure_response
+
+    mock_pool = MagicMock()
+    mock_pool.get_session_owner = AsyncMock(return_value="worker-2")
+    mock_pool.forward_to_owner = AsyncMock(return_value=http_forward_failure_response(body, 504, "owner_timeout", False, "timed out"))
+
+    mock_session_class = MagicMock()
+    mock_session_class.is_valid_mcp_session_id = MagicMock(return_value=True)
+
+    with (
+        patch("mcpgateway.services.session_affinity.get_session_affinity", return_value=mock_pool),
+        patch("mcpgateway.services.session_affinity.get_worker_id", return_value="worker-1"),
+        patch("mcpgateway.services.session_affinity.SessionAffinity", mock_session_class),
+    ):
+        await wrapper.handle_streamable_http(scope, _make_receive(body), send)
+
+    await wrapper.shutdown()
+    assert messages[0]["status"] == 504
+    payload = orjson.loads(messages[1]["body"])
+    assert payload["id"] == "call-1"
+    assert payload["error"]["data"] == {"reason": "owner_timeout", "retry_safe": False}
 
 
 @pytest.mark.asyncio

@@ -1490,8 +1490,12 @@ class SessionAffinity:
             query_string: Query string if any.
 
         Returns:
-            Dict with 'status', 'headers', and 'body' from the owner worker's response,
-            or None if forwarding fails.
+            Dict with 'status', 'headers', and 'body' from the owner worker's response.
+            When the forward fails after it was attempted (Redis unavailable, publish
+            error, or no reply before ``MCPGATEWAY_POOL_RPC_FORWARD_TIMEOUT``), a terminal
+            JSON-RPC error response in the same shape that echoes the request ``id`` and
+            sets ``error.data.retry_safe``. None only when forwarding does not apply
+            (affinity disabled or an invalid session id).
         """
         if not settings.mcpgateway_session_affinity_enabled:
             return None
@@ -1515,6 +1519,8 @@ class SessionAffinity:
         session_short = mcp_session_id[:8] if len(mcp_session_id) >= 8 else mcp_session_id
         logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | %s %s | Forwarding to worker %s", get_worker_id(), session_short, method, path, owner_worker_id)
 
+        # Once the envelope may be on the owner's channel, the owner may run the request.
+        published = False
         try:
             # First-Party
             from mcpgateway.utils.redis_client import (  # pylint: disable=import-outside-toplevel
@@ -1523,8 +1529,10 @@ class SessionAffinity:
 
             redis = await get_redis_client()
             if not redis:
-                logger.warning("Redis unavailable for HTTP forwarding, executing locally")
-                return None  # Fall back to local execution
+                self._forwarded_request_failures += 1
+                logger.warning("Redis unavailable for HTTP forwarding to owner %s", owner_worker_id)
+                # Nothing was published, so the owner never saw the request.
+                return http_forward_failure_response(body, 503, "redis_unavailable", True, "Session owner worker is unreachable (Redis unavailable); the request was not processed")
 
             # Generate unique response channel for this request
             response_uuid = uuid.uuid4().hex
@@ -1561,6 +1569,8 @@ class SessionAffinity:
                 try:
                     # Publish forwarded request to owner worker's HTTP channel
                     owner_channel = f"mcpgw:pool_http:{owner_worker_id}"
+                    # Set before the call: a publish that raises may still have reached the owner.
+                    published = True
                     await redis.publish(owner_channel, orjson.dumps(forward_data))
                     logger.debug("[HTTP_AFFINITY] Published HTTP request to Redis channel: %s", owner_channel)
 
@@ -1586,11 +1596,64 @@ class SessionAffinity:
         except asyncio.TimeoutError:
             self._forwarded_request_timeouts += 1
             logger.warning("Timeout forwarding HTTP request to owner %s", owner_worker_id)
-            return None
+            if published:
+                # The owner may still be running the request.
+                return http_forward_failure_response(body, 504, "owner_timeout", False, "Timed out waiting for the session owner worker; the request outcome is unknown")
+            return http_forward_failure_response(body, 504, "forward_error", True, "Timed out before the request was forwarded to the session owner worker; the request was not processed")
         except Exception as e:
             self._forwarded_request_failures += 1
             logger.warning("Error forwarding HTTP request via Redis: %s", e)
-            return None
+            if published:
+                return http_forward_failure_response(body, 502, "forward_error", False, "Forwarding to the session owner worker failed after the request was sent; the request outcome is unknown")
+            return http_forward_failure_response(body, 502, "forward_error", True, "Forwarding to the session owner worker failed; the request was not processed")
+
+
+def http_forward_failure_response(body: bytes, status: int, reason: str, retry_safe: bool, message: str) -> Dict[str, Any]:
+    """Build the terminal JSON-RPC error a non-owning worker returns when an HTTP forward fails.
+
+    The request body has already been read by the time a forward is attempted, so the
+    non-owning worker cannot serve the request itself. Returning an error here keeps the
+    caller from falling through to the SDK, which would answer ``Session not found`` with
+    the uncorrelatable id ``"server-error"`` while the session still exists on its owner.
+
+    Args:
+        body: Raw request body; its JSON-RPC ``id`` (if any) is echoed back so the client can correlate the error.
+        status: HTTP status code for the response.
+        reason: Machine-readable failure reason placed in ``error.data.reason``.
+        retry_safe: ``True`` only when the request provably never reached the owner worker.
+        message: Human-readable error message.
+
+    Returns:
+        Dict with 'status', 'headers', and 'body', in the same shape as a forwarded response.
+
+    Examples:
+        >>> resp = http_forward_failure_response(b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}', 504, "owner_timeout", False, "timed out")
+        >>> resp["status"]
+        504
+        >>> payload = orjson.loads(resp["body"])
+        >>> payload["id"], payload["error"]["code"], payload["error"]["data"]
+        (7, -32603, {'reason': 'owner_timeout', 'retry_safe': False})
+        >>> orjson.loads(http_forward_failure_response(b"not json", 503, "redis_unavailable", True, "x")["body"])["id"] is None
+        True
+        >>> orjson.loads(http_forward_failure_response(b'[{"id": 1}]', 502, "forward_error", True, "x")["body"])["id"] is None
+        True
+    """
+    request_id: Any = None
+    try:
+        parsed = orjson.loads(body) if body else None
+    except orjson.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        candidate = parsed.get("id")
+        # JSON-RPC ids are strings, numbers or null; never echo anything else back.
+        if isinstance(candidate, (str, int, float)) and not isinstance(candidate, bool):
+            request_id = candidate
+    payload = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": -32603, "message": message, "data": {"reason": reason, "retry_safe": retry_safe}},
+    }
+    return {"status": status, "headers": {"content-type": "application/json"}, "body": orjson.dumps(payload)}
 
 
 _mcp_session_pool: Optional[SessionAffinity] = None
