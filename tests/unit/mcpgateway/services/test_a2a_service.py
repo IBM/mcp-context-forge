@@ -1735,6 +1735,7 @@ class TestA2AAgentService:
         sample_db_agent.drifted, sample_db_agent.unverified = True, True
         result = service.convert_agent_to_read(sample_db_agent)
         assert (result.drifted, result.unverified) == (True, True)
+
     @pytest.mark.parametrize("tool_id", ["tool-123", None])
     def test_convert_agent_to_read_includes_tool_id(self, service, sample_db_agent, tool_id):
         """The A2A read schema exposes the associated tool ID, or None."""
