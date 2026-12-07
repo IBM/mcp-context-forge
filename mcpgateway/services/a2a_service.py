@@ -66,6 +66,7 @@ from mcpgateway.services.a2a_card_import import apply_extended_result, changed_c
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
 from mcpgateway.services.gateway_service_token_cache import get_service_token_cache
@@ -575,6 +576,22 @@ class A2ACardConflictError(A2AAgentError):
 
 class A2ACardWriteError(A2AAgentError):
     """Raised when the database write of a card decision fails."""
+
+
+class A2ARegistrationToolError(A2AAgentError):
+    """Raised when a registration fails because the agent tool cannot be created."""
+
+
+class A2ARegistrationToolConflictError(A2ARegistrationToolError):
+    """Raised when a registration fails because the agent tool name conflicts with an existing tool."""
+
+
+class A2ARegistrationCleanupError(A2ARegistrationToolError):
+    """Raised when a registration failed and the gateway could not remove the agent it had committed."""
+
+
+class A2AAgentToolSyncError(A2AAgentError):
+    """Raised when an agent update succeeded but the gateway could not create the tool the agent lacks."""
 
 
 class A2AAgentDisabledError(A2AAgentError):
@@ -1258,10 +1275,9 @@ class A2AAgentService(BaseService):
 
                 _schedule_a2a_invalidation(new_agent.name)
 
-                # Automatically create a tool for the A2A agent if not already present
-                # Tool creation is wrapped in try/except to ensure agent registration succeeds
-                # even if tool creation fails (e.g., due to visibility or permission issues)
-                tool_db = None
+                # The agent is useless without its tool: a virtual server and an MCP client
+                # invoke the tool. A tool failure therefore fails the registration.
+                agent_id, agent_name = str(new_agent.id), new_agent.name
                 try:
                     # First-Party
                     from mcpgateway.services.tool_service import tool_service
@@ -1276,23 +1292,24 @@ class A2AAgentService(BaseService):
                         created_via=created_via,
                         created_user_agent=created_user_agent,
                     )
-
-                    db.refresh(new_agent)
-                    logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
                 except Exception as tool_error:
-                    # Log the error but don't fail agent registration
-                    # Agent was already committed above, so it persists even if tool creation fails
-                    db.rollback()
-                    db.refresh(new_agent)
-                    logger.warning("Failed to create tool for A2A agent %s: %s", new_agent.name, tool_error)
-                    structured_logger.warning(
-                        f"A2A agent '{new_agent.name}' created without tool association",  # noqa: G004
-                        user_id=created_by,
-                        resource_type="a2a_agent",
-                        resource_id=str(new_agent.id),
-                        custom_fields={"error": str(tool_error), "agent_name": new_agent.name},
+                    removed = await self._abort_registration_without_tool(
+                        db, new_agent, agent_id, agent_name, tool_error, created_by=created_by, created_from_ip=created_from_ip, created_user_agent=created_user_agent
                     )
-                    logger.info("Registered new A2A agent: %s (ID: %s) without tool", new_agent.name, new_agent.id)
+                    if not removed:
+                        raise A2ARegistrationCleanupError(
+                            f"Agent '{agent_name}' (ID: {agent_id}) was registered without a tool and the gateway could not remove it. Update the agent to create the tool, or delete the agent."
+                        ) from tool_error
+                    # The tool error can describe a tool of another team, so the response omits it. The log and the audit entry keep it.
+                    # First-Party
+                    from mcpgateway.services.tool_service import ToolNameConflictError  # pylint: disable=import-outside-toplevel
+
+                    if isinstance(tool_error, ToolNameConflictError):
+                        raise A2ARegistrationToolConflictError(f"Agent '{agent_name}' was not registered because its tool name conflicts with an existing tool. Change the agent name.") from tool_error
+                    raise A2ARegistrationToolError(f"Agent '{agent_name}' was not registered because the gateway could not create its tool. Try again or contact an administrator.") from tool_error
+
+                db.refresh(new_agent)
+                logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
 
                 # Log A2A agent registration for lifecycle tracking
                 structured_logger.info(
@@ -1329,10 +1346,99 @@ class A2AAgentService(BaseService):
             except ValueError as ve:
                 set_span_error(span, ve)
                 raise ve
+            except A2ARegistrationToolError as registration_error:
+                set_span_error(span, registration_error)
+                raise
             except Exception as e:
                 set_span_error(span, e)
                 db.rollback()
                 raise A2AAgentError(f"Failed to register A2A agent: {unexpected_error_detail(e)}")
+
+    async def _abort_registration_without_tool(
+        self,
+        db: Session,
+        agent: DbA2AAgent,
+        agent_id: str,
+        agent_name: str,
+        tool_error: Exception,
+        created_by: Optional[str],
+        created_from_ip: Optional[str],
+        created_user_agent: Optional[str],
+    ) -> bool:
+        """Remove a committed agent whose tool creation failed and record the failure.
+
+        The agent and any tool that tool creation committed before it failed are removed together.
+
+        Args:
+            db: Database session.
+            agent: Agent committed by ``register_agent``.
+            agent_id: ID of the agent.
+            agent_name: Name of the agent.
+            tool_error: Error raised by tool creation.
+            created_by: Username that requested the registration.
+            created_from_ip: IP address of the requester.
+            created_user_agent: User agent of the requester.
+
+        Returns:
+            ``True`` when the agent was removed, ``False`` when the removal failed and the agent stays registered.
+        """
+        team_id, owner_email = agent.team_id, agent.owner_email
+        logger.warning("Failed to create tool for A2A agent %s: %s", agent_name, tool_error)
+        db.rollback()
+        removed = True
+        try:
+            persisted_agent = db.get(DbA2AAgent, agent_id)
+            if persisted_agent is not None:
+                # First-Party
+                from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+                await tool_service.delete_tool_from_a2a_agent(db=db, agent=persisted_agent)
+                db.delete(persisted_agent)
+                db.commit()
+        except Exception as cleanup_error:
+            db.rollback()
+            removed = False
+            logger.error("Failed to remove A2A agent %s after tool creation failed; the agent has no tool: %s", agent_id, cleanup_error)
+        await self._invalidate_after_agent_removal(agent_id, agent_name)
+        get_audit_trail_service().log_action(
+            user_id=created_by or "system",
+            action="create_a2a_agent",
+            resource_type="a2a_agent",
+            resource_id=agent_id,
+            resource_name=agent_name,
+            user_email=owner_email,
+            team_id=team_id,
+            client_ip=created_from_ip,
+            user_agent=created_user_agent,
+            success=False,
+            error_message=f"Tool creation failed: {tool_error}" + ("" if removed else ". The agent could not be removed and stays registered without a tool."),
+        )
+        return removed
+
+    @staticmethod
+    async def _invalidate_after_agent_removal(agent_id: str, agent_name: str) -> None:
+        """Clear the caches and state that depend on an agent after the gateway removes it.
+
+        A failure is logged and never raised, because the removal is already committed.
+
+        Args:
+            agent_id: ID of the removed agent.
+            agent_name: Name of the removed agent.
+        """
+        try:
+            a2a_stats_cache.invalidate()
+            await _get_registry_cache().invalidate_agents()
+            await get_service_token_cache().invalidate(agent_id, A2A_OAUTH_TOKEN_PURPOSE)
+            forget_a2a_oauth_failures(agent_id)
+            # First-Party
+            from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
+            from mcpgateway.cache.metrics_cache import metrics_cache  # pylint: disable=import-outside-toplevel
+
+            await admin_stats_cache.invalidate_tags()
+            metrics_cache.invalidate("a2a")
+        except Exception as cache_error:
+            logger.warning("Cache invalidation failed after removing A2A agent %s: %s", agent_id, cache_error)
+        _schedule_a2a_invalidation(agent_name)
 
     @staticmethod
     async def _fetch_registration_card(
@@ -1921,26 +2027,27 @@ class A2AAgentService(BaseService):
             logger.warning("Failed to apply the pending Agent Card of A2A agent %s", agent_id, exc_info=True)
             raise A2ACardWriteError("Failed to apply the Agent Card") from exc
         if applied:
-            await self._sync_tool_after_card_apply(db, agent, user_email)
+            await self._sync_tool_after_card_apply(db, agent, user_email, token_teams)
             cache = _get_registry_cache()
             await cache.invalidate_agents()
             _schedule_a2a_invalidation(agent.name)
         return A2ACardDecisionResponse(status="applied", version=pending.version, drifted=False, applied_fields=sorted(applied), warnings=warnings)
 
     @staticmethod
-    async def _sync_tool_after_card_apply(db: Session, agent: DbA2AAgent, user_email: Optional[str]) -> None:
-        """Update the linked tool after a card apply. A failure is logged, as in ``update_agent``.
+    async def _sync_tool_after_card_apply(db: Session, agent: DbA2AAgent, user_email: Optional[str], token_teams: Optional[List[str]] = None) -> None:
+        """Update the linked tool after a card apply, or create it when the agent has none. A failure is logged.
 
         Args:
             db: Database session.
             agent: The updated agent.
             user_email: User who applied the card.
+            token_teams: Caller team scope.
         """
         try:
             # First-Party
             from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
 
-            await tool_service.update_tool_from_a2a_agent(db=db, agent=agent, modified_by=user_email, modified_via="a2a_card_apply")
+            await tool_service.update_tool_from_a2a_agent(db=db, agent=agent, modified_by=user_email, modified_via="a2a_card_apply", token_teams=token_teams, user_email=user_email)
         except Exception as tool_err:  # pylint: disable=broad-except
             logger.warning("Failed to sync tool for A2A agent %s after an Agent Card apply: %s. The tool may be out of sync.", agent.id, tool_err)
 
@@ -2610,6 +2717,7 @@ class A2AAgentService(BaseService):
             A2AAgentNotFoundError: If the agent is not found.
             PermissionError: If user doesn't own the agent or the agent is outside the token's team scope.
             A2AAgentNameConflictError: If name conflicts with another agent.
+            A2AAgentToolSyncError: If the update is saved but the gateway cannot create the tool of an agent that has none.
             A2AAgentError: For other errors during update.
             IntegrityError: If a database integrity error occurs.
             ValueError: If query_param auth is disabled or host not in allowlist.
@@ -2925,23 +3033,19 @@ class A2AAgentService(BaseService):
 
             _schedule_a2a_invalidation(agent.name)
 
-            # Update the associated tool if it exists
-            # Wrap in try/except to handle tool sync failures gracefully - the agent
-            # update is the primary operation and should succeed even if tool sync fails
-            try:
-                # First-Party
-                from mcpgateway.services.tool_service import tool_service
-
-                await tool_service.update_tool_from_a2a_agent(
-                    db=db,
-                    agent=agent,
-                    modified_by=modified_by,
-                    modified_from_ip=modified_from_ip,
-                    modified_via=modified_via,
-                    modified_user_agent=modified_user_agent,
-                )
-            except Exception as tool_err:
-                logger.warning("Failed to sync tool for A2A agent %s: %s. Agent update succeeded but tool may be out of sync.", agent.id, tool_err)
+            # Sync the associated tool, or create it when the agent has none. The agent update is
+            # the primary operation, so a failure to sync an existing tool is only logged. A failure
+            # to create a missing tool reaches the caller, because the agent is unusable without it.
+            await self._sync_tool_after_update(
+                db,
+                agent,
+                modified_by=modified_by,
+                modified_from_ip=modified_from_ip,
+                modified_via=modified_via,
+                modified_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
 
             logger.info("Updated A2A agent: %s (ID: %s)", agent.name, agent.id)
             return self.convert_agent_to_read(agent, db=db)
@@ -2954,6 +3058,9 @@ class A2AAgentService(BaseService):
         except A2AAgentNotFoundError as nf:
             db.rollback()
             raise nf
+        except A2AAgentToolSyncError:
+            db.rollback()
+            raise
         except IntegrityError as ie:
             db.rollback()
             logger.error("IntegrityErrors in group: %s", ie)
@@ -3081,6 +3188,54 @@ class A2AAgentService(BaseService):
                 set_span_error(span, exc)
                 raise
 
+    @staticmethod
+    async def _sync_tool_after_update(
+        db: Session,
+        agent: DbA2AAgent,
+        modified_by: Optional[str],
+        modified_from_ip: Optional[str],
+        modified_via: Optional[str],
+        modified_user_agent: Optional[str],
+        token_teams: Optional[List[str]],
+        user_email: Optional[str],
+    ) -> None:
+        """Sync the tool of an updated agent, or create the tool the agent lacks.
+
+        Args:
+            db: Database session.
+            agent: The updated and committed agent.
+            modified_by: Username who modified the agent.
+            modified_from_ip: IP address of the modifier.
+            modified_via: Modification method.
+            modified_user_agent: User agent of the modification request.
+            token_teams: Caller team scope.
+            user_email: Authenticated requester.
+
+        Raises:
+            A2AAgentToolSyncError: If the gateway cannot create the tool of an agent that had none.
+        """
+        agent_id, agent_name = str(agent.id), agent.name
+        tool_id = getattr(agent, "tool_id", None)
+        had_tool = bool(tool_id and db.get(DbTool, tool_id))
+        try:
+            # First-Party
+            from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+            await tool_service.update_tool_from_a2a_agent(
+                db=db,
+                agent=agent,
+                modified_by=modified_by,
+                modified_from_ip=modified_from_ip,
+                modified_via=modified_via,
+                modified_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
+        except Exception as tool_err:  # pylint: disable=broad-except
+            logger.warning("Failed to sync tool for A2A agent %s: %s. Agent update succeeded but tool may be out of sync.", agent_id, tool_err)
+            if not had_tool:
+                raise A2AAgentToolSyncError(f"Agent '{agent_name}' was updated, but the gateway could not create its tool. Change the agent name or contact an administrator.") from tool_err
+
     async def delete_agent(self, db: Session, agent_id: str, user_email: Optional[str] = None, purge_metrics: bool = False, token_teams: Optional[List[str]] = None) -> None:
         """Delete an A2A agent.
 
@@ -3136,19 +3291,7 @@ class A2AAgentService(BaseService):
                 db.delete(agent)
                 db.commit()
 
-                # Invalidate caches since agent count changed
-                a2a_stats_cache.invalidate()
-                cache = _get_registry_cache()
-                await cache.invalidate_agents()
-                await get_service_token_cache().invalidate(agent_id, A2A_OAUTH_TOKEN_PURPOSE)
-                forget_a2a_oauth_failures(agent_id)
-                # Also invalidate tags cache since agent tags may have changed
-                # First-Party
-                from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
-
-                await admin_stats_cache.invalidate_tags()
-
-                _schedule_a2a_invalidation(agent_name)
+                await self._invalidate_after_agent_removal(agent_id, agent_name)
 
                 logger.info("Deleted A2A agent: %s (ID: %s)", agent_name, agent_id)
 

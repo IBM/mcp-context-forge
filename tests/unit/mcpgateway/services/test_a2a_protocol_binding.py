@@ -10,7 +10,7 @@ Tests for the stored A2A protocol binding (create, read and update).
 from __future__ import annotations
 
 # Standard
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 # Third-Party
 from pydantic import ValidationError
@@ -19,6 +19,9 @@ import pytest
 # First-Party
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
 from mcpgateway.services.a2a_service import A2AAgentService
+
+
+pytestmark = pytest.mark.usefixtures("stub_a2a_tool_sync")
 
 
 @pytest.fixture
@@ -70,11 +73,7 @@ class TestProtocolBindingPersistence:
         mock_read.masked.return_value = mock_read
         monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-        # First-Party
-        from mcpgateway.services.tool_service import tool_service
-
-        with patch.object(tool_service, "create_tool_from_a2a_agent", new=AsyncMock(return_value=None)):
-            await a2a_service.register_agent(mock_db, _create(protocol_binding="http_json"))
+        await a2a_service.register_agent(mock_db, _create(protocol_binding="http_json"))
 
         added_agent = mock_db.add.call_args[0][0]
         assert added_agent.protocol_binding == "http_json"
@@ -102,11 +101,7 @@ class TestProtocolBindingPersistence:
         mock_read.masked.return_value = mock_read
         monkeypatch.setattr(a2a_service, "convert_agent_to_read", Mock(return_value=mock_read))
 
-        # First-Party
-        from mcpgateway.services.tool_service import tool_service
-
         with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent):
-            with patch.object(tool_service, "update_tool_from_a2a_agent", new=AsyncMock()):
-                await a2a_service.update_agent(mock_db, "agent-123", A2AAgentUpdate(protocol_binding="jsonrpc"))
+            await a2a_service.update_agent(mock_db, "agent-123", A2AAgentUpdate(protocol_binding="jsonrpc"))
 
         assert agent.protocol_binding == "jsonrpc"

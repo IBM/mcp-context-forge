@@ -8858,8 +8858,12 @@ class ToolService(BaseService):
         modified_from_ip: Optional[str] = None,
         modified_via: Optional[str] = None,
         modified_user_agent: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_email: Optional[str] = None,
     ) -> Optional[ToolRead]:
         """Update the tool associated with an A2A agent when the agent is updated.
+
+        An agent without a tool, or with a ``tool_id`` that points to no tool, gets a new tool.
 
         Args:
             db: Database session.
@@ -8868,21 +8872,28 @@ class ToolService(BaseService):
             modified_from_ip: IP address of modifier.
             modified_via: Modification method.
             modified_user_agent: User agent of modification request.
+            token_teams: Caller team scope, used when the tool is created.
+            user_email: Authenticated requester, used when the tool is created.
 
         Returns:
-            The updated tool, or None if no associated tool exists.
+            The updated or newly created tool. ``None`` when the linked tool does not reference this agent and is left unchanged.
         """
-        # Use the tool_id from the agent for efficient lookup
-        if not agent.tool_id:
-            logger.debug("No tool_id found for A2A agent %s, skipping tool update", agent.id)
-            return None
-
-        tool = db.get(DbTool, agent.tool_id)
+        tool = db.get(DbTool, agent.tool_id) if agent.tool_id else None
         if not tool:
-            logger.warning("Tool %s not found for A2A agent %s, resetting tool_id", agent.tool_id, agent.id)
-            agent.tool_id = None
-            db.commit()
-            return None
+            if agent.tool_id:
+                logger.warning("Tool %s not found for A2A agent %s, creating a new tool", agent.tool_id, agent.id)
+                agent.tool_id = None
+            tool = await self.create_tool_from_a2a_agent(
+                db,
+                agent,
+                created_by=modified_by,
+                created_from_ip=modified_from_ip,
+                created_via=modified_via,
+                created_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
+            return self.convert_tool_to_read(tool)
         if not a2a_tool_references_agent(tool, agent.id):
             logger.warning("Ignoring invalid tool binding for A2A agent %s", agent.id)
             return None
