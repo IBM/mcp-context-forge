@@ -918,7 +918,8 @@ class ImportService:
                 if unresolved:
                     warnings.append(f"Unresolved tool references for server {data['name']}: {', '.join(unresolved)}")
                 if create or (complete and not unresolved):
-                    payload["associated_tools"] = ids
+                    # Dry-run creates use planned:* placeholders, which ServerCreate rejects as invalid UUIDs.
+                    payload["associated_tools"] = [tool_id for tool_id in ids if not str(tool_id).startswith("planned:")]
             return (ServerCreate if create else ServerUpdate)(**payload), False
         needs_credentials = bool(data.get("credentials_required")) and create
         schema = self._catalog_import_schema(kind, data, create=create)

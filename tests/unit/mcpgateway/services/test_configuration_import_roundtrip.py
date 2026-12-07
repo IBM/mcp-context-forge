@@ -1171,6 +1171,49 @@ async def test_dry_run_loads_destination_tool_candidates_once(registry, importer
 
 
 @pytest.mark.asyncio
+async def test_dry_run_accepts_server_bound_to_new_local_tool(registry, importer):
+    """Preview a server that references a local tool created in the same file."""
+    tool_id = "11111111111111111111111111111111"
+    config = envelope(
+        tools=[tool("only_tool", id=tool_id, visibility="public")],
+        servers=[
+            {
+                "name": "only_server",
+                "visibility": "public",
+                "tool_refs": [{"id": tool_id, "original_name": "only_tool"}],
+                "tool_refs_complete": True,
+            }
+        ],
+    )
+    scope = {"imported_by": ACTOR, "unrestricted_admin": True}
+    dry = await importer.import_configuration(registry, config, dry_run=True, **scope)
+    assert (dry.created_entities, dry.failed_entities, dry.errors) == (2, 0, [])
+    assert not any("Unresolved tool references" in warning for warning in dry.warnings)
+    assert all(registry.scalar(select(model.id)) is None for model in (Tool, Server))
+
+    live = await importer.import_configuration(registry, config, **scope)
+    assert (live.created_entities, live.failed_entities) == (2, 0)
+    stored_tool = registry.scalars(select(Tool)).one()
+    stored_server = registry.scalars(select(Server)).one()
+    assert stored_tool.original_name == "only_tool"
+    assert [bound.id for bound in stored_server.tools] == [stored_tool.id]
+
+    already = envelope(tools=[tool("only_tool", id=tool_id, visibility="public")])
+    for dry_run in (True, False):
+        status = await importer.import_configuration(registry, already, dry_run=dry_run, **scope)
+        assert (status.created_entities, status.updated_entities, status.failed_entities) == (0, 1, 0)
+
+    combined = envelope(tools=[tool("only_tool", id=tool_id, visibility="public")], servers=config["entities"]["servers"])
+    # Remove the server so the file's server is new while the tool already exists.
+    registry.delete(stored_server)
+    registry.commit()
+    for dry_run in (True, False):
+        status = await importer.import_configuration(registry, combined, dry_run=dry_run, **scope)
+        assert (status.created_entities, status.updated_entities, status.failed_entities) == (1, 1, 0)
+    assert [bound.id for bound in registry.scalars(select(Server)).one().tools] == [registry.scalars(select(Tool)).one().id]
+
+
+@pytest.mark.asyncio
 async def test_repeat_import_discovers_tools_with_async_lifecycle_enabled(registry, importer, monkeypatch):
     """Resolve same-file references after an import updates the gateway's discovered catalog."""
     monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
