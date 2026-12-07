@@ -21,12 +21,16 @@ from mcpgateway.services.a2a_protocol import (
     _normalize_task,
     _normalize_task_state,
     _normalize_task_status,
+    aggregate_a2a_stream,
     build_a2a_jsonrpc_request,
+    decode_sse_event,
+    is_event_stream,
     is_jsonrpc_a2a_agent,
     is_v1_a2a_protocol,
     normalize_a2a_method,
     normalize_a2a_params,
     normalize_a2a_version_header,
+    parse_sse_events,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
@@ -1148,3 +1152,180 @@ async def test_prepare_pinned_a2a_invocation_wraps_validation_detail(monkeypatch
         await prepare_pinned_a2a_invocation(prepared)
 
     assert str(exc_info.value) == "Outbound A2A URL blocked by URL policy"
+
+
+# ── is_event_stream ─────────────────────────────────────────────────────
+
+
+class TestIsEventStream:
+    """Content-type detection for the SSE responses streaming agents return."""
+
+    def test_event_stream_matches(self):
+        assert is_event_stream("text/event-stream") is True
+
+    def test_event_stream_with_charset_matches(self):
+        assert is_event_stream("text/event-stream; charset=utf-8") is True
+
+    def test_event_stream_ignores_case_and_whitespace(self):
+        assert is_event_stream("  Text/Event-Stream ; charset=utf-8") is True
+
+    def test_json_is_not_an_event_stream(self):
+        assert is_event_stream("application/json") is False
+
+    def test_missing_content_type_is_not_an_event_stream(self):
+        assert is_event_stream(None) is False
+
+
+# ── decode_sse_event ────────────────────────────────────────────────────────
+
+
+class TestDecodeSseEvent:
+    """Decoding of a single ``data:`` payload."""
+
+    def test_object_payload_decodes(self):
+        assert decode_sse_event('{"kind": "status-update"}') == {"kind": "status-update"}
+
+    def test_empty_payload_returns_none(self):
+        assert decode_sse_event("") is None
+
+    def test_non_object_json_returns_none(self):
+        assert decode_sse_event("[1, 2]") is None
+
+    def test_malformed_json_returns_none(self):
+        assert decode_sse_event("{not json") is None
+
+
+# ── parse_sse_events ────────────────────────────────────────────────────────
+
+
+class TestParseSseEvents:
+    """SSE framing rules for an A2A response body."""
+
+    def test_one_event_per_blank_line(self):
+        lines = ['data: {"a": 1}', "", 'data: {"b": 2}', ""]
+        assert parse_sse_events(lines) == [{"a": 1}, {"b": 2}]
+
+    def test_trailing_event_without_blank_line_is_kept(self):
+        assert parse_sse_events(['data: {"a": 1}']) == [{"a": 1}]
+
+    def test_multiple_data_lines_form_one_event(self):
+        assert parse_sse_events(['data: {"a":', "data:  1}", ""]) == [{"a": 1}]
+
+    def test_comments_and_other_fields_are_skipped(self):
+        lines = [": keep-alive", "event: message", "id: 3", 'data: {"a": 1}', ""]
+        assert parse_sse_events(lines) == [{"a": 1}]
+
+    def test_field_between_data_lines_does_not_split_the_event(self):
+        """Only a blank line ends an event, so an interleaved field keeps it whole."""
+        lines = ['data: {"a":', "event: message", "data:  1}", ""]
+        assert parse_sse_events(lines) == [{"a": 1}]
+
+    def test_missing_blank_separator_still_yields_every_event(self):
+        """A stream that omits the blank line must not lose the events it did send."""
+        lines = ['data: {"a": 1}', 'data: {"b": 2}']
+        assert parse_sse_events(lines) == [{"a": 1}, {"b": 2}]
+
+    def test_malformed_frame_is_skipped_without_aborting(self):
+        lines = ["data: not json", "", 'data: {"a": 1}', ""]
+        assert parse_sse_events(lines) == [{"a": 1}]
+
+    def test_empty_body_yields_no_events(self):
+        assert parse_sse_events([]) == []
+
+
+# ── aggregate_a2a_stream ────────────────────────────────────────────────────
+
+
+class TestAggregateA2aStream:
+    """Folding incremental A2A events into one JSON-RPC response."""
+
+    def test_empty_stream_reports_completed(self):
+        assert aggregate_a2a_stream([], request_id=7, protocol_version="0.3")["result"]["status"]["state"] == "completed"
+
+    def test_request_id_is_echoed(self):
+        assert aggregate_a2a_stream([], request_id=7, protocol_version="0.3")["id"] == 7
+
+    def test_artifact_deltas_concatenate(self):
+        events = [
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": "Hello"}], "append": True}},
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": " world"}], "append": True}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert [part["text"] for part in result["artifacts"][0]["parts"]] == ["Hello", " world"]
+
+    def test_append_false_replaces_parts(self):
+        events = [
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": "draft"}]}},
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": "final"}], "append": False}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert [part["text"] for part in result["artifacts"][0]["parts"]] == ["final"]
+
+    def test_status_event_sets_state(self):
+        events = [
+            {"kind": "status-update", "taskId": "t1", "status": {"state": "working"}},
+            {"kind": "status-update", "taskId": "t1", "status": {"state": "completed"}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert result["status"]["state"] == "completed"
+        assert result["id"] == "t1"
+
+    def test_status_message_parts_become_history(self):
+        events = [{"kind": "status-update", "taskId": "t1", "status": {"state": "completed", "message": {"parts": [{"kind": "text", "text": "done"}]}}}]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert result["history"][0]["parts"][0]["text"] == "done"
+
+    def test_v1_wrapped_events_are_normalized(self):
+        events = [
+            {"statusUpdate": {"taskId": "t1", "status": {"state": "TASK_STATE_WORKING"}}},
+            {"artifactUpdate": {"taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"text": "hi"}]}}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
+        assert result["id"] == "t1"
+        assert result["artifacts"][0]["parts"][0]["text"] == "hi"
+
+    def test_v1_task_snapshot_supersedes_incremental_events(self):
+        """A v1 `task` event is a full snapshot, so it replaces earlier artifacts."""
+        events = [
+            {"artifactUpdate": {"taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"text": "old"}]}}},
+            {"task": {"id": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"artifactId": "a", "parts": [{"text": "new"}]}]}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
+        assert result["id"] == "t1"
+        assert result["contextId"] == "c1"
+        assert result["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert [part["text"] for part in result["artifacts"][0]["parts"]] == ["new"]
+
+    def test_v1_streamed_message_is_returned_when_no_task_opens(self):
+        events = [{"message": {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "hi"}]}}]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="1.0")["result"]
+        assert result["messageId"] == "m1"
+        # A 1.x Message carries no `kind` discriminator; the wrapper names it.
+        assert "kind" not in result
+
+    def test_message_only_stream_returns_message(self):
+        events = [{"kind": "message", "messageId": "m1", "role": "agent", "parts": [{"kind": "text", "text": "hi"}]}]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert result["kind"] == "message"
+        assert result["messageId"] == "m1"
+
+    def test_legacy_task_keeps_its_kind_discriminator(self):
+        events = [{"kind": "status-update", "taskId": "t1", "status": {"state": "completed"}}]
+        result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
+        assert result["kind"] == "task"
+
+    def test_jsonrpc_error_event_is_ignored(self):
+        events = [
+            {"error": {"code": -32603, "message": "transient"}},
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": [{"kind": "text", "text": "kept"}]}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1)["result"]
+        assert result["artifacts"][0]["parts"][0]["text"] == "kept"
+
+    def test_distinct_artifacts_keep_arrival_order(self):
+        events = [
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "b", "parts": []}},
+            {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "a", "parts": []}},
+        ]
+        result = aggregate_a2a_stream(events, request_id=1)["result"]
+        assert [artifact["artifactId"] for artifact in result["artifacts"]] == ["b", "a"]

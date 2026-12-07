@@ -13,7 +13,7 @@ from __future__ import annotations
 import binascii
 from dataclasses import dataclass
 import logging
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 import uuid
 
 # Third-Party
@@ -50,6 +50,17 @@ _LEGACY_TO_V1_METHODS = {
 }
 _V1_TO_LEGACY_METHODS = {value: key for key, value in _LEGACY_TO_V1_METHODS.items()}
 _V1_TO_LEGACY_METHODS["GetExtendedAgentCard"] = "agent/getAuthenticatedExtendedCard"
+
+# v1 wraps each stream event in a `payload` oneof; the legacy event name is the
+# kebab-case form of that wrapper. Field names and wrappers follow
+# `lf.a2a.v1.StreamResponse` in the A2A 1.x protobuf schema.
+_V1_STREAM_TO_LEGACY_EVENT = {
+    "task": "task",
+    "message": "message",
+    "statusUpdate": "status-update",
+    "artifactUpdate": "artifact-update",
+}
+
 _LEGACY_ROLE_TO_V1 = {"user": "ROLE_USER", "agent": "ROLE_AGENT", "system": "ROLE_SYSTEM"}
 _V1_ROLE_TO_LEGACY = {value: key for key, value in _LEGACY_ROLE_TO_V1.items()}
 # v0.3 spells these states with hyphens; underscore forms are also accepted on input for peers that send them.
@@ -598,6 +609,116 @@ def prepare_a2a_invocation(
     )
 
 
+def is_event_stream(content_type: Optional[str]) -> bool:
+    """Report whether a response content type carries an SSE stream.
+
+    Args:
+        content_type: Value of the response ``Content-Type`` header.
+
+    Returns:
+        bool: True for ``text/event-stream``, ignoring any charset or parameters.
+
+    Examples:
+        >>> is_event_stream("text/event-stream")
+        True
+        >>> is_event_stream("text/event-stream; charset=utf-8")
+        True
+        >>> is_event_stream("application/json")
+        False
+        >>> is_event_stream(None)
+        False
+    """
+    return str(content_type or "").split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def decode_sse_event(payload: str) -> Optional[Dict[str, Any]]:
+    """Decode the JSON payload of one SSE ``data:`` event.
+
+    A malformed or non-JSON frame is skipped rather than aborting the stream, so a
+    single bad event from an agent cannot destroy an answer already received.
+
+    Args:
+        payload: Text following the ``data:`` field, or an empty string.
+
+    Returns:
+        Optional[Dict[str, Any]]: Decoded event, or ``None`` when empty or not a JSON object.
+
+    Examples:
+        >>> decode_sse_event('{"a": 1}')
+        {'a': 1}
+        >>> decode_sse_event("[1, 2]") is None
+        True
+        >>> decode_sse_event("not json") is None
+        True
+    """
+    payload = str(payload or "").strip()
+    if not payload:
+        return None
+    try:
+        event = orjson.loads(payload)
+    except orjson.JSONDecodeError:
+        logger.debug("Skipping non-JSON A2A SSE data frame")
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def parse_sse_events(lines: Iterable[str]) -> List[Dict[str, Any]]:
+    """Decode the ``data:`` payloads of an SSE body into JSON events.
+
+    A blank line terminates an event, and the SSE specification joins the ``data:``
+    lines of one event with newlines, so they are reassembled before parsing.
+    Comment lines (``:``, used for keep-alives) and the redundant ``event:``/``id:``
+    fields are skipped because A2A names the event inside its payload. A frame that
+    does not decode to a JSON object is dropped rather than aborting the read, so one
+    malformed event cannot destroy an answer already received.
+
+    Args:
+        lines: The raw lines of an SSE body, in order.
+
+    Returns:
+        List[Dict[str, Any]]: Decoded payloads in the order they arrived.
+
+    Examples:
+        >>> parse_sse_events(['data: {"a": 1}', '', ': keep-alive', 'data: {"b": 2}', ''])
+        [{'a': 1}, {'b': 2}]
+        >>> parse_sse_events(['data: {"a":', 'data:  1}', ''])
+        [{'a': 1}]
+        >>> parse_sse_events(['event: status-update', 'data: {"a": 1}', ''])
+        [{'a': 1}]
+        >>> parse_sse_events(["data: not json", ""])
+        []
+    """
+    events: List[Dict[str, Any]] = []
+    pending_data: List[str] = []
+
+    def flush() -> None:
+        """Decode the payload accumulated for one event."""
+        payload = "\n".join(pending_data)
+        event = decode_sse_event(payload)
+        if event:
+            events.append(event)
+        elif len(pending_data) > 1:
+            # A stream that omits the blank-line separator puts each JSON object on
+            # its own data line, which the joined payload cannot decode. Decode those
+            # lines individually rather than discarding an answer that did arrive.
+            events.extend(chunk for chunk in (decode_sse_event(line) for line in pending_data) if chunk)
+        pending_data.clear()
+
+    for line in lines:
+        line = str(line or "")
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            pending_data.append(line[5:].strip())
+            continue
+        if not line.strip() and pending_data:
+            flush()
+
+    if pending_data:
+        flush()
+    return events
+
+
 def dump_agent_skills(skills: Any) -> list[Dict[str, Any]]:
     """Serialize validated skill models into the dicts stored on the agent row.
 
@@ -649,3 +770,138 @@ def get_agent_skills(agent: Any) -> list[Dict[str, Any]]:
     if skills is not None or legacy is not None:
         logger.warning("Ignoring malformed skills value for A2A agent %s", getattr(agent, "id", None))
     return []
+
+
+def _normalize_stream_event(event: Mapping[str, Any], protocol_version: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Normalize one A2A stream event to the legacy event shape used for aggregation.
+
+    Args:
+        event: Decoded SSE event from the agent.
+        protocol_version: Protocol version the request was sent with.
+
+    Returns:
+        Optional[Dict[str, Any]]: Normalized event, or ``None`` when there is nothing to fold in.
+    """
+    if not isinstance(event, Mapping):
+        return None
+    if not is_v1_a2a_protocol(protocol_version):
+        return dict(event)
+    for wrapper, kind in _V1_STREAM_TO_LEGACY_EVENT.items():
+        if wrapper in event:
+            normalized = {key: value for key, value in event.items() if key != wrapper}
+            payload = event[wrapper]
+            normalized.update(payload if isinstance(payload, Mapping) else {})
+            normalized["kind"] = kind
+            return normalized
+    return dict(event)
+
+
+def aggregate_a2a_stream(
+    events: List[Dict[str, Any]],
+    *,
+    request_id: Any = 1,
+    protocol_version: Optional[str] = None,
+    fallback_state: str = "completed",
+) -> Dict[str, Any]:
+    """Fold A2A stream events into one JSON-RPC response envelope.
+
+    Streaming agents answer with incremental events. A ``task`` event is a full
+    snapshot and supersedes what came before it. Status events set the task state and
+    may carry their own message parts; artifact events append to, or with
+    ``append: false`` replace, the parts of the artifact they name. The result is a
+    single Task (or the final Message when the agent streamed a message and never
+    opened a task) so downstream handling matches a non-streaming reply.
+
+    Args:
+        events: Decoded SSE payloads, in arrival order. JSON-RPC error events are ignored.
+        request_id: JSON-RPC id to echo back on the aggregated response.
+        protocol_version: Protocol version the request was sent with.
+        fallback_state: State to report when no status event arrived.
+
+    Returns:
+        Dict[str, Any]: JSON-RPC envelope wrapping the aggregated Task or Message.
+
+    Examples:
+        >>> aggregate_a2a_stream([], request_id=7)["result"]["status"]["state"]
+        'completed'
+        >>> aggregate_a2a_stream([], request_id=7)["id"]
+        7
+    """
+    message: Optional[Dict[str, Any]] = None
+    task_id: Optional[str] = None
+    context_id: Optional[str] = None
+    artifacts: Dict[str, Dict[str, Any]] = {}
+    artifact_order: List[str] = []
+    status_messages: List[Dict[str, Any]] = []
+    history: List[Any] = []
+    state = fallback_state
+    is_v1 = is_v1_a2a_protocol(protocol_version)
+
+    for raw_event in events:
+        if not isinstance(raw_event, Mapping):
+            continue
+        if isinstance(raw_event.get("error"), Mapping):
+            logger.warning("Ignoring JSON-RPC error event received on the A2A stream")
+            continue
+        event = _normalize_stream_event(raw_event.get("result") or raw_event, protocol_version)
+        if not event:
+            continue
+
+        task_id = event.get("taskId") or event.get("task_id") or event.get("id") or task_id
+        context_id = event.get("contextId") or event.get("context_id") or context_id
+
+        kind = str(event.get("kind") or "").strip().lower()
+        if kind == "task":
+            # A full Task snapshot supersedes the incremental events before it.
+            artifacts.clear()
+            artifact_order.clear()
+            history = list(event.get("history") or [])
+            for snapshot in event.get("artifacts") or []:
+                if isinstance(snapshot, Mapping):
+                    snapshot_id = str(snapshot.get("artifactId") or snapshot.get("artifact_id") or len(artifact_order))
+                    artifacts[snapshot_id] = dict(snapshot)
+                    artifact_order.append(snapshot_id)
+        elif kind == "message":
+            message = {key: value for key, value in event.items() if key != "kind"}
+            message.setdefault("kind", "message")
+        else:
+            artifact = event.get("artifact")
+            if isinstance(artifact, Mapping):
+                artifact_id = str(artifact.get("artifactId") or artifact.get("artifact_id") or len(artifact_order))
+                if artifact_id not in artifacts:
+                    artifacts[artifact_id] = {key: value for key, value in artifact.items() if key not in {"artifactId", "artifact_id", "parts"}}
+                    artifacts[artifact_id]["artifactId"] = artifact_id
+                    artifacts[artifact_id]["parts"] = []
+                    artifact_order.append(artifact_id)
+                parts = artifact.get("parts") or []
+                if artifact.get("append", event.get("append", True)) is False:
+                    artifacts[artifact_id]["parts"] = list(parts)
+                else:
+                    artifacts[artifact_id]["parts"].extend(parts)
+
+        status = event.get("status")
+        if isinstance(status, Mapping):
+            if status.get("state"):
+                state = status["state"]
+            status_message = status.get("message")
+            if isinstance(status_message, Mapping):
+                status_messages.append(dict(status_message))
+
+    if task_id is None and message is not None:
+        if is_v1:
+            message.pop("kind", None)
+        return {"jsonrpc": "2.0", "result": message, "id": request_id}
+
+    result: Dict[str, Any] = {
+        "id": task_id,
+        "contextId": context_id,
+        "status": {"state": state},
+        "artifacts": [artifacts[artifact_id] for artifact_id in artifact_order],
+    }
+    if not is_v1:
+        # A 1.x Task has no `kind`: the wrapper names the payload instead.
+        result["kind"] = "task"
+    history.extend(status_messages)
+    if history:
+        result["history"] = history
+    return {"jsonrpc": "2.0", "result": result, "id": request_id}

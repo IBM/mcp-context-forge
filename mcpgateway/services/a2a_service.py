@@ -65,7 +65,18 @@ from mcpgateway.schemas import (
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.a2a_protocol import (
+    aggregate_a2a_stream,
+    dump_agent_skills,
+    get_agent_skills,
+    is_event_stream,
+    is_terminal_task_state,
+    is_v1_a2a_protocol,
+    parse_sse_events,
+    prepare_a2a_invocation,
+    prepare_pinned_a2a_invocation,
+    resolve_a2a_headers,
+)
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
@@ -292,6 +303,35 @@ def _jsonrpc_error_message(response: Any) -> Optional[str]:
     elif isinstance(error, str):
         detail = error
     return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
+
+
+def _decode_a2a_response(http_response: Any, request_data: Any, protocol_version: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Decode the body of an A2A agent response.
+
+    A2A agents answer a streaming method with ``text/event-stream``, which ``.json()``
+    cannot read: the gateway reported the body decode failure (JSON-RPC ``-32603``)
+    instead of the agent's answer. An event-stream body is therefore folded into a
+    single JSON-RPC envelope, so the rest of ``invoke_agent`` handles it exactly as it
+    handles a plain JSON reply.
+
+    Args:
+        http_response: The buffered response from the agent.
+        request_data: JSON-RPC request body that produced the reply.
+        protocol_version: Negotiated A2A version of the outbound request.
+
+    Returns:
+        Tuple of (decoded body, raw body text).
+
+    Raises:
+        A2AAgentError: If the agent answered with an event stream that carried no events.
+    """
+    if not is_event_stream(http_response.headers.get("content-type")):
+        return http_response.json(), http_response.text
+
+    events = parse_sse_events(http_response.text.splitlines())
+    if not events:
+        raise A2AAgentError("A2A agent returned an event stream without any events")
+    return aggregate_a2a_stream(events, request_id=(request_data or {}).get("id", 1), protocol_version=protocol_version), http_response.text
 
 
 def _is_jwt_token(token: str) -> bool:
@@ -3910,8 +3950,7 @@ class A2AAgentService(BaseService):
                 async with get_isolated_http_client(follow_redirects=False) as client:
                     http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
                 status_code = http_response.status_code
-                response_json = http_response.json() if status_code == 200 else None
-                response_text = http_response.text
+                response_json, response_text = (None, http_response.text) if status_code != 200 else _decode_a2a_response(http_response, prepared.request_data, agent_protocol_version)
 
                 call_duration_ms = (datetime.now(timezone.utc) - call_start_time).total_seconds() * 1000
 

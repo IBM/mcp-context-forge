@@ -308,11 +308,16 @@ Common error codes:
 
 **Supported A2A Methods:**
 - `SendMessage` - Send a message to the agent
+- `SendStreamingMessage` - Send a message and receive streamed progress
+- `message/send` - Legacy (0.3) equivalent of `SendMessage`
+- `message/stream` - Legacy (0.3) equivalent of `SendStreamingMessage`
 - `GetTask` - Retrieve task status
 - `ListTasks` - List all tasks
 - `CancelTask` - Cancel a running task
 - `SubscribeToTask` - Subscribe to task updates
 - `GetExtendedAgentCard` - Get agent capabilities
+
+**Streaming responses:** A2A answers `SendStreamingMessage` and `message/stream` with `Content-Type: text/event-stream`. The gateway reads every event, folds them into one JSON-RPC response, and returns that single object: artifact events are concatenated in arrival order into the artifact they name (an event with `append: false` replaces that artifact's parts), status events set the reported task state and contribute their message to `history`, and events from a 1.0 agent are returned in 1.0 shape (a `task` event is a full snapshot that supersedes the events before it). The gateway does not relay the stream frame by frame to the caller, so the caller receives the completed task, not incremental deltas. A malformed event is skipped rather than failing the call, and an agent that replies with plain `application/json` is handled as before.
 
 **Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. When a card is imported, an authorization-code-only `securitySchemes` entry is not mapped to `oauth_config` (a warning is recorded). An OIDC (`openIdConnectSecurityScheme`) card is mapped to `client_credentials` with `discovery.openIdConnectUrl`. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
 
