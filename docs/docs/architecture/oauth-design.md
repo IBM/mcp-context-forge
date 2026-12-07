@@ -539,6 +539,16 @@ RFC 8693 §2.2.1 requires the AS to return a `token_type` field. `OAuthManager.t
 
     Only the **exchanged token** returned by the Authorization Server is ever sent to the downstream MCP server as the `Bearer` credential. The gateway's own JWT is used solely as the subject of the exchange request to the trusted IdP and is discarded afterward.
 
+### REST Tools Bound to a Token-Exchange Gateway
+
+A REST tool with a `gateway_id` sends its request to its own `url`. On a `401`, the gateway exchanges the caller's token and retries that URL with the exchanged `Bearer` token. Because the tool URL receives the gateway credential, binding a tool to a gateway is restricted:
+
+- Only the gateway owner, an owner of the gateway's team, or a platform administrator can create a REST tool with that `gateway_id`, or change the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway.
+- At invocation, a REST tool whose owner fails that check gets no gateway credential: no token-exchange retry, no inherited SigV4 signature, and identity claims bound to the tool instead of the gateway. The gateway logs `Gateway credential withheld from REST tool`.
+- Transferring gateway ownership moves only the REST tools that the previous gateway owner owns. REST tools other users bound keep their owner.
+
+MCP tools discovered from the gateway always call the gateway URL and are not affected.
+
 ### Caching
 
 Exchanged tokens are cached (`TokenExchangeCache`, Redis-backed with an in-memory fallback) under an identity derived from the gateway, authenticated user, `target_audience`, and a SHA-256 digest of the exact subject JWT. The JWT itself is not part of the cache key. Repeated use of the same JWT can reuse its cached exchange; a different JWT receives a separate Authorization Server decision, even when it belongs to the same user. This binds cache entries to the credential that was exchanged.

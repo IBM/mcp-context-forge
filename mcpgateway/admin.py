@@ -12796,6 +12796,7 @@ async def admin_add_tool(
             owner_email=user_email,
             visibility=visibility,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(
             content={"message": "Tool registered successfully!", "success": True},
@@ -12953,6 +12954,7 @@ async def admin_edit_tool(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(content={"message": "Edit tool successfully", "success": True}, status_code=200)
     except HTTPException:

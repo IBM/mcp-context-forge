@@ -4409,6 +4409,7 @@ class TestRegisterToolBranches:
         tool.auth = None
         tool.tags = []
         tool.team_id = "team-1"
+        tool.gateway_id = None
 
         existing = MagicMock()
         existing.name = "my_tool"
