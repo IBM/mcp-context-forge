@@ -415,3 +415,51 @@ async def test_refresh_card_updates_subsequent_list_agents_output(db, service, m
     agents, _cursor = await service.list_agents(db)
     by_id = {agent.id: agent.card_version for agent in agents}
     assert by_id["agent-carded"] == 4
+
+
+@pytest.mark.asyncio
+async def test_refresh_card_continues_when_cache_invalidation_fails(db, service, monkeypatch, caplog):
+    """A failed cache invalidation is logged and does not hide a successful card refresh."""
+    cache = _memory_agent_cache()
+    cache.invalidate_agents = AsyncMock(side_effect=RuntimeError("cache down"))
+    monkeypatch.setattr(a2a_service_module, "_get_registry_cache", lambda: cache)
+    monkeypatch.setattr(service, "get_agent", AsyncMock())
+    monkeypatch.setattr(a2a_service_module.settings, "a2a_card_refresh_min_interval", 0)
+
+    fetched = _build_found_response(SOURCE_URL, V2_CARD, etag='"v2"', max_age=60)
+    assert fetched is not None
+    monkeypatch.setattr(a2a_service_module, "fetch_agent_card", AsyncMock(return_value=fetched))
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.services.a2a_service"):
+        result = await service.refresh_card(db, "agent-carded", A2ACardRefreshRequest())
+
+    assert result.status in {"pending", "created", "updated"}
+    assert result.pending_version == 4 or result.version == 4
+    cache.invalidate_agents.assert_awaited()
+    assert "Cache invalidation failed" in caplog.text
+    assert "agent-carded" in caplog.text
+    assert "cache down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_list_agents_page_mode_rejects_non_dict_pagination(db, service, monkeypatch):
+    """Page-based list_agents raises TypeError when unified_paginate does not return a dict."""
+    monkeypatch.setattr(service, "_apply_access_control", _passthrough_access.__get__(service, A2AAgentService))
+    monkeypatch.setattr(a2a_service_module, "unified_paginate", AsyncMock(return_value=([], None)))
+
+    with pytest.raises(TypeError, match="Page-based pagination must return a dict"):
+        await service.list_agents(db, page=1, per_page=10)
+
+
+@pytest.mark.asyncio
+async def test_list_agents_cursor_mode_rejects_non_tuple_pagination(db, service, monkeypatch):
+    """Cursor-based list_agents raises TypeError when unified_paginate does not return a tuple."""
+    monkeypatch.setattr(service, "_apply_access_control", _passthrough_access.__get__(service, A2AAgentService))
+    monkeypatch.setattr(
+        a2a_service_module,
+        "unified_paginate",
+        AsyncMock(return_value={"data": [], "pagination": {}, "links": {}}),
+    )
+
+    with pytest.raises(TypeError, match="Cursor pagination must return a tuple"):
+        await service.list_agents(db, user_email="viewer@example.com", token_teams=[])
