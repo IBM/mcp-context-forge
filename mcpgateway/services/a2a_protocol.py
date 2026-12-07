@@ -836,11 +836,13 @@ def aggregate_a2a_stream(
     history: List[Any] = []
     state = fallback_state
     is_v1 = is_v1_a2a_protocol(protocol_version)
+    stream_error: Optional[Dict[str, Any]] = None
 
     for raw_event in events:
         if not isinstance(raw_event, Mapping):
             continue
         if isinstance(raw_event.get("error"), Mapping):
+            stream_error = dict(raw_event["error"])
             logger.warning("Ignoring JSON-RPC error event received on the A2A stream")
             continue
         event = _normalize_stream_event(raw_event.get("result") or raw_event, protocol_version)
@@ -886,6 +888,12 @@ def aggregate_a2a_stream(
             status_message = status.get("message")
             if isinstance(status_message, Mapping):
                 status_messages.append(dict(status_message))
+
+    if task_id is None and message is None and stream_error is not None:
+        # The stream carried only an error, e.g. an agent that does not support
+        # streaming. Surface the agent's own error rather than fabricating an empty
+        # task that would read as a successful answer with no content.
+        return {"jsonrpc": "2.0", "error": stream_error, "id": request_id}
 
     if task_id is None and message is not None:
         if is_v1:

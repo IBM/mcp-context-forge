@@ -1323,6 +1323,13 @@ class TestAggregateA2aStream:
         result = aggregate_a2a_stream(events, request_id=1, protocol_version="0.3")["result"]
         assert result["artifacts"][0]["parts"][0]["text"] == "kept"
 
+    def test_error_only_stream_surfaces_the_agent_error(self):
+        """An agent that rejects streaming must not look like an empty successful task."""
+        events = [{"jsonrpc": "2.0", "id": 1, "error": {"code": -32004, "message": "Streaming is not supported by the agent"}}]
+        envelope = aggregate_a2a_stream(events, request_id=1)
+        assert envelope["error"]["code"] == -32004
+        assert "result" not in envelope
+
     def test_distinct_artifacts_keep_arrival_order(self):
         events = [
             {"kind": "artifact-update", "taskId": "t1", "artifact": {"artifactId": "b", "parts": []}},
