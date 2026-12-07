@@ -1765,27 +1765,54 @@ class TestA2AMethods:
     """Tests for A2A agent-related methods."""
 
     @pytest.mark.asyncio
-    async def test_update_tool_from_a2a_agent_no_tool_id(self, tool_service):
-        """Should return None when agent has no tool_id."""
+    async def test_update_tool_from_a2a_agent_no_tool_id_creates_tool(self, tool_service):
+        """An agent without a tool gets one, created with the caller scope and identity."""
         db = MagicMock()
         agent = MagicMock()
         agent.tool_id = None
         agent.id = "agent-1"
-        result = await tool_service.update_tool_from_a2a_agent(db, agent)
-        assert result is None
+        created = MagicMock()
+        tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=created)
+        tool_service.convert_tool_to_read = MagicMock(return_value="tool-read")
+
+        result = await tool_service.update_tool_from_a2a_agent(db, agent, modified_by="alice", token_teams=["team-1"], user_email="alice@example.com")
+
+        assert result == "tool-read"
+        kwargs = tool_service.create_tool_from_a2a_agent.await_args.kwargs
+        assert (kwargs["created_by"], kwargs["token_teams"], kwargs["user_email"]) == ("alice", ["team-1"], "alice@example.com")
 
     @pytest.mark.asyncio
-    async def test_update_tool_from_a2a_agent_tool_not_found(self, tool_service):
-        """Should return None and reset tool_id when tool not found."""
+    async def test_update_tool_from_a2a_agent_tool_not_found_creates_tool(self, tool_service):
+        """A dangling tool_id is cleared before the new tool is created."""
         db = MagicMock()
         agent = MagicMock()
         agent.tool_id = "tool-99"
         agent.id = "agent-1"
         db.get.return_value = None
+        seen = {}
+
+        async def create(_db, created_agent, **_kwargs):
+            seen["tool_id"] = created_agent.tool_id
+            return MagicMock()
+
+        tool_service.create_tool_from_a2a_agent = create
+        tool_service.convert_tool_to_read = MagicMock(return_value="tool-read")
+
         result = await tool_service.update_tool_from_a2a_agent(db, agent)
-        assert result is None
-        assert agent.tool_id is None
-        db.commit.assert_called()
+
+        assert result == "tool-read"
+        assert seen["tool_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_tool_from_a2a_agent_creation_failure_propagates(self, tool_service):
+        """A failure to create the missing tool reaches the caller."""
+        db = MagicMock()
+        agent = MagicMock()
+        agent.tool_id = None
+        tool_service.create_tool_from_a2a_agent = AsyncMock(side_effect=ToolNameConflictError("a2a_x"))
+
+        with pytest.raises(ToolNameConflictError):
+            await tool_service.update_tool_from_a2a_agent(db, agent)
 
     @pytest.mark.asyncio
     async def test_delete_tool_from_a2a_agent_no_tool_id(self, tool_service):
@@ -2836,6 +2863,25 @@ class TestCreateToolFromA2AAgent:
             await tool_service.create_tool_from_a2a_agent(db, db.get.return_value, created_by="other@example.com", token_teams=["team-1"])
 
         db.execute.assert_not_called()
+        db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("tool_team", "tool_owner"), [("team-2", "owner@example.com"), ("team-1", "other@example.com")])
+    async def test_create_tool_from_a2a_existing_other_owner_conflicts(self, tool_service, tool_team, tool_owner):
+        """A same-named tool of another team or owner is never bound to the agent."""
+        db = MagicMock()
+        agent = SimpleNamespace(id="agent-1", slug="my-agent", tool_id=None, visibility="team", team_id="team-1", owner_email="owner@example.com")
+        existing_tool = SimpleNamespace(
+            id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="team", team_id=tool_team, owner_email=tool_owner, enabled=True
+        )
+        db.get.return_value = agent
+        db.execute.return_value.scalar_one_or_none.return_value = existing_tool
+
+        with patch("mcpgateway.services.tool_service.agent_visible_to", return_value=True):
+            with pytest.raises(ToolNameConflictError):
+                await tool_service.create_tool_from_a2a_agent(db, agent)
+
+        assert agent.tool_id is None
         db.commit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -9614,7 +9660,7 @@ class TestInvokeToolMcpSse:
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
             patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
-            patch("mcpgateway.services.tool_service.get_cached_ssl_context") as mock_get_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_get_ssl,
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
             mock_trace.get = MagicMock(return_value=None)
@@ -9669,7 +9715,7 @@ class TestInvokeToolMcpSse:
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
             patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
-            patch("mcpgateway.services.tool_service.get_cached_ssl_context") as mock_get_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_get_ssl,
             patch.object(settings, "enable_ed25519_signing", False),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
@@ -9687,6 +9733,71 @@ class TestInvokeToolMcpSse:
         # Verify client cert and key were passed
         call_args = mock_get_ssl.call_args
         assert call_args is not None
+        assert call_args[1].get("client_cert") == "client-cert-data"
+        assert call_args[1].get("client_key") == "client-key-data"
+
+    @pytest.mark.asyncio
+    async def test_mcp_https_url_with_mtls_and_no_custom_ca_creates_ssl_context(self, tool_service):
+        """Client cert/key with no custom CA must still build a context.
+
+        Regression: gating the context on ca_certificate alone dropped the client
+        identity whenever the upstream server certificate chained to the system
+        trust store, so an mTLS-required peer was unreachable.
+        """
+        tp = _make_tool_payload(integration_type="MCP", request_type="SSE", gateway_id="gw-uuid-1", jsonpath_filter="")
+        gp = _make_gateway_payload(
+            url="https://localhost:9000/sse",
+            auth_type="basic",
+            ca_certificate=None,  # peer chains to the system trust store
+            client_cert="client-cert-data",
+            client_key="client-key-data",
+        )
+        db = MagicMock()
+
+        def fake_proxy_client(*, url=None, headers=None, httpx_client_factory=None, **_kw):
+            if httpx_client_factory is not None:
+                httpx_client_factory(headers=headers)
+
+            class _CM:
+                async def __aenter__(self):
+                    return mock_session
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _CM()
+
+        mock_session = AsyncMock()
+        mock_session.initialize = AsyncMock()
+        mock_session.call_tool = AsyncMock(return_value=ToolResult(content=[TextContent(type="text", text="ok")], is_error=False))
+        mock_session.session = mock_session
+
+        with (
+            _setup_cache_for_invoke(tp, gp),
+            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
+            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
+            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as mock_mbuf,
+            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
+            patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_get_ssl,
+            patch.object(settings, "enable_ed25519_signing", False),
+        ):
+            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
+            mock_trace.get = MagicMock(return_value=None)
+            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
+            mock_mbuf.return_value = MagicMock()
+            mock_get_ssl.return_value = MagicMock()
+
+            result = await tool_service.invoke_tool(db, "test_tool", {}, request_headers=None)
+
+        assert result is not None
+        assert mock_get_ssl.call_count == 1, "SSL context should be created for mTLS even without a custom CA"
+        call_args = mock_get_ssl.call_args
+        assert call_args[0][0] is None, "system trust store should be retained for verification"
         assert call_args[1].get("client_cert") == "client-cert-data"
         assert call_args[1].get("client_key") == "client-key-data"
 
@@ -9737,7 +9848,7 @@ class TestInvokeToolMcpSse:
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
             patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
-            patch("mcpgateway.services.tool_service.get_cached_ssl_context") as mock_get_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_get_ssl,
             patch.object(settings, "enable_ed25519_signing", False),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
@@ -9796,7 +9907,7 @@ class TestInvokeToolMcpSse:
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
             patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
-            patch("mcpgateway.services.tool_service.get_cached_ssl_context") as mock_get_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_get_ssl,
             patch("mcpgateway.services.encryption_service.get_encryption_service", side_effect=RuntimeError("no encryption")),
             patch.object(settings, "enable_ed25519_signing", False),
         ):
@@ -9918,7 +10029,7 @@ class TestInvokeToolMcpSse:
             patch("mcpgateway.services.tool_service.get_correlation_id", return_value="corr-1"),
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", side_effect=lambda _rh, h, *_a, **_k: h),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", side_effect=fake_proxy_client),
-            patch("mcpgateway.services.tool_service.get_cached_ssl_context", return_value=MagicMock()),
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=MagicMock()),
             patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
             patch.object(settings, "enable_ed25519_signing", False),
         ):
@@ -9992,7 +10103,7 @@ class TestInvokeToolMcpSse:
                 patch("mcpgateway.services.tool_service.get_correlation_id", return_value="corr-1"),
                 patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", side_effect=lambda _rh, h, *_a, **_k: h),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=registry),
-                patch("mcpgateway.services.tool_service.get_cached_ssl_context") as mock_cached_ssl_context,
+                patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_cached_ssl_context,
                 patch("mcpgateway.services.tool_service.httpx.AsyncClient", return_value=MagicMock()),
                 patch.object(settings, "enable_ed25519_signing", False),
             ):

@@ -4957,18 +4957,47 @@ class TestA2AAgentEndpoints:
         [
             ("name_conflict", 409),
             ("agent_error", 400),
+            ("tool_conflict", 409),
+            ("tool_failure", 500),
+            ("cleanup_failure", 500),
         ],
     )
     @patch("mcpgateway.main.a2a_service")
     def test_create_a2a_agent_error_branches(self, mock_service, exc, status_code, test_client, auth_headers):
-        """Test create A2A agent error handling."""
+        """Test create A2A agent error handling: the status code and the message reach the caller."""
         # First-Party
-        from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError
+        from mcpgateway.services.a2a_service import (
+            A2AAgentError,
+            A2AAgentNameConflictError,
+            A2ARegistrationCleanupError,
+            A2ARegistrationToolConflictError,
+            A2ARegistrationToolError,
+        )
 
-        error = A2AAgentNameConflictError("conflict") if exc == "name_conflict" else A2AAgentError("bad")
+        errors = {
+            "name_conflict": A2AAgentNameConflictError("conflict"),
+            "agent_error": A2AAgentError("bad"),
+            "tool_conflict": A2ARegistrationToolConflictError("Agent 'a' was not registered because its tool name conflicts with an existing tool. Change the agent name."),
+            "tool_failure": A2ARegistrationToolError("Agent 'a' was not registered because the gateway could not create its tool. Try again or contact an administrator."),
+            "cleanup_failure": A2ARegistrationCleanupError("Agent 'a' (ID: 1) was registered without a tool and the gateway could not remove it."),
+        }
+        error = errors[exc]
         mock_service.register_agent = AsyncMock(side_effect=error)
         response = test_client.post("/a2a", json=_a2a_create_payload(), headers=auth_headers)
         assert response.status_code == status_code
+        assert response.json()["detail"] == str(error)
+
+    @patch("mcpgateway.main.a2a_service")
+    def test_update_a2a_agent_tool_sync_failure_returns_400(self, mock_service, test_client, auth_headers):
+        """An update that is saved but cannot create the tool of the agent returns an error with the service message."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2AAgentToolSyncError
+
+        error = A2AAgentToolSyncError("Agent 'a' was updated, but the gateway could not create its tool. Change the agent name or contact an administrator.")
+        mock_service.update_agent = AsyncMock(side_effect=error)
+        response = test_client.put("/a2a/agent-1", json={"description": "Updated description"}, headers=auth_headers)
+        assert response.status_code == 400
+        assert response.json()["detail"] == str(error)
 
     @patch("mcpgateway.main.a2a_service")
     def test_update_a2a_agent(self, mock_service, test_client, auth_headers):

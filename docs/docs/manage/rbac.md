@@ -533,6 +533,8 @@ Permissions are defined in the `Permissions` class and control what actions user
 | **Tags** | tags.read, tags.create, tags.update, tags.delete |
 | **Wildcard** | `*` (all permissions) |
 
+`PUT /tokens/{token_id}` with `is_active=false` revokes the token, so it needs both `tokens.update` and `tokens.revoke`. Callers holding only `tokens.update` get HTTP 403. Other updates need only `tokens.update`.
+
 `POST /a2a/fetch-card` needs `a2a.create`, because it makes the gateway read an Agent Card from a caller-chosen host before the agent is registered. See [Reading an Agent Card Before Registration](../using/agents/a2a.md#reading-an-agent-card-before-registration).
 
 `tools.preview` sits strictly below `tools.execute`: it authorizes `POST /tools/preview/{name}`,
@@ -582,6 +584,24 @@ See [OAuth token retrieval](oauth.md#retrieve-your-stored-access-token) for conf
     them against global and personal roles only (`GLOBAL_ONLY_PERMISSIONS` in
     `mcpgateway/services/permission_service.py`), on every route. Grant them through a
     **global**-scope role. A team-scoped grant of these permissions has no effect.
+
+### Administration Permission Route Map
+
+Each administration route checks one specific permission. Holding one `admin.*` permission
+does not grant the routes of another.
+
+| Permission | Routes |
+|------------|--------|
+| `admin.user_management` | `GET`/`POST /rbac/roles`, `GET`/`PUT`/`DELETE /rbac/roles/{role_id}`, `GET`/`POST /rbac/users/{email}/roles`, `DELETE /rbac/users/{email}/roles/{role_id}`, `POST /admin/gateways/{gateway_id}/transfer-ownership` |
+| `admin.security_audit` | `POST /rbac/permissions/check`, `GET /rbac/permissions/user/{email}`, `/compliance/*`, `/admin/siem/*` |
+
+**You can only grant what you hold.** Role management also applies a containment check. The
+caller must hold every effective permission of the role it creates, updates, deletes, assigns
+or revokes. Effective permissions include the permissions the role inherits through
+`inherits_from`. Only a `*` holder can manage a role that contains `*` or inherits from
+`platform_admin`. The check covers the role's current permissions and its new permissions, so
+a delegate cannot weaken, disable or delete a stronger role either. A failed check returns
+`403`.
 
 ### Token Scope Semantics
 

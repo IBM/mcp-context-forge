@@ -201,36 +201,6 @@ class TestDecoratorDenyBehavior:
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_require_admin_permission_denies_without_user(self):
-        """require_admin_permission should raise 401 when no user context."""
-        # First-Party
-        from mcpgateway.middleware.rbac import require_admin_permission
-
-        @require_admin_permission()
-        async def endpoint():
-            return "ok"
-
-        with pytest.raises(HTTPException) as exc_info:
-            await endpoint()
-        assert exc_info.value.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_require_admin_permission_denies_non_admin(self, mock_permission_service):
-        """require_admin_permission should raise 403 for non-admin user."""
-        # First-Party
-        from mcpgateway.middleware.rbac import require_admin_permission
-
-        mock_permission_service.check_admin_permission = AsyncMock(return_value=False)
-
-        @require_admin_permission()
-        async def endpoint(user=None, db=None):
-            return "ok"
-
-        with pytest.raises(HTTPException) as exc_info:
-            await endpoint(user=_make_user_ctx(), db=MagicMock())
-        assert exc_info.value.status_code == 403
-
-    @pytest.mark.asyncio
     async def test_require_any_permission_denies_without_user(self):
         """require_any_permission should raise 401 when no user context."""
         # First-Party
