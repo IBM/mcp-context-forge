@@ -2673,6 +2673,7 @@ class ToolService(BaseService):
                 sigv4_config=tool_sigv4_config,
                 gateway_id=tool.gateway_id,
                 tags=tool.tags or [],
+                deprecated=bool(tool.deprecated),
                 # Metadata fields
                 created_by=created_by,
                 created_from_ip=created_from_ip,
@@ -3360,6 +3361,8 @@ class ToolService(BaseService):
                     existing_tool.auth_value = auth_value
                     existing_tool.sigv4_config = protect_sigv4_config_sync(tool.sigv4_config, existing_tool.sigv4_config) if auth_type == "sigv4" else None
                     existing_tool.tags = tool.tags or []
+                    if "deprecated" in tool.model_fields_set and tool.deprecated is not None:
+                        existing_tool.deprecated = tool.deprecated
                     existing_tool.modified_by = created_by
                     existing_tool.modified_from_ip = created_from_ip
                     existing_tool.modified_via = created_via
@@ -3486,6 +3489,7 @@ class ToolService(BaseService):
             sigv4_config=protect_sigv4_config_sync(tool.sigv4_config) if auth_type == "sigv4" else None,
             gateway_id=tool.gateway_id,
             tags=tool.tags or [],
+            deprecated=bool(tool.deprecated),
             created_by=created_by,
             created_from_ip=created_from_ip,
             created_via=created_via,
@@ -8286,6 +8290,8 @@ class ToolService(BaseService):
                 tool.jsonpath_filter = tool_update.jsonpath_filter
             if tool_update.visibility is not None:
                 tool.visibility = tool_update.visibility
+            if tool_update.deprecated is not None:
+                tool.deprecated = tool_update.deprecated
 
             if tool_update.auth is not None:
                 if tool_update.auth.auth_type is not None:
