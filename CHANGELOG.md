@@ -53,6 +53,12 @@
 - **Instana 3.12 to 3.19 no longer return HTTP 500 for `traceparent`** ([#7696](https://github.com/IBM/mcp-context-forge/issues/7696)) - Instana Python 3.12 to 3.19
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
+- **Microsoft Entra On-Behalf-Of profile for token-exchange gateways** ([#7340](https://github.com/IBM/mcp-context-forge/issues/7340)) - Set `token_exchange_profile: "entra_obo"` on a `token-exchange` gateway to call an Entra-protected upstream as the calling user.
+  The gateway sends the inbound Entra access token to the Entra token endpoint with the RFC 7523 `jwt-bearer` grant and `requested_token_use=on_behalf_of`.
+  Required keys: `token_url` (v2.0 endpoint), `client_id`, `client_secret` or `private_key_jwt`, and `scopes`. Optional key: `subject_token_audience`.
+  The gateway refuses any subject token that Entra did not issue for the gateway app. It sends no request to Entra, and the call fails with `Entra OBO requires an Entra-issued user token`.
+  A consent failure (`AADSTS65001`) returns a fixed message that tells the administrator to grant consent. The gateway never returns provider error text or tokens.
+  The Admin UI gateway forms add a **Microsoft Entra On-Behalf-Of** profile and hide the RFC 8693-only fields. Gateways without a profile keep the RFC 8693 behavior.
 
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening

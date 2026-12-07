@@ -8455,6 +8455,47 @@ class TestTokenExchangeAdminForms:
         config = await _assemble_oauth_config_from_fields(FakeForm(fields), encrypt_secret=False)
         assert "discovery" not in config
 
+    _ENTRA_OBO_FORM_FIELDS = dict(
+        _TE_FORM_FIELDS,
+        oauth_token_url="https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+        oauth_token_exchange_profile="entra_obo",
+        oauth_scopes="api://upstream/mcp.access",
+        oauth_subject_token_audience="",
+    )
+
+    async def test_assemble_entra_obo_ignores_hidden_rfc8693_inputs(self):
+        """The Entra OBO profile drops the RFC 8693 defaults the hidden form inputs submit."""
+        config = await _assemble_oauth_config_from_fields(FakeForm(dict(self._ENTRA_OBO_FORM_FIELDS, oauth_audience="legacy-audience")), encrypt_secret=False)
+        assert config["token_exchange_profile"] == "entra_obo"
+        assert config["scopes"] == ["api://upstream/mcp.access"]
+        for key in ("target_audience", "subject_token_type", "requested_token_type", "audience", "actor", "subject_token_audience"):
+            assert key not in config
+
+    @pytest.mark.parametrize(("raw", "expected"), [("api://gw", "api://gw"), (" api://gw, 2222 ", ["api://gw", "2222"])])
+    async def test_assemble_entra_obo_splits_subject_token_audience(self, raw, expected):
+        """A single gateway-app audience is a string; several are a list."""
+        config = await _assemble_oauth_config_from_fields(FakeForm(dict(self._ENTRA_OBO_FORM_FIELDS, oauth_subject_token_audience=raw)), encrypt_secret=False)
+        assert config["subject_token_audience"] == expected
+
+    async def test_assemble_subject_token_audience_ignored_for_rfc8693_profile(self):
+        """A stray gateway-app audience never reaches a plain RFC 8693 config."""
+        config = await _assemble_oauth_config_from_fields(FakeForm(dict(_TE_FORM_FIELDS, oauth_subject_token_audience="api://gw")), encrypt_secret=False)
+        assert "subject_token_audience" not in config
+        assert "token_exchange_profile" not in config
+
+    @patch.object(GatewayService, "update_gateway")
+    async def test_edit_switch_to_entra_obo_drops_stored_rfc8693_keys(self, mock_update_gateway, mock_request, mock_db):
+        """Switching a stored RFC 8693 gateway to Entra OBO removes keys the profile rejects."""
+        stored = dict(_TE_STORED_CONFIG, token_endpoint_auth_method="client_secret_post", audience="legacy-audience", actor={"client_id": "actor"})
+        form = dict(self._edit_form_from_stored(stored), oauth_token_exchange_profile="entra_obo", oauth_scopes="api://upstream/mcp.access")
+        result = await self._edit(mock_update_gateway, mock_request, mock_db, form, stored)
+
+        assert result.status_code == 200
+        submitted = mock_update_gateway.call_args.args[2].oauth_config
+        assert submitted["token_exchange_profile"] == "entra_obo"
+        for key in ("target_audience", "subject_token_type", "requested_token_type", "audience", "actor"):
+            assert key not in submitted
+
     @patch.object(GatewayService, "register_gateway")
     async def test_add_gateway_with_discovery_enabled(self, mock_register_gateway, mock_request, mock_db):
         """Enabling discovery on the add form stores exactly the spec'd discovery object."""

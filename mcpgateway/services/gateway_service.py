@@ -95,6 +95,9 @@ from mcpgateway.common.oauth import (
     DEFAULT_ACTOR_TOKEN_TYPES,
     normalize_token_endpoint_auth_method,
     SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
+    token_exchange_profile,
+    TOKEN_EXCHANGE_PROFILE_ENTRA_OBO,
+    TOKEN_EXCHANGE_PROFILES,
     validate_private_key_material,
 )
 from mcpgateway.common.validators import SecurityValidator
@@ -158,7 +161,7 @@ from mcpgateway.services.server_service import server_service
 from mcpgateway.services.session_affinity import register_gateway_capabilities_for_notifications
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
-from mcpgateway.services.token_exchange_actor import build_actor_oauth_config, exchange_cache_variant, exchange_mode, invalidate_actor_token, resolve_actor_token
+from mcpgateway.services.token_exchange_actor import build_actor_oauth_config, exchange_cache_audience, exchange_cache_variant, exchange_mode, invalidate_actor_token, resolve_actor_token
 from mcpgateway.services.token_exchange_cache import TokenExchangeCache
 from mcpgateway.services.tool_validation_policy import (
     admit_stored_tool,
@@ -177,7 +180,7 @@ from mcpgateway.utils.display_name import generate_display_name
 from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.internal_http import internal_loopback_base_url
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
-from mcpgateway.utils.oauth_errors import oauth_failure, response_oauth_code
+from mcpgateway.utils.oauth_errors import entra_obo_failure_code, oauth_failure, response_oauth_code
 from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.passthrough_headers import get_passthrough_headers
 from mcpgateway.utils.redis_client import get_redis_client
@@ -190,7 +193,7 @@ from mcpgateway.utils.ssl_context_cache import build_client_ssl_context, client_
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.ssrf_pinning import SniPinningTransport as _SniPinningTransport
 from mcpgateway.utils.streamable_http_compat import REDIRECT_STATUS_CODES as _REDIRECT_STATUS_CODES
-from mcpgateway.utils.subject_token import extract_subject_jwt
+from mcpgateway.utils.subject_token import entra_issuers_from_token_url, extract_subject_jwt, resolve_entra_subject_token, SubjectTokenError
 from mcpgateway.utils.token_exchange_audit import audit_token_exchange
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message, sanitize_url_for_logging
 from mcpgateway.utils.validate_signature import validate_signature
@@ -1332,7 +1335,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
     @staticmethod
     def _validate_token_exchange_config(oauth_config: Optional[dict]) -> Optional[dict]:
-        """Validate and default RFC 8693 token-exchange config. No-op for other grants.
+        """Validate and default token-exchange config for the selected profile. No-op for other grants.
 
         Args:
             oauth_config: Raw gateway oauth_config dict.
@@ -1346,7 +1349,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if not oauth_config or oauth_config.get("grant_type") != "token-exchange":
             return oauth_config
 
-        if not oauth_config.get("target_audience"):
+        profile = token_exchange_profile(oauth_config)
+        if profile not in TOKEN_EXCHANGE_PROFILES:
+            raise PublicValidationError(f"token_exchange_profile must be one of {TOKEN_EXCHANGE_PROFILES}, got '{profile}'")
+        if profile != TOKEN_EXCHANGE_PROFILE_ENTRA_OBO and not oauth_config.get("target_audience"):
             raise PublicValidationError("target_audience is required for token-exchange grant type")
         token_url = oauth_config.get("token_url")
         if not token_url:
@@ -1367,11 +1373,53 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if source not in GatewayService._VALID_SUBJECT_TOKEN_SOURCES:
             raise PublicValidationError(f"subject_token_source must be one of {GatewayService._VALID_SUBJECT_TOKEN_SOURCES}, got '{source}'")
 
+        if profile == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+            GatewayService._validate_entra_obo_config(oauth_config)
+            GatewayService._validate_discovery_config(oauth_config.get("discovery"))
+            return oauth_config
+
         oauth_config.setdefault("requested_token_type", GatewayService._DEFAULT_REQUESTED_TOKEN_TYPE)
         oauth_config.setdefault("subject_token_type", GatewayService._DEFAULT_SUBJECT_TOKEN_TYPE)
         GatewayService._validate_discovery_config(oauth_config.get("discovery"))
         GatewayService._validate_actor_token_config(oauth_config)
         return oauth_config
+
+    @staticmethod
+    def _validate_entra_obo_config(oauth_config: dict) -> None:
+        """Validate the ``entra_obo`` token-exchange profile in place.
+
+        Entra OBO sends ``scope`` and the client credentials only. The RFC 8693 request
+        fields and the RFC 8693 delegation keys have no meaning for it, so a config that
+        carries them is rejected instead of silently ignored.
+
+        Args:
+            oauth_config: Token-exchange oauth_config dict with ``token_exchange_profile`` ``entra_obo``.
+
+        Raises:
+            ValueError: If ``token_url`` is not an Entra v2.0 token endpoint, ``client_id`` or
+                ``scopes`` is missing, ``token_endpoint_auth_method`` is ``none``, a key that
+                belongs to RFC 8693 is set, or ``subject_token_audience`` is not a string or list of strings.
+        """
+        if not entra_issuers_from_token_url(oauth_config.get("token_url")):
+            raise PublicValidationError("token_url must be an Entra v2.0 token endpoint (https://<host>/<tenant>/oauth2/v2.0/token) for token_exchange_profile entra_obo")
+        client_id = oauth_config.get("client_id")
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise PublicValidationError("client_id is required for token_exchange_profile entra_obo")
+        scopes = oauth_config.get("scopes")
+        if not isinstance(scopes, list) or not scopes or not all(isinstance(scope, str) and scope.strip() for scope in scopes):
+            raise PublicValidationError("scopes must be a non-empty list of upstream API scopes for token_exchange_profile entra_obo")
+        if normalize_token_endpoint_auth_method(oauth_config.get("token_endpoint_auth_method")) == "none":
+            raise PublicValidationError("token_endpoint_auth_method none is not supported for token_exchange_profile entra_obo")
+        rfc8693_only = [key for key in ("target_audience", "audience", "subject_token_type", "requested_token_type", "actor_token_type", "actor") if oauth_config.get(key) not in (None, "")]
+        if oauth_config.get("actor_token_source") not in (None, "", ACTOR_TOKEN_SOURCE_NONE):
+            rfc8693_only.append("actor_token_source")
+        if rfc8693_only:
+            raise PublicValidationError(f"{', '.join(rfc8693_only)} not supported for token_exchange_profile entra_obo")
+        for key in ("target_audience", "audience", "subject_token_type", "requested_token_type", "actor_token_source", "actor_token_type", "actor"):
+            oauth_config.pop(key, None)
+        extra_audience = oauth_config.get("subject_token_audience")
+        if extra_audience not in (None, "") and not (isinstance(extra_audience, str) or (isinstance(extra_audience, list) and all(isinstance(item, str) and item for item in extra_audience))):
+            raise PublicValidationError("subject_token_audience must be a string or a list of strings")
 
     @staticmethod
     def _validate_actor_token_config(oauth_config: dict) -> None:
@@ -1778,7 +1826,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         Raises:
             GatewayConnectionError: If no usable subject token exists or the exchange fails.
         """
-        audience = oauth_config.get("target_audience")
+        is_entra_obo = token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
+        audience = exchange_cache_audience(oauth_config) if is_entra_obo else oauth_config.get("target_audience")
         # Fail closed: cache key is (gateway_id, user, audience, subject JWT). Without a user
         # identity there is no "behalf" to act on, and an empty key component
         # would let unrelated principals share one delegated token.
@@ -1787,7 +1836,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         user_key = app_user_email
         # Resolve the authenticated subject before any cache access so an
         # opaque bearer cannot receive a token cached for a cookie credential.
-        subject_token = extract_subject_jwt(request_headers or {})
+        if is_entra_obo:
+            try:
+                subject_token = resolve_entra_subject_token(request_headers, oauth_config)
+            except SubjectTokenError as e:
+                logger.warning("Entra OBO rejected a subject token that is not Entra-issued for gateway %s", gateway_name, extra={"gateway_id": gateway_id})
+                raise GatewayConnectionError(f"{e} for gateway '{gateway_name}'.") from None
+        else:
+            subject_token = extract_subject_jwt(request_headers or {})
         if not subject_token:
             raise GatewayConnectionError(f"User authentication required for token-exchange gateway '{gateway_name}'.")
         sec_logger = get_structured_logger("gateway_service")
@@ -1829,26 +1885,37 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             scopes = oauth_config.get("scopes") or []
             started = time.monotonic()
             try:
-                # Inside the try block: an actor acquisition failure takes the same negative-cache and audit path.
-                actor_token, actor_token_type = await resolve_actor_token(
-                    self.oauth_manager, oauth_config, gateway_id=gateway_id, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key
-                )
-                response = await self.oauth_manager.token_exchange(
-                    oauth_config=oauth_config,
-                    subject_token=subject_token,
-                    audience=audience,
-                    scope=" ".join(scopes) if scopes else None,
-                    requested_token_type=oauth_config.get("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
-                    subject_token_type=oauth_config.get("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
-                    ca_certificate=ca_certificate,
-                    client_cert=client_cert,
-                    client_key=client_key,
-                    actor_token=actor_token,
-                    actor_token_type=actor_token_type,
-                )
+                if is_entra_obo:
+                    response = await self.oauth_manager.entra_obo_exchange(
+                        oauth_config,
+                        subject_token,
+                        " ".join(scopes),
+                        ca_certificate=ca_certificate,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                    )
+                else:
+                    # Inside the try block: an actor acquisition failure takes the same negative-cache and audit path.
+                    actor_token, actor_token_type = await resolve_actor_token(
+                        self.oauth_manager, oauth_config, gateway_id=gateway_id, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key
+                    )
+                    response = await self.oauth_manager.token_exchange(
+                        oauth_config=oauth_config,
+                        subject_token=subject_token,
+                        audience=audience,
+                        scope=" ".join(scopes) if scopes else None,
+                        requested_token_type=oauth_config.get("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+                        subject_token_type=oauth_config.get("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+                        ca_certificate=ca_certificate,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                        actor_token=actor_token,
+                        actor_token_type=actor_token_type,
+                    )
             except Exception as e:
                 latency_ms = int((time.monotonic() - started) * 1000)
                 safe_reason = SecurityValidator.sanitize_log_message(str(e))
+                failure_code = entra_obo_failure_code(getattr(e, "error_code", None), getattr(e, "error_description", None)) if is_entra_obo else None
                 await invalidate_actor_token(gateway_id, oauth_config, e)
                 await self._token_exchange_cache.set_failure(gateway_id, user_key, audience, subject_token=subject_token, variant=variant)
                 audit_token_exchange(
@@ -1875,13 +1942,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         "mode": mode,
                         "latency_ms": latency_ms,
                         "error": safe_reason,
+                        "failure_code": failure_code,
                         "correlation_id": correlation_id,
                         "request_id": request_id,
                     },
                     is_security_event=True,
                 )
                 logger.warning("Token exchange failed for gateway %s: %s", gateway_name, safe_reason, extra={"gateway_id": gateway_id, "correlation_id": correlation_id})
-                raise GatewayConnectionError(f"Token exchange failed for gateway '{gateway_name}'. Contact your administrator.") from None
+                guidance = f" {oauth_failure(failure_code).message}" if failure_code else ""
+                raise GatewayConnectionError(f"Token exchange failed for gateway '{gateway_name}'.{guidance} Contact your administrator.") from None
 
             exchanged = response["access_token"]
             expires_in = _coerce_ttl(response.get("expires_in"))
@@ -2411,7 +2480,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 new_oauth = oauth_config or {}
 
                 # Compare key OAuth fields
-                oauth_keys = ["grant_type", "client_id", "authorization_url", "token_url", "scope", "target_audience", "subject_token_source"]
+                oauth_keys = ["grant_type", "client_id", "authorization_url", "token_url", "scope", "target_audience", "subject_token_source", "token_exchange_profile"]
                 if all(existing_oauth.get(k) == new_oauth.get(k) for k in oauth_keys):
                     return existing  # Duplicate OAuth config found
 

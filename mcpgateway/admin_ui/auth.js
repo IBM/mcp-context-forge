@@ -618,7 +618,8 @@ const TOKEN_EXCHANGE_DEFAULTS = {
  * Show or hide the token-exchange field group for a gateway form and toggle
  * its required inputs. The group is active only while the auth type is OAuth
  * and the grant type is token-exchange, so hidden inputs never block submit.
- * Blank inputs receive the RFC 8693 defaults.
+ * Blank inputs receive the RFC 8693 defaults. The Microsoft Entra OBO profile
+ * hides the RFC 8693 inputs and shows the Entra inputs.
  * @param {string} prefix - "gw" (add form) or "gw-edit" (edit form)
  * @param {string} grantType - Selected OAuth grant type
  */
@@ -632,9 +633,20 @@ export function toggleTokenExchangeFields(prefix, grantType) {
   const active = isOAuth && grantType === "token-exchange";
   group.style.display = active ? "block" : "none";
 
+  const isEntraObo =
+    active &&
+    safeGetElement(`oauth-token-exchange-profile-${prefix}`, true)?.value ===
+      "entra_obo";
+  group.querySelectorAll(".oauth-rfc8693-only").forEach((el) => {
+    el.style.display = isEntraObo ? "none" : "";
+  });
+  group.querySelectorAll(".oauth-entra-obo-only").forEach((el) => {
+    el.style.display = isEntraObo ? "" : "none";
+  });
+
   const audience = safeGetElement(`oauth-target-audience-${prefix}`, true);
   if (audience) {
-    audience.required = active;
+    audience.required = active && !isEntraObo;
   }
   const form = group.closest("form");
   const tokenUrl = form?.querySelector('input[name="oauth_token_url"]');
@@ -649,6 +661,17 @@ export function toggleTokenExchangeFields(prefix, grantType) {
         field.value = value;
       }
     });
+  }
+}
+
+/**
+ * Bind the token exchange profile select of a gateway form to its field group.
+ * @param {string} prefix - "gw" (add form) or "gw-edit" (edit form)
+ */
+export function bindTokenExchangeProfileToggle(prefix) {
+  const select = safeGetElement(`oauth-token-exchange-profile-${prefix}`, true);
+  if (select) {
+    select.addEventListener("change", () => refreshTokenExchangeFields(prefix));
   }
 }
 

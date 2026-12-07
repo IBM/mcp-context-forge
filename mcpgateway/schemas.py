@@ -62,6 +62,7 @@ from mcpgateway.common.oauth import (
     OAUTH_SENSITIVE_KEYS,
     SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
     SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
+    TOKEN_EXCHANGE_PROFILES,
 )
 from mcpgateway.common.validators import SecurityValidator, validate_core_url
 from mcpgateway.config import settings
@@ -222,8 +223,32 @@ def _validate_oauth_discovery(discovery: Any) -> None:
         validate_core_url(raw_value, "OAuth config discovery.token_url")
 
 
-TOKEN_EXCHANGE_ONLY_OAUTH_KEYS = ("discovery", "actor_token_source", "actor_token_type", "actor")
+TOKEN_EXCHANGE_ONLY_OAUTH_KEYS = ("discovery", "actor_token_source", "actor_token_type", "actor", "token_exchange_profile", "subject_token_audience")
 _RFC8693_TOKEN_TYPE_PREFIX = "urn:ietf:params:oauth:token-type:"  # nosec B105 - RFC 8693 URI prefix
+
+
+def _validate_oauth_token_exchange_profile(v: Dict[str, Any]) -> None:
+    """Validate the ``token_exchange_profile`` key structurally.
+
+    Profile-specific rules are applied in ``GatewayService._validate_token_exchange_config``.
+
+    Args:
+        v: OAuth configuration dict.
+
+    Raises:
+        ValueError: If ``token_exchange_profile`` is set and is not a supported profile.
+
+    Examples:
+        >>> _validate_oauth_token_exchange_profile({"token_exchange_profile": "entra_obo"})
+        >>> _validate_oauth_token_exchange_profile({})
+        >>> _validate_oauth_token_exchange_profile({"token_exchange_profile": "okta"})
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.token_exchange_profile must be one of: rfc8693, entra_obo
+    """
+    profile = v.get("token_exchange_profile")
+    if profile not in (None, "") and profile not in TOKEN_EXCHANGE_PROFILES:
+        raise ValueError(f"oauth_config.token_exchange_profile must be one of: {', '.join(TOKEN_EXCHANGE_PROFILES)}")
 
 
 def _validate_oauth_actor_token(v: Dict[str, Any]) -> None:
@@ -436,6 +461,7 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
             validate_core_url(item, "OAuth config token_issuer")
     _validate_oauth_discovery(v.get("discovery"))
     _validate_oauth_actor_token(v)
+    _validate_oauth_token_exchange_profile(v)
     if "redirect_uri_after_oauth" in v:
         redirect_after_oauth = v["redirect_uri_after_oauth"]
         if not isinstance(redirect_after_oauth, str) or not redirect_after_oauth.strip():

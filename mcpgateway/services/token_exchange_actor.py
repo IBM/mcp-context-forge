@@ -23,7 +23,15 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 # First-Party
-from mcpgateway.common.oauth import ACTOR_TOKEN_SOURCE_CLIENT_ASSERTION, ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS, ACTOR_TOKEN_SOURCE_NONE, DEFAULT_ACTOR_TOKEN_TYPES, normalize_token_endpoint_auth_method
+from mcpgateway.common.oauth import (
+    ACTOR_TOKEN_SOURCE_CLIENT_ASSERTION,
+    ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS,
+    ACTOR_TOKEN_SOURCE_NONE,
+    DEFAULT_ACTOR_TOKEN_TYPES,
+    normalize_token_endpoint_auth_method,
+    token_exchange_profile,
+    TOKEN_EXCHANGE_PROFILE_ENTRA_OBO,
+)
 from mcpgateway.services.gateway_service_token_cache import get_service_token_cache, SERVICE_TOKEN_CLIENT_AUTH_KEYS, service_token_fingerprint
 from mcpgateway.services.oauth_manager import OAuthError, OAuthManager, OAuthTokenExchangeError
 
@@ -68,15 +76,48 @@ def exchange_mode(oauth_config: Optional[Dict[str, Any]]) -> str:
         oauth_config: Gateway ``oauth_config``, or ``None``.
 
     Returns:
-        ``delegation`` when an actor token source is configured, else ``impersonation``.
+        ``entra_obo`` for the Entra On-Behalf-Of profile, ``delegation`` when an actor token
+        source is configured, else ``impersonation``.
 
     Examples:
         >>> exchange_mode({"actor_token_source": "client_credentials"})
         'delegation'
         >>> exchange_mode({"actor_token_source": "none"})
         'impersonation'
+        >>> exchange_mode({"token_exchange_profile": "entra_obo"})
+        'entra_obo'
     """
+    if token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+        return TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
     return "impersonation" if actor_token_source(oauth_config) == ACTOR_TOKEN_SOURCE_NONE else "delegation"
+
+
+def exchange_cache_audience(oauth_config: Optional[Dict[str, Any]]) -> str:
+    """Return the audience slot of the exchange cache key and the audit record.
+
+    RFC 8693 names the target by ``target_audience``. Entra OBO names it by the
+    requested ``scopes``, so the space-joined scopes fill the slot.
+
+    Args:
+        oauth_config: Gateway ``oauth_config``, or ``None``.
+
+    Returns:
+        The ``target_audience`` of an RFC 8693 config (empty when unset), or the
+        space-joined ``scopes`` of an ``entra_obo`` config.
+
+    Examples:
+        >>> exchange_cache_audience({"target_audience": "mcp-upstream"})
+        'mcp-upstream'
+        >>> exchange_cache_audience({"token_exchange_profile": "entra_obo", "scopes": ["api://up/a", "api://up/b"]})
+        'api://up/a api://up/b'
+        >>> exchange_cache_audience(None)
+        ''
+    """
+    if not isinstance(oauth_config, dict):
+        return ""
+    if token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+        return " ".join(oauth_config.get("scopes") or [])
+    return oauth_config.get("target_audience") or ""
 
 
 def exchange_cache_variant(oauth_config: Optional[Dict[str, Any]]) -> str:
@@ -85,13 +126,16 @@ def exchange_cache_variant(oauth_config: Optional[Dict[str, Any]]) -> str:
     Impersonation keeps the empty variant, so its keys stay unchanged. The
     delegation variant carries a fingerprint of the exchange client, the actor
     client, and ``actor_token_type``. A change to any of them misses the tokens
-    issued with the old ``act`` claim on every worker.
+    issued with the old ``act`` claim on every worker. The Entra OBO variant
+    carries a fingerprint of the profile, the token endpoint, the client and the
+    sorted scopes, so no OBO token is served from an RFC 8693 entry.
 
     Args:
         oauth_config: Gateway ``oauth_config``, or ``None``.
 
     Returns:
-        ``""`` for impersonation, ``actor:<source>:<fingerprint>`` for delegation.
+        ``""`` for impersonation, ``actor:<source>:<fingerprint>`` for delegation,
+        ``entra_obo:<fingerprint>`` for Entra OBO.
 
     Examples:
         >>> exchange_cache_variant({})
@@ -101,7 +145,24 @@ def exchange_cache_variant(oauth_config: Optional[Dict[str, Any]]) -> str:
         >>> base = {"actor_token_source": "client_credentials", "client_id": "mcp1", "actor": {"client_id": "cf"}}
         >>> exchange_cache_variant(base) == exchange_cache_variant({**base, "actor": {"client_id": "other"}})
         False
+        >>> obo = {"token_exchange_profile": "entra_obo", "client_id": "gw", "scopes": ["b", "a"]}
+        >>> exchange_cache_variant(obo).startswith("entra_obo:")
+        True
+        >>> exchange_cache_variant(obo) == exchange_cache_variant({**obo, "scopes": ["a", "b"]})
+        True
+        >>> exchange_cache_variant(obo) == exchange_cache_variant({**obo, "scopes": ["a"]})
+        False
     """
+    if token_exchange_profile(oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+        assert oauth_config is not None  # nosec B101 (type-narrowing only)
+        obo_material = {
+            "profile": TOKEN_EXCHANGE_PROFILE_ENTRA_OBO,
+            "token_url": oauth_config.get("token_url"),
+            "client_id": oauth_config.get("client_id"),
+            "token_endpoint_auth_method": oauth_config.get("token_endpoint_auth_method"),
+            "scopes": sorted(oauth_config.get("scopes") or []),
+        }
+        return f"{TOKEN_EXCHANGE_PROFILE_ENTRA_OBO}:{hashlib.sha256(json.dumps(obo_material, sort_keys=True, default=str).encode('utf-8')).hexdigest()}"
     source = actor_token_source(oauth_config)
     if source == ACTOR_TOKEN_SOURCE_NONE:
         return ""

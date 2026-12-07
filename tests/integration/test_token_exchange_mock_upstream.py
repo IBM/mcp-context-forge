@@ -546,3 +546,105 @@ async def test_delegation_actor_failure_sends_no_fallback_exchange(monkeypatch):
         await svc._resolve_token_exchange_header(_delegation_cfg(actor_token_source="client_credentials"), "gw-del", "gw", "u@e", {"authorization": f"Bearer {_FAKE_JWT}"})
 
     assert [r["grant_type"] for r in auth_server.requests] == ["client_credentials"]
+
+
+# ---------------------------------------------------------------------------
+# Microsoft Entra On-Behalf-Of profile against a mock Entra token endpoint
+# ---------------------------------------------------------------------------
+
+_ENTRA_SCOPE = "api://upstream/mcp.access"
+
+
+def _entra_obo_service(responses):
+    """Build a ToolService whose real OAuthManager posts to a mock Entra endpoint.
+
+    Args:
+        responses: Access tokens the mock Entra endpoint returns, in order.
+
+    Returns:
+        tuple: The service and the mock that records each Entra request.
+    """
+    # Third-Party
+    import jwt
+
+    # First-Party
+    from mcpgateway.services.oauth_manager import OAuthManager
+    from mcpgateway.services.tool_service import ToolService
+
+    svc = ToolService()
+    svc.oauth_manager = OAuthManager(request_timeout=5, max_retries=1)
+    replies = []
+    for token in responses:
+        reply = MagicMock(status_code=200)
+        reply.raise_for_status = MagicMock()
+        reply.json.return_value = {"access_token": token, "token_type": "Bearer", "expires_in": 3599}
+        replies.append(reply)
+    svc.oauth_manager._post_token_request = AsyncMock(side_effect=replies)  # pylint: disable=protected-access
+    user_jwt = jwt.encode({"iss": "https://login.microsoftonline.com/contoso/v2.0", "aud": "gateway-app", "oid": "u1"}, "k" * 32, algorithm="HS256")  # pragma: allowlist secret
+    cfg = {
+        "grant_type": "token-exchange",
+        "token_exchange_profile": "entra_obo",
+        "token_url": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+        "client_id": "gateway-app",
+        "client_secret": "gw-secret",  # pragma: allowlist secret
+        "token_endpoint_auth_method": "client_secret_post",
+        "scopes": [_ENTRA_SCOPE],
+    }
+    return svc, cfg, user_jwt
+
+
+@pytest.mark.asyncio
+async def test_entra_obo_upstream_receives_obo_token_and_cache_reuses_it():
+    """The upstream sees the OBO token only, and a second call makes no new Entra request."""
+    svc, cfg, user_jwt = _entra_obo_service(["OBO-1"])
+    req = {"authorization": f"Bearer {user_jwt}"}
+
+    first = await svc._resolve_token_exchange_header(cfg, "gw1", "gw", "u@e", req)
+    second = await svc._resolve_token_exchange_header(cfg, "gw1", "gw", "u@e", req)
+
+    assert first == second == {"Authorization": "Bearer OBO-1"}
+    assert user_jwt not in first["Authorization"]
+    entra_requests = svc.oauth_manager._post_token_request.await_args_list  # pylint: disable=protected-access
+    assert len(entra_requests) == 1
+    body = entra_requests[0].args[1]
+    assert body["grant_type"] == "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    assert body["assertion"] == user_jwt
+    assert body["requested_token_use"] == "on_behalf_of"
+    assert body["scope"] == _ENTRA_SCOPE
+
+
+@pytest.mark.asyncio
+async def test_entra_obo_upstream_401_evicts_and_reexchanges_once():
+    """A 401 from the upstream evicts the cached OBO token and triggers one fresh exchange."""
+    svc, cfg, user_jwt = _entra_obo_service(["OBO-1", "OBO-2"])
+    req = {"authorization": f"Bearer {user_jwt}"}
+    header = await svc._resolve_token_exchange_header(cfg, "gw1", "gw", "u@e", req)
+    seen = []
+
+    async def _send(headers):
+        seen.append(headers.get("Authorization"))
+        return MagicMock(status_code=401 if len(seen) == 1 else 200)
+
+    resp = await svc._send_with_token_exchange_retry(_send, header, cfg, "gw1", "gw", "u@e", req)
+
+    assert resp.status_code == 200
+    assert seen == ["Bearer OBO-1", "Bearer OBO-2"]
+    assert svc.oauth_manager._post_token_request.await_count == 2  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_entra_obo_contextforge_jwt_never_reaches_entra():
+    """A ContextForge-issued bearer is refused before any request goes to Entra."""
+    # Third-Party
+    import jwt
+
+    # First-Party
+    from mcpgateway.services.tool_service import ToolInvocationError
+
+    svc, cfg, _ = _entra_obo_service([])
+    gateway_jwt = jwt.encode({"iss": "mcpgateway", "aud": "mcpgateway-api", "sub": "u@e"}, "k" * 32, algorithm="HS256")  # pragma: allowlist secret
+
+    with pytest.raises(ToolInvocationError, match="Entra OBO requires an Entra-issued user token"):
+        await svc._resolve_token_exchange_header(cfg, "gw1", "gw", "u@e", {"authorization": f"Bearer {gateway_jwt}"})
+
+    svc.oauth_manager._post_token_request.assert_not_awaited()  # pylint: disable=protected-access

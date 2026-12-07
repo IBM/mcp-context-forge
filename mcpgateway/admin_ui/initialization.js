@@ -1,6 +1,7 @@
 import {
   bindActorClientToggle,
   bindDiscoveryToggle,
+  bindTokenExchangeProfileToggle,
   handleAuthTypeChange,
   handleAuthTypeSelection,
   handleEditOAuthGrantTypeChange,
@@ -486,6 +487,8 @@ export const setupFormHandlers = function () {
   bindDiscoveryToggle("gw-edit");
   bindActorClientToggle("gw");
   bindActorClientToggle("gw-edit");
+  bindTokenExchangeProfileToggle("gw");
+  bindTokenExchangeProfileToggle("gw-edit");
 
   // Register form listeners using helper function
   registerFormListeners("add-tool-form", handleToolFormSubmit, true);

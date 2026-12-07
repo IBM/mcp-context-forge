@@ -49,6 +49,7 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.common.models import BlobResourceContents, ResourceContent, ResourceContents, ResourceTemplate, TextContent
+from mcpgateway.common.oauth import token_exchange_profile, TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
 from mcpgateway.common.validators import SecurityValidator, without_progress_token
 from mcpgateway.common.validators import validate_meta_data as _validate_meta_data
 from mcpgateway.config import settings
@@ -84,12 +85,13 @@ from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_ga
 from mcpgateway.utils.identity_propagation import build_identity_headers, build_identity_meta, IdentitySigningError
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
+from mcpgateway.utils.oauth_errors import entra_obo_failure_code, oauth_failure
 from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.services_auth import decode_auth
 from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, SigV4ConfigError, sigv4_client_factory, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
-from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt
+from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt, resolve_entra_subject_token, SubjectTokenError
 from mcpgateway.utils.trace_context import format_trace_team_scope
 from mcpgateway.utils.trace_redaction import is_input_capture_enabled, is_output_capture_enabled, serialize_trace_payload
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message
@@ -2244,9 +2246,19 @@ class ResourceService(BaseService):
                                 # RFC 8693 / On-Behalf-Of: exchange the caller's inbound JWT for a
                                 # downstream-audience-scoped token. Fail closed -- never fall through
                                 # to client_credentials or an unauthenticated request for this grant.
-                                subject_token = extract_inbound_bearer(request_headers or {})
-                                if subject_token and not looks_like_jwt(subject_token):
-                                    subject_token = None
+                                if token_exchange_profile(gateway_oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO:
+                                    try:
+                                        subject_token = resolve_entra_subject_token(request_headers, gateway_oauth_config)
+                                    except SubjectTokenError as e:
+                                        logger.warning("Entra OBO rejected a subject token that is not Entra-issued for gateway %s", gateway_name)
+                                        if span:
+                                            set_span_attribute(span, "health.status", "unhealthy")
+                                            set_span_error(span, "Entra OBO requires an Entra-issued user token")
+                                        raise ResourceError(f"{e} for gateway '{gateway_name}'.") from None
+                                else:
+                                    subject_token = extract_inbound_bearer(request_headers or {})
+                                    if subject_token and not looks_like_jwt(subject_token):
+                                        subject_token = None
                                 if not subject_token:
                                     logger.error("Token exchange requires an authenticated user JWT for gateway %s", gateway_name)
                                     if span:
@@ -2278,7 +2290,13 @@ class ResourceService(BaseService):
                                     if span:
                                         set_span_attribute(span, "health.status", "unhealthy")
                                         set_span_error(span, "Token exchange failed")
-                                    raise ResourceError(f"Token exchange failed for gateway '{gateway_name}'. Contact your administrator.") from None
+                                    failure_code = (
+                                        entra_obo_failure_code(getattr(e, "error_code", None), getattr(e, "error_description", None))
+                                        if token_exchange_profile(gateway_oauth_config) == TOKEN_EXCHANGE_PROFILE_ENTRA_OBO
+                                        else None
+                                    )
+                                    guidance = f" {oauth_failure(failure_code).message}" if failure_code else ""
+                                    raise ResourceError(f"Token exchange failed for gateway '{gateway_name}'.{guidance} Contact your administrator.") from None
                                 headers["Authorization"] = f"Bearer {access_token}"
                             else:
                                 # For Client Credentials flow, get token directly (makes network calls)
