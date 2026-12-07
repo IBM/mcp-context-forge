@@ -585,6 +585,24 @@ See [OAuth token retrieval](oauth.md#retrieve-your-stored-access-token) for conf
     `mcpgateway/services/permission_service.py`), on every route. Grant them through a
     **global**-scope role. A team-scoped grant of these permissions has no effect.
 
+### Administration Permission Route Map
+
+Each administration route checks one specific permission. Holding one `admin.*` permission
+does not grant the routes of another.
+
+| Permission | Routes |
+|------------|--------|
+| `admin.user_management` | `GET`/`POST /rbac/roles`, `GET`/`PUT`/`DELETE /rbac/roles/{role_id}`, `GET`/`POST /rbac/users/{email}/roles`, `DELETE /rbac/users/{email}/roles/{role_id}`, `POST /admin/gateways/{gateway_id}/transfer-ownership` |
+| `admin.security_audit` | `POST /rbac/permissions/check`, `GET /rbac/permissions/user/{email}`, `/compliance/*`, `/admin/siem/*` |
+
+**You can only grant what you hold.** Role management also applies a containment check. The
+caller must hold every effective permission of the role it creates, updates, deletes, assigns
+or revokes. Effective permissions include the permissions the role inherits through
+`inherits_from`. Only a `*` holder can manage a role that contains `*` or inherits from
+`platform_admin`. The check covers the role's current permissions and its new permissions, so
+a delegate cannot weaken, disable or delete a stronger role either. A failed check returns
+`403`.
+
 ### Token Scope Semantics
 
 An API token carries its own permission list (Layer 1), evaluated *before* the RBAC role

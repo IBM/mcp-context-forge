@@ -122,7 +122,6 @@ from mcpgateway.middleware.rbac import (
     _ACCESS_DENIED_MSG,
     get_current_user_with_permissions,
     get_team_management_scope,
-    require_admin_permission,
     require_any_permission,
     require_permission,
     require_team_scope,
@@ -13752,7 +13751,7 @@ async def admin_delete_gateway_rest(
 
 # Ownership transfer endpoint for gateways
 @admin_router.post("/gateways/{gateway_id}/transfer-ownership", response_model=GatewayRead)
-@require_admin_permission()
+@require_permission("admin.user_management")
 async def transfer_gateway_ownership(
     gateway_id: str,
     transfer: GatewayOwnershipTransferRequest,

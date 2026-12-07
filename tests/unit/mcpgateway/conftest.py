@@ -28,7 +28,6 @@ from cpex.framework.settings import settings
 from mcpgateway import config
 
 _ORIG_REQUIRE_PERMISSION = _rbac_mod.require_permission
-_ORIG_REQUIRE_ADMIN_PERMISSION = _rbac_mod.require_admin_permission
 _ORIG_REQUIRE_ANY_PERMISSION = _rbac_mod.require_any_permission
 
 
@@ -59,7 +58,6 @@ def mock_permission_service(monkeypatch):
     """
     # Restore real RBAC decorators (may have been replaced by noop in e2e test modules)
     monkeypatch.setattr(_rbac_mod, "require_permission", _ORIG_REQUIRE_PERMISSION)
-    monkeypatch.setattr(_rbac_mod, "require_admin_permission", _ORIG_REQUIRE_ADMIN_PERMISSION)
     monkeypatch.setattr(_rbac_mod, "require_any_permission", _ORIG_REQUIRE_ANY_PERMISSION)
 
     # Reset the mock before each test to ensure clean state
