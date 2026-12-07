@@ -116,6 +116,27 @@ def jsonrpc_error_message(response: Any) -> Optional[str]:
     return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
 
 
+_TASK_STATE_SEVERITY = {
+    "completed": "success",
+    "failed": "error",
+    "rejected": "error",
+    "input_required": "warning",
+    "auth_required": "warning",
+    "submitted": "info",
+    "working": "info",
+    "canceled": "info",
+}
+
+
+def task_state_severity(state: Any) -> str:
+    """Return the app status severity for an A2A task state in the 0.3 or 1.0 spelling.
+
+    The severity is one of ``success``, ``info``, ``warning`` and ``error``. An unknown state maps to ``info``.
+    """
+    normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("-", "_").replace("cancelled", "canceled")
+    return _TASK_STATE_SEVERITY.get(normalized, "info")
+
+
 @dataclass(frozen=True)
 class PreparedA2AInvocation:
     """Prepared outbound A2A invocation payload.
