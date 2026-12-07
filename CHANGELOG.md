@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- **mTLS with system CA verification** ([#6771](https://github.com/IBM/mcp-context-forge/issues/6771)) - Gateways present client certificates without a custom CA. Handshake tests decrypt stored keys and preserve candidate credential isolation.
+
 - **Outbound DNS address fallback** ([#7407](https://github.com/IBM/mcp-context-forge/issues/7407)) - OAuth token requests, LLM completions, cross-gateway A2A calls, and SSE health checks try all validated addresses after connection failures. Each attempt preserves the validated Host header and TLS hostname. Certificate verification failures stop immediately. Streaming requests retry connection setup only, without replaying caller, response-read, or cleanup failures. Each helper requires a client isolated to one validated hostname. A2A invocation through `a2a_protocol.py`, dynamic client registration, OpenAPI fetching, and REST tool invocation remain single-address paths. `PinnedTarget.pin()` now emits `DeprecationWarning`.
 
 - **Gateway configuration handling** - New client TLS file references require platform administrator access.
