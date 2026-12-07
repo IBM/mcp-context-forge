@@ -206,7 +206,7 @@ else
       AUTH_REQUIRED=true \
       JWT_SECRET_KEY="$JWT_SECRET_KEY" \
       DATABASE_URL="sqlite:///$DB_FILE" \
-      "$PYTHON_BIN" -m uvicorn mcpgateway.main:app --host 127.0.0.1 --port 8000 \
+      "$PYTHON_BIN" -m uvicorn mcpgateway.main:app --no-proxy-headers --host 127.0.0.1 --port 8000 \
       >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
 

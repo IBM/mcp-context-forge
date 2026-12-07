@@ -21,6 +21,8 @@ from mcpgateway.config import Settings, settings
 from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.header_size_middleware import HeaderSizeMiddleware
 from mcpgateway.middleware.rate_limit_middleware import RateLimitMiddleware
+from mcpgateway.middleware.request_logging_middleware import RequestLoggingMiddleware
+from mcpgateway.middleware.security_headers import SecurityHeadersMiddleware
 from mcpgateway.middleware.token_scoping import token_scoping_middleware, TokenScopingMiddleware
 
 UNTRUSTED_PEER = "192.0.2.10"
@@ -71,18 +73,21 @@ def _registered_middleware(monkeypatch) -> list:
 
 
 def test_app_registers_proxy_headers_with_setting(monkeypatch):
-    proxy = [m for m in _registered_middleware(monkeypatch) if m.cls is ForwardedOriginMiddleware]
-    assert len(proxy) == 1
-    assert proxy[0].kwargs["trusted_hosts"] == "10.1.2.0/24"
+    middleware = _registered_middleware(monkeypatch)
+    assert [index for index, entry in enumerate(middleware) if entry.cls is ForwardedOriginMiddleware] == [0]
+    assert middleware[0].kwargs["trusted_hosts"] == "10.1.2.0/24"
 
 
-def test_proxy_headers_wraps_ip_consumers(monkeypatch):
+def test_proxy_headers_wraps_ip_and_origin_consumers(monkeypatch):
     middleware = _registered_middleware(monkeypatch)
     proxy_index = next(i for i, m in enumerate(middleware) if m.cls is ForwardedOriginMiddleware)
     consumers = {
         "TokenScoping": [i for i, m in enumerate(middleware) if m.kwargs.get("dispatch") is token_scoping_middleware],
         "RateLimit": [i for i, m in enumerate(middleware) if m.cls is RateLimitMiddleware],
         "HeaderSize": [i for i, m in enumerate(middleware) if m.cls is HeaderSizeMiddleware],
+        "RequestLogging": [i for i, m in enumerate(middleware) if m.cls is RequestLoggingMiddleware],
+        "SecurityHeaders": [i for i, m in enumerate(middleware) if m.cls is SecurityHeadersMiddleware],
+        "MCPPathRewrite": [i for i, m in enumerate(middleware) if m.cls.__name__ == "MCPPathRewriteMiddleware"],
     }
     for name, indices in consumers.items():
         assert indices, f"{name} middleware not registered"

@@ -29,7 +29,7 @@ This reverse-registration rule is a Starlette/FastAPI design decision. When a mi
 
 ## Current Middleware Stack
 
-The middleware stack in `mcpgateway/main.py` (lines ~3265–3501) includes ~26 middleware, plus one outlier registered after route setup. The table below shows them in **registration order** (top = registered first, bottom = registered last). Per the [Reverse Registration Rule](#reverse-registration-rule) above, execution order on the request path is the *reverse* of this table — deriving an exact per-row execution rank by hand is error-prone (several rows are conditionally registered, which shifts everyone after them), so it is intentionally omitted here; see the prose sections below the table (state dependencies, the outlier) for the orderings that actually matter in practice, worked out and verified against `main.py` directly:
+The middleware stack in `mcpgateway/main.py` uses the main registration block and an outlier registered after route setup. The table below shows them in **registration order** (top = registered first, bottom = registered last). Per the [Reverse Registration Rule](#reverse-registration-rule) above, execution order on the request path is the *reverse* of this table — deriving an exact per-row execution rank by hand is error-prone (several rows are conditionally registered, which shifts everyone after them), so it is intentionally omitted here; see the prose sections below the table (state dependencies, the outlier) for the orderings that actually matter in practice, worked out and verified against `main.py` directly:
 
 | Registration Order | Middleware | Purpose | Conditional |
 |---|---|---|---|
@@ -47,23 +47,28 @@ The middleware stack in `mcpgateway/main.py` (lines ~3265–3501) includes ~26 m
 | 12 | `RequestLoggingMiddleware` | Gateway boundary and detailed request/response logging | Always |
 | 13 | `DocsAuthMiddleware` | Restricts `/docs` and `/redoc` to authenticated users | Always |
 | 14 | `AdminAuthMiddleware` | Requires admin privilege for `/admin/*` routes | Always |
-| 15 | `ForwardedHostMiddleware` | Rewrites `Host` from `X-Forwarded-Host` (proxy support) | Always |
-| 16 | `ProxyHeadersMiddleware` | Applies `X-Forwarded-For`/`X-Forwarded-Proto` (IP, scheme) from peers in `FORWARDED_ALLOW_IPS` | Always |
-| 17 | `CorrelationIDMiddleware` | Attaches request correlation ID for tracing | `correlation_id_enabled` |
-| 18 | `CSRFMiddleware` | CSRF token validation (state-changing requests) | `csrf_enabled` |
-| 19 | `PasswordChangeEnforcementMiddleware` | Redirects users requiring password change (admin-only) | `password_change_enforcement_enabled` |
-| 20 | `AuthContextMiddleware` | Extracts and validates JWT/session, sets `request.state.user` | `security_logging_enabled` OR `siem_export_enabled` with "auth" events OR `mcpgateway_admin_api_enabled` OR `password_change_enforcement_enabled` |
-| 21 | `TokenUsageMiddleware` | Logs token usage for analytics/audit | `token_usage_logging_enabled` |
-| 22 | `ObservabilityMiddleware` | Traces request spans for observability | `observability_enabled` |
-| 23 | `OpenTelemetryRequestMiddleware` | OTEL request root span | `otel_tracing_enabled()` |
-| 24 | `BaggageMiddleware` | OTEL baggage extraction from headers | `otel_baggage_enabled` AND `otel_tracing_enabled()` |
-| 25 | `DBQueryLoggingMiddleware` | Logs database queries for N+1 detection | `db_query_log_enabled` |
-| 26 | `ClientDisconnectMiddleware` | Cancels in-flight handlers on client disconnect | `client_disconnect_middleware_enabled` |
+| 15 | `CorrelationIDMiddleware` | Attaches request correlation ID for tracing | `correlation_id_enabled` |
+| 16 | `CSRFMiddleware` | CSRF token validation (state-changing requests) | `csrf_enabled` |
+| 17 | `PasswordChangeEnforcementMiddleware` | Redirects users requiring password change (admin-only) | `password_change_enforcement_enabled` |
+| 18 | `AuthContextMiddleware` | Extracts and validates JWT/session, sets `request.state.user` | `security_logging_enabled` OR `siem_export_enabled` with "auth" events OR `mcpgateway_admin_api_enabled` OR `password_change_enforcement_enabled` |
+| 19 | `TokenUsageMiddleware` | Logs token usage for analytics/audit | `token_usage_logging_enabled` |
+| 20 | `ObservabilityMiddleware` | Traces request spans for observability | `observability_enabled` |
+| 21 | `OpenTelemetryRequestMiddleware` | OTEL request root span | `otel_tracing_enabled()` |
+| 22 | `BaggageMiddleware` | OTEL baggage extraction from headers | `otel_baggage_enabled` AND `otel_tracing_enabled()` |
+| 23 | `DBQueryLoggingMiddleware` | Logs database queries for N+1 detection | `db_query_log_enabled` |
+| 24 | `SSOUserProvisioningGateMiddleware` | Applies the SSO user-provisioning gate | Always |
+| 25 | `ClientDisconnectMiddleware` | Cancels in-flight handlers on client disconnect | `client_disconnect_middleware_enabled` |
+| 26 | `ForwardedOriginMiddleware` | Checks the direct peer and normalizes client IP, scheme, and host | Always |
 | **27 (outlier)** | **`DeprecationHeadersMiddleware`** | **Adds RFC 8594 Sunset/Link headers to legacy routes** | **`legacy_api_enabled`** |
 
-Row 27 is the one row whose execution position is unambiguous and worth calling out here: it is registered *after* everything else (see [The Outlier](#the-outlier-deprecationheadersmiddleware) below), which per the reverse-registration rule makes it the **outermost** middleware in the stack — it runs first on the request path, ahead of even `CORSMiddleware` (row 1).
+`ForwardedOriginMiddleware` runs first within the main registration block. It checks the original
+ASGI peer against `FORWARDED_ALLOW_IPS` before Uvicorn resolves the client address or scheme.
+On HTTP requests, it ignores invalid, repeated, or list protocol values. It then uses
+`ForwardedHostMiddleware` to rewrite the host. Register that helper inside the trust boundary.
+Leave server-level proxy processing disabled so the boundary receives the original peer.
 
-Rows 18–20 (`CSRFMiddleware`, `PasswordChangeEnforcementMiddleware`, `AuthContextMiddleware`) are registered in that order, so among just those three, `AuthContextMiddleware` — registered *last* of the three — is the **outermost of the three** and runs *first* among them on the request path, populating `request.state.user` before `CSRFMiddleware` or `PasswordChangeEnforcementMiddleware` execute. That is the intended, correct behavior; see [State Dependencies](#state-dependencies-the-csrf-auth-middleware-ordering-bug) below. Note that `AuthContextMiddleware` is *not* registered last in the main block overall — `TokenUsageMiddleware`, `ObservabilityMiddleware`, `OpenTelemetryRequestMiddleware`, `BaggageMiddleware`, `DBQueryLoggingMiddleware`, and `ClientDisconnectMiddleware` (rows 21–26) are all registered after it, so it is not the innermost middleware overall either.
+`AuthContextMiddleware` runs before `CSRFMiddleware` and `PasswordChangeEnforcementMiddleware`.
+See [State Dependencies](#state-dependencies-the-csrf-auth-middleware-ordering-bug).
 
 ### The Outlier: `DeprecationHeadersMiddleware`
 

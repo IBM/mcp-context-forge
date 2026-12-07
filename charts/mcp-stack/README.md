@@ -25,6 +25,18 @@ A full-stack Helm chart for IBM's **Model Context Protocol (MCP) Gateway
 
 Kubernetes: `>=1.21.0-0`
 
+## Forwarded origin and TLS
+
+Bundled nginx sends its incoming scheme as `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`.
+If external TLS termination sends HTTP to bundled nginx, OAuth discovery uses HTTP. Connect to nginx over
+HTTPS where available. On OpenShift, use `route.tls.termination=reencrypt` with `nginxProxy.tls.enabled=true`.
+Allowlist the direct nginx peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
+
+To keep the HTTP hop, use a custom nginx configuration that accepts origin values only from identified
+ingress peers. Configure those peers to replace incoming values and send one `http` or `https` value.
+If an external ingress connects directly to the gateway, apply the same replacement policy before adding
+the ingress peers to the gateway allowlist.
+
 ## SSRF and In-Cluster Tool Registration
 
 By default, the chart uses strict SSRF settings:
@@ -218,7 +230,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.APP_NAME | string | `"ContextForge"` |  |
 | mcpContextForge.config.HOST | string | `"0.0.0.0"` |  |
 | mcpContextForge.config.PORT | string | `"4444"` |  |
-| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Proxies allowed to set X-Forwarded-For/Proto. Set to the ingress or proxy CIDR to keep client IPs. |
+| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Direct proxies allowed to set `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`. |
 | mcpContextForge.config.APP_ROOT_PATH | string | `""` |  |
 | mcpContextForge.config.CLIENT_MODE | string | `"false"` |  |
 | mcpContextForge.config.TEMPLATES_DIR | string | `"/app/mcpgateway/templates"` |  |

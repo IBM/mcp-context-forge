@@ -27,6 +27,8 @@
       Re-encrypt (encrypted inside cluster):
         Set route.tls.termination: reencrypt, nginxProxy.tls.enabled: true
         OCP Router terminates external TLS, then re-encrypts to NGINX on port 8443.
+        NGINX connects to the gateway over HTTP. For HTTPS discovery URLs,
+        set mcpContextForge.config.FORWARDED_ALLOW_IPS to the direct NGINX peers.
         Certificates are auto-generated and rotated by OCP's Service CA
         (service-ca-operator) via the serving-cert-secret-name annotation
         on the NGINX service. No manual certificate management needed.

@@ -162,6 +162,8 @@ def _parse_forwarded_host(value: str, scheme: str) -> tuple[str, int, str] | Non
 class ForwardedHostMiddleware:
     """Rewrite the ASGI ``host`` header from ``X-Forwarded-Host``.
 
+    Use inside ``ForwardedOriginMiddleware``, which validates the direct peer.
+
     Mirrors the approach in Uvicorn PR #2811:
     * Parses host and optional port from the header value.
     * Updates ``scope["server"]`` with ``(host, port)``.

@@ -34,6 +34,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 # Third-Party
+from gunicorn.config import Config
 import pytest
 
 # Load gunicorn.config.py as a module (it has a dot in the name, so we need importlib)
@@ -72,9 +73,17 @@ def _make_fake_server() -> SimpleNamespace:
 
 def test_gateway_worker_disables_proxy_headers():
     """Keep Uvicorn worker defaults and normalize proxy headers in the gateway."""
-    worker = gunicorn_config.worker_class
-    uvicorn_worker = worker.__bases__[0]
-    assert worker.CONFIG_KWARGS == {**uvicorn_worker.CONFIG_KWARGS, "proxy_headers": False}
+    config = Config()
+    config.set("worker_class", gunicorn_config.worker_class)
+    config.set("forwarded_allow_ips", "192.0.2.10")
+    worker_class = config.worker_class
+    assert worker_class.CONFIG_KWARGS == {**worker_class.__bases__[0].CONFIG_KWARGS, "proxy_headers": False}
+    with patch("uvicorn.workers.logging"):
+        worker = worker_class(0, 0, [], None, 30, config, MagicMock())
+    try:
+        assert worker.config.proxy_headers is False
+    finally:
+        worker.tmp.close()
 
 
 @pytest.fixture

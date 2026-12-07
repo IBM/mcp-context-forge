@@ -3508,15 +3508,14 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     sso_user_provisioning_registered = bool(settings.mcpgateway_admin_api_enabled and settings.sso_enabled)
     app.add_middleware(SSOUserProvisioningGateMiddleware, enabled=sso_user_provisioning_registered)
 
-    # Client disconnect middleware — MUST be outermost (added last, runs first).
-    # Cancels in-flight request handlers when the client (nginx) closes the connection,
-    # preventing CLOSE_WAIT accumulation and associated memory leaks.
+    # Keep disconnect handling outside request handlers that can wait on upstream I/O.
     if settings.client_disconnect_middleware_enabled:
         app.add_middleware(ClientDisconnectMiddleware)
         logger.info("Client disconnect middleware enabled - cancels handlers on nginx timeout")
     else:
         logger.debug("Client disconnect middleware disabled (enable with CLIENT_DISCONNECT_MIDDLEWARE_ENABLED=true)")
 
+    # Check the direct peer before any middleware can resolve the client address or request origin.
     app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=settings.forwarded_allow_ips)
 
     return observability_service, sso_user_provisioning_registered, resolved_origins

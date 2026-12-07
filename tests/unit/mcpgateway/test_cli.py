@@ -195,6 +195,18 @@ def test_proxy_flags_for_gateway_and_custom_apps(proxy_flag: str) -> None:
     assert custom_args[1] == proxy_flag
 
 
+@pytest.mark.parametrize("app,proxy_flag", [(cli.DEFAULT_APP, "--no-proxy-headers"), ("myapp:app", "--proxy-headers")])
+def test_main_reports_gateway_proxy_flag_override(app, proxy_flag, monkeypatch, capsys) -> None:
+    """Report the gateway override and preserve a custom application's proxy flag."""
+    captured = _capture_uvicorn_main(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["mcpgateway", app, "--proxy-headers"])
+
+    cli.main()
+
+    assert proxy_flag in captured["argv"]
+    assert ("The application applies FORWARDED_ALLOW_IPS." in capsys.readouterr().err) is (app == cli.DEFAULT_APP)
+
+
 def test_module_entrypoint_disables_uvicorn_proxy_headers(monkeypatch) -> None:
     """Keep proxy normalization in the gateway for the module entry point."""
     calls = []

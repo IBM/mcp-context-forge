@@ -10,7 +10,7 @@ This module is exposed as a **console-script** via:
     mcpgateway = "mcpgateway.cli:main"
 
 so that a user can simply type `mcpgateway ...` instead of the longer
-`uvicorn mcpgateway.main:app ...`.
+`uvicorn mcpgateway.main:app --no-proxy-headers ...`.
 
 Features
 ─────────
@@ -369,6 +369,9 @@ def main() -> None:  # noqa: D401 - imperative mood is fine here
     except ValidationError as exc:
         print(f"Invalid listener configuration: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+
+    if uvicorn_argv[0] == DEFAULT_APP and "--proxy-headers" in user_args:
+        print("ContextForge uses --no-proxy-headers for the gateway. The application applies FORWARDED_ALLOW_IPS.", file=sys.stderr)
 
     # Uvicorn's `main()` uses sys.argv - patch it in and run.
     sys.argv = ["mcpgateway", *uvicorn_argv]

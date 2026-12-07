@@ -356,7 +356,9 @@ The chart includes an OCP-specific values override file: `charts/mcp-stack/profi
        existingSecret: <your-pgo-secret-name>  # e.g. contextforge-postgres-pguser-admin
    ```
 
-2. Create a local secrets file (never committed to git):
+2. Set the [direct nginx peer allowlist](#required-proxy-allowlist-for-https-discovery) for HTTPS discovery.
+
+3. Create a local secrets file (never committed to git):
    ```bash
    cat > charts/mcp-stack/profiles/ocp/values-pgo-secrets.yaml << 'EOF'
    mcpContextForge:
@@ -613,14 +615,28 @@ The `profiles/ocp/values-pgo.yaml` file includes these OCP-specific settings:
 | `MCP_SESSION_POOL_ENABLED` | `true` | Reuse MCP sessions to backends (critical for performance) |
 | `TRANSPORT_TYPE` | `streamablehttp` | MCP Streamable HTTP transport |
 
+### Required proxy allowlist for HTTPS discovery
+
+The re-encrypt Route sends HTTPS to nginx. Nginx connects to the gateway over HTTP and sends
+`X-Forwarded-Proto: https`. Set `mcpContextForge.config.FORWARDED_ALLOW_IPS` so the gateway accepts that
+scheme. Replace the placeholders in your cluster values with the addresses of the direct nginx peers.
+You can use a dedicated nginx proxy CIDR if your cluster provides one.
+
+```yaml
+mcpContextForge:
+  config:
+    FORWARDED_ALLOW_IPS: "<nginx-peer-ip-1>,<nginx-peer-ip-2>"
+```
+
 With edge termination, the OpenShift router forwards plain HTTP to nginx even when the public request uses HTTPS.
 Bundled nginx forwards the scheme of the connection it receives, so OAuth discovery URLs use HTTP in this configuration.
 To preserve HTTPS discovery URLs with bundled nginx, use `route.tls.termination=reencrypt` and
-`nginxProxy.tls.enabled=true`. Allowlist the direct nginx peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
+`nginxProxy.tls.enabled=true`.
 
 To keep edge termination, use a custom nginx configuration that accepts forwarded origin headers only from
 identified OpenShift router peers. Restrict access to that listener to those peers.
 Configure the routers to replace all client-supplied forwarded origin values.
+Have the routers send one `X-Forwarded-Proto` value of `http` or `https`.
 
 ---
 

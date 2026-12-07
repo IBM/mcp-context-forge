@@ -21,8 +21,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 # First-Party
+from mcpgateway import db
 from mcpgateway.db import get_db
 from mcpgateway.services.server_service import ServerError, ServerNotFoundError
+from mcpgateway.transports import streamablehttp_transport
 
 
 @pytest.fixture
@@ -294,31 +296,49 @@ class TestDeprecatedServerScopedEndpoint:
 
 
 @pytest.mark.parametrize(
-    "headers,origin",
+    "peer,forwarded,origin",
     [
-        ({}, "http://gateway.example:8080"),
-        ({"X-Forwarded-Host": "gateway.example:8443", "X-Forwarded-Proto": "https"}, "https://gateway.example:8443"),
+        ("192.0.2.10", False, "http://gateway.example:8080"),
+        ("192.0.2.10", True, "http://gateway.example:8080"),
+        ("127.0.0.1", True, "https://public.example:8443"),
     ],
 )
-def test_metadata_and_redirect_share_public_origin(app, mock_server, monkeypatch, headers, origin):
-    """Use the normalized origin and application prefix in both discovery routes."""
-    server_path = f"/servers/{mock_server.id}"
-    metadata_path = f"/.well-known/oauth-protected-resource{server_path}/mcp"
-    client = TestClient(app, base_url="http://gateway.example:8080", root_path="/edge", client=("127.0.0.1", 1234))
+def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded, origin):
+    """Apply the direct-peer policy to all three discovery outputs."""
+    monkeypatch.setattr(streamablehttp_transport, "SessionLocal", db.SessionLocal)
+    with db.SessionLocal.begin() as session:
+        server = db.Server(
+            name=f"discovery-{peer}-{forwarded}",
+            visibility="public",
+            oauth_enabled=True,
+            oauth_config_approved=True,
+            oauth_config_generation="approved-generation",
+            oauth_config={"authorization_servers": ["https://auth.example"]},
+        )
+        session.add(server)
+        session.flush()
+        server_path = f"/servers/{server.id}"
 
-    def override_get_db():
-        db = MagicMock()
-        db.get.return_value = mock_server
-        yield db
+    resource_path = f"{server_path}/mcp"
+    metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
+    headers = {"X-Forwarded-Host": "public.example:8443", "X-Forwarded-Proto": "https"} if forwarded else {}
+    client = TestClient(app, base_url="http://gateway.example:8080", root_path="/edge", client=(peer, 1234))
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
     metadata = client.get(metadata_path, headers=headers)
-    redirect = client.get(f"{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
-
     assert metadata.status_code == 200
-    assert metadata.json()["resource"] == f"{origin}/edge{server_path}/mcp"
+    assert metadata.json()["resource"] == f"{origin}/edge{resource_path}"
+
+    redirect = client.get(f"{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
     assert redirect.status_code == 301
     assert redirect.headers["location"] == f"{origin}/edge{metadata_path}"
+
+    challenge = client.post(
+        resource_path,
+        headers={**headers, "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert challenge.status_code == 401
+    assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}/edge{metadata_path}"'
 
 
 class TestServiceLayerRFC9728Compliance:

@@ -33,12 +33,18 @@
   If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
   During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
 
-### Changed
-
 - **gRPC management configuration** - Team-less registrations require a global or personal `admin.grpc` grant.
   Metadata responses mask every value with `MASKED_AUTH_VALUE`. Ownership comes from the authenticated caller.
   Configuration errors return 400. Runtime failures retain a generic 500. Conflicts return a generic 409.
   See [gRPC management](docs/docs/using/grpc-services.md#team-management).
+
+- **Bundled nginx derives the forwarded origin from the incoming connection.** It sends its local scheme as
+  `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`. The gateway accepts one HTTP protocol value of
+  `http` or `https` from an allowlisted proxy and ignores invalid, repeated, or list values.
+  If external TLS termination sends HTTP to bundled nginx, route HTTPS into nginx where available.
+  On OpenShift, use a re-encrypt Route. To keep the HTTP hop, use a custom nginx configuration that
+  accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
+  origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
