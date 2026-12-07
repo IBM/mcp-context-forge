@@ -4157,6 +4157,20 @@ class TestA2ATaskWireAndUpsert:
         assert "completedAt" not in result["metadata"]
         assert result["metadata"]["severity"] == "warning"
 
+    def test_upsert_task_sets_the_owner_on_create_only(self, service, mock_db):
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = None
+        mock_db.query.return_value = mock_query
+
+        service.upsert_task(mock_db, "agent-1", "task-1", "working", owner_email="creator@test.com")
+        created = mock_db.add.call_args.args[0]
+        assert created.owner_email == "creator@test.com"
+
+        mock_query.first.return_value = created
+        service.upsert_task(mock_db, "agent-1", "task-1", "completed", owner_email="manager@test.com")
+        assert created.owner_email == "creator@test.com"
+
     def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
         mock_query = MagicMock()
         mock_query.filter.return_value = mock_query
@@ -6095,6 +6109,52 @@ class TestGetTask:
         result = await service.get_task(mock_db, "t1", user_email=None, token_teams=None)
 
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_task", "cancel_task"])
+    async def test_owner_filter_hides_a_task_another_caller_created(self, service, mock_db, method):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await getattr(service, method)(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com")
+
+        assert result is None
+        mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_returns_the_creators_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await service.get_task(mock_db, "t1", user_email="creator@test.com", token_teams=[], owner_email="creator@test.com")
+
+        assert result["id"] == "t1"
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_hides_a_task_without_an_owner(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = None
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert await service.get_task(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com") is None
+
+    @pytest.mark.asyncio
+    async def test_no_owner_filter_reads_any_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert (await service.get_task(mock_db, "t1", user_email="manager@test.com", token_teams=[]))["id"] == "t1"
 
     @pytest.mark.asyncio
     async def test_task_visible_to_admin_for_team(self, service, mock_db):

@@ -3976,6 +3976,7 @@ class A2AAgentService(BaseService):
                                     resp_state,
                                     context_id=task_data.get("contextId"),
                                     latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
+                                    owner_email=user_email,
                                     payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
                                 )
                             else:
@@ -4872,15 +4873,18 @@ class A2AAgentService(BaseService):
         latest_message: Optional[Dict[str, Any]] = None,
         payload: Optional[Dict[str, Any]] = None,
         last_error: Optional[str] = None,
+        owner_email: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update a task row and return the wire-format dict.
+
+        ``owner_email`` is the caller whose call creates the row. A later update never changes the owner.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
         """
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
         if task is None:
-            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id)
+            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
             db.add(task)
         task.state = state
         if context_id is not None:
@@ -4904,6 +4908,7 @@ class A2AAgentService(BaseService):
         agent_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Retrieve an A2A task by its task_id.
 
@@ -4914,6 +4919,7 @@ class A2AAgentService(BaseService):
             user_email: Caller's email for visibility scoping.
             token_teams: Caller's teams for visibility scoping.
                 None = admin bypass ONLY when user_email is also None; [] = public-only.
+            owner_email: When set, return only a task that this caller created.
 
         Returns:
             Task data as a dict, or None if not found or not visible.
@@ -4925,6 +4931,8 @@ class A2AAgentService(BaseService):
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == task.a2a_agent_id).first()
         if agent is None or not await self._check_agent_access(db, agent, user_email, token_teams):
             return None
+        if owner_email is not None and task.owner_email != owner_email:
+            return None
         return self._task_to_wire(task)
 
     async def cancel_task(
@@ -4934,6 +4942,7 @@ class A2AAgentService(BaseService):
         agent_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Cancel an A2A task by setting its state to 'canceled'.
 
@@ -4943,6 +4952,7 @@ class A2AAgentService(BaseService):
             agent_id: Optional agent ID filter.
             user_email: Caller's email for visibility scoping.
             token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, cancel only a task that this caller created.
 
         Returns:
             Task data as a dict after cancellation, or None if not found/not visible.
@@ -4954,6 +4964,8 @@ class A2AAgentService(BaseService):
             return None
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == task.a2a_agent_id).first()
         if agent is None or not await self._check_agent_access(db, agent, user_email, token_teams):
+            return None
+        if owner_email is not None and task.owner_email != owner_email:
             return None
         if is_terminal_task_state(task.state):
             return self._task_to_wire(task)
@@ -4973,6 +4985,7 @@ class A2AAgentService(BaseService):
         user_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
         hop_count: int = 0,
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
@@ -4997,6 +5010,7 @@ class A2AAgentService(BaseService):
             user_id: Identifier of the user initiating the call.
             user_email: Email of the user initiating the call.
             token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, continue only a task that this caller created.
             hop_count: Federation hop counter from the inbound request.
             bearer_token: Bearer token to forward for cross-gateway RBAC.
             content_type: Content-Type of the inbound request.
@@ -5011,7 +5025,7 @@ class A2AAgentService(BaseService):
             A2AAgentError: If ``message.taskId`` or ``message.contextId`` differs from the stored task,
                 or ``message.role`` is not a user role.
         """
-        task = await self.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams)
+        task = await self.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
         if task is None:
             raise A2AAgentNotFoundError(f"Task '{task_id}' not found")
         previous_state = task["status"]["state"]
@@ -5185,6 +5199,7 @@ class A2AAgentService(BaseService):
         state: Optional[str] = None,
         limit: int = 50,
         after: Optional[Tuple[datetime, str]] = None,
+        owner_email: Optional[str] = None,
     ) -> List[Tuple[Dict[str, Any], datetime, str]]:
         """List one agent's tasks with keyset pagination, newest first.
 
@@ -5197,11 +5212,14 @@ class A2AAgentService(BaseService):
             state: Optional task state filter.
             limit: Maximum number of rows to return.
             after: ``(updated_at, id)`` of the last row of the previous page.
+            owner_email: When set, return only tasks that this caller created.
 
         Returns:
             Tuples of ``(summary wire dict, updated_at, row id)``. The wire dict omits ``history`` and ``artifacts``.
         """
         query = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id)
+        if owner_email is not None:
+            query = query.filter(A2ATask.owner_email == owner_email)
         if state is not None:
             query = query.filter(A2ATask.state == state)
         if after is not None:
@@ -5209,6 +5227,21 @@ class A2AAgentService(BaseService):
             query = query.filter(or_(A2ATask.updated_at < after_updated_at, and_(A2ATask.updated_at == after_updated_at, A2ATask.id < after_id)))
         rows = query.order_by(desc(A2ATask.updated_at), desc(A2ATask.id)).limit(limit).all()
         return [(self._task_to_wire(t, include_details=False), t.updated_at, t.id) for t in rows]
+
+    async def check_agent_visible(self, db: Session, agent_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
+        """Check that the agent exists and the caller can see it.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            user_email: Caller's email.
+            token_teams: Caller's token teams (Layer 1 visibility scope).
+
+        Returns:
+            True when the agent exists and is visible to the caller.
+        """
+        agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == agent_id).first()
+        return agent is not None and await self._check_agent_access(db, agent, user_email, token_teams)
 
     async def check_agent_manage_access(
         self,
@@ -5219,9 +5252,9 @@ class A2AAgentService(BaseService):
     ) -> bool:
         """Check that the caller can see the agent and may manage its tasks and webhooks.
 
-        Tasks carry no owner of their own, so task and push config access
-        follows agent ownership: the agent owner, a team owner for team
-        agents, or a platform admin.
+        A caller who manages the agent reads every task on it: the agent owner,
+        a team owner for team agents, or a platform admin. Any other caller
+        reads only the tasks they created.
 
         Args:
             db: Database session.
