@@ -268,10 +268,11 @@ How the signing works:
 - Send the masked value as `secret_access_key` or `session_token` on `PUT /tools/{id}` to keep the stored secret. Change `auth_type` to another value to drop SigV4 and clear `sigv4_config`.
 - Only REST tools accept `sigv4`. MCP tools from a SigV4 gateway are signed through the gateway.
 - A tool signs only when its `auth_type` is `sigv4`. A tool with another `auth_type` under a SigV4 gateway keeps its own authentication and is never signed with the gateway credential.
-- To make a tool under a SigV4 gateway inherit its credential, the gateway must use `sigv4`. The caller must see the gateway under the usual visibility rules, including the team scope of the caller's token. The caller must also own the gateway, hold the team owner role for it, or be a platform admin. A public gateway does not grant the credential to other callers. Otherwise the request fails with HTTP 403.
-- ContextForge repeats this check when an update changes the `url` or the `auth` of a tool that inherits a gateway credential. An update that sends the stored `url` unchanged skips the check.
-- A request without a caller identity fails the check. An unknown gateway ID and a hidden gateway return the same error, so a caller cannot probe for gateway IDs.
-- Bulk registration applies the same check to each tool that inherits a gateway credential. The tool is rejected and counted as failed, and the rest of the batch continues.
+- To make a tool under a SigV4 gateway inherit its credential, the gateway must use `sigv4`. The caller must see the gateway under the usual visibility rules, including the team scope of the caller's token. The caller must also own the gateway, be an owner of the team of a team-visibility gateway, or be a platform admin. A public gateway does not grant the credential to other callers. Otherwise the request fails with HTTP 403. The same check applies to every tool that names a `gateway_id`. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
+- ContextForge repeats this check when an update changes the `url`, the `auth`, or the `integration_type` of a tool bound to a gateway. An update that sends the stored `url` unchanged skips the check.
+- A request without a caller identity fails the check. An unknown gateway ID and a hidden gateway return the same error (`No access to the gateway the tool would bind to`), so a caller cannot probe for gateway IDs.
+- Bulk registration applies the same check to each tool that names a `gateway_id`. The tool is rejected and counted as failed, and the rest of the batch continues.
+- At invocation, a tool whose owner fails the check does not inherit the gateway credential. The call fails with `SigV4 gateway credential withheld: the tool owner may not use the gateway` and sends no request.
 - Switching a tool to `sigv4` clears any stored `auth_value`.
 - A masked `secret_access_key` is valid only when the tool already stores a secret to keep. Otherwise the request fails with HTTP 400.
 - A tool without `sigv4` keeps presigned URLs working. A URL that already carries `X-Amz-Signature` is sent as is and gets no second signature.

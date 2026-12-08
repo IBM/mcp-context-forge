@@ -55,6 +55,7 @@ import socket
 import ssl
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
@@ -7420,20 +7421,23 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             if entity.visibility == "private":
                 entity.visibility = "team"
 
+        # Security: a tool moves only when its owner could use the gateway credentials before the
+        # transfer. A tool that another user bound keeps its owner, so it cannot gain the credentials
+        # of the new owner. The ownership lookups commit, so they run before any field changes.
+        previous_gateway = SimpleNamespace(owner_email=previous_owner, team_id=previous_team, visibility=gateway.visibility)
+        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
+        owners_allowed = {owner: await self.tool_service._owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in {tool.owner_email for tool in tools}}  # pylint: disable=protected-access
+        tools_kept = [tool.id for tool in tools if not owners_allowed[tool.owner_email]]
+
         # Update gateway ownership
         gateway.owner_email = target_owner_email
         if target_team_id:
             _apply_team_transfer(gateway)
 
-        # Security: a REST tool that another user bound keeps its owner, so the transfer
-        # cannot hand that tool the gateway credentials of the new owner.
-        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
-        tools_transferred = False
         for tool in tools:
-            if tool.integration_type == "REST" and tool.owner_email != previous_owner:
+            if not owners_allowed[tool.owner_email]:
                 continue
             tool.owner_email = target_owner_email
-            tools_transferred = True
             if target_team_id:
                 _apply_team_transfer(tool)
 
@@ -7457,8 +7461,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         cache = _get_registry_cache()
         await cache.invalidate_gateways()
         await cache.invalidate_tools()
-        if tools_transferred:
-            await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
+        await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
         await cache.invalidate_resources()
         await cache.invalidate_prompts()
 
@@ -7475,6 +7478,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 "new_owner": target_owner_email,
                 "previous_team": previous_team,
                 "new_team": target_team_id or gateway.team_id,
+                "tools_kept": tools_kept,
             },
         )
 

@@ -1896,6 +1896,28 @@ class TestAdminToolRoutes:
         assert tool_update.headers == {}
         assert tool_update.input_schema == {"type": "object", "properties": {}}
 
+    @pytest.mark.parametrize("token_teams", [[], ["t1"], None])
+    @patch.object(ToolService, "update_tool")
+    async def test_admin_edit_tool_passes_token_teams(self, mock_update_tool, mock_request, mock_db, token_teams):
+        """The edit form passes the token team scope that drives the gateway bind check."""
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "Updated_Tool", "customName": "Updated_Tool", "url": "http://updated.com", "requestType": "GET", "integrationType": "REST"}))
+
+        with patch("mcpgateway.admin.get_scoped_resource_access_context", return_value=("test-user", token_teams)):
+            result = await admin_edit_tool("550e8400e29b41d4a7164466554400b1", mock_request, mock_db, user={"email": "test-user", "db": mock_db})  # pragma: allowlist secret
+
+        assert result.status_code == 200
+        assert mock_update_tool.call_args.kwargs["token_teams"] == token_teams
+
+    @patch.object(ToolService, "update_tool", side_effect=PermissionError("Only the owner of the gateway can bind tools to it"))
+    async def test_admin_edit_tool_gateway_bind_denied_returns_403(self, _mock_update_tool, mock_request, mock_db):
+        """A gateway bind denial from the service is a 403 for the edit form."""
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "Updated_Tool", "customName": "Updated_Tool", "url": "http://other.com", "requestType": "GET", "integrationType": "REST"}))
+
+        result = await admin_edit_tool("550e8400e29b41d4a7164466554400b1", mock_request, mock_db, user={"email": "test-user", "db": mock_db})  # pragma: allowlist secret
+
+        assert result.status_code == 403
+        assert "owner of the gateway" in json.loads(result.body.decode())["message"]
+
     @patch.object(ToolService, "register_tool")
     async def test_admin_add_tool_passes_team_and_owner(self, mock_register_tool, mock_request, mock_db, monkeypatch):
         """admin_add_tool hands the verified team and the caller email to register_tool."""

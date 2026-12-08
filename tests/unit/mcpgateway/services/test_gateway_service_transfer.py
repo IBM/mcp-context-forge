@@ -183,36 +183,71 @@ async def test_transfer_invalidates_gateways_tools_resources_prompts(service, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_owner", "expect_invalidated"),
-    [("old@example.com", True), ("binder@example.com", False)],
-)
-async def test_transfer_invalidates_tool_lookup_cache_only_when_tools_transferred(service, mock_db, tool_owner, expect_invalidated):
-    """The tool lookup cache drops the gateway entries only when a tool changes owner."""
+@pytest.mark.parametrize("owner_may_use_gateway", [True, False])
+async def test_transfer_always_invalidates_tool_lookup_cache(service, mock_db, owner_may_use_gateway):
+    """Cached gateway owner and team drive credential decisions, so every transfer drops them."""
+    gateway = MagicMock()
+    gateway.visibility = "team"
+    gateway.team_id = "old-team"
+    gateway.owner_email = "old@example.com"
+    gateway.id = "gw-1"
+    tool = MagicMock()
+    tool.id = "tool-1"
+    tool.owner_email = "binder@example.com"
+    mock_db.execute.side_effect = [_scalar_result(MagicMock()), _scalar_result(MagicMock()), _scalars_result([tool]), _scalars_result([]), _scalars_result([])]
+    lookup_cache = AsyncMock()
+    owner_check = AsyncMock(return_value=owner_may_use_gateway)
+
+    with (
+        patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
+        patch("mcpgateway.services.gateway_service.get_audit_trail_service") as mock_audit_fn,
+        patch("mcpgateway.services.gateway_service._get_registry_cache", return_value=AsyncMock()),
+        patch("mcpgateway.services.gateway_service._get_tool_lookup_cache", return_value=lookup_cache),
+        patch.object(service.tool_service, "_owner_may_use_gateway_credential", owner_check),
+        patch.object(service, "convert_gateway_to_read"),
+    ):
+        await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com", target_team_id="new-team")
+
+    lookup_cache.invalidate_gateway.assert_awaited_once_with("gw-1")
+    snapshot = owner_check.await_args.args[2]
+    assert (snapshot.owner_email, snapshot.team_id, snapshot.visibility) == ("old@example.com", "old-team", "team")
+    details = mock_audit_fn.return_value.log_action.call_args.kwargs["details"]
+    if owner_may_use_gateway:
+        assert tool.owner_email == "target@example.com"
+        assert details["tools_kept"] == []
+    else:
+        assert tool.owner_email == "binder@example.com"
+        assert details["tools_kept"] == ["tool-1"]
+
+
+@pytest.mark.asyncio
+async def test_transfer_decides_once_per_tool_owner(service, mock_db):
+    """Tools of the same owner share one ownership decision; a tool without owner stays."""
     gateway = MagicMock()
     gateway.visibility = "public"
     gateway.team_id = None
     gateway.owner_email = "old@example.com"
     gateway.id = "gw-1"
-    tool = MagicMock()
-    tool.integration_type = "REST"
-    tool.owner_email = tool_owner
-    mock_db.execute.side_effect = [_scalar_result(MagicMock()), _scalars_result([tool]), _scalars_result([]), _scalars_result([])]
-    lookup_cache = AsyncMock()
+    mcp_tool = MagicMock(id="mcp", owner_email="old@example.com", integration_type="MCP")
+    rest_tool = MagicMock(id="rest", owner_email="old@example.com", integration_type="REST")
+    orphan = MagicMock(id="orphan", owner_email=None, integration_type="REST")
+    mock_db.execute.side_effect = [_scalar_result(MagicMock()), _scalars_result([mcp_tool, rest_tool, orphan]), _scalars_result([]), _scalars_result([])]
+    owner_check = AsyncMock(side_effect=lambda _db, owner, _gw: owner == "old@example.com")
 
     with (
         patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
         patch("mcpgateway.services.gateway_service.get_audit_trail_service"),
         patch("mcpgateway.services.gateway_service._get_registry_cache", return_value=AsyncMock()),
-        patch("mcpgateway.services.gateway_service._get_tool_lookup_cache", return_value=lookup_cache),
+        patch("mcpgateway.services.gateway_service._get_tool_lookup_cache", return_value=AsyncMock()),
+        patch.object(service.tool_service, "_owner_may_use_gateway_credential", owner_check),
         patch.object(service, "convert_gateway_to_read"),
     ):
         await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
 
-    if expect_invalidated:
-        lookup_cache.invalidate_gateway.assert_awaited_once_with("gw-1")
-    else:
-        lookup_cache.invalidate_gateway.assert_not_awaited()
+    assert owner_check.await_count == 2
+    assert mcp_tool.owner_email == "target@example.com"
+    assert rest_tool.owner_email == "target@example.com"
+    assert orphan.owner_email is None
 
 
 @pytest.mark.asyncio
@@ -244,6 +279,7 @@ async def test_transfer_updates_linked_entities_and_team(service, mock_db):
             return_value=gateway,
         ),
         patch("mcpgateway.services.gateway_service.get_audit_trail_service") as mock_audit_fn,
+        patch.object(service.tool_service, "_owner_may_use_gateway_credential", AsyncMock(return_value=True)),
         patch.object(service, "convert_gateway_to_read", return_value=MagicMock()),
     ):
         mock_audit_fn.return_value = MagicMock()
@@ -332,6 +368,7 @@ async def test_transfer_private_gateway_to_team_coerces_visibility(service, mock
     with (
         patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
         patch("mcpgateway.services.gateway_service.get_audit_trail_service") as mock_audit_fn,
+        patch.object(service.tool_service, "_owner_may_use_gateway_credential", AsyncMock(return_value=True)),
         patch.object(service, "convert_gateway_to_read", return_value=MagicMock()),
     ):
         mock_audit_fn.return_value = MagicMock()

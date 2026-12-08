@@ -61,7 +61,7 @@ from jsonpath_ng.ext import parse
 from jsonpath_ng.jsonpath import JSONPath
 import orjson
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1299,6 +1299,49 @@ def _restore_default_sighup_handler() -> None:
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
 
+_WITHHELD_CREDENTIAL_SAMPLE_SIZE = 20
+
+
+def _warn_tools_without_gateway_credentials() -> None:
+    """Log REST tools that get no gateway credential because their owner fails the gateway bind check.
+
+    The owner passes when it owns the gateway, owns the team of a team-visibility gateway,
+    or is a platform admin. The check is the SQL form of ``ToolService._owner_may_use_gateway_credential``.
+    """
+    # First-Party
+    from mcpgateway.db import EmailTeamMember, EmailUser  # pylint: disable=import-outside-toplevel
+
+    team_owner = (
+        select(EmailTeamMember.id)
+        .where(EmailTeamMember.team_id == DbGateway.team_id, EmailTeamMember.user_email == DbTool.owner_email, EmailTeamMember.role == "owner", EmailTeamMember.is_active.is_(True))
+        .exists()
+    )
+    platform_admin = select(EmailUser.email).where(EmailUser.email == DbTool.owner_email, EmailUser.is_admin.is_(True)).exists()
+    query = (
+        select(DbTool.id)
+        .join(DbGateway, DbGateway.id == DbTool.gateway_id)
+        .where(
+            DbTool.integration_type == "REST",
+            or_(DbTool.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email, DbGateway.owner_email.is_(None)),
+            or_(DbTool.owner_email.is_(None), DbTool.owner_email != settings.platform_admin_email),
+            ~platform_admin,
+            ~and_(DbGateway.visibility == "team", team_owner),
+        )
+    )
+    try:
+        with SessionLocal() as db:
+            tool_ids = db.execute(query).scalars().all()
+    except SQLAlchemyError:
+        logger.warning("Gateway credential check skipped: database unavailable")
+        return
+    if tool_ids:
+        logger.warning(
+            "%d REST tool(s) get no gateway credential because their owner may not use the gateway. The gateway owner can create them again. Tool ids: %s",
+            len(tool_ids),
+            ", ".join(str(tool_id) for tool_id in tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE]),
+        )
+
+
 def _check_url_scheme_compliance() -> None:
     """Check active gateway, tool, and A2A agent URLs against the configured scheme allowlist.
 
@@ -1742,6 +1785,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         refresh_slugs_on_startup()
 
         await asyncio.to_thread(_check_url_scheme_compliance)
+        await asyncio.to_thread(_warn_tools_without_gateway_credentials)
 
         # Initialize experimental dataplane publisher to send config data to redis
         if settings.dataplane_publisher:

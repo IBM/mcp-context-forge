@@ -6,8 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 Live-gateway black-box tests for binding a REST tool to a gateway.
 
 A REST tool with a ``gateway_id`` receives the gateway credentials at its own URL. Only the
-gateway owner, an owner of the gateway team, or a platform admin may bind a tool to a gateway.
-A user who can see a public gateway and holds ``tools.create`` in a personal team still gets 403.
+gateway owner, an owner of the team of a team-visibility gateway, or a platform admin may bind
+a tool to a gateway. A user who can see the gateway and holds ``tools.create`` in a personal
+team still gets 403.
 
 The tests run against a private gateway subprocess and a local recording upstream. No Docker stack is required.
 """
@@ -87,3 +88,26 @@ def test_gateway_owner_can_bind_tool(bind_world) -> None:
     admin, _member, gateway_id, _personal = bind_world
     created = admin.post("/tools", json={"tool": _tool_body(gateway_id)})
     assert created.status_code == 200, f"POST /tools -> {created.status_code} {created.text[:300]}"
+
+
+def test_team_member_cannot_bind_tool_to_team_gateway(bind_world) -> None:
+    """A member of the gateway team sees a team-visibility gateway but is not its owner."""
+    admin, member, _gateway_id, personal = bind_world
+    member_email = _request_json(member, "GET", "/auth/email/me")["email"]
+    team = _request_json(admin, "POST", "/teams/", json={"name": f"e2e-bind-{uuid.uuid4().hex[:8]}", "visibility": "private"}, expected=(201,))
+    _request_json(admin, "POST", f"/teams/{team['id']}/members", json={"email": member_email, "role": "member"}, expected=(200, 201))
+    payload = {"name": f"e2e-bind-team-{uuid.uuid4().hex[:8]}", "url": "http://127.0.0.1:9/mcp", "transport": "STREAMABLEHTTP", "visibility": "team", "team_id": team["id"]}
+    team_gateway = _request_json(admin, "POST", "/gateways", json=payload, expected=(200, 201, 202), timeout=30)
+    team_gateway_id = team_gateway.get("id") or (team_gateway.get("gateway") or {}).get("id")
+
+    denied = member.post("/tools", json={"tool": _tool_body(team_gateway_id), "team_id": personal})
+    assert denied.status_code == 403, f"POST /tools -> {denied.status_code} {denied.text[:300]}"
+
+
+def test_member_cannot_change_url_of_bound_tool(bind_world) -> None:
+    """A member cannot redirect a tool that the gateway owner bound."""
+    admin, member, gateway_id, _personal = bind_world
+    tool = _request_json(admin, "POST", "/tools", json={"tool": _tool_body(gateway_id)})
+    denied = member.put(f"/tools/{tool['id']}", json={"url": "http://93.184.215.16/other"})
+    assert denied.status_code == 403, f"PUT /tools -> {denied.status_code} {denied.text[:300]}"
+    assert _request_json(admin, "GET", f"/tools/{tool['id']}")["url"] == _ATTACKER_URL
