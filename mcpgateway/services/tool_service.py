@@ -26,7 +26,6 @@ import json  # NOTE: httpx uses stdlib json, not orjson, so response.json() rais
 import logging
 import os
 import re
-import ssl
 import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -138,7 +137,7 @@ from mcpgateway.utils.safe_jsonschema import validate_safely
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, has_query_signature, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
-from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
+from mcpgateway.utils.ssl_context_cache import build_client_ssl_context, get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.streamable_http_compat import UpstreamSessionInfo
 from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt
@@ -6740,25 +6739,6 @@ class ToolService(BaseService):
                         except Exception as _dec_exc:
                             logger.debug("client_key decryption skipped, using as-is: %s", _dec_exc)
 
-                    def create_ssl_context(
-                        ca_certificate: str,
-                        client_cert: str | None = None,
-                        client_key: str | None = None,
-                    ) -> ssl.SSLContext:
-                        """Create an SSL context with the provided CA certificate and optional mTLS credentials.
-
-                        Uses caching to avoid repeated SSL context creation for the same certificate(s).
-
-                        Args:
-                            ca_certificate: CA certificate in PEM format
-                            client_cert: Optional client cert path or PEM for mTLS
-                            client_key: Optional client key path or PEM for mTLS
-
-                        Returns:
-                            ssl.SSLContext: Configured SSL context
-                        """
-                        return get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-
                     # Capture mTLS client cert/key values for passing to nested function
                     _client_cert_value = gateway_client_cert
                     _client_key_value = gateway_client_key
@@ -6802,17 +6782,13 @@ class ToolService(BaseService):
                         # First-Party
                         from mcpgateway.services.http_client_service import get_default_verify, get_httpx2_timeout  # pylint: disable=import-outside-toplevel
 
-                        # For plain HTTP gateway URLs, skip SSL context entirely to avoid unnecessary SSL setup.
-                        if gateway_url and gateway_url.lower().startswith("http://"):
-                            ctx = None
-                        elif valid and gateway_ca_cert:
-                            ctx = create_ssl_context(
-                                gateway_ca_cert,
-                                client_cert=client_cert_value,
-                                client_key=client_key_value,
-                            )
-                        else:
-                            ctx = None
+                        ctx = build_client_ssl_context(
+                            gateway_url,
+                            gateway_ca_cert,
+                            client_cert=client_cert_value,
+                            client_key=client_key_value,
+                            ca_signature_valid=valid,
+                        )
 
                         # Use effective_timeout for read operations if not explicitly overridden by caller
                         # This ensures the underlying client waits at least as long as the tool configuration requires
@@ -8882,8 +8858,12 @@ class ToolService(BaseService):
         modified_from_ip: Optional[str] = None,
         modified_via: Optional[str] = None,
         modified_user_agent: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_email: Optional[str] = None,
     ) -> Optional[ToolRead]:
         """Update the tool associated with an A2A agent when the agent is updated.
+
+        An agent without a tool, or with a ``tool_id`` that points to no tool, gets a new tool.
 
         Args:
             db: Database session.
@@ -8892,21 +8872,28 @@ class ToolService(BaseService):
             modified_from_ip: IP address of modifier.
             modified_via: Modification method.
             modified_user_agent: User agent of modification request.
+            token_teams: Caller team scope, used when the tool is created.
+            user_email: Authenticated requester, used when the tool is created.
 
         Returns:
-            The updated tool, or None if no associated tool exists.
+            The updated or newly created tool. ``None`` when the linked tool does not reference this agent and is left unchanged.
         """
-        # Use the tool_id from the agent for efficient lookup
-        if not agent.tool_id:
-            logger.debug("No tool_id found for A2A agent %s, skipping tool update", agent.id)
-            return None
-
-        tool = db.get(DbTool, agent.tool_id)
+        tool = db.get(DbTool, agent.tool_id) if agent.tool_id else None
         if not tool:
-            logger.warning("Tool %s not found for A2A agent %s, resetting tool_id", agent.tool_id, agent.id)
-            agent.tool_id = None
-            db.commit()
-            return None
+            if agent.tool_id:
+                logger.warning("Tool %s not found for A2A agent %s, creating a new tool", agent.tool_id, agent.id)
+                agent.tool_id = None
+            tool = await self.create_tool_from_a2a_agent(
+                db,
+                agent,
+                created_by=modified_by,
+                created_from_ip=modified_from_ip,
+                created_via=modified_via,
+                created_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
+            return self.convert_tool_to_read(tool)
         if not a2a_tool_references_agent(tool, agent.id):
             logger.warning("Ignoring invalid tool binding for A2A agent %s", agent.id)
             return None

@@ -6753,6 +6753,31 @@ class TestA2AAgentManagement:
         assert data["success"] is False
         assert "agent name already exists" in data["message"].lower()
 
+    @pytest.mark.parametrize(
+        ("error_name", "status_code"),
+        [("tool_conflict", 409), ("tool_failure", 500), ("cleanup_failure", 500)],
+    )
+    @patch.object(A2AAgentService, "register_agent")
+    async def test_admin_add_a2a_agent_registration_tool_failures(self, mock_register_agent, error_name, status_code, mock_request, mock_db):
+        """The Admin UI uses the REST status codes and returns the service message for a tool failure."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2ARegistrationCleanupError, A2ARegistrationToolConflictError, A2ARegistrationToolError
+
+        errors = {
+            "tool_conflict": A2ARegistrationToolConflictError("Agent 'a' was not registered because its tool name conflicts with an existing tool. Change the agent name."),
+            "tool_failure": A2ARegistrationToolError("Agent 'a' was not registered because the gateway could not create its tool. Try again or contact an administrator."),
+            "cleanup_failure": A2ARegistrationCleanupError("Agent 'a' (ID: 1) was registered without a tool and the gateway could not remove it."),
+        }
+        mock_register_agent.side_effect = errors[error_name]
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "a", "endpoint_url": "http://example.com"}))
+        mock_request.scope = {"root_path": ""}
+
+        result = await admin_add_a2a_agent(mock_request, mock_db, user={"is_admin": True, "email": "test-user", "db": mock_db})
+
+        assert result.status_code == status_code
+        data = json.loads(result.body.decode())
+        assert data == {"message": str(errors[error_name]), "success": False}
+
     @patch.object(A2AAgentService, "set_agent_state")
     async def test_admin_set_a2a_agent_state_success(self, mock_toggle_status, mock_request, mock_db):
         """Test setting A2A agent state."""
@@ -28923,7 +28948,6 @@ class TestTransferGatewayOwnership:
     def allow_permission(self, monkeypatch):
         mock_perm_service = MagicMock()
         mock_perm_service.check_permission = AsyncMock(return_value=True)
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=True)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=True))
@@ -29009,9 +29033,9 @@ class TestTransferGatewayOwnership:
 
     @pytest.mark.asyncio
     async def test_transfer_gateway_ownership_non_admin_denied(self, monkeypatch, mock_db):
-        """require_admin_permission() must block non-admin callers with 403."""
+        """Callers without admin.user_management get 403."""
         mock_perm_service = MagicMock()
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=False)
+        mock_perm_service.check_permission = AsyncMock(return_value=False)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=False))
