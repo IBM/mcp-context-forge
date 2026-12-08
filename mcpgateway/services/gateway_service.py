@@ -1597,7 +1597,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # First-Party
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
-        if not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None if token_teams is None else list(token_teams)):
+        if token_teams is not None or not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None):
             raise PermissionError("Filesystem client certificate and key paths require platform administrator privileges. Supply inline PEM instead.")
 
     @staticmethod

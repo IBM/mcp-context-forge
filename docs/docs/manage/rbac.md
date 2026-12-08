@@ -197,6 +197,18 @@ The `teams` claim in JWT tokens determines resource visibility. The system follo
 !!! warning "Admin Bypass Requirements"
     **API / legacy tokens:** Admin bypass requires **BOTH** `teams: null` (explicit null, not missing key) and `is_admin: true`. A missing `teams` key or `teams: []` results in public-only access, even for admins.
 
+    Any restricted team scope, including public-only scope, blocks platform `admin.*` permissions for API and legacy tokens.
+    These tokens also fail the generic admin and platform-admin checks. Database admin flags, role grants, and permission plugins cannot override this boundary.
+    A `*` permission in a role or token applies only within the allowed scope. Empty `scope.permissions` inherits eligible RBAC permissions.
+
+    A team-scoped token can use `admin.dashboard` when its team and role allow it.
+    Dedicated Admin UI A2A binding operations require `admin.plugins` for the target team.
+    Scoped callers can bind visible agents with a unique name in that team or use the team-wide `*` binding.
+
+    Platform user search at `/admin/users/search` requires eligible platform access under either permission alternative.
+    Team owners with `teams.manage_members` can search for candidates from the team member management view.
+    The non-member search checks the target team and requires at least two characters.
+
     **Session tokens:** Admin bypass is determined by the **database** `is_admin` flag, not the JWT `teams` claim. If the DB user is admin, `resolve_session_teams()` returns `None` (admin bypass) regardless of the JWT `teams` state. The JWT `teams` claim cannot narrow an admin session — it only narrows non-admin sessions.
 
 !!! note "External IdP tokens use session semantics"

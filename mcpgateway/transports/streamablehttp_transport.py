@@ -1306,6 +1306,7 @@ async def _check_streamable_permission(
                 user_email=user_email,
                 permission=permission,
                 token_teams=user_context.get("teams"),
+                token_use=user_context.get("token_use"),
                 allow_admin_bypass=allow_admin_bypass,
                 check_any_team=check_any_team,
             )

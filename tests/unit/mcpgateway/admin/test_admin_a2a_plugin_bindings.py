@@ -16,9 +16,13 @@ Tests cover:
 """
 
 # Standard
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -26,14 +30,23 @@ from sqlalchemy.pool import StaticPool
 
 # First-Party
 from mcpgateway.admin import (
+    _can_show_a2a_bindings,
     admin_create_a2a_plugin_binding,
     admin_delete_a2a_plugin_binding,
+    admin_ui,
+    enforce_admin_csrf,
+    get_db,
+    get_jwt_token,
     get_a2a_plugin_bindings_partial,
 )
-from mcpgateway.db import Base
+from mcpgateway.config import settings
+from mcpgateway.db import A2AAgent, Base, EmailTeam, Role, UserRole
+from mcpgateway.middleware.csrf_middleware import CSRFMiddleware
 from mcpgateway.services.a2a_agent_plugin_binding_service import (
     A2AAgentPluginBindingService,
 )
+from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.utils.verify_credentials import get_request_cookie_token
 
 # Local
 from tests.utils.rbac_mocks import patch_rbac_decorators, restore_rbac_decorators
@@ -82,6 +95,7 @@ def mock_request():
         )
 
     req = MagicMock()
+    req.headers = {}
     req.app.state.templates.TemplateResponse = _template_response
     req.app.state.plugin_service = MagicMock()
     req.app.state.plugin_service.get_all_plugins.return_value = []
@@ -92,9 +106,137 @@ def mock_request():
 def _patch_get_plugin_service():
     """Patch get_plugin_service() to return a predictable mock."""
     mock_svc = MagicMock()
-    mock_svc.get_all_plugins.return_value = []
+    mock_svc.get_all_plugins.return_value = [{"name": "OutputLengthGuardPlugin"}, {"name": None}, {"name": "x" * 65}]
     with patch("mcpgateway.admin.get_plugin_service", return_value=mock_svc):
         yield
+
+
+@pytest.fixture
+def scoped_bindings(db_session, monkeypatch):
+    """Provide one binding role across a multi-team token scope."""
+    email = "binding-user@example.com"
+    monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", PermissionService)
+    role = Role(name="binding-role", scope="team", permissions=["admin.plugins", "admin.dashboard"], created_by=email)
+    db_session.add(role)
+    db_session.flush()
+    db_session.add(UserRole(user_email=email, role_id=role.id, scope="team", scope_id="team-a", granted_by=email))
+    for team_id in ("team-a", "team-b", "team-c"):
+        db_session.add(EmailTeam(id=team_id, name=team_id, slug=team_id, created_by=email))
+    for team_id, name, visibility, owner in (
+        ("team-a", "visible-agent", "team", email),
+        ("team-a", "private-agent", "private", "other@example.com"),
+        ("team-a", "duplicate-agent", "public", email),
+        ("team-a", "duplicate-agent", "private", "other@example.com"),
+        ("team-b", "ungranted-agent", "public", email),
+        ("team-c", "foreign-agent", "public", email),
+    ):
+        db_session.add(A2AAgent(name=name, team_id=team_id, endpoint_url="http://localhost:9999", visibility=visibility, owner_email=owner))
+    db_session.flush()
+
+    service = A2AAgentPluginBindingService()
+    bindings = {
+        name: service.upsert_binding(db_session, team_id, name, "OutputLengthGuardPlugin", "enforce", 50, {"internal": "fixture"}, None, email).id
+        for team_id, name in (
+            ("team-a", "visible-agent"),
+            ("team-a", "private-agent"),
+            ("team-a", "stale-agent"),
+            ("team-a", "duplicate-agent"),
+            ("team-a", "*"),
+            ("team-b", "ungranted-agent"),
+            ("team-c", "foreign-agent"),
+        )
+    }
+    db_session.commit()
+    return {"email": email, "is_admin": False, "token_teams": ["team-a", "team-b"], "token_use": "api"}, bindings
+
+
+def _assert_scoped_binding_view(response, names):
+    """Check that the template receives only authorized display data."""
+    assert response.status_code == 200
+    assert {row["agent_name"] for row in response.context["bindings"]} == names
+    assert all("config" not in row for row in response.context["bindings"])
+    assert [team.id for team in response.context["teams"]] == ["team-a"]
+    assert response.context["agent_choices"] == [("team-a", "visible-agent")]
+    assert response.context["plugin_ids"] == ["OutputLengthGuardPlugin"]
+
+
+@pytest.mark.parametrize("cookie_header", ["jwt_token=selected", "access_token=selected", 'jwt_token=" "; access_token=selected', "jwt_token=; access_token=selected"])
+@pytest.mark.parametrize("csrf_exempt_paths", [[], ["/admin"]])
+def test_scoped_browser_binding_form_uses_bound_csrf(db_session, scoped_bindings, monkeypatch, cookie_header, csrf_exempt_paths):
+    """Use the verified cookie JWT for dashboard and binding form requests."""
+    user, _ = scoped_bindings
+    email = user["email"]
+    subject = "3f9c9b8e-8a3a-4a4a-9d3c-1b2c3d4e5f60"
+    payloads = {
+        "selected": {"sub": subject, "jti": "selected-jti", "teams": ["team-a"], "token_use": "api"},
+        "other": {"sub": subject, "jti": "other-jti", "teams": ["team-a"], "token_use": "api"},
+        "unbound": {"sub": subject, "teams": ["team-a"], "token_use": "api"},
+        "mismatched-cache": {"sub": subject, "jti": "mismatch-jti", "teams": ["team-a"], "token_use": "api"},
+    }
+
+    async def authenticate(request: Request, token: str):
+        request.state._jwt_verified_payload = ("other" if token == "mismatched-cache" else token, payloads[token])
+        request.state.token_teams = ["team-a"]
+        request.state.token_use = "api"
+        request.state.auth_method = "api_token"
+        return SimpleNamespace(email=email, user_id=email, full_name="Binding User", is_admin=False)
+
+    auth = AsyncMock(side_effect=authenticate)
+    resolver = MagicMock(return_value=email)
+    monkeypatch.setattr("mcpgateway.auth.validate_token_user", auth)
+    monkeypatch.setattr("mcpgateway.auth._get_email_by_id_sync", resolver)
+    monkeypatch.setattr("mcpgateway.middleware.csrf_middleware.verify_jwt_token_cached", AsyncMock(side_effect=lambda token, _request: payloads[token]))
+    monkeypatch.setattr(settings, "auth_required", True)
+    monkeypatch.setattr(settings, "csrf_enabled", True)
+    monkeypatch.setattr(settings, "csrf_check_referer", True)
+    monkeypatch.setattr(settings, "csrf_exempt_paths", csrf_exempt_paths)
+    monkeypatch.setattr(settings, "csrf_cookie_name", "configured_api_csrf")
+    monkeypatch.setattr(settings, "app_domain", "https://testserver")
+    monkeypatch.setattr(settings, "mcp_client_auth_enabled", True)
+    monkeypatch.setattr(settings, "mcpgateway_a2a_enabled", True)
+
+    app = FastAPI()
+    app.add_middleware(CSRFMiddleware)
+
+    @app.middleware("http")
+    async def verify_admin_form_credentials(request, call_next):
+        cookie_token = get_request_cookie_token(request)
+        if request.method == "POST" and cookie_token in payloads:
+            await authenticate(request, cookie_token)
+        return await call_next(request)
+
+    admin_path = "/admin" if csrf_exempt_paths else "/v1/admin"
+    path = f"{admin_path}/a2a/plugin-bindings"
+    app.add_api_route(f"{admin_path}/", admin_ui, methods=["GET"])
+    app.add_api_route(path, admin_create_a2a_plugin_binding, methods=["POST"], dependencies=[Depends(enforce_admin_csrf)])
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_jwt_token] = lambda: ""
+    app.state.templates = SimpleNamespace(TemplateResponse=lambda *_args: HTMLResponse("Admin UI"))
+
+    headers = {"Accept": "text/html", "Origin": "https://testserver", "Cookie": cookie_header}
+    form = {"team_id": "team-a", "agent_name": "visible-agent", "plugin_id": "OutputLengthGuardPlugin", "priority": "71"}
+    with TestClient(app, base_url="https://testserver") as client:
+        dashboard = client.get(f"{admin_path}/", headers=headers)
+        assert dashboard.status_code == 200
+        assert "jwt_token" not in dashboard.cookies and "access_token" not in dashboard.cookies
+        csrf = dashboard.cookies["mcpgateway_csrf_token"]
+        assert auth.await_args.args[1] == "selected"
+
+        assert client.post(path, headers=headers, data=form).status_code == 403
+        csrf_cookie = f"mcpgateway_csrf_token={csrf}"
+        csrf_headers = dict(headers, Cookie=f"{cookie_header}; {csrf_cookie}", **{"X-CSRF-Token": csrf})
+        assert client.post(path, headers=dict(csrf_headers, **{"X-CSRF-Token": "mismatch"}), data=form).status_code == 403
+        assert client.post(path, headers=dict(csrf_headers, Cookie=f"jwt_token=other; {csrf_cookie}"), data=form).status_code == 403
+        assert client.post(path, headers=dict(csrf_headers, Cookie=f"jwt_token=unbound; {csrf_cookie}"), data=form).status_code == 403
+        assert client.post(path, headers=csrf_headers, data=form).status_code == 200
+
+        assert "mcpgateway_csrf_token" not in client.get(f"{admin_path}/", headers=dict(headers, Cookie="jwt_token=unbound")).cookies
+        assert "mcpgateway_csrf_token" not in client.get(f"{admin_path}/", headers=dict(headers, Cookie="jwt_token=mismatched-cache")).cookies
+        bearer = client.get(f"{admin_path}/", headers=dict(headers, Authorization="Bearer other"))
+        assert bearer.status_code == 200
+        assert auth.await_args.args[1] == "other"
+        assert "mcpgateway_csrf_token" not in bearer.cookies
+    resolver.assert_called_with(subject)
 
 
 class TestA2APluginBindingsAdmin:
@@ -155,8 +297,9 @@ class TestA2APluginBindingsAdmin:
         )
         bindings = response.context["bindings"]
         assert len(bindings) == 1
-        assert bindings[0].team_id == "team-a"
-        assert bindings[0].agent_name == "agent_x"
+        assert bindings[0]["team_id"] == "team-a"
+        assert bindings[0]["agent_name"] == "agent_x"
+        assert "config" not in bindings[0]
 
     @pytest.mark.asyncio
     async def test_partial_agent_names(self, mock_request, user_ctx, db_session):
@@ -564,62 +707,110 @@ class TestA2APluginBindingsAdmin:
         assert "Invalid binding ID format" in body
 
     @pytest.mark.asyncio
-    async def test_delete_team_scope_enforcement(self, mock_request, db_session):
-        """Non-admin user can only delete bindings for their own teams."""
-        svc = A2AAgentPluginBindingService()
+    async def test_team_scope_filters_all_binding_responses(self, mock_request, db_session, scoped_bindings):
+        """Render authorized rows after listing and both mutation handlers."""
+        user, bindings = scoped_bindings
+        response = await get_a2a_plugin_bindings_partial(mock_request, db=db_session, user=user)
+        _assert_scoped_binding_view(response, {"visible-agent", "*"})
 
-        # Create bindings for team-a and team-b
-        binding_a_id = svc.upsert_binding(
-            db=db_session,
-            team_id="team-a",
-            agent_name="agent_x",
-            plugin_id="OutputLengthGuardPlugin",
-            mode="enforce",
-            priority=50,
-            config={},
-            on_error=None,
-            caller_email="admin@example.com",
-        ).id
-        binding_b_id = svc.upsert_binding(
-            db=db_session,
-            team_id="team-b",
-            agent_name="agent_y",
-            plugin_id="RateLimiterPlugin",
-            mode="permissive",
-            priority=30,
-            config={},
-            on_error=None,
-            caller_email="admin@example.com",
-        ).id
+        mock_request.form = AsyncMock(return_value={"team_id": "team-a", "agent_name": "visible-agent", "plugin_id": "OutputLengthGuardPlugin", "priority": "71"})
+        response = await admin_create_a2a_plugin_binding(mock_request, db=db_session, user=user)
+        _assert_scoped_binding_view(response, {"visible-agent", "*"})
+        assert next(row for row in response.context["bindings"] if row["agent_name"] == "visible-agent")["priority"] == 71
 
-        non_admin_ctx = {
-            "email": "dev@team-a.com",
-            "full_name": "Dev User",
-            "is_admin": False,
-            "token_teams": ["team-a"],
-            "db": db_session,
-            "permissions": ["admin.plugins"],
-        }
+        response = await admin_delete_a2a_plugin_binding(mock_request, bindings["visible-agent"], db=db_session, user=user)
+        _assert_scoped_binding_view(response, {"*"})
+        response = await admin_delete_a2a_plugin_binding(mock_request, bindings["*"], db=db_session, user=user)
+        _assert_scoped_binding_view(response, set())
 
-        # Should succeed for team-a
-        response = await admin_delete_a2a_plugin_binding(
-            request=mock_request,
-            binding_id=binding_a_id,
-            db=db_session,
-            user=non_admin_ctx,
-        )
+    @pytest.mark.asyncio
+    async def test_delete_checks_permission_before_lock(self, mock_request, db_session, scoped_bindings, monkeypatch):
+        """Complete permission checks before the scoped deletion acquires its lock."""
+        user, bindings = scoped_bindings
+        monkeypatch.setattr(settings, "permission_audit_enabled", True)
+        order = []
+        original_read = A2AAgentPluginBindingService.get_scoped_binding_target
+        original_delete = A2AAgentPluginBindingService.delete_scoped_binding
+
+        def record_read(*args):
+            order.append("read")
+            return original_read(*args)
+
+        def record_lock(*args):
+            order.append("lock")
+            return original_delete(*args)
+
+        with (
+            patch.object(A2AAgentPluginBindingService, "get_scoped_binding_target", side_effect=record_read),
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", new=AsyncMock(side_effect=lambda *args, **kwargs: order.append("plugin"))),
+            patch.object(PermissionService, "_log_permission_check", new=AsyncMock(side_effect=lambda **_kwargs: order.append("audit"))),
+            patch.object(A2AAgentPluginBindingService, "delete_scoped_binding", autospec=True, side_effect=record_lock),
+        ):
+            response = await admin_delete_a2a_plugin_binding(mock_request, bindings["visible-agent"], db=db_session, user=user)
         assert response.status_code == 200
+        assert order == ["read", "plugin", "audit", "lock"]
 
-        # Should fail with 403 for team-b
-        response = await admin_delete_a2a_plugin_binding(
-            request=mock_request,
-            binding_id=binding_b_id,
-            db=db_session,
-            user=non_admin_ctx,
-        )
-        assert response.status_code == 403
-        body = response.body.decode()
-        assert "Forbidden" in body
+    @pytest.mark.asyncio
+    async def test_binding_tab_stops_after_first_allowed_team(self, mock_request, db_session, scoped_bindings):
+        """Use a single positive grant to show the tab."""
+        user, _ = scoped_bindings
+        with patch("mcpgateway.admin.check_admin_a2a_binding_permission", new=AsyncMock(return_value=True)) as check:
+            assert await _can_show_a2a_bindings(mock_request, db_session, user)
+        check.assert_awaited_once_with(user, "team-a", db=db_session, request=mock_request)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("team_id,agent_name", [("team-a", "private-agent"), ("team-a", "stale-agent"), ("team-a", "duplicate-agent"), ("team-b", "ungranted-agent"), ("team-c", "foreign-agent")])
+    async def test_scoped_binding_changes_require_authorized_target(self, mock_request, db_session, scoped_bindings, team_id, agent_name):
+        """Keep stored binding rows unchanged for an ineligible target."""
+        user, bindings = scoped_bindings
+        service = A2AAgentPluginBindingService()
+        before = service.list_bindings(db_session)
+        mock_request.form = AsyncMock(return_value={"team_id": team_id, "agent_name": agent_name, "plugin_id": "OutputLengthGuardPlugin", "priority": "71"})
+        for operation, args in (
+            (admin_create_a2a_plugin_binding, (mock_request,)),
+            (admin_delete_a2a_plugin_binding, (mock_request, bindings[agent_name])),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await operation(*args, db=db_session, user=user)
+            assert (exc.value.status_code, exc.value.detail) == (403, "Access denied")
+        assert service.list_bindings(db_session) == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("granted,can_override,expected", [(True, True, 200), (True, False, 403), (False, True, 403)])
+    async def test_binding_plugin_decision_stays_in_target_team(self, mock_request, db_session, scoped_bindings, monkeypatch, granted, can_override, expected):
+        """Apply plugin decisions only to eligible team and token scopes."""
+        user, _ = scoped_bindings
+        if granted:
+            user = dict(user, email="no-role@example.com")
+        monkeypatch.setattr(settings, "plugins_can_override_rbac", can_override)
+        manager = MagicMock()
+        manager.has_hooks_for.return_value = True
+        manager.invoke_hook = AsyncMock(return_value=(SimpleNamespace(modified_payload=SimpleNamespace(granted=granted, reason=None), metadata={}), None))
+        with patch("mcpgateway.plugins.get_plugin_manager", new=AsyncMock(return_value=manager)):
+            for ctx, team_id in ((user, "team-c"), (dict(user, token_scopes=["tools.read"]), "team-a"), (dict(user, token_teams=[]), "team-a")):
+                with pytest.raises(HTTPException) as exc:
+                    await get_a2a_plugin_bindings_partial(mock_request, team_id=team_id, db=db_session, user=ctx)
+                assert (exc.value.status_code, exc.value.detail) == (403, "Access denied")
+            manager.invoke_hook.assert_not_awaited()
+
+            if expected == 200:
+                response = await get_a2a_plugin_bindings_partial(mock_request, team_id="team-a", db=db_session, user=user)
+                assert response.status_code == expected
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    await get_a2a_plugin_bindings_partial(mock_request, team_id="team-a", db=db_session, user=user)
+                assert exc.value.status_code == expected
+            assert manager.invoke_hook.await_args.kwargs["payload"].team_id == "team-a"
+
+    @pytest.mark.asyncio
+    async def test_binding_feature_gate(self, mock_request, db_session, scoped_bindings, monkeypatch):
+        """Preserve the A2A disabled response."""
+        user, _ = scoped_bindings
+        monkeypatch.setattr(settings, "mcpgateway_a2a_enabled", False)
+        with pytest.raises(HTTPException) as exc:
+            await get_a2a_plugin_bindings_partial(mock_request, db=db_session, user=user)
+        assert exc.value.status_code == 404
+        assert exc.value.detail["error"] == "a2a_disabled"
 
     # ------------------------------------------------------------------
     # Error paths — partial render, create

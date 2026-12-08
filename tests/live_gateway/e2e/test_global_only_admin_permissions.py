@@ -66,9 +66,9 @@ class _Actor:
         role = _api(self.admin, "POST", "/rbac/roles", json={"name": f"global-only-role-{uuid.uuid4().hex[:8]}", "scope": scope, "permissions": permissions})
         _api(self.admin, "POST", f"/rbac/users/{self.email}/roles", json={"role_id": role["id"], "scope": scope, "scope_id": scope_id})
 
-    def client(self) -> httpx.Client:
+    def client(self, *, session: bool = False) -> httpx.Client:
         """Return a client authenticated as the actor and narrowed to the actor's team."""
-        token = make_test_jwt(self.email, teams=[self.team_id], secret=self.key, algorithm="HS256", include_email_claim=True)
+        token = make_test_jwt(self.email, teams=[self.team_id], token_use="session" if session else None, secret=self.key, algorithm="HS256", include_email_claim=True)
         return httpx.Client(base_url=self.base_url, headers=make_auth_headers(token), timeout=30, trust_env=False)
 
 
@@ -103,8 +103,76 @@ def test_global_user_management_grant_still_works(isolated_gateway: _GatewayFixt
     """A global ``admin.user_management`` grant keeps access to user administration."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.user_management"], scope="global")
-    with actor.client() as client:
+    with actor.client(session=True) as client:
         _api(client, "GET", f"/rbac/users/{actor.email}/roles")
+
+
+@pytest.mark.parametrize("isolated_gateway", [{"MCPGATEWAY_UI_ENABLED": "true"}], indirect=True)
+def test_scoped_admin_tokens_cannot_read_platform_data(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Scoped tokens deny platform reads while unrestricted tokens retain access."""
+    admin, _token, base_url, key = isolated_gateway
+    team = _api(admin, "POST", "/teams/", json={"name": f"platform-scope-{uuid.uuid4().hex[:8]}", "visibility": "private"})["id"]
+    foreign_name = f"platform-other-{uuid.uuid4().hex[:8]}"
+    foreign_team = _api(admin, "POST", "/teams/", json={"name": foreign_name, "visibility": "private"})["id"]
+    admin_session = make_test_jwt(_ADMIN_EMAIL, token_use="session", secret=key, algorithm="HS256")
+    scoped = _api(admin, "POST", "/tokens", json={"name": f"platform-scope-{uuid.uuid4().hex[:8]}", "team_id": team, "expires_in_days": 1})["access_token"]
+    legacy = make_test_jwt(_ADMIN_EMAIL, is_admin=True, teams=[team], secret=key, algorithm="HS256")
+    unrestricted = _api(admin, "POST", "/tokens", json={"name": f"platform-all-{uuid.uuid4().hex[:8]}", "expires_in_days": 1})["access_token"]
+    with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
+        for prefix in ("", "/v1"):
+            for path in ("/rbac/roles", "/auth/email/admin/users", "/admin/overview/partial", "/admin/users/partial", "/admin/users/search?q=admin"):
+                for token in (scoped, legacy):
+                    response = client.get(prefix + path, headers=make_auth_headers(token))
+                    assert response.status_code == 403
+                    assert _ADMIN_EMAIL not in response.text
+                for token in (unrestricted, admin_session):
+                    assert client.get(prefix + path, headers=make_auth_headers(token)).status_code == 200
+            for token in (scoped, legacy):
+                headers = make_auth_headers(token)
+                response = client.get(f"{prefix}/admin/teams/ids", headers=headers)
+                assert response.status_code == 200
+                assert response.json() == {"team_ids": [team], "count": 1}
+                assert client.get(f"{prefix}/admin/teams/{team}/edit", headers=headers).status_code == 200
+                assert client.get(f"{prefix}/admin/teams/{foreign_team}/edit", headers=headers).status_code == 403
+                dashboard = client.get(f"{prefix}/admin/", headers=headers)
+                assert dashboard.status_code == 200
+                assert foreign_name not in dashboard.text
+                assert "jwt_token" not in dashboard.cookies
+                assert "access_token" not in dashboard.cookies
+                assert "mcpgateway_csrf_token" not in dashboard.cookies
+            dashboard = client.get(f"{prefix}/admin/", headers=make_auth_headers(admin_session))
+            assert dashboard.status_code == 200
+            assert "jwt_token" in dashboard.cookies
+            assert "mcpgateway_csrf_token" in dashboard.cookies
+
+
+@pytest.mark.parametrize("isolated_gateway", [{"MCPGATEWAY_UI_ENABLED": "true", "MCPGATEWAY_A2A_ENABLED": "true"}], indirect=True)
+def test_scoped_a2a_binding_read_keeps_platform_boundary(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Keep delegated binding reads inside the authorized team."""
+    admin, _token, base_url, _key = isolated_gateway
+    team_name = f"binding-team-{uuid.uuid4().hex[:8]}"
+    other_name = f"binding-other-{uuid.uuid4().hex[:8]}"
+    team_id = _api(admin, "POST", "/teams/", json={"name": team_name, "visibility": "private"})["id"]
+    other_id = _api(admin, "POST", "/teams/", json={"name": other_name, "visibility": "private"})["id"]
+    token = _api(
+        admin,
+        "POST",
+        "/tokens",
+        json={"name": team_name, "team_id": team_id, "expires_in_days": 1, "scope": {"permissions": ["admin.plugins", "admin.dashboard"]}},
+    )["access_token"]
+    with httpx.Client(base_url=base_url, headers=make_auth_headers(token), timeout=30, trust_env=False) as client:
+        for prefix in ("", "/v1"):
+            dashboard = client.get(f"{prefix}/admin/")
+            assert dashboard.status_code == 200
+            assert 'data-testid="a2a-plugin-bindings-tab"' in dashboard.text
+            assert 'data-testid="plugins-tab"' not in dashboard.text
+            path = f"{prefix}/admin/a2a/plugin-bindings/partial"
+            response = client.get(path, params={"team_id": team_id})
+            assert response.status_code == 200
+            assert team_name in response.text
+            assert other_name not in response.text
+            assert client.get(path, params={"team_id": other_id}).status_code == 403
+            assert client.get(f"{prefix}/admin/plugins").status_code == 403
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"SSO_ENABLED": "true"}], indirect=True)

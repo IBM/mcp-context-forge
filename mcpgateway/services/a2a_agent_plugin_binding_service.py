@@ -9,17 +9,62 @@ Handles upsert, retrieval, and deletion of per-agent per-tenant plugin policy bi
 
 # Standard
 import logging
-from typing import Dict, List, Optional, Union
+from collections import Counter
+from typing import Any, Dict, List, NamedTuple, Optional, Union
 import uuid
 
 # Third-Party
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import load_only, Session
 
 # First-Party
-from mcpgateway.db import A2AAgentPluginBinding, utc_now
+from mcpgateway.db import A2AAgent, A2AAgentPluginBinding, utc_now
 from mcpgateway.schemas import A2AAgentPluginBindingMode, A2AAgentPluginBindingResponse, PluginBindingMode
+from mcpgateway.utils.admin_check import agent_visible_to
 
 logger = logging.getLogger(__name__)
+
+
+class A2ABindingTarget(NamedTuple):
+    """Stored identifiers that determine the authority for a binding."""
+
+    id: str
+    team_id: str
+    agent_name: str
+
+
+def a2a_binding_team_scope(user_context: Dict[str, Any]) -> Optional[set[str]]:
+    """Return teams from the authenticated binding request context.
+
+    Args:
+        user_context: Verified request principal and token scope.
+
+    Returns:
+        None for unrestricted admins, or the set of eligible team IDs.
+    """
+    token_teams = user_context.get("token_teams")
+    return None if user_context.get("is_admin") and token_teams is None else set(token_teams or [])
+
+
+def visible_a2a_binding_targets(db: Session, allowed_teams: set[str], user_email: str, agent_name: Optional[str] = None) -> set[tuple[str, str]]:
+    """Return unique, visible team and agent name pairs.
+
+    Args:
+        db: Database session.
+        allowed_teams: Teams authorized for bindings.
+        user_email: Authenticated caller for agent visibility.
+        agent_name: Exact name to check, or None to list all eligible names.
+
+    Returns:
+        Authorized team and agent name pairs.
+    """
+    teams = sorted(allowed_teams)
+    query = select(A2AAgent).options(load_only(A2AAgent.team_id, A2AAgent.name, A2AAgent.visibility, A2AAgent.owner_email)).where(A2AAgent.team_id.in_(teams), A2AAgent.name != "*")
+    if agent_name is not None:
+        query = query.where(A2AAgent.name == agent_name)
+    agents = db.scalars(query).all()
+    counts = Counter((agent.team_id, agent.name) for agent in agents)
+    return {(agent.team_id, agent.name) for agent in agents if agent.team_id is not None and counts[agent.team_id, agent.name] == 1 and agent_visible_to(db, agent, user_email, teams)}
 
 
 def _known_plugin_identifiers() -> Optional[set[str]]:
@@ -324,6 +369,49 @@ class A2AAgentPluginBindingService:
     # Delete
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def get_scoped_binding_target(db: Session, binding_id: str, allowed_teams: set[str]) -> Optional[A2ABindingTarget]:
+        """Read a binding target within the caller's team scope.
+
+        Args:
+            db: Database session for the deletion transaction.
+            binding_id: Binding ID.
+            allowed_teams: Teams eligible for the caller.
+
+        Returns:
+            The binding target, or None.
+        """
+        row = db.execute(
+            select(A2AAgentPluginBinding.id, A2AAgentPluginBinding.team_id, A2AAgentPluginBinding.agent_name).where(
+                A2AAgentPluginBinding.id == binding_id, A2AAgentPluginBinding.team_id.in_(allowed_teams)
+            )
+        ).one_or_none()
+        return A2ABindingTarget(row.id, row.team_id, row.agent_name) if row is not None else None
+
+    def delete_scoped_binding(self, db: Session, target: A2ABindingTarget, allowed_teams: set[str], user_email: str) -> A2AAgentPluginBindingResponse:
+        """Lock and delete the previously authorized binding.
+
+        Args:
+            db: Database session for the deletion transaction.
+            target: Stored target from before the authorization check.
+            allowed_teams: Teams authorized for the caller.
+            user_email: Authenticated caller for agent visibility.
+
+        Returns:
+            The deleted binding.
+
+        Raises:
+            A2AAgentPluginBindingForbiddenError: If the target changes or becomes ineligible.
+        """
+        binding = db.scalar(
+            select(A2AAgentPluginBinding).where(A2AAgentPluginBinding.id == target.id, A2AAgentPluginBinding.team_id.in_(allowed_teams)).with_for_update().execution_options(populate_existing=True)
+        )
+        if binding is None or A2ABindingTarget(binding.id, binding.team_id, binding.agent_name) != target:
+            raise A2AAgentPluginBindingForbiddenError("The binding target changed.")
+        if target.agent_name != "*" and (target.team_id, target.agent_name) not in visible_a2a_binding_targets(db, allowed_teams, user_email, target.agent_name):
+            raise A2AAgentPluginBindingForbiddenError("The binding agent is unavailable.")
+        return self._delete_binding_row(db, binding)
+
     def delete_binding(
         self,
         db: Session,
@@ -355,10 +443,14 @@ class A2AAgentPluginBindingService:
             raise A2AAgentPluginBindingNotFoundError(f"A2A agent plugin binding '{binding_id}' not found")
         if allowed_teams is not None and binding.team_id not in allowed_teams:
             raise A2AAgentPluginBindingForbiddenError(f"Not authorized to delete binding '{binding_id}' for team '{binding.team_id}'")
+        return self._delete_binding_row(db, binding)
+
+    def _delete_binding_row(self, db: Session, binding: A2AAgentPluginBinding) -> A2AAgentPluginBindingResponse:
+        """Remove a binding and return its stored fields."""
         response = self._to_response(binding)
         db.delete(binding)
         db.flush()
-        logger.debug("Deleted A2A agent plugin binding id=%s", binding_id)
+        logger.debug("Deleted A2A agent plugin binding id=%s", binding.id)
         return response
 
     def delete_bindings_by_reference(
