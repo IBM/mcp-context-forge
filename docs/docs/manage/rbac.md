@@ -377,6 +377,10 @@ Token scoping is enforced consistently across all access paths:
 | WebSocket | ✅ | ✅ | Forwards auth to /rpc |
 | MCP Transport | ✅ | N/A | Streamable HTTP protocol filtering |
 
+### Binding Tools to a Gateway
+
+A REST tool bound to a gateway (`gateway_id`) receives the gateway's credentials at its own URL. Visibility of the gateway and `tools.create` are not enough to bind a tool to it: the caller must also own the gateway, be an owner of the gateway's team, or be a platform administrator. The same rule applies when a bound tool's `url`, `auth`, or `integration_type` changes, and again at invocation against the tool owner. See [REST tools bound to a token-exchange gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-token-exchange-gateway).
+
 ### Method-Level RBAC Examples
 
 The `/rpc` endpoint applies method-level authorization for sensitive operations.

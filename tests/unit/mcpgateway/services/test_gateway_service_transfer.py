@@ -183,6 +183,39 @@ async def test_transfer_invalidates_gateways_tools_resources_prompts(service, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_owner", "expect_invalidated"),
+    [("old@example.com", True), ("binder@example.com", False)],
+)
+async def test_transfer_invalidates_tool_lookup_cache_only_when_tools_transferred(service, mock_db, tool_owner, expect_invalidated):
+    """The tool lookup cache drops the gateway entries only when a tool changes owner."""
+    gateway = MagicMock()
+    gateway.visibility = "public"
+    gateway.team_id = None
+    gateway.owner_email = "old@example.com"
+    gateway.id = "gw-1"
+    tool = MagicMock()
+    tool.integration_type = "REST"
+    tool.owner_email = tool_owner
+    mock_db.execute.side_effect = [_scalar_result(MagicMock()), _scalars_result([tool]), _scalars_result([]), _scalars_result([])]
+    lookup_cache = AsyncMock()
+
+    with (
+        patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
+        patch("mcpgateway.services.gateway_service.get_audit_trail_service"),
+        patch("mcpgateway.services.gateway_service._get_registry_cache", return_value=AsyncMock()),
+        patch("mcpgateway.services.gateway_service._get_tool_lookup_cache", return_value=lookup_cache),
+        patch.object(service, "convert_gateway_to_read"),
+    ):
+        await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
+
+    if expect_invalidated:
+        lookup_cache.invalidate_gateway.assert_awaited_once_with("gw-1")
+    else:
+        lookup_cache.invalidate_gateway.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_transfer_updates_linked_entities_and_team(service, mock_db):
     gateway = MagicMock()
     gateway.visibility = "public"

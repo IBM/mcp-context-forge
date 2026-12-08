@@ -7425,10 +7425,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if target_team_id:
             _apply_team_transfer(gateway)
 
-        # Update linked tools
+        # Security: a REST tool that another user bound keeps its owner, so the transfer
+        # cannot hand that tool the gateway credentials of the new owner.
         tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
+        tools_transferred = False
         for tool in tools:
+            if tool.integration_type == "REST" and tool.owner_email != previous_owner:
+                continue
             tool.owner_email = target_owner_email
+            tools_transferred = True
             if target_team_id:
                 _apply_team_transfer(tool)
 
@@ -7452,6 +7457,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         cache = _get_registry_cache()
         await cache.invalidate_gateways()
         await cache.invalidate_tools()
+        if tools_transferred:
+            await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
         await cache.invalidate_resources()
         await cache.invalidate_prompts()
 

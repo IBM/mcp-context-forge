@@ -1073,7 +1073,7 @@ class TestToolService:
         )
 
         # Should raise ToolError due to missing slug on NoneType
-        with pytest.raises(ToolError) as exc_info:
+        with patch.object(tool_service, "_require_tool_gateway_bind", new=AsyncMock()), pytest.raises(ToolError) as exc_info:
             await tool_service.register_tool(test_db, tool_create)
             # The service wraps exceptions, so check the message
             assert "Failed to register tool" in str(exc_info.value)
@@ -2178,8 +2178,8 @@ class TestToolService:
         # Create update request
         tool_update = ToolUpdate(integration_type="REST", request_type="POST", headers={"key": "value"}, input_schema={"key2": "value2"}, annotations={"key3": "value3"}, jsonpath_filter="response.test")
 
-        # The service wraps the exception in ToolError
-        result = await tool_service.update_tool(test_db, "999", tool_update)
+        with patch.object(tool_service, "_require_tool_gateway_bind", new=AsyncMock()):
+            result = await tool_service.update_tool(test_db, "999", tool_update)
 
         assert result.integration_type == "REST"
         assert result.request_type == "POST"
@@ -10693,6 +10693,7 @@ class TestToolServiceBulkImport:
         lookup_cache = SimpleNamespace(invalidate=AsyncMock())
 
         with (
+            patch.object(service, "_require_tool_gateway_bind", new=AsyncMock()),
             patch.object(service, "_process_tool_chunk", return_value={"created": 1, "updated": 0, "skipped": 0, "failed": 0, "errors": []}),
             patch("mcpgateway.services.tool_service._get_registry_cache", return_value=registry_cache),
             patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=lookup_cache),
