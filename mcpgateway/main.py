@@ -9928,7 +9928,7 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
         elif method == "list_gateways":
             await _ensure_rpc_permission(user, db, "gateways.read", method, request=request)
             user_email, token_teams = get_scoped_resource_access_context(request, user)
-            gateways, next_cursor = await gateway_service.list_gateways(db, include_inactive=False, user_email=user_email, token_teams=token_teams)
+            gateways, next_cursor = await gateway_service.list_gateways(db, include_inactive=False, cursor=cursor, user_email=user_email, token_teams=token_teams)
             db.commit()
             db.close()
             result = {"gateways": [g.model_dump(by_alias=True, exclude_none=True) for g in gateways]}
