@@ -539,13 +539,14 @@ RFC 8693 §2.2.1 requires the AS to return a `token_type` field. `OAuthManager.t
 
     Only the **exchanged token** returned by the Authorization Server is ever sent to the downstream MCP server as the `Bearer` credential. The gateway's own JWT is used solely as the subject of the exchange request to the trusted IdP and is discarded afterward.
 
-### REST Tools Bound to a Token-Exchange Gateway
+### REST Tools Bound to a Gateway
 
-A REST tool with a `gateway_id` sends its request to its own `url`. On a `401`, the gateway exchanges the caller's token and retries that URL with the exchanged `Bearer` token. Because the tool URL receives the gateway credential, binding a tool to a gateway is restricted:
+A REST tool with a `gateway_id` sends its request to its own `url` and receives the gateway credentials there. The rule covers every gateway auth type. For example, on a `401` from a token-exchange gateway, the gateway exchanges the caller's token and retries the tool URL with the exchanged `Bearer` token. Because the tool URL receives the gateway credential, binding a tool to a gateway is restricted:
 
-- Only the gateway owner, an owner of the gateway's team, or a platform administrator can create a REST tool with that `gateway_id`, or change the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway.
-- At invocation, a REST tool whose owner fails that check gets no gateway credential: no token-exchange retry, no inherited SigV4 signature, and identity claims bound to the tool instead of the gateway. The gateway logs `Gateway credential withheld from REST tool`.
-- Transferring gateway ownership moves only the REST tools that the previous gateway owner owns. REST tools other users bound keep their owner.
+- Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator (except on the private gateway of another user) can create a tool with that `gateway_id`. The same applies to a change of the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway. Bulk registration reports the tool as failed.
+- At invocation, a REST tool whose owner fails that check gets no gateway credential: no token-exchange retry, no inherited SigV4 signature, and identity claims bound to the tool instead of the gateway. The gateway logs `Gateway credential withheld from REST tool` once per tool.
+- Transferring gateway ownership moves only the REST tools whose owner passed the check before the transfer. The other REST tools keep their owner, and the audit entry lists them in `tools_kept`. Tools of other integration types always move.
+- At startup, the primary worker logs a warning that lists the REST tools whose owner fails the check, when their gateway has a credential at stake.
 
 MCP tools discovered from the gateway always call the gateway URL and are not affected.
 

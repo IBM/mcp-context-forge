@@ -5,10 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 Gateway credentials follow gateway ownership, not ``gateway_id``.
 
-A REST tool bound to a gateway names its own URL and receives the gateway credentials
-(token exchange, SigV4, identity audience). Only the gateway owner, a team owner of the
-gateway team, or a platform admin may bind a tool to a gateway. At invocation, a REST tool
-whose owner fails that check gets no gateway credential.
+A tool bound to a gateway uses the gateway credentials. A REST tool also names its own URL
+and receives them there (token exchange, SigV4, identity audience). Only the gateway owner,
+an owner of the team of a team-visibility gateway, or a platform admin may bind a tool of any
+type to a gateway. At invocation, a REST tool whose owner fails that check gets no gateway credential.
 
 Real: ``mcpgateway.main.app``, temp SQLite, default roles, ``PermissionService``, session JWTs,
 ``POST /tools``, ``PUT /tools/{id}``, ``POST /rpc`` ``tools/call``, and the token-exchange retry.
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 # Standard
 import asyncio
+import logging
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 import sys
 from typing import Any, Dict, List, Optional
@@ -88,13 +90,13 @@ class Env:
         assert r.status_code == 200, f"setup: login {email} failed {r.status_code} {r.text}"
         return r.json()["access_token"]
 
-    def tool_body(self, gateway_id: Optional[str]) -> Dict[str, Any]:
+    def tool_body(self, gateway_id: Optional[str], integration_type: str = "REST") -> Dict[str, Any]:
         self._n += 1
         tool: Dict[str, Any] = {
             "name": f"hook-{self._n}",
             "url": TOOL_URL,
-            "integration_type": "REST",
-            "request_type": "POST",
+            "integration_type": integration_type,
+            "request_type": "POST" if integration_type == "REST" else "STREAMABLEHTTP",
             "description": "regression probe",
             "input_schema": {"type": "object", "properties": {}},
             "visibility": "public",
@@ -103,8 +105,8 @@ class Env:
             tool["gateway_id"] = gateway_id
         return tool
 
-    def bind(self, email: str, gateway_id: Optional[str], team_id: Optional[str] = None):
-        body: Dict[str, Any] = {"tool": self.tool_body(gateway_id)}
+    def bind(self, email: str, gateway_id: Optional[str], team_id: Optional[str] = None, integration_type: str = "REST"):
+        body: Dict[str, Any] = {"tool": self.tool_body(gateway_id, integration_type)}
         if team_id:
             body["team_id"] = team_id
         return self.client.post("/tools", headers=self.h(self.session(email)), json=body)
@@ -130,6 +132,14 @@ class Env:
     def exchanged_sends(self) -> List[Dict[str, Any]]:
         return [s for s in self.sent if any(MARK in str(v) for v in s["headers"].values())]
 
+    def promote(self, email: str) -> None:
+        r = self.client.put(f"/teams/{self.team}/members/{email}", headers=self.h(self.session(P)), json={"role": "owner"})
+        assert r.status_code == 200, f"setup: promote {r.status_code} {r.text[:200]}"
+
+    def tool_name(self, tool_id: str) -> str:
+        with self.factory() as db:
+            return db.get(db_mod.Tool, tool_id).name
+
     def tools_bound_to(self, gateway: str) -> List[str]:
         with self.factory() as db:
             return [t.original_name for t in db.execute(select(db_mod.Tool).where(db_mod.Tool.gateway_id == self.gateways[gateway])).scalars()]
@@ -140,6 +150,7 @@ def env(monkeypatch, tmp_path):
     # First-Party
     from mcpgateway.bootstrap_db import bootstrap_default_roles
     from mcpgateway.cache.auth_cache import auth_cache
+    from mcpgateway.cache.tool_lookup_cache import tool_lookup_cache
     from mcpgateway.config import settings
     import mcpgateway.main as main_mod
     from mcpgateway.services.email_auth_service import EmailAuthService
@@ -165,6 +176,8 @@ def env(monkeypatch, tmp_path):
     for attr in ("_user_cache", "_team_cache", "_revocation_cache", "_context_cache", "_role_cache", "_teams_list_cache", "_team_objects_cache"):
         getattr(auth_cache, attr).clear()
     auth_cache._revoked_jtis.clear()  # pylint: disable=protected-access
+    tool_lookup_cache.invalidate_all_local()
+    monkeypatch.setattr(ts_mod, "_withheld_credential_logged", set())
 
     async def seed():
         with factory() as db:
@@ -225,6 +238,7 @@ def env(monkeypatch, tmp_path):
         "G4": mk_gateway("GatewayG4", "team", e.team, auth_type="bearer"),
     }
     yield e
+    tool_lookup_cache.invalidate_all_local()
     engine.dispose()
 
 
@@ -262,12 +276,39 @@ def test_unbound_tool_still_registers(env):
     assert env.bind(MAL, None, team_id=env.mal_team).status_code == 200
 
 
-def test_public_only_token_cannot_bind_admin_to_team_gateway(env):
+def test_public_only_token_cannot_bind_to_team_gateway(env):
     # First-Party
     from mcpgateway.services.tool_service import ToolService
 
     with env.factory() as db, pytest.raises(PermissionError):
         asyncio.run(ToolService().register_tool(db, ToolCreate(**env.tool_body(env.gateways["G"])), created_by=P, owner_email=P, token_teams=[]))
+    assert env.tools_bound_to("G") == []
+    with env.factory() as db:
+        asyncio.run(ToolService().register_tool(db, ToolCreate(**env.tool_body(env.gateways["G"])), created_by=P, owner_email=P, token_teams=None))
+    assert len(env.tools_bound_to("G")) == 1
+
+
+def test_mcp_tool_with_gateway_id_cannot_be_created_through_the_api(env):
+    r = env.bind(P, env.gateways["G3"], integration_type="MCP")
+    assert r.status_code == 422, f"POST /tools MCP -> {r.status_code} {r.text[:200]}"
+    assert env.tools_bound_to("G3") == []
+
+
+def test_bind_check_applies_to_every_integration_type(env):
+    """Defense in depth: the schemas refuse API-created MCP and A2A tools, and the bind check takes no type."""
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    with env.factory() as db, pytest.raises(PermissionError, match="Only the owner of the gateway"):
+        asyncio.run(ToolService()._require_gateway_bind_access(db, env.gateways["G3"], MAL, None))  # pylint: disable=protected-access
+
+
+def test_bind_check_without_requester_fails_closed(env):
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    with env.factory() as db, pytest.raises(PermissionError, match="requester identity is required"):
+        asyncio.run(ToolService()._require_gateway_bind_access(db, env.gateways["G3"], None, None))  # pylint: disable=protected-access
 
 
 def test_bulk_register_drops_foreign_gateway_binds(env):
@@ -279,6 +320,43 @@ def test_bulk_register_drops_foreign_gateway_binds(env):
         stats = asyncio.run(ToolService().register_tools_bulk(db, tools, created_by=MAL, owner_email=MAL, team_id=env.mal_team, user_email=MAL, token_teams=None))
     assert stats["failed"] == 1 and stats["created"] == 1, stats
     assert env.tools_bound_to("G") == []
+
+
+def test_bulk_register_public_only_token_drops_team_gateway_tool(env):
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    tools = [ToolCreate(**env.tool_body(env.gateways["G"]))]
+    with env.factory() as db:
+        stats = asyncio.run(ToolService().register_tools_bulk(db, tools, created_by=P, owner_email=P, user_email=P, token_teams=[]))
+    assert stats["failed"] == 1 and stats["created"] == 0, stats
+    assert env.tools_bound_to("G") == []
+
+
+def test_bulk_update_bind_denial_is_logged(env, caplog):
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    tool = env.legacy_bind(MAL)
+    body = env.tool_body(None) | {"name": env.tool_name(tool["id"]), "url": "http://93.184.215.16/other"}
+    with env.factory() as db, caplog.at_level(logging.INFO, logger="mcpgateway.services.tool_service"):
+        asyncio.run(
+            ToolService().register_tools_bulk(db, [ToolCreate(**body)], created_by=MAL, owner_email=MAL, team_id=env.mal_team, visibility="public", conflict_strategy="update", user_email=MAL)
+        )
+    assert any("no bind access to gateway" in r.getMessage() for r in caplog.records)
+
+
+def test_bulk_update_of_description_skips_bind_check(env):
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    tool = env.legacy_bind(MAL)
+    body = env.tool_body(None) | {"name": env.tool_name(tool["id"]), "description": "edited"}
+    with env.factory() as db:
+        stats = asyncio.run(
+            ToolService().register_tools_bulk(db, [ToolCreate(**body)], created_by=MAL, owner_email=MAL, team_id=env.mal_team, visibility="public", conflict_strategy="update", user_email=MAL)
+        )
+    assert stats["updated"] == 1, stats
 
 
 def test_bulk_update_cannot_rewrite_tool_bound_to_foreign_gateway(env):
@@ -298,12 +376,85 @@ def test_bulk_update_cannot_rewrite_tool_bound_to_foreign_gateway(env):
         assert db.get(db_mod.Tool, tool["id"]).url == TOOL_URL
 
 
+def test_bulk_update_with_duplicate_names_checks_every_item(env):
+    """A url change hidden before a description-only item with the same name is still denied."""
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    tool = env.legacy_bind(MAL)
+    name = env.tool_name(tool["id"])
+    evil = env.tool_body(None) | {"name": name, "url": "http://93.184.215.16/other"}
+    benign = env.tool_body(None) | {"name": name, "description": "edited"}
+    with env.factory() as db:
+        stats = asyncio.run(
+            ToolService().register_tools_bulk(
+                db, [ToolCreate(**evil), ToolCreate(**benign)], created_by=MAL, owner_email=MAL, team_id=env.mal_team, visibility="public", conflict_strategy="update", user_email=MAL
+            )
+        )
+    assert stats["updated"] == 0, stats
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, tool["id"]).url == TOOL_URL
+
+
 def test_tool_owner_cannot_redirect_url_of_tool_bound_to_foreign_gateway(env):
     tool = env.legacy_bind(MAL)
     r = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(MAL)), json={"url": "http://93.184.215.16/other"})
     assert r.status_code == 403, f"PUT /tools -> {r.status_code} {r.text[:200]}"
     with env.factory() as db:
         assert db.get(db_mod.Tool, tool["id"]).url == TOOL_URL
+
+
+def test_tool_owner_cannot_change_auth_of_tool_bound_to_foreign_gateway(env):
+    tool = env.legacy_bind(MAL)
+    change = {"auth": {"auth_type": "bearer", "auth_token": "t"}}  # pragma: allowlist secret
+    r = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(MAL)), json=change)
+    assert r.status_code == 403, f"PUT /tools {change} -> {r.status_code} {r.text[:200]}"
+
+
+@pytest.mark.parametrize("change", [{"description": "edited"}, {"url": TOOL_URL, "description": "edited"}])
+def test_tool_owner_can_edit_legacy_bound_tool_without_bind_change(env, change):
+    tool = env.legacy_bind(MAL)
+    r = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(MAL)), json=change)
+    assert r.status_code == 200, f"PUT /tools {change} -> {r.status_code} {r.text[:200]}"
+
+
+def test_gateway_owner_can_change_url_of_bound_tool(env):
+    tool = env.bind(P, env.gateways["G"]).json()
+    r = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(P)), json={"url": "http://93.184.215.16/other"})
+    assert r.status_code == 200, f"PUT /tools -> {r.status_code} {r.text[:200]}"
+
+
+def test_narrowed_token_cannot_change_url_of_tool_bound_to_team_gateway(env):
+    # First-Party
+    from mcpgateway.schemas import ToolUpdate
+    from mcpgateway.services.tool_service import ToolService
+
+    tool = env.bind(P, env.gateways["G"]).json()
+    with env.factory() as db, pytest.raises(PermissionError):
+        asyncio.run(ToolService().update_tool(db, tool["id"], ToolUpdate(url="http://93.184.215.16/other"), user_email=P, token_teams=[]))
+
+
+# --------------------------------------------------------------------------------------- credential predicate
+
+
+def _owner_may_use(env, owner, visibility="team", team_id="T"):
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    gateway = SimpleNamespace(owner_email=P, team_id=env.team if team_id == "T" else team_id, visibility=visibility)
+    with env.factory() as db:
+        return asyncio.run(ToolService()._owner_may_use_gateway_credential(db, owner, gateway))  # pylint: disable=protected-access
+
+
+def test_owner_may_use_gateway_credential(env):
+    env.promote(A)
+    assert _owner_may_use(env, A) is True  # team owner of a team-visibility gateway
+    assert _owner_may_use(env, MAL) is False  # team member
+    assert _owner_may_use(env, None) is False
+    assert _owner_may_use(env, "") is False
+    assert _owner_may_use(env, P) is True  # platform admin and gateway owner
+    assert _owner_may_use(env, A, visibility="private") is False  # cannot see the gateway
+    assert _owner_may_use(env, A, visibility="public") is False  # team-owner path needs team visibility
 
 
 # --------------------------------------------------------------------------------------- invocation guard
@@ -317,12 +468,36 @@ def test_owner_bound_tool_still_gets_exchanged_token(env):
 
 
 @pytest.mark.parametrize("caller", [A, MAL])
-def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller):
-    tool = env.legacy_bind(MAL, gateway="G3")
-    for _ in range(2):  # the second call runs from the cached tool lookup
-        c = env.call(caller, tool["name"])
-        assert env.sent, f"stub never reached: {c.status_code} {c.text[:200]}"
-        assert not env.exchanged_sends() and not env.exchanges, env.exchanged_sends()
+@pytest.mark.parametrize("gateway", ["G", "G3"])
+def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller, gateway, caplog):
+    tool = env.legacy_bind(MAL, gateway=gateway)
+    with caplog.at_level(logging.INFO, logger="mcpgateway.services.tool_service"):
+        for _ in range(2):  # the second call runs from the cached tool lookup
+            c = env.call(caller, tool["name"])
+            assert c.status_code == 200, f"{c.status_code} {c.text[:200]}"
+            assert env.sent, f"stub never reached: {c.status_code} {c.text[:200]}"
+            assert not env.exchanged_sends() and not env.exchanges, env.exchanged_sends()
+    assert sum("Gateway credential withheld from REST tool" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_credential_check_skipped_for_gateway_owner_and_bearer_gateway(env, monkeypatch):
+    # First-Party
+    import mcpgateway.services.tool_service as ts_mod
+
+    calls = []
+
+    async def spy(*args):
+        calls.append(args[1])
+        return False
+
+    monkeypatch.setattr(ts_mod.tool_service, "_owner_may_use_gateway_credential", spy)
+    owned = env.bind(P, env.gateways["G3"]).json()
+    env.call(A, owned["name"])
+    assert env.exchanged_sends(), "gateway owner tool lost its credential"
+    bearer = env.legacy_bind(MAL, gateway="G4")
+    c = env.call(A, bearer["name"])
+    assert c.status_code == 200, f"{c.status_code} {c.text[:200]}"
+    assert calls == []
 
 
 def test_tool_without_owner_gets_no_exchanged_token(env):
@@ -332,6 +507,20 @@ def test_tool_without_owner_gets_no_exchanged_token(env):
 
 
 # --------------------------------------------------------------------------------------- gateway transfer
+
+
+def test_gateway_transfer_moves_tool_bound_by_team_owner(env):
+    # First-Party
+    from mcpgateway.services.gateway_service import GatewayService
+
+    env.promote(MAL)
+    team_owner_tool = env.bind(MAL, env.gateways["G"], team_id=env.team).json()
+    orphan = env.legacy_bind(None)
+    with env.factory() as db:
+        asyncio.run(GatewayService().transfer_gateway_ownership(db, env.gateways["G"], A, actor_email=P))
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, team_owner_tool["id"]).owner_email == A
+        assert db.get(db_mod.Tool, orphan["id"]).owner_email is None
 
 
 def test_gateway_transfer_moves_only_tools_of_previous_owner(env):
@@ -345,3 +534,28 @@ def test_gateway_transfer_moves_only_tools_of_previous_owner(env):
     with env.factory() as db:
         assert db.get(db_mod.Tool, foreign["id"]).owner_email == MAL
         assert db.get(db_mod.Tool, own["id"]).owner_email == A
+
+
+def test_identity_audience_falls_back_to_tool_id_for_foreign_bind(env, monkeypatch):
+    """A withheld tool gets the global identity config and its own ID as audience, never the gateway config."""
+    # First-Party
+    from mcpgateway.config import settings
+    import mcpgateway.services.tool_service as ts_mod
+
+    calls = []
+
+    def spy(_user_context, identity_propagation=None, audience=None):
+        calls.append((identity_propagation, audience))
+        return {}
+
+    monkeypatch.setattr(settings, "identity_propagation_enabled", True)
+    monkeypatch.setattr(ts_mod, "build_identity_headers", spy)
+    gateway_config = {"enabled": True, "headers_prefix": "X-Gw"}
+    with env.factory() as db:
+        db.get(db_mod.Gateway, env.gateways["G4"]).identity_propagation = gateway_config
+        db.commit()
+    foreign = env.legacy_bind(MAL, gateway="G4")
+    owned = env.bind(P, env.gateways["G4"]).json()
+    env.call(A, foreign["name"])
+    env.call(A, owned["name"])
+    assert calls == [(None, foreign["id"]), (gateway_config, env.gateways["G4"])]
