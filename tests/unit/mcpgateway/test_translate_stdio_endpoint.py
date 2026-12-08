@@ -8,6 +8,7 @@ Tests for StdIOEndpoint class modifications to support dynamic environment varia
 """
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
@@ -19,6 +20,34 @@ import pytest
 
 # First-Party
 from mcpgateway.translate import _PubSub, StdIOEndpoint
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True while the operating system still reports a process for *pid*.
+
+    Args:
+        pid: Process identifier to look up.
+
+    Returns:
+        True if the process exists, False if it is gone.
+    """
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class TestStdIOEndpointEnvironmentVariables:
@@ -544,3 +573,76 @@ sys.stdout.flush()
 
         assert isinstance(endpoint._env_vars, dict)
         assert isinstance(endpoint._env_vars.get("GITHUB_TOKEN"), str)
+
+
+class TestStdIOEndpointShutdown:
+    """Shutdown of a stdio child, including children that ignore SIGTERM."""
+
+    @staticmethod
+    def _write_child(tmpdir: str, name: str, ignore_sigterm: bool) -> str:
+        """Write a long-running child script and return its path.
+
+        Args:
+            tmpdir: Directory that holds the script.
+            name: Script file name.
+            ignore_sigterm: Install a SIGTERM handler that returns without exiting.
+
+        Returns:
+            Absolute path of the script.
+        """
+        path = os.path.join(tmpdir, name)
+        lines = ["import signal", "import time", ""]
+        if ignore_sigterm:
+            lines.append("signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        lines.append("time.sleep(60)")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        return path
+
+    @pytest.mark.asyncio
+    async def test_stop_kills_and_reaps_child_that_ignores_sigterm(self):
+        """stop() must not return while a SIGTERM-resistant child is still alive."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self._write_child(tmpdir, "ignores_sigterm.py", ignore_sigterm=True)
+            endpoint = StdIOEndpoint(f'"{sys.executable}" "{script}"', _PubSub())
+            await endpoint.start()
+            proc = endpoint._proc
+            assert proc is not None
+
+            if os.name == "nt":
+                # Windows terminate() maps to TerminateProcess, which a child cannot
+                # ignore. Disarm it so the child behaves like the SIGTERM-resistant
+                # process that the kill escalation exists for.
+                setattr(proc, "terminate", lambda: None)
+
+            try:
+                await endpoint.stop()
+                assert proc.returncode is not None, "stop() returned while the child was still alive"
+                assert not _pid_alive(proc.pid), "stop() left the child process running"
+            finally:
+                if _pid_alive(proc.pid):
+                    proc.kill()
+                    await proc.wait()
+
+    @pytest.mark.asyncio
+    async def test_stop_keeps_graceful_path_for_cooperative_child(self):
+        """A child that exits on SIGTERM is reaped without the kill escalation."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = self._write_child(tmpdir, "exits_on_sigterm.py", ignore_sigterm=False)
+            endpoint = StdIOEndpoint(f'"{sys.executable}" "{script}"', _PubSub())
+            await endpoint.start()
+            proc = endpoint._proc
+            assert proc is not None
+
+            calls: list[int] = []
+            original_kill = proc.kill
+            setattr(proc, "kill", lambda: calls.append(1) or original_kill())
+
+            try:
+                await endpoint.stop()
+                assert proc.returncode is not None
+                assert calls == [], "kill() must not run when terminate() is enough"
+            finally:
+                if _pid_alive(proc.pid):
+                    proc.kill()
+                    await proc.wait()

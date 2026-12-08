@@ -434,8 +434,9 @@ class StdIOEndpoint:
     async def stop(self) -> None:
         """Stop the stdio subprocess.
 
-        Terminates the subprocess gracefully with a 5-second timeout,
-        then cancels the pump task.
+        Sends SIGTERM and waits up to 5 seconds for the child to exit. A child
+        that ignores SIGTERM is killed and reaped, so ``stop()`` never returns
+        while the process is still running. The pump task is cancelled last.
 
         Examples:
             >>> import asyncio
@@ -468,8 +469,13 @@ class StdIOEndpoint:
         LOGGER.info(f"Stopping subprocess (pid={self._proc.pid})")
         try:
             self._proc.terminate()
-            with suppress(asyncio.TimeoutError):
+            try:
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                # A child that ignores SIGTERM must not outlive the endpoint.
+                LOGGER.warning(f"Subprocess (pid={self._proc.pid}) ignored SIGTERM for 5 seconds, killing it")
+                self._proc.kill()
+                await self._proc.wait()
         except ProcessLookupError:
             # Process already terminated
             LOGGER.info("Subprocess already terminated")

@@ -143,10 +143,15 @@ class _FakeProc:
         self.stdout = _DummyReader(lines)
         self.pid = 4321
         self.terminated = False
+        self.killed = False
         self.returncode = None
 
     def terminate(self):
         self.terminated = True
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
 
     async def wait(self):
         return 0
@@ -290,15 +295,21 @@ async def test_stdio_endpoint_eof_handling(monkeypatch, translate):
 
 @pytest.mark.asyncio
 async def test_stdio_endpoint_stop_timeout(monkeypatch, translate):
-    """Test timeout handling during subprocess termination."""
+    """A child that outlives the SIGTERM window is killed and reaped."""
     ps = translate._PubSub()
     fake = _FakeProc(['{"test": "data"}\n'])
 
-    # Mock wait to timeout
-    async def _wait_timeout():
-        raise asyncio.TimeoutError("Process didn't terminate")
+    wait_calls = 0
 
-    fake.wait = _wait_timeout
+    # First wait hits the 5-second SIGTERM window, the wait after kill() reaps.
+    async def _wait_timeout_on_first_call():
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 1:
+            raise asyncio.TimeoutError("Process didn't terminate")
+        return fake.returncode
+
+    fake.wait = _wait_timeout_on_first_call
 
     async def _fake_exec(*_a, **_kw):
         return fake
@@ -307,8 +318,10 @@ async def test_stdio_endpoint_stop_timeout(monkeypatch, translate):
 
     ep = translate.StdIOEndpoint("test cmd", ps)
     await ep.start()
-    await ep.stop()  # Should handle timeout gracefully
+    await ep.stop()  # Should escalate to kill() instead of returning early
     assert fake.terminated
+    assert fake.killed
+    assert wait_calls == 2
 
 
 @pytest.mark.asyncio
