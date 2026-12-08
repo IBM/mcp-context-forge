@@ -543,10 +543,10 @@ RFC 8693 §2.2.1 requires the AS to return a `token_type` field. `OAuthManager.t
 
 A REST tool with a `gateway_id` sends its request to its own `url` and receives the gateway credentials there. The rule covers every gateway auth type. For example, on a `401` from a token-exchange gateway, the gateway exchanges the caller's token and retries the tool URL with the exchanged `Bearer` token. Because the tool URL receives the gateway credential, binding a tool to a gateway is restricted:
 
-- Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator can create a tool with that `gateway_id`. The same applies to a change of the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway. Bulk registration reports the tool as failed.
+- Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator (except on the private gateway of another user) can create a tool with that `gateway_id`. The same applies to a change of the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway. Bulk registration reports the tool as failed.
 - At invocation, a REST tool whose owner fails that check gets no gateway credential: no token-exchange retry, no inherited SigV4 signature, and identity claims bound to the tool instead of the gateway. The gateway logs `Gateway credential withheld from REST tool` once per tool.
-- Transferring gateway ownership moves only the tools whose owner passed the check before the transfer. The other tools keep their owner, and the audit entry lists them in `tools_kept`.
-- At startup, the gateway logs a warning that lists the REST tools whose owner fails the check.
+- Transferring gateway ownership moves only the REST tools whose owner passed the check before the transfer. The other REST tools keep their owner, and the audit entry lists them in `tools_kept`. Tools of other integration types always move.
+- At startup, the primary worker logs a warning that lists the REST tools whose owner fails the check, when their gateway has a credential at stake.
 
 MCP tools discovered from the gateway always call the gateway URL and are not affected.
 

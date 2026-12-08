@@ -3199,18 +3199,22 @@ class ToolService(BaseService):
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
         permission_service = PermissionService(db)
-        incoming_by_name = {tool.name: tool for tool in chunk}
+        bind_allowed: Dict[str, bool] = {}
         unowned = []
         for name, tool in existing_tools_map.items():
             if not await permission_service.check_resource_ownership(user_email, tool):
                 unowned.append(name)
                 continue
-            incoming = incoming_by_name[name]
-            if not tool.gateway_id or not _gateway_bind_check_needed(tool, incoming.url, incoming.auth, incoming.integration_type):
+            # A chunk can repeat a name, and every item with that name updates the same row.
+            if not tool.gateway_id or not any(_gateway_bind_check_needed(tool, incoming.url, incoming.auth, incoming.integration_type) for incoming in chunk if incoming.name == name):
                 continue
-            try:
-                await self._require_gateway_bind_access(db, tool.gateway_id, user_email, token_teams)
-            except PermissionError:
+            if tool.gateway_id not in bind_allowed:
+                try:
+                    await self._require_gateway_bind_access(db, tool.gateway_id, user_email, token_teams)
+                    bind_allowed[tool.gateway_id] = True
+                except PermissionError:
+                    bind_allowed[tool.gateway_id] = False
+            if not bind_allowed[tool.gateway_id]:
                 logger.info("Bulk update denied for tool %s: no bind access to gateway %s", SecurityValidator.sanitize_log_message(name), SecurityValidator.sanitize_log_message(str(tool.gateway_id)))
                 unowned.append(name)
         return existing_tools_map, frozenset(unowned)
@@ -6397,7 +6401,7 @@ class ToolService(BaseService):
                             headers.update(
                                 build_identity_headers(
                                     global_context.user_context,
-                                    identity_propagation=gateway_identity_propagation,
+                                    identity_propagation=gateway_identity_propagation if rest_gateway_credentials_allowed else None,
                                     audience=(gateway_id_str if rest_gateway_credentials_allowed else None) or tool_id,
                                 )
                             )

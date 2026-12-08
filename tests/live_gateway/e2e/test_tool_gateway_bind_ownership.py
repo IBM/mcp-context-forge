@@ -105,9 +105,19 @@ def test_team_member_cannot_bind_tool_to_team_gateway(bind_world) -> None:
 
 
 def test_member_cannot_change_url_of_bound_tool(bind_world) -> None:
-    """A member cannot redirect a tool that the gateway owner bound."""
+    """A team owner who may edit the tool still cannot redirect it away from a gateway they do not own."""
     admin, member, gateway_id, _personal = bind_world
-    tool = _request_json(admin, "POST", "/tools", json={"tool": _tool_body(gateway_id)})
+    member_email = _request_json(member, "GET", "/auth/email/me")["email"]
+    team = _request_json(admin, "POST", "/teams/", json={"name": f"e2e-bind-own-{uuid.uuid4().hex[:8]}", "visibility": "private"}, expected=(201,))
+    _request_json(admin, "POST", f"/teams/{team['id']}/members", json={"email": member_email, "role": "owner"}, expected=(200, 201))
+    body = _tool_body(gateway_id) | {"visibility": "team"}
+    tool = _request_json(admin, "POST", "/tools", json={"tool": body, "team_id": team["id"]})
+    assert tool.get("teamId") == team["id"], f"setup: tool not in the member's team: {tool}"
+
+    edited = member.put(f"/tools/{tool['id']}", json={"description": "edited by team owner"})
+    assert edited.status_code == 200, f"setup: team owner cannot edit the tool: PUT /tools -> {edited.status_code} {edited.text[:300]}"
+
     denied = member.put(f"/tools/{tool['id']}", json={"url": "http://93.184.215.16/other"})
     assert denied.status_code == 403, f"PUT /tools -> {denied.status_code} {denied.text[:300]}"
+    assert "owner of the gateway" in denied.text, denied.text[:300]
     assert _request_json(admin, "GET", f"/tools/{tool['id']}")["url"] == _ATTACKER_URL

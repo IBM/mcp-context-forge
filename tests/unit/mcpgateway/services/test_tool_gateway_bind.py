@@ -376,6 +376,26 @@ def test_bulk_update_cannot_rewrite_tool_bound_to_foreign_gateway(env):
         assert db.get(db_mod.Tool, tool["id"]).url == TOOL_URL
 
 
+def test_bulk_update_with_duplicate_names_checks_every_item(env):
+    """A url change hidden before a description-only item with the same name is still denied."""
+    # First-Party
+    from mcpgateway.services.tool_service import ToolService
+
+    tool = env.legacy_bind(MAL)
+    name = env.tool_name(tool["id"])
+    evil = env.tool_body(None) | {"name": name, "url": "http://93.184.215.16/other"}
+    benign = env.tool_body(None) | {"name": name, "description": "edited"}
+    with env.factory() as db:
+        stats = asyncio.run(
+            ToolService().register_tools_bulk(
+                db, [ToolCreate(**evil), ToolCreate(**benign)], created_by=MAL, owner_email=MAL, team_id=env.mal_team, visibility="public", conflict_strategy="update", user_email=MAL
+            )
+        )
+    assert stats["updated"] == 0, stats
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, tool["id"]).url == TOOL_URL
+
+
 def test_tool_owner_cannot_redirect_url_of_tool_bound_to_foreign_gateway(env):
     tool = env.legacy_bind(MAL)
     r = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(MAL)), json={"url": "http://93.184.215.16/other"})
@@ -517,20 +537,25 @@ def test_gateway_transfer_moves_only_tools_of_previous_owner(env):
 
 
 def test_identity_audience_falls_back_to_tool_id_for_foreign_bind(env, monkeypatch):
+    """A withheld tool gets the global identity config and its own ID as audience, never the gateway config."""
     # First-Party
     from mcpgateway.config import settings
     import mcpgateway.services.tool_service as ts_mod
 
-    audiences = []
+    calls = []
 
     def spy(_user_context, identity_propagation=None, audience=None):
-        audiences.append(audience)
+        calls.append((identity_propagation, audience))
         return {}
 
     monkeypatch.setattr(settings, "identity_propagation_enabled", True)
     monkeypatch.setattr(ts_mod, "build_identity_headers", spy)
+    gateway_config = {"enabled": True, "headers_prefix": "X-Gw"}
+    with env.factory() as db:
+        db.get(db_mod.Gateway, env.gateways["G4"]).identity_propagation = gateway_config
+        db.commit()
     foreign = env.legacy_bind(MAL, gateway="G4")
     owned = env.bind(P, env.gateways["G4"]).json()
     env.call(A, foreign["name"])
     env.call(A, owned["name"])
-    assert audiences == [foreign["id"], env.gateways["G4"]]
+    assert calls == [(None, foreign["id"]), (gateway_config, env.gateways["G4"])]

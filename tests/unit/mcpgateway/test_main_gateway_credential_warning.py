@@ -7,6 +7,7 @@ Unit tests for the _warn_tools_without_gateway_credentials startup check.
 """
 
 # Standard
+import asyncio
 import logging
 from unittest.mock import MagicMock
 
@@ -34,12 +35,17 @@ def factory(monkeypatch):
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(main_mod, "SessionLocal", session_factory)
     monkeypatch.setattr(main_mod.settings, "platform_admin_email", "root@example.com")
+    monkeypatch.setattr(main_mod.settings, "identity_propagation_enabled", True)
     yield session_factory
     engine.dispose()
 
 
 def _seed(factory):
-    """Create one gateway per visibility and one REST tool per owner kind; return the ids of the tools that must be listed."""
+    """Create one gateway per visibility and one REST tool per owner kind; return the ids of the tools that must be listed.
+
+    The tool of the quiet gateway is not listed: that gateway has no credential at stake.
+    A platform admin is listed on the private gateway of another user, as at invocation time.
+    """
     with factory() as db:
         for email, is_admin in ((OWNER, False), (ADMIN, True), (TEAM_OWNER, False), (MEMBER, False)):
             db.add(db_mod.EmailUser(email=email, password_hash="x", full_name=email, is_admin=is_admin))  # pragma: allowlist secret
@@ -49,7 +55,7 @@ def _seed(factory):
         db.add(db_mod.EmailTeamMember(team_id=team.id, user_email=TEAM_OWNER, role="owner", is_active=True))
         db.add(db_mod.EmailTeamMember(team_id=team.id, user_email=MEMBER, role="member", is_active=True))
         gateways = {}
-        for visibility in ("team", "public"):
+        for visibility in ("team", "public", "private"):
             gw = db_mod.Gateway(name=f"gw-{visibility}", slug=f"gw-{visibility}", url=f"http://{visibility}.example/mcp", capabilities={}, visibility=visibility, team_id=team.id, owner_email=OWNER)
             db.add(gw)
             db.flush()
@@ -62,6 +68,7 @@ def _seed(factory):
             ("team", MEMBER, True),
             ("team", None, True),
             ("public", TEAM_OWNER, True),
+            ("private", ADMIN, True),
         ):
             tool = db_mod.Tool(
                 original_name=f"t-{visibility}-{owner}", url="http://tool.example/x", integration_type="REST", request_type="POST", input_schema={}, gateway_id=gateways[visibility], owner_email=owner
@@ -70,6 +77,10 @@ def _seed(factory):
             db.flush()
             if listed:
                 expected.append(tool.id)
+        quiet = db_mod.Gateway(name="gw-quiet", slug="gw-quiet", url="http://quiet.example/mcp", capabilities={}, visibility="public", owner_email=OWNER, auth_type="bearer", identity_propagation={"enabled": False})
+        db.add(quiet)
+        db.flush()
+        db.add(db_mod.Tool(original_name="t-quiet", url="http://tool.example/q", integration_type="REST", request_type="POST", input_schema={}, gateway_id=quiet.id, owner_email=MEMBER))
         db.add(db_mod.Tool(original_name="t-mcp", url="http://tool.example/m", integration_type="MCP", request_type="SSE", input_schema={}, gateway_id=gateways["team"], owner_email=MEMBER))
         db.commit()
         return expected
@@ -79,7 +90,7 @@ def test_warning_lists_only_tools_whose_owner_fails_the_bind_check(factory, capl
     expected = _seed(factory)
 
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
-        main_mod._warn_tools_without_gateway_credentials()  # pylint: disable=protected-access
+        asyncio.run(main_mod._warn_tools_without_gateway_credentials())  # pylint: disable=protected-access
 
     [record] = [r for r in caplog.records if "get no gateway credential" in r.getMessage()]
     message = record.getMessage()
@@ -90,7 +101,7 @@ def test_warning_lists_only_tools_whose_owner_fails_the_bind_check(factory, capl
 
 def test_no_warning_without_affected_tools(factory, caplog):
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
-        main_mod._warn_tools_without_gateway_credentials()  # pylint: disable=protected-access
+        asyncio.run(main_mod._warn_tools_without_gateway_credentials())  # pylint: disable=protected-access
 
     assert not [r for r in caplog.records if "gateway credential" in r.getMessage()]
 
@@ -99,6 +110,6 @@ def test_database_error_is_logged_and_ignored(monkeypatch, caplog):
     monkeypatch.setattr(main_mod, "SessionLocal", MagicMock(side_effect=SQLAlchemyError("down")))
 
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
-        main_mod._warn_tools_without_gateway_credentials()  # pylint: disable=protected-access
+        asyncio.run(main_mod._warn_tools_without_gateway_credentials())  # pylint: disable=protected-access
 
     assert any("Gateway credential check skipped" in r.getMessage() for r in caplog.records)

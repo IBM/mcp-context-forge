@@ -61,7 +61,7 @@ from jsonpath_ng.ext import parse
 from jsonpath_ng.jsonpath import JSONPath
 import orjson
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1302,35 +1302,29 @@ def _restore_default_sighup_handler() -> None:
 _WITHHELD_CREDENTIAL_SAMPLE_SIZE = 20
 
 
-def _warn_tools_without_gateway_credentials() -> None:
+async def _warn_tools_without_gateway_credentials() -> None:
     """Log REST tools that get no gateway credential because their owner fails the gateway bind check.
 
-    The owner passes when it owns the gateway, owns the team of a team-visibility gateway,
-    or is a platform admin. The check is the SQL form of ``ToolService._owner_may_use_gateway_credential``.
+    Each candidate gets the same decision as at invocation time: the gateway must have a credential
+    at stake, and ``ToolService._owner_may_use_gateway_credential`` must deny the tool owner.
     """
     # First-Party
-    from mcpgateway.db import EmailTeamMember, EmailUser  # pylint: disable=import-outside-toplevel
+    from mcpgateway.services.tool_service import _gateway_credential_at_stake  # pylint: disable=import-outside-toplevel
 
-    team_owner = (
-        select(EmailTeamMember.id)
-        .where(EmailTeamMember.team_id == DbGateway.team_id, EmailTeamMember.user_email == DbTool.owner_email, EmailTeamMember.role == "owner", EmailTeamMember.is_active.is_(True))
-        .exists()
-    )
-    platform_admin = select(EmailUser.email).where(EmailUser.email == DbTool.owner_email, EmailUser.is_admin.is_(True)).exists()
     query = (
-        select(DbTool.id)
+        select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
         .join(DbGateway, DbGateway.id == DbTool.gateway_id)
-        .where(
-            DbTool.integration_type == "REST",
-            or_(DbTool.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email, DbGateway.owner_email.is_(None)),
-            or_(DbTool.owner_email.is_(None), DbTool.owner_email != settings.platform_admin_email),
-            ~platform_admin,
-            ~and_(DbGateway.visibility == "team", team_owner),
-        )
+        .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
     )
     try:
         with SessionLocal() as db:
-            tool_ids = db.execute(query).scalars().all()
+            tool_ids = []
+            for tool_id, owner_email, tool_auth_type, tool_sigv4_config, gateway in db.execute(query).all():
+                inherits_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway.auth_type == "sigv4"
+                if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
+                    continue
+                if not await tool_service._owner_may_use_gateway_credential(db, owner_email, gateway):  # pylint: disable=protected-access
+                    tool_ids.append(tool_id)
     except SQLAlchemyError:
         logger.warning("Gateway credential check skipped: database unavailable")
         return
@@ -1785,7 +1779,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         refresh_slugs_on_startup()
 
         await asyncio.to_thread(_check_url_scheme_compliance)
-        await asyncio.to_thread(_warn_tools_without_gateway_credentials)
+        if is_primary_worker():
+            await _warn_tools_without_gateway_credentials()
 
         # Initialize experimental dataplane publisher to send config data to redis
         if settings.dataplane_publisher:
