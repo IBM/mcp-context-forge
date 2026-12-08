@@ -2189,6 +2189,34 @@ class TestToolService:
         assert result.jsonpath_filter == "response.test"
 
     @pytest.mark.asyncio
+    async def test_update_tool_request_type_only_uses_stored_integration_type(self, tool_service, mock_tool, test_db):
+        """A method-only update is validated against the stored integration type."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "GET"
+        test_db.get = Mock(return_value=mock_tool)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+
+        result = await tool_service.update_tool(test_db, "1", ToolUpdate(request_type="PUT"))
+
+        assert mock_tool.request_type == "PUT"
+        assert result is not None
+
+    @pytest.mark.asyncio
+    async def test_update_tool_request_type_only_rejects_method_for_stored_mcp_tool(self, tool_service, mock_tool, test_db):
+        """A method-only update cannot replace the transport of a stored MCP tool."""
+        mock_tool.integration_type = "MCP"
+        mock_tool.request_type = "SSE"
+        test_db.get = Mock(return_value=mock_tool)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+
+        with pytest.raises(ToolValidationError, match="Request type 'PUT' not allowed for MCP integration"):
+            await tool_service.update_tool(test_db, "1", ToolUpdate(request_type="PUT"))
+
+        assert mock_tool.request_type == "SSE"
+
+    @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
         # Mock DB get to return None

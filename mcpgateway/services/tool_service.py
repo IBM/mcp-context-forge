@@ -90,6 +90,7 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
     TopPerformer,
+    validate_request_type_for_integration,
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import prepare_a2a_invocation, prepare_pinned_a2a_invocation
@@ -8144,6 +8145,12 @@ class ToolService(BaseService):
                     raise PermissionError("Only the owner can update this tool")
 
             tool_update = guard_a2a_tool_update(tool, tool_update, agent=a2a_sync_agent, clear_credentials=import_clear_credentials)
+
+            if isinstance(tool_update.request_type, str):
+                try:
+                    validate_request_type_for_integration(tool_update.request_type, tool_update.integration_type or tool.integration_type)
+                except ValueError as exc:
+                    raise ToolValidationError(str(exc)) from exc
 
             # Validate tool content for malicious patterns (CWE-20 fix - Issue #6)
             # Convert to string to handle both string and non-string inputs
