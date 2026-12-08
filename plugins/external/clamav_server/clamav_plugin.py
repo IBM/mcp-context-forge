@@ -111,10 +111,9 @@ def _clamd_instream_scan_tcp(host: str, port: int, data: bytes, timeout: float) 
         Scan response from ClamAV daemon.
     """
     # Minimal INSTREAM protocol: https://linux.die.net/man/8/clamd
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect((host, port))
-    try:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect((host, port))
         s.sendall(b"zINSTREAM\n")
         # chunk in 8KB
         idx = 0
@@ -127,8 +126,6 @@ def _clamd_instream_scan_tcp(host: str, port: int, data: bytes, timeout: float) 
         # read response
         resp = s.recv(4096)
         return resp.decode("utf-8", errors="ignore")
-    finally:
-        s.close()
 
 
 def _clamd_instream_scan_unix(path: str, data: bytes, timeout: float) -> str:
@@ -142,10 +139,9 @@ def _clamd_instream_scan_unix(path: str, data: bytes, timeout: float) -> str:
     Returns:
         Scan response from ClamAV daemon.
     """
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(path)
-    try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(path)
         s.sendall(b"zINSTREAM\n")
         idx = 0
         n = len(data)
@@ -156,8 +152,6 @@ def _clamd_instream_scan_unix(path: str, data: bytes, timeout: float) -> str:
         s.sendall((0).to_bytes(4, "big"))
         resp = s.recv(4096)
         return resp.decode("utf-8", errors="ignore")
-    finally:
-        s.close()
 
 
 class ClamAVRemotePlugin(Plugin):
@@ -387,25 +381,19 @@ class ClamAVRemotePlugin(Plugin):
         reachable = None
         try:
             if self._cfg.mode == "clamd_tcp" and self._cfg.host:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(self._cfg.timeout)
-                s.connect((self._cfg.host, self._cfg.port))
-                try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(self._cfg.timeout)
+                    s.connect((self._cfg.host, self._cfg.port))
                     s.sendall(b"PING\n")
                     resp = s.recv(16)
                     reachable = resp.decode("utf-8", errors="ignore").strip().upper() == "PONG"
-                finally:
-                    s.close()
             elif self._cfg.mode == "clamd_unix" and self._cfg.unix_socket:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(self._cfg.timeout)
-                s.connect(self._cfg.unix_socket)
-                try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(self._cfg.timeout)
+                    s.connect(self._cfg.unix_socket)
                     s.sendall(b"PING\n")
                     resp = s.recv(16)
                     reachable = resp.decode("utf-8", errors="ignore").strip().upper() == "PONG"
-                finally:
-                    s.close()
         except Exception:
             reachable = False
         if reachable is not None:
