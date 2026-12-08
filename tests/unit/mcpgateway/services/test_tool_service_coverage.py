@@ -2824,7 +2824,7 @@ class TestCreateToolFromA2AAgent:
         """Retry links the agent to its matching committed tool."""
         db = MagicMock()
         existing_tool = SimpleNamespace(id="tool-1", integration_type="A2A", annotations={"a2a_agent_id": "agent-1"}, visibility="public", team_id=None, owner_email="owner@example.com")
-        db.execute.return_value.scalar_one_or_none.return_value = existing_tool
+        db.execute.return_value.scalars.return_value.all.return_value = [existing_tool]
 
         agent = SimpleNamespace(id="agent-1", slug="my-agent", tool_id=None, visibility="public", team_id=None, owner_email="owner@example.com")
         db.get.return_value = agent
@@ -2852,7 +2852,7 @@ class TestCreateToolFromA2AAgent:
         tool = SimpleNamespace(id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="public", team_id=None, owner_email=agent.owner_email, enabled=True)
         setattr(tool, field, value)
         db.get.return_value = agent
-        db.execute.return_value.scalar_one_or_none.return_value = tool
+        db.execute.return_value.scalars.return_value.all.return_value = [tool]
 
         with pytest.raises(ToolNameConflictError):
             await tool_service.create_tool_from_a2a_agent(db, agent)
@@ -2882,7 +2882,7 @@ class TestCreateToolFromA2AAgent:
             id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="team", team_id=tool_team, owner_email=tool_owner, enabled=True
         )
         db.get.return_value = agent
-        db.execute.return_value.scalar_one_or_none.return_value = existing_tool
+        db.execute.return_value.scalars.return_value.all.return_value = [existing_tool]
 
         with patch("mcpgateway.services.tool_service.agent_visible_to", return_value=True):
             with pytest.raises(ToolNameConflictError):
