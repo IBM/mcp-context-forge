@@ -173,3 +173,87 @@ class TestApplyRedaction:
         redacted = service._apply_redaction({"redact_fields": ["Tenant_Key"]}, {"tenant_key": "a", "other": "b"})  # pylint: disable=protected-access
 
         assert redacted == {"tenant_key": "***REDACTED***", "other": "b"}
+
+
+class _FakeStreamTransport:
+    """Hold unsent bytes and record abort() the way a real stream transport does."""
+
+    def __init__(self) -> None:
+        self.aborted = False
+        self.write_buffer = bytearray()
+
+    def abort(self) -> None:
+        self.aborted = True
+        self.write_buffer.clear()
+
+
+class _FakeStreamWriter:
+    """Minimal StreamWriter stand-in for the TCP syslog branch."""
+
+    def __init__(self, drain_error: BaseException | None = None) -> None:
+        self.transport = _FakeStreamTransport()
+        self.close_calls = 0
+        self.wait_closed_calls = 0
+        self._drain_error = drain_error
+
+    def write(self, data: bytes) -> None:
+        self.transport.write_buffer.extend(data)
+
+    async def drain(self) -> None:
+        if self._drain_error is not None:
+            raise self._drain_error
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+    async def wait_closed(self) -> None:
+        self.wait_closed_calls += 1
+
+
+def _tcp_syslog_case(monkeypatch):
+    """Return a service, TCP syslog destination, and envelope for the cleanup tests."""
+    monkeypatch.setattr(svc.settings, "siem_export_enabled", False)
+    service = svc.SIEMExportService()
+    destination = {"name": "tcp-syslog", "type": "syslog", "host": "127.0.0.1", "port": 6514, "protocol": "tcp"}
+    event = service._build_event_envelope(event={"event_type": "security_test", "description": "syslog socket cleanup"}, source="security")  # pylint: disable=protected-access
+    return service, destination, event
+
+
+@pytest.mark.asyncio
+async def test_send_syslog_tcp_closes_writer_and_drops_buffer_when_drain_fails(monkeypatch):
+    """A failed TCP write must abort the transport, close the writer, and drop unsent bytes."""
+    service, destination, event = _tcp_syslog_case(monkeypatch)
+    writer = _FakeStreamWriter(drain_error=ConnectionResetError("collector reset the connection"))
+    monkeypatch.setattr(svc.asyncio, "open_connection", AsyncMock(return_value=(MagicMock(), writer)))
+
+    with pytest.raises(ConnectionResetError):
+        await service._send_syslog(destination=destination, event=event)  # pylint: disable=protected-access
+
+    assert writer.transport.aborted is True
+    assert writer.transport.write_buffer == bytearray()
+    assert writer.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_send_syslog_tcp_propagates_connect_error(monkeypatch):
+    """A refused TCP connection surfaces to the caller without leaving state behind."""
+    service, destination, event = _tcp_syslog_case(monkeypatch)
+    monkeypatch.setattr(svc.asyncio, "open_connection", AsyncMock(side_effect=OSError(111, "Connection refused")))
+
+    with pytest.raises(OSError, match="Connection refused"):
+        await service._send_syslog(destination=destination, event=event)  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_send_syslog_tcp_closes_writer_after_successful_write(monkeypatch):
+    """A healthy TCP write still closes the writer and waits for the close to finish."""
+    service, destination, event = _tcp_syslog_case(monkeypatch)
+    writer = _FakeStreamWriter()
+    monkeypatch.setattr(svc.asyncio, "open_connection", AsyncMock(return_value=(MagicMock(), writer)))
+
+    await service._send_syslog(destination=destination, event=event)  # pylint: disable=protected-access
+
+    assert writer.close_calls == 1
+    assert writer.wait_closed_calls == 1
+    assert writer.transport.aborted is False
+    assert writer.transport.write_buffer.endswith(b"\n")

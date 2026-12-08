@@ -921,9 +921,15 @@ class SIEMExportService:  # pragma: no cover - covered by targeted unit tests an
         if protocol == "tcp":
             reader, writer = await asyncio.open_connection(host, port)
             del reader
-            writer.write(payload.encode("utf-8") + b"\n")
-            await writer.drain()
-            writer.close()
+            try:
+                writer.write(payload.encode("utf-8") + b"\n")
+                await writer.drain()
+            except BaseException:
+                # A graceful close keeps the FD and unsent bytes registered while the peer stalls; abort releases both.
+                writer.transport.abort()
+                raise
+            finally:
+                writer.close()
             await writer.wait_closed()
             return
 
