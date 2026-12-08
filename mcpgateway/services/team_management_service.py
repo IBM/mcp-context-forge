@@ -546,10 +546,17 @@ class TeamManagementService:
             include_admin_stats: Whether to also invalidate admin stats (skip on removal).
         """
         try:
+            # First-Party
+            from mcpgateway.utils.verify_credentials import invalidate_external_identity_cache  # pylint: disable=import-outside-toplevel
+
             self._fire_and_forget(auth_cache.invalidate_team(user_email))
             self._fire_and_forget(auth_cache.invalidate_user_role(user_email, team_id))
             self._fire_and_forget(auth_cache.invalidate_user_teams(user_email))
             self._fire_and_forget(auth_cache.invalidate_team_membership(user_email))
+            # The external identity payload embeds the resolved team list, so a
+            # membership change must evict it or an already-seen OIDC token keeps
+            # stale scopes until the cache TTL expires (issue #7857).
+            self._fire_and_forget(invalidate_external_identity_cache(user_email))
             if include_admin_stats:
                 self._fire_and_forget(admin_stats_cache.invalidate_teams())
         except Exception as cache_error:
@@ -1159,13 +1166,22 @@ class TeamManagementService:
 
             # Invalidate all role caches for this team
             try:
+                # First-Party
+                from mcpgateway.utils.verify_credentials import invalidate_external_identity_cache  # pylint: disable=import-outside-toplevel
+
                 self._fire_and_forget(auth_cache.invalidate_team_roles(team_id))
                 self._fire_and_forget(admin_stats_cache.invalidate_teams())
                 # Also invalidate team cache, teams list cache, and team membership cache for each member
+                member_emails = [membership.user_email for membership in memberships]
                 for membership in memberships:
                     self._fire_and_forget(auth_cache.invalidate_team(membership.user_email))
                     self._fire_and_forget(auth_cache.invalidate_user_teams(membership.user_email))
                     self._fire_and_forget(auth_cache.invalidate_team_membership(membership.user_email))
+                # One batched eviction for every member: the external identity cache
+                # is keyed by token hash, so each candidate entry must be read and
+                # matched by email (issue #7857).
+                if member_emails:
+                    self._fire_and_forget(invalidate_external_identity_cache(member_emails))
             except Exception as cache_error:
                 logger.debug("Failed to invalidate caches on team delete: %s", cache_error)
 
@@ -1478,7 +1494,11 @@ class TeamManagementService:
 
             # Invalidate role cache
             try:
+                # First-Party
+                from mcpgateway.utils.verify_credentials import invalidate_external_identity_cache  # pylint: disable=import-outside-toplevel
+
                 self._fire_and_forget(auth_cache.invalidate_user_role(user_email, team_id))
+                self._fire_and_forget(invalidate_external_identity_cache(user_email))
             except Exception as cache_error:
                 logger.debug("Failed to invalidate cache on role update: %s", cache_error)
 

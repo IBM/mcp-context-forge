@@ -55,6 +55,7 @@ Examples:
 import asyncio
 from base64 import b64decode
 import binascii
+from collections.abc import Iterable
 import hashlib
 import ipaddress
 import json
@@ -635,12 +636,64 @@ def _effective_ttl(token_exp: Optional[int]) -> int:
     return int(ttl)
 
 
-async def invalidate_external_identity_cache() -> None:
-    """Clear the in-memory fallback identity cache (test hook / admin reset).
+async def invalidate_external_identity_cache(user_emails: Optional[Union[str, Iterable[str]]] = None) -> None:
+    """Evict cached external identity payloads from Redis and the in-memory fallback.
 
-    Redis entries expire by their own TTL; this clears only the local map.
+    The cache key is a token hash, so an entry is tied to a user only by the
+    ``email``/``sub`` field inside its payload. A targeted eviction therefore
+    reads each candidate payload and compares that field. With Redis enabled,
+    this costs one SCAN over the identity prefix and one GET per candidate key;
+    call it only on a security-relevant change, not per request.
+
+    Args:
+        user_emails: A user email, an iterable of user emails, or None to evict
+            every cached external identity.
     """
-    _external_identity_cache.clear()
+    if user_emails is None:
+        targets: Optional[set[str]] = None
+    elif isinstance(user_emails, str):
+        targets = {user_emails.strip().lower()}
+    else:
+        targets = {email.strip().lower() for email in user_emails if email}
+
+    if targets is None:
+        _external_identity_cache.clear()
+    else:
+        for token_hash, (payload, _expires_at) in list(_external_identity_cache.items()):
+            if _identity_email(payload) in targets:
+                _external_identity_cache.pop(token_hash, None)
+
+    redis = await get_redis_client()
+    if redis is None:
+        return
+    try:
+        async for key in redis.scan_iter(match=_EXTERNAL_IDENTITY_REDIS_PREFIX + "*"):
+            if targets is None:
+                await redis.delete(key)
+                continue
+            raw = await redis.get(key)
+            if raw is None:
+                continue
+            try:
+                cached_payload = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(cached_payload, dict) and _identity_email(cached_payload) in targets:
+                await redis.delete(key)
+    except Exception as exc:  # noqa: BLE001 - best-effort cache eviction, never fail the mutation on Redis errors
+        logger.warning("External identity cache Redis eviction failed: %s", exc)
+
+
+def _identity_email(payload: dict) -> str:
+    """Return the normalized user email embedded in a cached identity payload.
+
+    Args:
+        payload: Cached identity payload.
+
+    Returns:
+        Lowercase email, or an empty string when the payload carries none.
+    """
+    return str(payload.get("email") or payload.get("sub") or "").strip().lower()
 
 
 async def _external_identity_cache_get(token_hash: str) -> Optional[dict]:
