@@ -36,6 +36,7 @@ violation/on_error handling are untouched.
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import json
 import logging
 import math
 from typing import Any, Optional
@@ -697,6 +698,13 @@ def _per_control_attributes(hook: str, rec: Any, denial_details: Optional[dict[s
             if safe_keys:
                 joined = ",".join(safe_keys)
                 attrs["cpex.control.config.keys"] = _safe_str(joined, _MAX_CONFIG_KEYS_JOINED_LEN)
+        # What the control found, as subtype codes such as ["hap","aws_access_key_id"];
+        # same key and JSON-array format as agent controls. Left off when it found nothing.
+        detections = getattr(rec, "detections", None)
+        if detections:
+            safe_detections = [s for d in detections[:_MAX_CONFIG_KEYS] if (s := _sanitize_config_key(d)) is not None]
+            if safe_detections:
+                attrs["controls.detections"] = json.dumps(safe_detections)
         if denial_details:
             for key, value in denial_details.items():
                 attrs[f"cpex.control.result.{key}"] = value
