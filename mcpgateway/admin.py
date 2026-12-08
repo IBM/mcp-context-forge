@@ -18317,9 +18317,7 @@ async def _authorized_a2a_binding_teams(request: Request, db: Session, user: dic
     return {team for team in sorted(teams) if await check_admin_a2a_binding_permission(user, team, db=db, request=request)}
 
 
-async def _render_a2a_plugin_bindings_partial(
-    request: Request, db: Session, user: dict[str, Any], allowed_teams: Optional[set[str]], team_id: Optional[str] = None
-) -> HTMLResponse:
+async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, user: dict[str, Any], allowed_teams: Optional[set[str]], team_id: Optional[str] = None) -> HTMLResponse:
     """Render the authorized binding rows and form choices.
 
     Args:
@@ -18426,8 +18424,10 @@ async def admin_create_a2a_plugin_binding(
             )
 
         caller_email = get_user_email(user)
-        if allowed_teams is not None and binding_request.agent_name != "*" and (team_id, binding_request.agent_name) not in visible_a2a_binding_targets(
-            db, allowed_teams, caller_email, binding_request.agent_name
+        if (
+            allowed_teams is not None
+            and binding_request.agent_name != "*"
+            and (team_id, binding_request.agent_name) not in visible_a2a_binding_targets(db, allowed_teams, caller_email, binding_request.agent_name)
         ):
             raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         service = A2AAgentPluginBindingService()

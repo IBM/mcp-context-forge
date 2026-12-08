@@ -1015,9 +1015,7 @@ async def check_admin_a2a_binding_permission(user_context: dict[str, Any], team_
     if plugin_decision is not None:
         return plugin_decision
 
-    return await PermissionService(db).check_a2a_binding_permission(
-        get_user_id(user_context), team_id, teams, ip_address=user_context.get("ip_address"), user_agent=user_context.get("user_agent")
-    )
+    return await PermissionService(db).check_a2a_binding_permission(get_user_id(user_context), team_id, teams, ip_address=user_context.get("ip_address"), user_agent=user_context.get("user_agent"))
 
 
 def require_permission(permission: str, resource_type: Optional[str] = None, allow_admin_bypass: bool = True, global_only: bool = False):
@@ -1360,7 +1358,7 @@ class PermissionChecker:
                     resource_type=resource_type,
                     team_id=team_id,
                     token_teams=self.user_context.get("token_teams"),
-                token_use=self.user_context.get("token_use"),
+                    token_use=self.user_context.get("token_use"),
                     ip_address=self.user_context.get("ip_address"),
                     user_agent=self.user_context.get("user_agent"),
                 ):
@@ -1376,7 +1374,7 @@ class PermissionChecker:
                     resource_type=resource_type,
                     team_id=team_id,
                     token_teams=self.user_context.get("token_teams"),
-                token_use=self.user_context.get("token_use"),
+                    token_use=self.user_context.get("token_use"),
                     ip_address=self.user_context.get("ip_address"),
                     user_agent=self.user_context.get("user_agent"),
                 ):

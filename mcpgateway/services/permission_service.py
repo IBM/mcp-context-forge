@@ -170,8 +170,15 @@ class PermissionService:
                 team_id, check_any_team = None, False
 
             return await self._check_role_permission(
-                user_email, permission, team_id, token_teams, check_any_team,
-                resource_type=resource_type, resource_id=resource_id, ip_address=ip_address, user_agent=user_agent,
+                user_email,
+                permission,
+                team_id,
+                token_teams,
+                check_any_team,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                ip_address=ip_address,
+                user_agent=user_agent,
             )
 
         except Exception as e:
@@ -204,7 +211,13 @@ class PermissionService:
             return False
         try:
             return await self._check_role_permission(
-                user_email, Permissions.ADMIN_PLUGINS, team_id, [team_id], False, ip_address=ip_address, user_agent=user_agent,
+                user_email,
+                Permissions.ADMIN_PLUGINS,
+                team_id,
+                [team_id],
+                False,
+                ip_address=ip_address,
+                user_agent=user_agent,
             )
         except Exception:
             logger.exception("Could not check the Admin UI binding permission")

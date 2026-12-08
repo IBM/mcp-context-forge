@@ -404,10 +404,7 @@ class A2AAgentPluginBindingService:
             A2AAgentPluginBindingForbiddenError: If the target changes or becomes ineligible.
         """
         binding = db.scalar(
-            select(A2AAgentPluginBinding)
-            .where(A2AAgentPluginBinding.id == target.id, A2AAgentPluginBinding.team_id.in_(allowed_teams))
-            .with_for_update()
-            .execution_options(populate_existing=True)
+            select(A2AAgentPluginBinding).where(A2AAgentPluginBinding.id == target.id, A2AAgentPluginBinding.team_id.in_(allowed_teams)).with_for_update().execution_options(populate_existing=True)
         )
         if binding is None or A2ABindingTarget(binding.id, binding.team_id, binding.agent_name) != target:
             raise A2AAgentPluginBindingForbiddenError("The binding target changed.")
