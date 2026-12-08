@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 import json
 import time
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 import uuid
 
@@ -65,7 +65,19 @@ from mcpgateway.schemas import (
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.a2a_protocol import (
+    aggregate_a2a_stream,
+    dump_agent_skills,
+    format_sse_frame,
+    get_agent_skills,
+    is_event_stream,
+    is_terminal_task_state,
+    is_v1_a2a_protocol,
+    parse_sse_events,
+    prepare_a2a_invocation,
+    prepare_pinned_a2a_invocation,
+    resolve_a2a_headers,
+)
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
@@ -292,6 +304,67 @@ def _jsonrpc_error_message(response: Any) -> Optional[str]:
     elif isinstance(error, str):
         detail = error
     return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
+
+
+def _decode_a2a_response(http_response: Any, request_data: Any, protocol_version: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Decode the body of an A2A agent response.
+
+    A2A agents answer a streaming method with ``text/event-stream``, which ``.json()``
+    cannot read: the gateway reported the body decode failure (JSON-RPC ``-32603``)
+    instead of the agent's answer. An event-stream body is therefore folded into a
+    single JSON-RPC envelope, so the rest of ``invoke_agent`` handles it exactly as it
+    handles a plain JSON reply.
+
+    Args:
+        http_response: The buffered response from the agent.
+        request_data: JSON-RPC request body that produced the reply.
+        protocol_version: Negotiated A2A version of the outbound request.
+
+    Returns:
+        Tuple of (decoded body, raw body text).
+
+    Raises:
+        A2AAgentError: If the agent answered with an event stream that carried no events.
+    """
+    if not is_event_stream(http_response.headers.get("content-type")):
+        return http_response.json(), http_response.text
+
+    events = parse_sse_events(http_response.text.splitlines())
+    if not events:
+        raise A2AAgentError("A2A agent returned an event stream without any events")
+    return aggregate_a2a_stream(events, request_id=(request_data or {}).get("id", 1), protocol_version=protocol_version), http_response.text
+
+
+@dataclass(frozen=True)
+class _BufferedA2AResponse:
+    """A response body accumulated while it was relayed to the client.
+
+    ``invoke_agent`` decodes every agent reply with :func:`_decode_a2a_response`,
+    which expects the ``httpx.Response`` shape. When the reply is relayed to the
+    client as it arrives there is no ``httpx.Response`` left to decode, so the
+    collected body is wrapped in this minimal stand-in and both paths share one
+    decoder.
+
+    Attributes:
+        status_code: HTTP status the agent answered with.
+        headers: Response headers, lowercased as ``httpx`` normalizes them.
+        text: The complete body, decoded as UTF-8.
+    """
+
+    status_code: int
+    headers: Mapping[str, str]
+    text: str
+
+    def json(self) -> Any:
+        """Decode the accumulated body as JSON.
+
+        Returns:
+            Any: The decoded body.
+
+        Raises:
+            json.JSONDecodeError: If the body is not JSON.
+        """
+        return json.loads(self.text)
 
 
 def _is_jwt_token(token: str) -> bool:
@@ -3517,6 +3590,51 @@ class A2AAgentService(BaseService):
             logger.error("Unexpected error testing A2A agent %s: %s", log_agent_id, SecurityValidator.sanitize_log_message(str(e)))
             return self._test_failure(500, unexpected_error_detail(e), "internal_error", agent_id)
 
+    async def _invoke_agent_streaming(
+        self,
+        pinned: Any,
+        prepared: Any,
+        stream_sink: Callable[[bytes], Awaitable[None]],
+    ) -> _BufferedA2AResponse:
+        """POST to an agent and relay its reply to ``stream_sink`` as it arrives.
+
+        The reply is forwarded chunk by chunk so the client sees the agent's own
+        pacing instead of waiting for the whole answer. A reply that is not an
+        event stream has nothing to stream, so it is delivered as a single frame
+        once complete. Either way the body is collected and returned, so the
+        caller decodes it, persists the task and records metrics exactly as it
+        does for a buffered reply.
+
+        Args:
+            pinned: The pinned invocation (URL, headers, extensions) to POST to.
+            prepared: The prepared invocation carrying the JSON-RPC request body.
+            stream_sink: Coroutine called with each chunk to send to the client.
+
+        Returns:
+            _BufferedA2AResponse: The accumulated reply.
+        """
+        chunks: List[bytes] = []
+        async with get_isolated_http_client(follow_redirects=False) as client:
+            async with client.stream("POST", pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions) as response:
+                status_code = response.status_code
+                headers = dict(response.headers)
+                if is_event_stream(headers.get("content-type")):
+                    # Streaming agent: forward each chunk verbatim, so the client
+                    # receives the agent's own framing and timing.
+                    async for chunk in response.aiter_bytes():
+                        if not chunk:
+                            continue
+                        chunks.append(chunk)
+                        await stream_sink(chunk)
+                else:
+                    # A single JSON reply has nothing to stream, but it is still
+                    # delivered on the stream so the client's reader sees one
+                    # well-formed event rather than a bare JSON body.
+                    body = await response.aread()
+                    chunks.append(body)
+                    await stream_sink(format_sse_frame(json.loads(body)))
+        return _BufferedA2AResponse(status_code=status_code, headers=headers, text=b"".join(chunks).decode("utf-8", "replace"))
+
     async def invoke_agent(
         self,
         db: Session,
@@ -3532,6 +3650,7 @@ class A2AAgentService(BaseService):
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
+        stream_sink: Optional[Callable[[bytes], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
         """Invoke an A2A agent by name or ID (UUID/UAID).
 
@@ -3554,6 +3673,9 @@ class A2AAgentService(BaseService):
             bearer_token: Bearer token to forward for RBAC enforcement in cross-gateway calls.
             content_type: Content-Type of the inbound request (for plugin context).
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
+            stream_sink: Optional coroutine that receives the agent's reply as it
+                arrives. When omitted the reply is buffered before it is decoded,
+                which is the behaviour every non-streaming caller relies on.
 
         Returns:
             Agent response.
@@ -3950,11 +4072,15 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError(error_message) from validation_error
 
                 # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-                async with get_isolated_http_client(follow_redirects=False) as client:
-                    http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                if stream_sink is None:
+                    async with get_isolated_http_client(follow_redirects=False) as client:
+                        http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                else:
+                    # Relay the reply to the client while it is produced; the body
+                    # is collected and decoded below exactly as a buffered one.
+                    http_response = await self._invoke_agent_streaming(pinned, prepared, stream_sink)
                 status_code = http_response.status_code
-                response_json = http_response.json() if status_code == 200 else None
-                response_text = http_response.text
+                response_json, response_text = (None, http_response.text) if status_code != 200 else _decode_a2a_response(http_response, prepared.request_data, agent_protocol_version)
 
                 call_duration_ms = (datetime.now(timezone.utc) - call_start_time).total_seconds() * 1000
 

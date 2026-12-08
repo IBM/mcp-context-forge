@@ -16,7 +16,7 @@ Tests cover Issue #3620 - Non-Standard Request Format:
 # Standard
 import base64
 from datetime import datetime, timezone
-from typing import Any, Dict
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
@@ -26,7 +26,6 @@ from fastapi.testclient import TestClient
 import pytest
 
 # First-Party
-from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.main import app
 
 
@@ -617,7 +616,7 @@ class TestJSONRPCPassthroughGovernance:
         def custom_getattr(obj, name, default=None):
             if name == "bearer_token":
                 return None
-            return object.__getattribute__(obj, name) if hasattr(obj, name) else default
+            return getattr(obj, name, default)
 
         mock_getattr.side_effect = custom_getattr
 
@@ -1681,3 +1680,168 @@ class TestRequestContextCompleteContext:
         assert context["bearer_token"] == jwt_token
         assert context["content_type"] == "application/json"
         assert isinstance(context["request_headers"], dict)
+
+
+class TestJSONRPCStreamingRelay:
+    """A streaming method is relayed to the client instead of being buffered."""
+
+    @pytest.fixture
+    def stream_db(self):
+        """Replace the relay's own database session with a no-op context manager.
+
+        The relay opens a session of its own because the request-scoped one is
+        closed as soon as the route returns the streaming response.
+        """
+        # Standard
+        from contextlib import nullcontext
+
+        with patch("mcpgateway.main.fresh_db_session", lambda: nullcontext(MagicMock())):
+            yield
+
+    @staticmethod
+    def _body(method="message/stream"):
+        """Build a JSON-RPC request body for the given method.
+
+        Args:
+            method: The JSON-RPC method to invoke.
+
+        Returns:
+            Dict[str, Any]: The request body.
+        """
+        return {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"message": {"messageId": "msg-1", "role": "ROLE_USER", "parts": [{"text": "Hello"}]}},
+            "id": 1,
+        }
+
+    def test_streaming_method_is_relayed_as_an_event_stream(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """The agent's frames reach the client as an event stream, in order."""
+        frames = [
+            b'data: {"kind":"status-update","taskId":"t-1","status":{"state":"working"}}\n\n',
+            b'data: {"kind":"artifact-update","taskId":"t-1","artifact":{"artifactId":"a-1","parts":[{"kind":"text","text":"Hello"}]}}\n\n',
+            b'data: {"kind":"status-update","taskId":"t-1","status":{"state":"completed"},"final":true}\n\n',
+        ]
+        seen_sinks = []
+
+        async def fake_invoke_agent(db, agent_name, body, interaction_type=None, stream_sink=None, **kwargs):  # pylint: disable=unused-argument
+            seen_sinks.append(stream_sink)
+            for frame in frames:
+                await stream_sink(frame)
+
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=fake_invoke_agent)
+
+        client = TestClient(app)
+        response = client.post("/a2a/test-agent/jsonrpc", json=self._body(), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers["content-type"].startswith("text/event-stream")
+        # The frames are relayed verbatim, so the client sees the agent's own framing.
+        assert response.content == b"".join(frames)
+        # The invocation is driven through a sink rather than a buffered return value.
+        assert seen_sinks and seen_sinks[0] is not None
+
+    def test_accept_json_opts_out_of_streaming(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """A client that cannot read SSE asks for the single JSON body instead."""
+        mock_a2a_service.invoke_agent = AsyncMock(return_value={"jsonrpc": "2.0", "result": {"taskId": "t-1"}, "id": 1})
+
+        client = TestClient(app)
+        response = client.post(
+            "/a2a/test-agent/jsonrpc",
+            json=self._body(),
+            headers={**auth_headers, "Accept": "application/json"},
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json()["result"] == {"taskId": "t-1"}
+
+    def test_non_streaming_method_is_unaffected(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """A method that answers with one body still returns one body."""
+        mock_a2a_service.invoke_agent = AsyncMock(return_value={"jsonrpc": "2.0", "result": {"taskId": "t-1"}, "id": 1})
+
+        client = TestClient(app)
+        response = client.post("/a2a/test-agent/jsonrpc", json=self._body("message/send"), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json()["result"] == {"taskId": "t-1"}
+
+    def test_accept_event_stream_does_not_stream_a_non_streaming_method(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """The method decides whether to stream; ``Accept`` only decides how.
+
+        A client that sends ``Accept: text/event-stream`` with ``message/send``
+        must still get the single JSON body the method is defined to return.
+        Answering it with SSE would hand that client a body it cannot parse.
+        """
+        mock_a2a_service.invoke_agent = AsyncMock(return_value={"jsonrpc": "2.0", "result": {"taskId": "t-1"}, "id": 1})
+
+        client = TestClient(app)
+        response = client.post(
+            "/a2a/test-agent/jsonrpc",
+            json=self._body("message/send"),
+            headers={**auth_headers, "Accept": "text/event-stream"},
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json()["result"] == {"taskId": "t-1"}
+
+    def test_agent_error_is_reported_in_band(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """A failure after the headers are sent becomes a JSON-RPC error frame."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2AAgentError
+
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=A2AAgentError("agent exploded"))
+
+        client = TestClient(app)
+        response = client.post("/a2a/test-agent/jsonrpc", json=self._body(), headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers["content-type"].startswith("text/event-stream")
+        payload = json.loads(response.content[len(b"data: ") :])
+        assert payload["error"] == {"code": -32603, "message": "agent exploded"}
+        assert payload["id"] == 1
+
+    def test_missing_agent_is_reported_in_band(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """An unknown agent is reported with the A2A not-found code."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2AAgentNotFoundError
+
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=A2AAgentNotFoundError("no such agent"))
+
+        client = TestClient(app)
+        response = client.post("/a2a/test-agent/jsonrpc", json=self._body(), headers=auth_headers)
+
+        payload = json.loads(response.content[len(b"data: ") :])
+        assert payload["error"]["code"] == -32001
+
+    def test_unexpected_error_does_not_leak_details(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """An unexpected failure is reported without exposing its message."""
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=RuntimeError("secret internal detail"))
+
+        client = TestClient(app)
+        response = client.post("/a2a/test-agent/jsonrpc", json=self._body(), headers=auth_headers)
+
+        payload = json.loads(response.content[len(b"data: ") :])
+        assert payload["error"] == {"code": -32603, "message": "Internal server error"}
+        assert "secret" not in response.text
+
+    def test_keepalive_is_sent_while_the_agent_is_quiet(self, mock_a2a_service, mock_auth, auth_headers, stream_db):
+        """A comment frame keeps an idle connection alive mid-answer."""
+        # Standard
+        import asyncio
+
+        async def slow_invoke_agent(db, agent_name, body, interaction_type=None, stream_sink=None, **kwargs):  # pylint: disable=unused-argument
+            await asyncio.sleep(0.15)
+            await stream_sink(b'data: {"kind":"status-update","final":true}\n\n')
+
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=slow_invoke_agent)
+
+        with patch("mcpgateway.main._A2A_STREAM_KEEPALIVE_SECONDS", 0.01):
+            client = TestClient(app)
+            response = client.post("/a2a/test-agent/jsonrpc", json=self._body(), headers=auth_headers)
+
+        assert b": keepalive\n\n" in response.content
+        # The keep-alives are comments, so the answer itself is still the last frame.
+        assert response.content.endswith(b'data: {"kind":"status-update","final":true}\n\n')

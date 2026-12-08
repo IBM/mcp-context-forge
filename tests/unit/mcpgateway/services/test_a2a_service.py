@@ -6516,6 +6516,7 @@ class TestCrossGatewayRoutingCoverage:
         class FakeResponse:
             status_code = 200
             text = "{}"
+            headers = {"content-type": "application/json"}
 
             def json(self):
                 return {"result": "ok"}
@@ -7467,3 +7468,347 @@ class TestListAgentsForUserTypeValidation:
             # Should call get_user_teams with empty string
             mock_team_service.return_value.get_user_teams.assert_called_once_with("")
             assert result == []
+
+
+class TestInvokeAgentEventStream:
+    """A2A agents answer streaming methods with ``text/event-stream``.
+
+    The gateway decoded every reply with ``response.json()``, so a streaming agent's
+    answer was discarded and replaced by a JSON-RPC body-decode error (issue #6277).
+    These tests exercise ``invoke_agent`` itself, so the fix is covered at the seam
+    where the content type of the agent reply actually matters.
+    """
+
+    @pytest.fixture
+    def service(self):
+        """Create A2AAgentService instance."""
+        return A2AAgentService()
+
+    @pytest.fixture
+    def mock_db(self):
+        """Create mock database session."""
+        db = MagicMock(spec=Session)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        db.execute.return_value = result
+        return db
+
+    def _route_to_agent(self, mock_db, monkeypatch, *, content_type: str, text: str, protocol_version: str = "0.3") -> None:
+        """Point the isolated HTTP client and the agent lookup at a canned reply.
+
+        Args:
+            mock_db: Mock database session to resolve the agent name through.
+            monkeypatch: pytest monkeypatch for the client and agent lookups.
+            content_type: ``Content-Type`` the agent replies with.
+            text: Raw reply body.
+            protocol_version: Protocol version registered for the agent.
+        """
+        # First-Party
+        from mcpgateway.services import a2a_service as a2a_service_module  # pylint: disable=import-outside-toplevel
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-type": content_type}
+
+            def __init__(self, body):
+                self.text = body
+
+            def json(self):
+                return json.loads(self.text)
+
+        class FakeClient:
+            async def post(self, url, json=None, headers=None, extensions=None):  # pylint: disable=redefined-outer-name,unused-argument
+                return FakeResponse(text)
+
+        async def mock_get_http_client():
+            return FakeClient()
+
+        agent = MagicMock()
+        agent.id = "agent-id-streaming"
+        agent.name = "streaming-agent"
+        agent.endpoint_url = "https://agent.example.com/a2a"
+        agent.agent_type = "jsonrpc"
+        agent.protocol_version = protocol_version
+        agent.auth_type = None
+        agent.auth_value = None
+        agent.auth_query_params = None
+        agent.enabled = True
+        agent.visibility = "public"
+        agent.owner_email = None
+        agent.team_id = None
+        agent.tags = []
+        agent.uaid = None
+        agent.uaid_native_id = None
+
+        lookup = MagicMock()
+        lookup.scalar_one_or_none.return_value = agent.id
+        mock_db.execute.return_value = lookup
+        monkeypatch.setattr("mcpgateway.services.http_client_service.get_http_client", mock_get_http_client)
+        monkeypatch.setattr(a2a_service_module, "get_for_update", lambda db, model, pk: agent)
+
+    async def test_streaming_agent_answer_is_aggregated(self, service, mock_db, monkeypatch):
+        """Artifact deltas over an event stream arrive as one completed task."""
+        self._route_to_agent(
+            mock_db,
+            monkeypatch,
+            content_type="text/event-stream",
+            text=(
+                'data: {"kind":"status-update","taskId":"t-1","contextId":"c-1","status":{"state":"working"}}\n\n'
+                'data: {"kind":"artifact-update","taskId":"t-1","artifact":{"artifactId":"a-1","parts":[{"kind":"text","text":"Hello"}],"append":true}}\n\n'
+                'data: {"kind":"artifact-update","taskId":"t-1","artifact":{"artifactId":"a-1","parts":[{"kind":"text","text":" world"}],"append":true}}\n\n'
+                'data: {"kind":"status-update","taskId":"t-1","status":{"state":"completed"}}\n\n'
+            ),
+        )
+
+        result = await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+        task = result["result"]
+        assert task["id"] == "t-1"
+        assert task["contextId"] == "c-1"
+        assert task["status"]["state"] == "completed"
+        assert "".join(part["text"] for part in task["artifacts"][0]["parts"]) == "Hello world"
+
+    async def test_keep_alive_comments_do_not_break_the_stream(self, service, mock_db, monkeypatch):
+        """SSE keep-alives are comments and carry no payload."""
+        self._route_to_agent(
+            mock_db,
+            monkeypatch,
+            content_type="text/event-stream; charset=utf-8",
+            text=(":\n\n" 'data: {"kind":"status-update","taskId":"t-1","status":{"state":"working"}}\n\n' ":\n\n" 'data: {"kind":"status-update","taskId":"t-1","status":{"state":"completed"}}\n\n'),
+        )
+
+        result = await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+        assert result["result"]["status"]["state"] == "completed"
+
+    async def test_v1_stream_events_are_normalized_to_the_registered_version(self, service, mock_db, monkeypatch):
+        """A 1.0 agent wraps each event, and the reply is returned in 1.0 shape."""
+        self._route_to_agent(
+            mock_db,
+            monkeypatch,
+            content_type="text/event-stream",
+            protocol_version="1.0",
+            text=(
+                'data: {"statusUpdate":{"taskId":"t-9","status":{"state":"TASK_STATE_WORKING"}}}\n\n'
+                'data: {"artifactUpdate":{"taskId":"t-9","artifact":{"artifactId":"a-1","parts":[{"text":" streamed "}]}}}\n\n'
+                'data: {"statusUpdate":{"taskId":"t-9","status":{"state":"TASK_STATE_COMPLETED"}}}\n\n'
+            ),
+        )
+
+        result = await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+        # A 1.x SendMessageResponse is a oneof, so the aggregated task is wrapped
+        # the same way the non-streaming path wraps it.
+        assert list(result["result"]) == ["task"]
+        task = result["result"]["task"]
+        assert task["id"] == "t-9"
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert task["artifacts"][0]["parts"][0]["text"] == " streamed "
+
+    async def test_json_reply_still_decodes_as_before(self, service, mock_db, monkeypatch):
+        """Non-streaming agents are unaffected by the event-stream handling."""
+        self._route_to_agent(mock_db, monkeypatch, content_type="application/json", text='{"jsonrpc":"2.0","result":{"ok":true},"id":1}')
+
+        result = await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+        assert result["result"] == {"ok": True}
+
+    async def test_malformed_json_body_still_fails_loudly(self, service, mock_db, monkeypatch):
+        """A 200 that is not JSON and not an event stream remains an error."""
+        self._route_to_agent(mock_db, monkeypatch, content_type="application/json", text="agent said no")
+
+        with pytest.raises(A2AAgentError, match="Failed to invoke A2A agent"):
+            await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+    async def test_event_stream_without_events_is_reported_as_an_error(self, service, mock_db, monkeypatch):
+        """A stream that closes without a single event is not a successful answer."""
+        self._route_to_agent(mock_db, monkeypatch, content_type="text/event-stream", text=": keep-alive\n\n")
+
+        with pytest.raises(A2AAgentError, match="without any events"):
+            await service.invoke_agent(db=mock_db, agent_name="streaming-agent", parameters={"query": "hi"}, interaction_type="query")
+
+
+class TestInvokeAgentStreamRelay:
+    """The agent's reply reaches the client while the agent is still producing it."""
+
+    @pytest.fixture
+    def service(self):
+        """Create a fresh A2A service."""
+        return A2AAgentService()
+
+    @pytest.fixture
+    def mock_db(self):
+        """Create a mock database session."""
+        db = MagicMock(spec=Session)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        db.execute.return_value = result
+        return db
+
+    def _route_to_agent(self, mock_db, monkeypatch, *, content_type, chunks, delivered=None):
+        """Point the isolated HTTP client and the agent lookup at a canned reply.
+
+        Args:
+            mock_db: Mock database session to resolve the agent name through.
+            monkeypatch: pytest monkeypatch for the client and agent lookups.
+            content_type: ``Content-Type`` the agent replies with.
+            chunks: Reply body, split into the chunks the agent sends.
+            delivered: Optional list the fake transport records sink calls into,
+                so a chunk can assert that earlier chunks already arrived.
+        """
+        # Standard
+        from contextlib import asynccontextmanager  # pylint: disable=import-outside-toplevel
+
+        # First-Party
+        from mcpgateway.services import a2a_service as a2a_service_module  # pylint: disable=import-outside-toplevel
+
+        class FakeStreamResponse:
+            status_code = 200
+            headers = {"content-type": content_type}
+
+            async def aiter_bytes(self):
+                """Yield the reply one chunk at a time, as the agent sends it."""
+                for index, chunk in enumerate(chunks):
+                    if index and delivered is not None:
+                        # Everything before this chunk must already have reached
+                        # the client; otherwise the reply was buffered.
+                        assert delivered == list(chunks[:index])
+                    yield chunk
+
+            async def aread(self):
+                """Return the whole reply at once, for a non-streaming agent."""
+                return b"".join(chunks)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+        class FakeClient:
+            async def post(self, url, json=None, headers=None, extensions=None):  # pylint: disable=redefined-outer-name,unused-argument
+                raise AssertionError("a buffered POST must not be used when a stream sink is given")
+
+            def stream(self, method, url, json=None, headers=None, extensions=None):  # pylint: disable=redefined-outer-name,unused-argument
+                return FakeStreamResponse()
+
+        @asynccontextmanager
+        async def fake_isolated_client(**kwargs):  # pylint: disable=unused-argument
+            yield FakeClient()
+
+        agent = MagicMock()
+        agent.id = "agent-id-relay"
+        agent.name = "relay-agent"
+        agent.endpoint_url = "https://agent.example.com/a2a"
+        agent.agent_type = "jsonrpc"
+        agent.protocol_version = "0.3"
+        agent.auth_type = None
+        agent.auth_value = None
+        agent.auth_query_params = None
+        agent.enabled = True
+        agent.visibility = "public"
+        agent.owner_email = None
+        agent.team_id = None
+        agent.tags = []
+        agent.uaid = None
+        agent.uaid_native_id = None
+
+        lookup = MagicMock()
+        lookup.scalar_one_or_none.return_value = agent.id
+        mock_db.execute.return_value = lookup
+        monkeypatch.setattr(a2a_service_module, "get_isolated_http_client", fake_isolated_client)
+        monkeypatch.setattr(a2a_service_module, "get_for_update", lambda db, model, pk: agent)
+
+    async def test_agent_chunks_reach_the_sink_as_they_are_produced(self, service, mock_db, monkeypatch):
+        """Each chunk is handed to the sink before the agent sends the next one."""
+        chunks = [
+            b'data: {"kind":"status-update","taskId":"t-1","status":{"state":"working"}}\n\n',
+            b'data: {"kind":"artifact-update","taskId":"t-1","artifact":{"artifactId":"a-1","parts":[{"kind":"text","text":"Hello"}]}}\n\n',
+            b'data: {"kind":"status-update","taskId":"t-1","status":{"state":"completed"}}\n\n',
+        ]
+        delivered = []
+        self._route_to_agent(mock_db, monkeypatch, content_type="text/event-stream", chunks=chunks, delivered=delivered)
+
+        async def sink(chunk):
+            delivered.append(chunk)
+
+        result = await service.invoke_agent(db=mock_db, agent_name="relay-agent", parameters={"query": "hi"}, interaction_type="query", stream_sink=sink)
+
+        # Frames are relayed verbatim, so the client sees the agent's own framing.
+        assert delivered == chunks
+        # The reply is still aggregated, so task persistence and metrics are unchanged.
+        assert result["result"]["id"] == "t-1"
+        assert result["result"]["status"]["state"] == "completed"
+
+    async def test_json_reply_is_delivered_as_one_frame(self, service, mock_db, monkeypatch):
+        """An agent that answers with one JSON body still yields one SSE frame."""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"taskId": "t-2", "status": {"state": "completed"}}}).encode()
+        self._route_to_agent(mock_db, monkeypatch, content_type="application/json", chunks=[body])
+
+        delivered = []
+
+        async def sink(chunk):
+            delivered.append(chunk)
+
+        await service.invoke_agent(db=mock_db, agent_name="relay-agent", parameters={"query": "hi"}, interaction_type="query", stream_sink=sink)
+
+        assert len(delivered) == 1
+        assert delivered[0].startswith(b"data: ")
+        assert delivered[0].endswith(b"\n\n")
+        assert json.loads(delivered[0][len(b"data: ") :])["result"]["taskId"] == "t-2"
+
+    async def test_sink_is_optional_and_the_buffered_path_is_unchanged(self, service, mock_db, monkeypatch):
+        """Without a sink the reply is buffered, so non-streaming callers are unaffected."""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"taskId": "t-3", "status": {"state": "completed"}}}).encode()
+
+        # Standard
+        from contextlib import asynccontextmanager  # pylint: disable=import-outside-toplevel
+
+        # First-Party
+        from mcpgateway.services import a2a_service as a2a_service_module  # pylint: disable=import-outside-toplevel
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = body.decode()
+
+            def json(self):
+                return json.loads(self.text)
+
+        class FakeClient:
+            async def post(self, url, json=None, headers=None, extensions=None):  # pylint: disable=redefined-outer-name,unused-argument
+                return FakeResponse()
+
+            def stream(self, *args, **kwargs):  # pylint: disable=unused-argument
+                raise AssertionError("the buffered path must not open a stream")
+
+        @asynccontextmanager
+        async def fake_isolated_client(**kwargs):  # pylint: disable=unused-argument
+            yield FakeClient()
+
+        agent = MagicMock()
+        agent.id = "agent-id-buffered"
+        agent.name = "buffered-agent"
+        agent.endpoint_url = "https://agent.example.com/a2a"
+        agent.agent_type = "jsonrpc"
+        agent.protocol_version = "0.3"
+        agent.auth_type = None
+        agent.auth_value = None
+        agent.auth_query_params = None
+        agent.enabled = True
+        agent.visibility = "public"
+        agent.owner_email = None
+        agent.team_id = None
+        agent.tags = []
+        agent.uaid = None
+        agent.uaid_native_id = None
+
+        lookup = MagicMock()
+        lookup.scalar_one_or_none.return_value = agent.id
+        mock_db.execute.return_value = lookup
+        monkeypatch.setattr(a2a_service_module, "get_isolated_http_client", fake_isolated_client)
+        monkeypatch.setattr(a2a_service_module, "get_for_update", lambda db, model, pk: agent)
+
+        result = await service.invoke_agent(db=mock_db, agent_name="buffered-agent", parameters={"query": "hi"}, interaction_type="query")
+
+        assert result["result"]["taskId"] == "t-3"
