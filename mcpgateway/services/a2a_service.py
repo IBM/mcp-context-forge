@@ -899,6 +899,35 @@ class A2AAgentService(BaseService):
 
         return {team.id: team.name for team in teams}
 
+    # SQLite and some other dialects cap bound parameters; chunk large IN lists.
+    CARD_VERSION_IN_CHUNK = 500
+
+    def batch_get_card_versions(self, db: Session, agent_ids: List[str]) -> Dict[str, int]:
+        """Return the highest stored Agent Card version for each agent.
+
+        The version is the maximum across every stored kind (public and extended)
+        and status. Agents with no stored card are omitted from the result.
+        Callers treat a missing key as null. Large ID lists are queried in chunks
+        so a single IN clause does not exceed database parameter limits.
+
+        Args:
+            db (Session): Database session for querying stored cards.
+            agent_ids (List[str]): Agent IDs to look up.
+
+        Returns:
+            Dict[str, int]: Mapping of agent_id -> highest card version.
+        """
+        if not agent_ids:
+            return {}
+
+        versions: Dict[str, int] = {}
+        chunk_size = self.CARD_VERSION_IN_CHUNK
+        for offset in range(0, len(agent_ids), chunk_size):
+            chunk = agent_ids[offset : offset + chunk_size]
+            rows = db.query(A2AAgentCard.a2a_agent_id, func.max(A2AAgentCard.version)).filter(A2AAgentCard.a2a_agent_id.in_(chunk)).group_by(A2AAgentCard.a2a_agent_id).all()
+            versions.update(rows)
+        return versions
+
     async def _check_agent_access(
         self,
         db: Session,
@@ -1671,7 +1700,13 @@ class A2AAgentService(BaseService):
         # A public card endpoint ignores credentials, so sending them proves nothing. Only an extended card request
         # that the agent accepted shows that the stored credential is valid.
         credential_checked = payload.base_url is None and bool(checked_url) and self._card_credentials(agent, checked_url) is not None and fetched.extended_outcome == "found"
-        return self._record_card_check(db, agent_id, fetched, latest.version if latest is not None else None, credential_checked)
+        result = self._record_card_check(db, agent_id, fetched, latest.version if latest is not None else None, credential_checked)
+        try:
+            cache = _get_registry_cache()
+            await cache.invalidate_agents()
+        except Exception as cache_error:  # pylint: disable=broad-except
+            logger.warning("Cache invalidation failed after Agent Card refresh for A2A agent %s: %s", agent_id, cache_error)
+        return result
 
     async def sync_cards(self) -> int:
         """Re-fetch the card of every enabled agent that has a stored card, for the scheduled re-sync.
@@ -2227,12 +2262,17 @@ class A2AAgentService(BaseService):
         )
 
         next_cursor = None
+        a2a_agents_db: List[DbA2AAgent]
         # Extract servers based on pagination type
         if page is not None:
             # Page-based: pag_result is a dict
-            a2a_agents_db = pag_result["data"]
+            if not isinstance(pag_result, dict):
+                raise TypeError("Page-based pagination must return a dict")
+            a2a_agents_db = list(pag_result["data"])
         else:
             # Cursor-based: pag_result is a tuple
+            if not isinstance(pag_result, tuple):
+                raise TypeError("Cursor pagination must return a tuple")
             a2a_agents_db, next_cursor = pag_result
 
         # Fetch team names for the agents (common for both pagination types)
@@ -2242,6 +2282,8 @@ class A2AAgentService(BaseService):
             teams = db.execute(select(EmailTeam.id, EmailTeam.name).where(EmailTeam.id.in_(team_ids_set), EmailTeam.is_active.is_(True))).all()
             team_map = {team.id: team.name for team in teams}
 
+        card_version_map = self.batch_get_card_versions(db, [s.id for s in a2a_agents_db])
+
         db.commit()  # Release transaction to avoid idle-in-transaction
 
         # Convert to A2AAgentRead (common for both pagination types)
@@ -2249,7 +2291,7 @@ class A2AAgentService(BaseService):
         for s in a2a_agents_db:
             try:
                 s.team = team_map.get(s.team_id) if s.team_id else None
-                result.append(self.convert_agent_to_read(s, include_metrics=False, db=db, team_map=team_map))
+                result.append(self.convert_agent_to_read(s, include_metrics=False, db=db, team_map=team_map, card_version_map=card_version_map))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert A2A agent %s (%s): %s", getattr(s, "id", "unknown"), getattr(s, "name", "unknown"), e)
                 # Continue with remaining agents instead of failing completely
@@ -2365,6 +2407,7 @@ class A2AAgentService(BaseService):
         # Batch fetch team names to avoid N+1 queries
         team_ids = list({a.team_id for a in agents if a.team_id})
         team_map = self._batch_get_team_names(db, team_ids)
+        card_version_map = self.batch_get_card_versions(db, [a.id for a in agents])
 
         db.commit()  # Release transaction to avoid idle-in-transaction
 
@@ -2372,7 +2415,7 @@ class A2AAgentService(BaseService):
         result = []
         for agent in agents:
             try:
-                result.append(self.convert_agent_to_read(agent, include_metrics=False, db=db, team_map=team_map))
+                result.append(self.convert_agent_to_read(agent, include_metrics=False, db=db, team_map=team_map, card_version_map=card_version_map))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert A2A agent %s (%s): %s", getattr(agent, "id", "unknown"), getattr(agent, "name", "unknown"), e)
                 # Continue with remaining agents instead of failing completely
@@ -4699,7 +4742,14 @@ class A2AAgentService(BaseService):
             agent.auth_value = encode_auth(agent.auth_value)
         return agent
 
-    def convert_agent_to_read(self, db_agent: DbA2AAgent, include_metrics: bool = False, db: Optional[Session] = None, team_map: Optional[Dict[str, str]] = None) -> A2AAgentRead:
+    def convert_agent_to_read(
+        self,
+        db_agent: DbA2AAgent,
+        include_metrics: bool = False,
+        db: Optional[Session] = None,
+        team_map: Optional[Dict[str, str]] = None,
+        card_version_map: Optional[Dict[str, int]] = None,
+    ) -> A2AAgentRead:
         """Convert database model to schema.
 
         Args:
@@ -4707,9 +4757,12 @@ class A2AAgentService(BaseService):
             include_metrics (bool): Whether to include metrics in the result. Defaults to False.
                 Set to False for list operations to avoid N+1 query issues.
             db (Optional[Session]): Database session. Only required if team name is not pre-populated
-                on the db_agent object and team_map is not provided.
+                on the db_agent object and team_map is not provided, and card_version_map is not provided.
             team_map (Optional[Dict[str, str]]): Pre-fetched team_id -> team_name mapping.
                 If provided, avoids N+1 queries for team name lookups in list operations.
+            card_version_map (Optional[Dict[str, int]]): Pre-fetched agent_id -> highest stored
+                card version mapping. If provided, avoids N+1 queries for card versions in list
+                operations. A missing key means the agent has no stored card.
 
         Returns:
             A2AAgentRead: Agent read schema.
@@ -4770,6 +4823,17 @@ class A2AAgentService(BaseService):
         agent_data["team"] = getattr(db_agent, "team", None)
         # Include auth_query_params for the _mask_query_param_auth validator
         agent_data["auth_query_params"] = getattr(db_agent, "auth_query_params", None)
+
+        if card_version_map is not None:
+            agent_data["card_version"] = card_version_map.get(db_agent.id)
+        elif db is not None:
+            agent_data["card_version"] = self.batch_get_card_versions(db, [db_agent.id]).get(db_agent.id)
+        else:
+            logger.warning(
+                "convert_agent_to_read omitted db and card_version_map; card_version is null and cannot be distinguished from an agent with no stored card (agent_id=%s)",
+                getattr(db_agent, "id", "unknown"),
+            )
+            agent_data["card_version"] = None
 
         # Validate using Pydantic model
         validated_agent = A2AAgentRead.model_validate(agent_data)

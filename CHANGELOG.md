@@ -59,6 +59,7 @@
 - **Instana 3.12 to 3.19 no longer return HTTP 500 for `traceparent`** ([#7696](https://github.com/IBM/mcp-context-forge/issues/7696)) - Instana Python 3.12 to 3.19
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
+- **A2A agent reads report the stored card version** ([#7605](https://github.com/IBM/mcp-context-forge/issues/7605)) - `A2AAgentRead` now includes `card_version`, set to the highest version in `a2a_agent_cards` for that agent across every card kind (public and extended) and status, or `null` when no card is stored. This can differ from the public card version returned by `GET /a2a/{id}/stored-card`. List requests resolve versions in one batched query, with large ID lists queried in chunks. Card refresh invalidates the agent list cache after a new card record is committed so subsequent `GET /a2a` responses are not stale.
 
 ### Breaking Changes
 
