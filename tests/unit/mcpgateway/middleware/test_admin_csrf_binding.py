@@ -33,6 +33,7 @@ assembled gateway exists.
 # Standard
 import contextlib
 import inspect
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
@@ -432,6 +433,35 @@ async def test_csrf_fallback_preserves_existing_user_id():
     call_next.assert_awaited_once_with(request)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jti,expected", [(SESSION_ID, 200), (SESSION_ID_2, 403), (None, 403), (" ", 403)])
+async def test_selected_cookie_uses_verified_binding_instead_of_stale_state(jti, expected):
+    """Use the selected cookie's token ID and its authenticated email."""
+    csrf_service = CSRFService(secret="test-csrf-secret", expiry=3600)  # pragma: allowlist secret
+    csrf_token = csrf_service.generate_csrf_token(USER_EMAIL, SESSION_ID)
+    middleware = CSRFMiddleware(app=AsyncMock())
+    call_next = AsyncMock(return_value=Response("ok"))
+    request = MagicMock(spec=Request)
+    request.method = "POST"
+    request.url.path = "/admin/a2a/plugin-bindings"
+    request.headers = {"X-CSRF-Token": csrf_token}
+    request.cookies = {"jwt_token": " ", "access_token": "selected", "mcpgateway_csrf_token": csrf_token}
+    request.state = SimpleNamespace(
+        user=SimpleNamespace(email=USER_EMAIL),
+        bearer_token="selected",
+        jti=SESSION_ID,
+        _jwt_verified_payload=("selected", {"sub": USER_ID, "jti": jti}),
+    )
+    with (
+        _shadow_settings(csrf_enabled=True, auth_required=True, csrf_exempt_paths=[], csrf_token_name="X-CSRF-Token", csrf_cookie_name="mcpgateway_csrf_token", csrf_check_referer=False),
+        patch("mcpgateway.middleware.csrf_middleware.get_csrf_service", return_value=csrf_service),
+        patch("mcpgateway.middleware.csrf_middleware.verify_jwt_token_cached", new=AsyncMock()) as verify,
+    ):
+        response = await middleware.dispatch(request, call_next)
+    assert response.status_code == expected
+    verify.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # enforce_admin_csrf (admin.py) — direct-call unit tests
 #
@@ -473,6 +503,7 @@ def _make_admin_request(*, method="POST", cookies=None, headers=None, form=None,
     request.cookies = dict(cookies or {})
     request.headers = dict(headers or {})
     request.url = URL(url)
+    request.state = SimpleNamespace()
     if form is not None:
         request.form = AsyncMock(return_value=form)
     return request
@@ -496,8 +527,62 @@ async def test_enforce_admin_csrf_allows_matching_header_and_cookie():
     from mcpgateway.admin import enforce_admin_csrf
 
     request = _make_admin_request(cookies=_primed_cookies(), headers=_good_headers())
+    request.state._jwt_verified_payload = ("admin-session-jwt", {"token_use": "session"})
 
     await enforce_admin_csrf(request)  # must not raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [None, ("another-cookie", {"token_use": "session"})])
+@pytest.mark.parametrize("valid_binding", [True, False])
+async def test_enforce_admin_csrf_verifies_scoped_cookie_without_matching_cache(cached, valid_binding):
+    """Validate the selected JWT and its binding when the cache cannot be used."""
+    from mcpgateway.admin import enforce_admin_csrf
+
+    csrf_service = CSRFService(secret="test-admin-csrf-secret", expiry=3600)  # pragma: allowlist secret
+    jti = SESSION_ID if valid_binding else SESSION_ID_2
+    csrf_token = csrf_service.generate_csrf_token(USER_EMAIL, jti)
+    cookies = {"jwt_token": " ", "access_token": "selected-cookie", CSRF_COOKIE: csrf_token}
+    request = _make_admin_request(cookies=cookies, headers=dict(_good_headers(), **{CSRF_HEADER: csrf_token}))
+    request.state._jwt_verified_payload = cached
+    payload = {"sub": USER_EMAIL, "jti": SESSION_ID, "teams": ["team-a"], "token_use": "api"}
+    with (
+        patch("mcpgateway.admin.verify_credentials_cached", new=AsyncMock(return_value=payload)) as verify,
+        patch("mcpgateway.admin.get_csrf_service", return_value=csrf_service),
+    ):
+        if valid_binding:
+            await enforce_admin_csrf(request)
+        else:
+            with pytest.raises(HTTPException) as exc:
+                await enforce_admin_csrf(request)
+            assert (exc.value.status_code, exc.value.detail) == (403, "CSRF token validation failed")
+    verify.assert_awaited_once_with("selected-cookie", request)
+
+
+@pytest.mark.asyncio
+async def test_enforce_admin_csrf_denies_unverified_cookie():
+    """Fail closed when the selected JWT cannot be verified."""
+    from mcpgateway.admin import enforce_admin_csrf
+
+    request = _make_admin_request(cookies=_primed_cookies(), headers=_good_headers())
+    with (
+        patch("mcpgateway.admin.verify_credentials_cached", new=AsyncMock(side_effect=HTTPException(status_code=401))) as verify,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await enforce_admin_csrf(request)
+    verify.assert_awaited_once_with("admin-session-jwt", request)
+    assert (exc.value.status_code, exc.value.detail) == (403, "CSRF token validation failed")
+
+
+@pytest.mark.asyncio
+async def test_enforce_admin_csrf_preserves_verified_session_without_cache():
+    """Keep double-submit validation for a verified session-carrying cookie."""
+    from mcpgateway.admin import enforce_admin_csrf
+
+    request = _make_admin_request(cookies=_primed_cookies(), headers=_good_headers())
+    with patch("mcpgateway.admin.verify_credentials_cached", new=AsyncMock(return_value={"token_use": "session"})) as verify:
+        await enforce_admin_csrf(request)
+    verify.assert_awaited_once_with("admin-session-jwt", request)
 
 
 @pytest.mark.asyncio
@@ -515,6 +600,23 @@ async def test_enforce_admin_csrf_rejects_missing_header():
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "CSRF token validation failed"
+
+
+@pytest.mark.asyncio
+async def test_enforce_admin_csrf_preserves_trusted_proxy_cookie_validation():
+    """Keep origin and cookie checks when trusted proxy auth selects the caller."""
+    from mcpgateway.admin import enforce_admin_csrf
+
+    cookies = _primed_cookies()
+    headers = {"Authorization": "Bearer supplied-token", "X-Authenticated-User": USER_EMAIL}
+    request = _make_admin_request(cookies=cookies, headers=headers)
+    with (
+        _shadow_settings(mcp_client_auth_enabled=False, trust_proxy_auth=True, trust_proxy_auth_dangerously=True, proxy_user_header="X-Authenticated-User"),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await enforce_admin_csrf(request)
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "CSRF origin validation failed"
 
 
 @pytest.mark.asyncio
@@ -615,6 +717,7 @@ async def test_enforce_admin_csrf_allows_form_encoded_csrf_token_field():
 
     headers = {"origin": "http://localhost:4444", "host": "localhost:4444", "content-type": "application/x-www-form-urlencoded"}
     request = _make_admin_request(cookies=_primed_cookies(), headers=headers, form={"csrf_token": DOUBLE_SUBMIT_TOKEN})
+    request.state._jwt_verified_payload = ("admin-session-jwt", {"token_use": "session"})
 
     await enforce_admin_csrf(request)  # must not raise
 
@@ -668,6 +771,7 @@ async def test_enforce_admin_csrf_access_token_cookie_passes_with_valid_pair():
 
     cookies = {"access_token": "admin-session-jwt", CSRF_COOKIE: DOUBLE_SUBMIT_TOKEN}
     request = _make_admin_request(cookies=cookies, headers=_good_headers())
+    request.state._jwt_verified_payload = ("admin-session-jwt", {"token_use": "session"})
 
     await enforce_admin_csrf(request)  # must not raise
 

@@ -25,7 +25,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 # First-Party
-from mcpgateway.db import Base
+from mcpgateway.db import A2AAgentPluginBinding, Base
 from mcpgateway.schemas import A2AAgentPluginBindingMode, A2AAgentPluginBindingResponse, PluginBindingMode
 from mcpgateway.services.a2a_agent_plugin_binding_service import (
     A2AAgentPluginBindingForbiddenError,
@@ -34,6 +34,32 @@ from mcpgateway.services.a2a_agent_plugin_binding_service import (
     _known_plugin_identifiers,
     get_bindings_for_agent,
 )
+
+
+@pytest.mark.parametrize("change", ["name", "team", "replacement", "remove"])
+def test_scoped_deletion_revalidates_current_binding(db_session, change):
+    """Keep the replacement or changed record after a stale authorization."""
+    service = A2AAgentPluginBindingService()
+    email = "owner@example.com"
+    initial = service.upsert_binding(db_session, "team-a", "*", "OutputLengthGuardPlugin", "enforce", 50, {}, None, email)
+    target = service.get_scoped_binding_target(db_session, initial.id, {"team-a"})
+    assert target is not None
+    row = db_session.get(A2AAgentPluginBinding, initial.id)
+    if change == "name":
+        row.agent_name = "new-agent"
+    elif change == "team":
+        row.team_id = "team-b"
+    else:
+        db_session.delete(row)
+        db_session.flush()
+        if change == "replacement":
+            service.upsert_binding(db_session, "team-a", "*", "OutputLengthGuardPlugin", "enforce", 50, {}, None, email)
+    db_session.flush()
+    db_session.expire_all()
+    previous_rows = service.list_bindings(db_session)
+    with pytest.raises(A2AAgentPluginBindingForbiddenError):
+        service.delete_scoped_binding(db_session, target, {"team-a", "team-b"}, email)
+    assert service.list_bindings(db_session) == previous_rows
 
 
 def _make_binding(

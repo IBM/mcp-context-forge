@@ -196,7 +196,7 @@ from mcpgateway.services.argon2_service import Argon2PasswordService
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.catalog_service import catalog_service, CatalogRegistrationPermissionError
 from mcpgateway.services.content_security import ContentSizeError, ContentTypeError, TemplateValidationError
-from mcpgateway.services.csrf_service import get_csrf_service
+from mcpgateway.services.csrf_service import ADMIN_CSRF_COOKIE_NAME, get_csrf_service
 from mcpgateway.services.email_auth_service import AuthenticationError, EmailAuthService, PasswordValidationError
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.export_service import ExportError, ExportService
@@ -247,7 +247,16 @@ from mcpgateway.utils.security_cookies import clear_auth_cookie, CookieTooLargeE
 from mcpgateway.utils.services_auth import encode_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.validate_signature import sign_data
-from mcpgateway.utils.verify_credentials import verify_jwt_token_cached
+from mcpgateway.utils.verify_credentials import (
+    get_auth_bearer_token_from_request,
+    get_cached_verified_jwt_payload,
+    get_request_cookie_token,
+    is_proxy_auth_trust_active,
+    is_scoped_jwt_for_admin_csrf,
+    resolve_jwt_csrf_binding,
+    verify_credentials_cached,
+    verify_jwt_token_cached,
+)
 
 # Conditional imports for gRPC support (only if grpcio is installed)
 try:
@@ -2126,7 +2135,6 @@ def validate_password_strength(password: str, email: str = "", is_admin: bool = 
             return False, str(e)
 
 
-ADMIN_CSRF_COOKIE_NAME = "mcpgateway_csrf_token"
 ADMIN_CSRF_HEADER_NAME = "x-csrf-token"
 ADMIN_CSRF_FORM_FIELD = "csrf_token"
 
@@ -2278,7 +2286,10 @@ async def enforce_admin_csrf(request: Request) -> None:
     if request.method.upper() in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         return
 
-    session_cookie = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+    session_cookie = get_request_cookie_token(request)
+    proxy_auth = is_proxy_auth_trust_active(settings) and bool(request.headers.get(settings.proxy_user_header))
+    if not proxy_auth and get_auth_bearer_token_from_request(request):
+        session_cookie = None
     request_path = getattr(request.url, "path", "") or ""
     is_login_post = request_path.rstrip("/").endswith("/admin/login")
     if not session_cookie and not is_login_post:
@@ -2310,6 +2321,25 @@ async def enforce_admin_csrf(request: Request) -> None:
 
     if not isinstance(submitted_token, str) or not submitted_token or not secrets.compare_digest(submitted_token, csrf_cookie):
         raise HTTPException(status_code=403, detail="CSRF token validation failed")
+
+    if session_cookie and not proxy_auth and not is_login_post:
+        # The legacy Admin mount relies on this dependency for CSRF checks.
+        try:
+            payload = get_cached_verified_jwt_payload(request, session_cookie)
+            authenticated_email = None
+            if payload is None:
+                payload = await verify_credentials_cached(session_cookie, request)
+            elif getattr(request.state, "bearer_token", None) == session_cookie:
+                authenticated_user = getattr(request.state, "user", None)
+                if authenticated_user:
+                    authenticated_email = get_user_email(authenticated_user)
+            if not is_scoped_jwt_for_admin_csrf(payload):
+                return
+            binding = await resolve_jwt_csrf_binding(payload, authenticated_email)
+        except Exception as exc:
+            raise HTTPException(status_code=403, detail="CSRF token validation failed") from exc
+        if binding is None or not get_csrf_service().validate_csrf_token(csrf_cookie, *binding):
+            raise HTTPException(status_code=403, detail="CSRF token validation failed")
 
 
 admin_router = APIRouter(
@@ -4370,7 +4400,7 @@ async def admin_ui(
     can_manage_roots = await is_unrestricted_platform_admin(request, user, db)
     if not can_manage_roots:
         hidden_sections.add("roots")
-    if a2a_enabled() and "a2a_agent_plugin_bindings" not in hidden_sections and await _authorized_a2a_binding_teams(request, db, user) == set():
+    if a2a_enabled() and "a2a_agent_plugin_bindings" not in hidden_sections and not await _can_show_a2a_bindings(request, db, user):
         hidden_sections.add("a2a_agent_plugin_bindings")
 
     # --------------------------------------------------------------------------------
@@ -4432,10 +4462,8 @@ async def admin_ui(
 
     # --------------------------------------------------------------------------------
     # Validate team_id if provided (only when email-based teams are enabled).
-    # Platform admins with unrestricted tokens (is_admin AND token_teams is None)
-    # bypass the membership check. Team-scoped admin tokens can still view any
-    # team for governance. Non-admins get their team filter reset when they
-    # supply a team_id they do not belong to.
+    # Unrestricted platform admins bypass this membership check. Scoped API
+    # and legacy credentials already passed the token-team check above.
     # --------------------------------------------------------------------------------
     selected_team_id = team_id
     admin_viewing_non_member_team = False
@@ -4844,6 +4872,13 @@ async def admin_ui(
 
     # Session tokens resolve team scope from the database.
     if scoped_api_teams is not None:
+        if not get_auth_bearer_token_from_request(request):
+            cookie_token = get_request_cookie_token(request)
+            payload = get_cached_verified_jwt_payload(request, cookie_token) if cookie_token else None
+            if payload is not None:
+                binding = await resolve_jwt_csrf_binding(payload, user_email)
+                if binding is not None:
+                    _set_admin_csrf_cookie(request, response, user_id=binding[0], session_id=binding[1])
         return response
 
     csrf_user_id: str | None = None
@@ -4874,7 +4909,7 @@ async def admin_ui(
         # Fall back to the current jwt_token cookie payload before refreshing it,
         # but only reuse cookie metadata after confirming it matches this user.
         existing_payload: dict[str, Any] | None = None
-        jwt_cookie = request.cookies.get("jwt_token")
+        jwt_cookie = get_request_cookie_token(request)
         if isinstance(jwt_cookie, str) and jwt_cookie:
             try:
                 existing_payload = await verify_jwt_token_cached(jwt_cookie, request)
@@ -4995,7 +5030,7 @@ async def admin_login_page(request: Request) -> Response:
     # intentionally (e.g. admin_required, account_disabled).
     clear_invalid_cookies = False
     if not request.query_params.get("error"):
-        jwt_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+        jwt_token = get_request_cookie_token(request)
         if jwt_token:
             try:
                 # First-Party
@@ -18251,6 +18286,17 @@ async def get_a2a_plugin_bindings_partial(
         return HTMLResponse(content=error_html, status_code=500)
 
 
+async def _can_show_a2a_bindings(request: Request, db: Session, user: dict[str, Any]) -> bool:
+    """Check for one authorized team before showing the binding tab."""
+    teams = a2a_binding_team_scope(user)
+    if teams is None:
+        return await check_admin_a2a_binding_permission(user, None, db=db, request=request)
+    for team_id in sorted(teams):
+        if await check_admin_a2a_binding_permission(user, team_id, db=db, request=request):
+            return True
+    return False
+
+
 async def _authorized_a2a_binding_teams(request: Request, db: Session, user: dict[str, Any], team_id: Optional[str] = None) -> Optional[set[str]]:
     """Return teams where the caller has the Admin UI binding permission.
 
@@ -18431,7 +18477,7 @@ async def admin_delete_a2a_plugin_binding(
     raise_if_a2a_disabled()
     credential_teams = a2a_binding_team_scope(user)
     team_id = None
-    agent_name = None
+    target = None
     try:
         # Validate that binding_id is a valid UUID
         try:
@@ -18447,13 +18493,14 @@ async def admin_delete_a2a_plugin_binding(
             target = service.get_scoped_binding_target(db, binding_id, credential_teams)
             if target is None:
                 raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
-            team_id, agent_name = target
+            team_id = target.team_id
         allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
         if allowed_teams == set():
             raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
-        if allowed_teams is not None and agent_name not in (None, "*") and (team_id, agent_name) not in visible_a2a_binding_targets(db, allowed_teams, get_user_email(user), agent_name):
-            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
-        service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
+        if target is not None and allowed_teams is not None:
+            service.delete_scoped_binding(db, target, allowed_teams, get_user_email(user))
+        else:
+            service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
 
     except A2AAgentPluginBindingNotFoundError as e:

@@ -343,8 +343,8 @@ async def test_batch_permission_path_used_when_available():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team_scope", [None, ["team1"]])
-async def test_batch_permission_path_wildcard_respects_scope(team_scope):
+@pytest.mark.parametrize("team_scope,token_use", [(None, None), (["team1"], None), (["team1"], "session")])
+async def test_batch_permission_path_wildcard_respects_scope(team_scope, token_use):
     """Keep eligible team sections visible and protect platform sections."""
     db = Mock()
     static_hidden = set()
@@ -361,9 +361,10 @@ async def test_batch_permission_path_wildcard_respects_scope(team_scope):
             is_admin=False,
             token_teams=team_scope,
             static_hidden=static_hidden,
+            token_use=token_use,
         )
 
-    if team_scope is None:
+    if team_scope is None or token_use == "session":
         assert result == set()
     else:
         assert {"users", "overview", "plugins", "settings"} <= result

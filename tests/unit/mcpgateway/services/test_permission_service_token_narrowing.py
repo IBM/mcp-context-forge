@@ -650,9 +650,6 @@ async def test_scoped_admin_ui_requires_dashboard_permission(svc, token_use):
         db_admin.assert_not_awaited()
 
 
-# ---------- Codex Review Findings: Regression Tests ----------
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("teams", [[], ["team-a"], ["team-a", "team-b"]])
 @pytest.mark.parametrize("token_use", [None, "api"])

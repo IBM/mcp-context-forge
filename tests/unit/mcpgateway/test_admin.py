@@ -302,7 +302,7 @@ from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationErr
 
 
 # Local
-from tests.helpers.auth import make_test_scope_request
+from tests.helpers.auth import make_test_jwt, make_test_scope_request
 
 
 class FakeForm(dict):
@@ -12431,6 +12431,27 @@ async def test_admin_search_users(monkeypatch, mock_db, allow_permission):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("token_use,allowed", [(None, False), ("api", False), ("session", True)])
+async def test_platform_user_search_requires_eligible_membership_permission(monkeypatch, mock_db, mock_permission_service, token_use, allowed):
+    """Check the platform scope before running the user query."""
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    auth_service = MagicMock()
+    auth_service.list_users = AsyncMock(return_value=SimpleNamespace(data=[]))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+    mock_permission_service.check_permission.side_effect = lambda **kwargs: kwargs["permission"] == "teams.manage_members"
+    user = {"email": "u@example.com", "db": mock_db, "token_teams": ["team-a"], "token_use": token_use}
+    if allowed:
+        assert (await admin_search_users(q="person", limit=5, db=mock_db, user=user))["count"] == 0
+        auth_service.list_users.assert_awaited_once_with(search="person", limit=5)
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await admin_search_users(q="person", limit=5, db=mock_db, user=user)
+        assert exc.value.status_code == 403
+        auth_service.list_users.assert_not_awaited()
+    assert mock_permission_service.check_permission.await_args.kwargs["permission"] == "teams.manage_members"
+
+
+@pytest.mark.asyncio
 async def test_admin_search_users_empty_query(monkeypatch, mock_db, allow_permission):
     monkeypatch.setattr(settings, "email_auth_enabled", True)
     result = await admin_search_users(q="   ", limit=5, db=mock_db, user={"email": "admin@example.com", "db": mock_db})
@@ -17947,10 +17968,12 @@ async def test_admin_team_non_members_partial_html_success(monkeypatch, mock_req
     monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
 
     mock_request.state.token_teams = [team_id.replace("-", "")]
-    response = await admin_team_non_members_partial_html(team_id, request=mock_request, page=1, per_page=5, search="test", db=mock_db, user={"email": "u@example.com", "db": mock_db})
+    user = {"email": "u@example.com", "db": mock_db, "token_teams": [normalized_id], "token_use": "api"}
+    response = await admin_team_non_members_partial_html(team_id, request=mock_request, page=1, per_page=5, search="test", db=mock_db, user=user)
     assert isinstance(response, HTMLResponse)
     template_call = mock_request.app.state.templates.TemplateResponse.call_args
     assert template_call[0][1] == "team_users_selector.html"
+    auth_service.list_users_not_in_team.assert_awaited_once_with(normalized_id, page=1, per_page=5, search="test")
 
 
 @pytest.mark.asyncio
@@ -26342,7 +26365,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "x-csrf-token": "expected",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
 
@@ -26411,7 +26434,7 @@ class TestAdminCsrfProtection:
         request = self._make_request(
             method="POST",
             headers={"origin": "https://example.com", "host": "example.com", "x-csrf-token": "expected"},
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
 
@@ -26427,7 +26450,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26469,7 +26492,7 @@ class TestAdminCsrfProtection:
                 "x-forwarded-host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26575,7 +26598,7 @@ class TestAdminCsrfProtection:
                 "x-forwarded-host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26616,7 +26639,7 @@ class TestAdminCsrfProtection:
                 "host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26714,7 +26737,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)

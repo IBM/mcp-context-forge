@@ -12953,7 +12953,7 @@ class TestGatewayClientCredentialPathPolicy:
         with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
             with pytest.raises(PermissionError, match="Filesystem client certificate"):
                 await gateway_service.register_gateway(test_db, gateway, owner_email="developer@example.com", token_teams=["team-a"])
-        permission.assert_awaited_once_with("developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
         gateway_service._prepare_gateway_registration.assert_not_awaited()
         gateway_service._initialize_gateway.assert_not_awaited()
 
@@ -12994,7 +12994,7 @@ class TestGatewayClientCredentialPathPolicy:
             with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
                 with pytest.raises(PermissionError, match="Filesystem client certificate"):
                     await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com", token_teams=scope, import_platform_admin=import_admin)
-        permission.assert_awaited_once_with("developer@example.com", token_teams=scope)
+        permission.assert_not_awaited()
         gateway_service._initialize_gateway.assert_not_awaited()
         assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
 
@@ -13038,11 +13038,11 @@ class TestGatewayClientCredentialPathPolicy:
             assert mock_gateway.description == "updated"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False)])
+    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False), (["team-a"], False)])
     async def test_import_admin_update_respects_scope(self, gateway_service, mock_gateway, test_db, monkeypatch, scope, allowed):
         """Keep import authority subordinate to the caller's token scope."""
         self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
-        permission = AsyncMock(return_value=allowed)
+        permission = AsyncMock(return_value=True)
         with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
             update = GatewayUpdate(client_key="/operator/replacement.key")
             if allowed:
@@ -13056,7 +13056,10 @@ class TestGatewayClientCredentialPathPolicy:
                 with pytest.raises(PermissionError):
                     await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, modified_via="import")
                 test_db.commit.assert_not_called()
-        permission.assert_any_await("admin@example.com", token_teams=scope)
+        if allowed:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_import_clears_stored_paths(self, gateway_service, mock_gateway, test_db, monkeypatch):
@@ -13092,7 +13095,7 @@ class TestGatewayClientCredentialPathPolicy:
             with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
                 with pytest.raises(PermissionError):
                     await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**{field: value}), user_email="developer@example.com", token_teams=["team-a"])
-        permission.assert_awaited_once_with("developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
         assert (mock_gateway.url, mock_gateway.client_cert, mock_gateway.client_key) == (original_url, stored_cert, stored_key)
         test_db.commit.assert_not_called()
         gateway_service._initialize_gateway.assert_not_awaited()

@@ -1464,7 +1464,7 @@ class TestAdminAuthMiddleware:
         middleware = AdminAuthMiddleware(None)
         proxy_header = settings.proxy_user_header
         request = _make_request("/admin/tools", headers={proxy_header: "proxy@example.com"})
-        request.state = SimpleNamespace(token_teams=["team-1"])
+        request.state = SimpleNamespace(token_teams=[], token_use="api")
         call_next = AsyncMock(return_value="ok")
 
         monkeypatch.setattr(settings, "auth_required", True)
@@ -1559,6 +1559,25 @@ class TestAdminAuthMiddleware:
             response = await middleware.dispatch(request, call_next)
 
         assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_admin_auth_scoped_admin_requires_dashboard_grant(self, monkeypatch):
+        """A database admin flag cannot bypass the scoped dashboard gate."""
+        middleware = AdminAuthMiddleware(None)
+        request = _make_request("/admin/tools", headers={"Authorization": "Bearer token", "accept": "application/json"})
+        request.state.token_teams = ["team-1"]
+        request.state.token_use = "api"
+        call_next = AsyncMock()
+
+        monkeypatch.setattr(settings, "auth_required", True)
+        with (
+            patch("mcpgateway.main.validate_token_user", new=AsyncMock(return_value=SimpleNamespace(email="admin@example.com", is_admin=True))),
+            patch("mcpgateway.main.PermissionService.has_admin_permission", new=AsyncMock(return_value=False)) as permission,
+        ):
+            response = await middleware.dispatch(request, call_next)
+        assert response.status_code == 403
+        permission.assert_awaited_once_with("admin@example.com", team_id=None, token_teams=["team-1"], token_use="api")
+        call_next.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_admin_auth_public_only_admin_token_denied(self, monkeypatch):

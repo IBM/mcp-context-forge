@@ -159,13 +159,17 @@ async def test_admin_ui_hides_roots_for_scoped_admin(monkeypatch):
     list_roots = AsyncMock()
     monkeypatch.setattr(admin.root_service, "list_roots", list_roots)
     monkeypatch.setattr(admin, "is_unrestricted_platform_admin", AsyncMock(return_value=False))
+    list_tools = AsyncMock(return_value=([], None))
+    monkeypatch.setattr(admin.tool_service, "list_tools", list_tools)
+    monkeypatch.setattr(admin, "get_hidden_sections_for_user", AsyncMock(return_value=set()))
 
-    await admin.admin_ui(request, None, False, db, user={"email": "admin@example.com", "is_admin": True, "db": db})
+    await admin.admin_ui(request, None, False, db, user={"email": "admin@example.com", "is_admin": True, "token_teams": ["team-1"], "token_use": "api", "db": db})
 
     context = request.app.state.templates.TemplateResponse.call_args[0][2]
     assert "roots" in context["ui_hidden_sections"]
     assert context["roots"] == []
     list_roots.assert_not_awaited()
+    assert list_tools.await_args.kwargs["token_teams"] == ["team-1"]
 
 
 @pytest.mark.asyncio
@@ -1088,6 +1092,50 @@ async def test_admin_ui_team_scoped_admin_rejected_for_other_team(token_use):
         await admin.admin_ui(request, "other-team", False, mock_db, user=user)
     assert exc.value.status_code == 403
     request.app.state.templates.TemplateResponse.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_admin_ui_preserves_session_banner_and_refresh(monkeypatch):
+    """Keep the session dashboard fallback and refresh for authenticated sessions."""
+    request = _make_request()
+    request.cookies = {"jwt_token": "session-cookie"}
+    request.state._jwt_verified_payload = ("session-cookie", {"sub": "admin@example.com", "token_use": "session"})
+    db = MagicMock()
+    _configure_admin_ui_test_dependencies(monkeypatch)
+    teams = AsyncMock()
+    teams.get_user_teams.return_value = [SimpleNamespace(id="team-1", name="Team One", type="organization", is_personal=False)]
+    teams.get_member_counts_batch_cached.return_value = {"team-1": 1}
+    teams.get_user_roles_batch = MagicMock(return_value={"team-1": "owner"})
+    monkeypatch.setattr(admin, "TeamManagementService", lambda _db: teams)
+    create_jwt = AsyncMock(return_value="jwt")
+    monkeypatch.setattr(admin, "create_jwt_token", create_jwt)
+
+    user = {"email": "admin@example.com", "is_admin": True, "token_teams": ["team-1"], "token_use": "session", "db": db}
+    response = await admin.admin_ui(request, "other-team", False, db, user=user)
+    assert response.status_code == 200
+    context = request.app.state.templates.TemplateResponse.call_args.args[2]
+    assert context["admin_viewing_non_member_team"] is True
+    assert context["selected_team_id"] is None
+    assert create_jwt.await_args.args[0]["token_use"] == "session"
+
+
+@pytest.mark.asyncio
+async def test_admin_login_does_not_redirect_scoped_admin_without_dashboard_grant(monkeypatch):
+    """Require the scoped dashboard grant before redirecting an admin login."""
+    request = _make_request()
+    request.cookies = {"jwt_token": "scoped-token"}
+    request.query_params = {}
+    request.state = SimpleNamespace(token_teams=["team-1"], token_use="api")
+    monkeypatch.setattr(admin.settings, "email_auth_enabled", True)
+    authenticate = AsyncMock(return_value=SimpleNamespace(email="admin@example.com", is_admin=True))
+    monkeypatch.setattr("mcpgateway.auth.validate_token_user", authenticate)
+    monkeypatch.setattr(admin, "SessionLocal", MagicMock())
+    permission = AsyncMock(return_value=False)
+    monkeypatch.setattr(admin, "PermissionService", lambda _db: SimpleNamespace(has_admin_permission=permission))
+    response = await admin.admin_login_page(request)
+    assert response.status_code == 200
+    authenticate.assert_awaited_once_with(request, "scoped-token")
+    permission.assert_awaited_once_with("admin@example.com", team_id=None, token_teams=["team-1"], token_use="api")
 
 
 @pytest.mark.asyncio

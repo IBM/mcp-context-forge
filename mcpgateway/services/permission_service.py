@@ -12,7 +12,7 @@ It handles role-based permission validation, permission auditing, and caching.
 # Standard
 from datetime import datetime
 import logging
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 # Third-Party
 from sqlalchemy import and_, or_, select
@@ -169,42 +169,85 @@ class PermissionService:
             if permission in GLOBAL_ONLY_PERMISSIONS:
                 team_id, check_any_team = None, False
 
-            # Get user's effective permissions (uses cache when valid)
-            user_permissions = await self.get_user_permissions(user_email, team_id, include_all_teams=check_any_team, token_teams=token_teams)
-
-            # Check if user has the specific permission or wildcard
-            granted = permission in user_permissions or Permissions.ALL_PERMISSIONS in user_permissions
-
-            # Log the permission check if auditing is enabled
-            if self.audit_enabled:
-                # Reuse roles cached by get_user_permissions (no second query)
-                roles_checked = self._get_roles_for_audit(user_email, team_id)
-                await self._log_permission_check(
-                    user_email=user_email,
-                    permission=permission,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    team_id=team_id,
-                    granted=granted,
-                    roles_checked=roles_checked,
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                )
-
-            logger.debug(
-                "Permission check: user=%s, permission=%s, team=%s, granted=%s",
-                SecurityValidator.sanitize_log_message(user_email),
-                permission,
-                SecurityValidator.sanitize_log_message(team_id),
-                granted,
+            return await self._check_role_permission(
+                user_email, permission, team_id, token_teams, check_any_team,
+                resource_type=resource_type, resource_id=resource_id, ip_address=ip_address, user_agent=user_agent,
             )
-
-            return granted
 
         except Exception as e:
             logger.error("Error checking permission for %s: %s", SecurityValidator.sanitize_log_message(user_email), e)
             # Default to deny on error
             return False
+
+    async def check_a2a_binding_permission(
+        self,
+        user_email: str,
+        team_id: str,
+        token_teams: set[str],
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Check a role grant for an A2A binding in one verified team.
+
+        Args:
+            user_email: Authenticated user identity.
+            team_id: Requested or stored binding team.
+            token_teams: Teams eligible for the authenticated caller.
+            ip_address: Client IP address for the permission audit.
+            user_agent: Client user agent for the permission audit.
+
+        Returns:
+            True when a role grants binding access in the team.
+        """
+        if not team_id or team_id not in token_teams:
+            return False
+        try:
+            return await self._check_role_permission(
+                user_email, Permissions.ADMIN_PLUGINS, team_id, [team_id], False, ip_address=ip_address, user_agent=user_agent,
+            )
+        except Exception:
+            logger.exception("Could not check the Admin UI binding permission")
+            return False
+
+    async def _check_role_permission(
+        self,
+        user_email: str,
+        permission: str,
+        team_id: Optional[str],
+        token_teams: Optional[List[str]],
+        check_any_team: bool,
+        *,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Resolve roles and audit the permission decision."""
+        user_permissions = await self.get_user_permissions(user_email, team_id, include_all_teams=check_any_team, token_teams=token_teams)
+        granted = permission in user_permissions or Permissions.ALL_PERMISSIONS in user_permissions
+
+        if self.audit_enabled:
+            await self._log_permission_check(
+                user_email=user_email,
+                permission=permission,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                team_id=team_id,
+                granted=granted,
+                roles_checked=self._get_roles_for_audit(user_email, team_id, check_any_team, token_teams),
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+
+        logger.debug(
+            "Permission check: user=%s, permission=%s, team=%s, granted=%s",
+            SecurityValidator.sanitize_log_message(user_email),
+            permission,
+            SecurityValidator.sanitize_log_message(team_id),
+            granted,
+        )
+        return granted
 
     async def has_admin_permission(self, user_email: str, team_id: Optional[str] = None, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has any admin-level permission.
@@ -303,20 +346,7 @@ class PermissionService:
             >>> asyncio.iscoroutinefunction(service.get_user_permissions)
             True
         """
-        # Use distinct cache key for any-team lookups to avoid poisoning global cache.
-        # token_teams must be encoded in the key: None (unrestricted), [] (public-only),
-        # and ["team-a"] (narrowed) all produce different permission sets.
-        if token_teams is None:
-            tt_suffix = ""
-        elif len(token_teams) == 0:
-            tt_suffix = ":__public__"
-        else:
-            tt_suffix = f":{','.join(sorted(set(token_teams)))}"
-
-        if include_all_teams:
-            cache_key = f"{user_email}:__anyteam__{tt_suffix}"
-        else:
-            cache_key = f"{user_email}:{team_id or 'global'}{tt_suffix}"
+        cache_key = self._role_cache_key(user_email, team_id, include_all_teams, token_teams)
         if self._is_cache_valid(cache_key):
             cached_perms = self._permission_cache[cache_key]
             logger.debug("[RBAC] Cache hit for %s (team_id=%s): %s", SecurityValidator.sanitize_log_message(user_email), SecurityValidator.sanitize_log_message(team_id), cached_perms)
@@ -702,7 +732,26 @@ class PermissionService:
         self.db.add(audit_log)
         self.db.commit()
 
-    def _get_roles_for_audit(self, user_email: str, team_id: Optional[str]) -> Dict:
+    @staticmethod
+    def _role_cache_key(user_email: str, team_id: Optional[str], include_all_teams: bool, token_teams: Optional[List[str]]) -> str:
+        """Return the cache key for one role lookup scope."""
+        # Use distinct cache key for any-team lookups to avoid poisoning global cache.
+        # token_teams must be encoded in the key: None (unrestricted), [] (public-only),
+        # and ["team-a"] (narrowed) all produce different permission sets.
+        if token_teams is None:
+            tt_suffix = ""
+        elif len(token_teams) == 0:
+            tt_suffix = ":__public__"
+        else:
+            tt_suffix = f":{','.join(sorted(set(token_teams)))}"
+
+        if include_all_teams:
+            cache_key = f"{user_email}:__anyteam__{tt_suffix}"
+        else:
+            cache_key = f"{user_email}:{team_id or 'global'}{tt_suffix}"
+        return cache_key
+
+    def _get_roles_for_audit(self, user_email: str, team_id: Optional[str], include_all_teams: bool = False, token_teams: Optional[List[str]] = None) -> Dict[str, List[dict[str, Any]]]:
         """Get role information for audit logging from cached roles.
 
         Uses roles cached by get_user_permissions() to avoid a duplicate DB query.
@@ -710,11 +759,13 @@ class PermissionService:
         Args:
             user_email: Email address of the user.
             team_id: Optional team ID for context.
+            include_all_teams: Whether the role check included all eligible teams.
+            token_teams: Team scope used by the role check.
 
         Returns:
             Dict: Role information for audit logging
         """
-        cache_key = f"{user_email}:{team_id or 'global'}"
+        cache_key = self._role_cache_key(user_email, team_id, include_all_teams, token_teams)
         user_roles = self._roles_cache.get(cache_key, [])
         return {"roles": [{"id": ur.role_id, "name": ur.role.name, "scope": ur.scope, "permissions": ur.role.permissions} for ur in user_roles]}
 

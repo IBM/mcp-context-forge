@@ -43,7 +43,7 @@ from mcpgateway.utils.trace_context import (
     set_trace_user_email,
     set_trace_user_is_admin,
 )
-from mcpgateway.utils.verify_credentials import ConfigurableHTTPBearer, is_proxy_auth_trust_active
+from mcpgateway.utils.verify_credentials import ConfigurableHTTPBearer, get_auth_bearer_token_from_request, get_request_cookie_token, is_proxy_auth_trust_active
 
 logger = logging.getLogger(__name__)
 
@@ -331,8 +331,8 @@ async def get_current_user_with_permissions(request: Request, credentials: Optio
 
     # When proxy trust is active proxy header wins regardless of cookies; otherwise
     # cookie JWTs bypass this block so a valid session doesn't loop to /admin/login.
-    _has_cookie_jwt = bool(request.cookies.get("jwt_token") or request.cookies.get("access_token") or jwt_token)  # Cookie() dependency value
-    if not settings.mcp_client_auth_enabled and (not _has_cookie_jwt or is_proxy_auth_trust_active(settings)):
+    cookie_token = get_request_cookie_token(request) or (jwt_token.strip() if isinstance(jwt_token, str) else None)
+    if not settings.mcp_client_auth_enabled and (not cookie_token or is_proxy_auth_trust_active(settings)):
         # Read plugin context from request.state for cross-hook context sharing
         # (set by HttpAuthMiddleware for passing contexts between different hook types)
         plugin_context_table = getattr(request.state, "plugin_context_table", None)
@@ -473,27 +473,11 @@ async def get_current_user_with_permissions(request: Request, credentials: Optio
             "plugin_global_context": plugin_global_context,
         }
 
-    # Standard JWT authentication flow
-    # Try multiple sources for the token, prioritizing Authorization header for API requests
-    token = None
-    token_from_cookie = False
-
-    # 1. First try Authorization header (preferred for API requests)
-    if credentials and credentials.credentials:
-        token = credentials.credentials
-
-    # 2. Try manual cookie reading (for browser requests)
-    if not token and request.cookies:
-        # Try both jwt_token and access_token cookie names
-        manual_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
-        if manual_token:
-            token = manual_token
-            token_from_cookie = True
-
-    # 3. Finally try FastAPI Cookie dependency (fallback)
-    if not token and jwt_token:
-        token = jwt_token
-        token_from_cookie = True
+    bearer_token = get_auth_bearer_token_from_request(request)
+    if not bearer_token and credentials and credentials.credentials:
+        bearer_token = credentials.credentials
+    token = bearer_token or cookie_token
+    token_from_cookie = not bearer_token and bool(cookie_token)
 
     # Check if this is a browser/admin-UI request (not an external API request)
     accept_header = request.headers.get("accept", "")
@@ -1031,12 +1015,9 @@ async def check_admin_a2a_binding_permission(user_context: dict[str, Any], team_
     if plugin_decision is not None:
         return plugin_decision
 
-    try:
-        permissions = await PermissionService(db).get_user_permissions(get_user_id(user_context), team_id=team_id, token_teams=[team_id])
-    except Exception:
-        logger.exception("Could not check the Admin UI binding permission")
-        return False
-    return Permissions.ADMIN_PLUGINS in permissions or Permissions.ALL_PERMISSIONS in permissions
+    return await PermissionService(db).check_a2a_binding_permission(
+        get_user_id(user_context), team_id, teams, ip_address=user_context.get("ip_address"), user_agent=user_context.get("user_agent")
+    )
 
 
 def require_permission(permission: str, resource_type: Optional[str] = None, allow_admin_bypass: bool = True, global_only: bool = False):
