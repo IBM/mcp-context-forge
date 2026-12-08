@@ -2746,3 +2746,37 @@ def test_argon2id_defaults_meet_owasp_floor(monkeypatch):
     s = Settings(environment="development", _env_file=None)
     assert s.argon2id_time_cost >= 2
     assert s.argon2id_memory_cost >= 19456  # KiB (19 MiB)
+
+
+_TEST_ENDPOINT_ENV = {
+    "ALLOWED_HOSTS": ("gateway_test_allowed_hosts", '["a.example.com"]', ["a.example.com"], '["b.example.com"]', ["b.example.com"]),
+    "ALLOW_REGISTERED_ONLY": ("gateway_test_allow_registered_only", "false", False, "true", True),
+    "DNS_TIMEOUT": ("gateway_test_dns_timeout", "7", 7.0, "9", 9.0),
+}
+
+
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_mcp_server_test_endpoint_settings_accept_both_prefixes(monkeypatch, suffix):
+    """Read the MCP-server name, the legacy gateway name, and prefer the MCP-server name (#6544)."""
+    field, legacy_value, legacy_expected, new_value, new_expected = _TEST_ENDPOINT_ENV[suffix]
+    legacy, new = f"GATEWAY_TEST_{suffix}", f"MCP_SERVER_TEST_{suffix}"
+    for name in _TEST_ENDPOINT_ENV:
+        monkeypatch.delenv(f"GATEWAY_TEST_{name}", raising=False)
+        monkeypatch.delenv(f"MCP_SERVER_TEST_{name}", raising=False)
+
+    monkeypatch.setenv(legacy, legacy_value)
+    assert getattr(Settings(_env_file=None), field) == legacy_expected
+
+    monkeypatch.delenv(legacy)
+    monkeypatch.setenv(new, new_value)
+    assert getattr(Settings(_env_file=None), field) == new_expected
+
+    monkeypatch.setenv(legacy, legacy_value)
+    assert getattr(Settings(_env_file=None), field) == new_expected
+
+
+def test_mcp_server_test_endpoint_settings_accept_field_names(monkeypatch):
+    """Keep the field name usable as a constructor argument."""
+    monkeypatch.delenv("GATEWAY_TEST_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("MCP_SERVER_TEST_ALLOWED_HOSTS", raising=False)
+    assert Settings(gateway_test_allowed_hosts=["c.example.com"], _env_file=None).gateway_test_allowed_hosts == ["c.example.com"]

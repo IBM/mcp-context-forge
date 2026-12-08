@@ -5,8 +5,7 @@ The React admin UI uses product-facing terms: **MCP server**, **virtual server**
 `gateway` and `server` — in routes, models, permission strings, and audit records.
 
 [#6544](https://github.com/IBM/mcp-context-forge/issues/6544) tracks renaming the API to
-match. Until that lands, the two vocabularies coexist. This page is the map between them
-so you don't have to guess whether a mismatch is a documentation gap or a bug.
+match. Until that lands, the two vocabularies coexist, and some fields accept both names. This page is the map between them so you don't have to guess whether a mismatch is a documentation gap or a bug.
 
 ## The mapping
 
@@ -68,9 +67,28 @@ The remaining exposure of raw API terms is in request/response schemas, RBAC
 permission strings, and raw audit/log fields — none of which are translated before
 they reach a client.
 
+## Aliases that exist today
+
+The API adds product-term aliases at the edge. The original names keep working, and the
+alias carries the same value. A request that sends both spellings with different values
+returns `422`.
+
+| Original | Product term | Where |
+| --- | --- | --- |
+| `gateway_id` | `mcp_server_id` | Request bodies and list filters. Tool, resource, and prompt responses also carry `mcpServerId`. |
+| `server` | `virtual_server` | Top-level key of the virtual server create body. |
+| `server_id` | `virtual_server_id` | Tool preview request body. Each protocol interface in a virtual server response also carries `virtual_server_id`. |
+| `GATEWAY_TEST_ALLOWED_HOSTS` | `MCP_SERVER_TEST_ALLOWED_HOSTS` | Environment variable. The same applies to `..._ALLOW_REGISTERED_ONLY` and `..._DNS_TIMEOUT`. When both names are set, the `MCP_SERVER_` name wins. |
+
+See [API usage](../manage/api-usage.md) for the request and response rules.
+
 ## Status
 
-The API vocabulary itself is unchanged for now. The full rename — schemas, permission
-strings, audit `resource_type` values, config names like `GATEWAY_TEST_ALLOWED_HOSTS`,
-and the underlying models/tables — is tracked separately in
-[#6544](https://github.com/IBM/mcp-context-forge/issues/6544).
+The API vocabulary is unchanged except for the aliases above. These parts still use the
+original names:
+
+- RBAC permission strings (`gateways.*`, `servers.*`).
+- Audit `resource_type` values (`gateway`, `server`). `_RESOURCE_LABELS` translates them for display.
+- The models and tables.
+
+[#6544](https://github.com/IBM/mcp-context-forge/issues/6544) tracks this work.

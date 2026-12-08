@@ -36,11 +36,12 @@ The product calls a registered upstream an "MCP server" and a virtual server a "
 | `gateway_id` | `mcp_server_id` | Tool, resource, and prompt create and update bodies; the MCP-server handshake test body |
 | `gateway_id` | `mcp_server_id` | Query filter on `GET /tools`, `GET /resources`, `GET /prompts`, and `GET /v1/search` |
 | `server` | `virtual_server` | Top-level key of the `POST /servers` and `POST /v1/virtual-servers` body |
+| `server_id` | `virtual_server_id` | Body of `POST /tools/preview/{name}` (also `serverId` and `virtualServerId`) |
 
 Rules:
 
 - Both spellings work in requests.
-- Responses that carry `gatewayId` also carry `mcpServerId` with the same value: tool, resource, and prompt records, the MCP-server refresh result, and the impact preview. Responses keep the original keys. The legacy keys stay until a later release announces their removal.
+- Responses that carry `gatewayId` also carry `mcpServerId` with the same value: tool, resource, and prompt records, the MCP-server refresh result, and the impact preview. Each protocol interface in a virtual server record carries `virtual_server_id` next to `server_id`. Responses keep the original keys. The legacy keys stay until a later release announces their removal.
 - Camel-case bodies accept `mcpServerId` where they accept `gatewayId`.
 - A request that sends both spellings with different values returns `422`.
 - A request that sends both spellings with the same value is accepted.

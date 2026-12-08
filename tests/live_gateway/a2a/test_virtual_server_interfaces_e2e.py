@@ -143,6 +143,7 @@ def test_create_publishes_interfaces_and_get_reads_them_back(gateway):
     published = body["interfaces"][0]
     assert (published["protocol"], published["binding"], published["version"], published["tenant"], published["enabled"]) == ("a2a", BINDING, "1.0", "team-a", True)
     assert published["server_id"] == body["id"] and published["id"]
+    assert published["virtual_server_id"] == published["server_id"]
 
     fetched = _call(gateway, "GET", f"/v1/virtual-servers/{body['id']}", **_admin())
     assert fetched.status_code == 200, fetched.text

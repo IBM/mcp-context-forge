@@ -74,6 +74,7 @@ from mcpgateway.schemas import (
     ResourceRead,
     ResourceUpdate,
     ServerCreate,
+    ServerInterfaceRead,
     ServerMetrics,
     ServerRead,
     ServerUpdate,
@@ -82,6 +83,7 @@ from mcpgateway.schemas import (
     TeamCreateRequest,
     TeamUpdateRequest,
     ToolCreate,
+    ToolPreviewRequest,
     ToolRead,
     ToolUpdate,
 )
@@ -2552,6 +2554,39 @@ class TestMcpServerIdResponseAlias:
     def test_alias_in_response_body_is_ignored_on_input(self):
         response = GatewayImpactPreview.model_validate({"gateway_id": "gw-1", "servers": [], "mcp_server_id": "other"})
         assert response.mcp_server_id == "gw-1"
+
+
+class TestVirtualServerIdAlias:
+    """``server_id`` also reads and writes as ``virtual_server_id`` (issue #6544)."""
+
+    _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def test_interface_response_emits_both_keys(self):
+        interface = ServerInterfaceRead(id="i1", server_id="srv-1", protocol="a2a", binding="https://agent.example.com/a2a", enabled=True, created_at=self._NOW, updated_at=self._NOW)
+        dumped = interface.model_dump()
+        assert dumped["server_id"] == dumped["virtual_server_id"] == "srv-1"
+
+    def test_interface_serialization_schema_lists_alias(self):
+        properties = ServerInterfaceRead.model_json_schema(mode="serialization")["properties"]
+        assert properties["virtual_server_id"]["type"] == properties["server_id"]["type"] == "string"
+
+    @pytest.mark.parametrize("key", ["server_id", "serverId", "virtual_server_id", "virtualServerId"])
+    def test_tool_preview_request_accepts_every_spelling(self, key):
+        assert ToolPreviewRequest.model_validate({key: "srv-1"}).server_id == "srv-1"
+
+    def test_tool_preview_request_without_a_server_stays_global(self):
+        assert ToolPreviewRequest().server_id is None
+
+    def test_tool_preview_request_accepts_identical_spellings(self):
+        assert ToolPreviewRequest.model_validate({"server_id": "srv-1", "virtual_server_id": "srv-1"}).server_id == "srv-1"
+
+    def test_tool_preview_request_rejects_conflicting_spellings(self):
+        with pytest.raises(ValidationError, match="Conflicting values"):
+            ToolPreviewRequest.model_validate({"server_id": "srv-1", "virtual_server_id": "srv-2"})
+
+    def test_tool_preview_request_still_validates_length(self):
+        with pytest.raises(ValidationError):
+            ToolPreviewRequest.model_validate({"virtual_server_id": "x" * 37})
 
 
 class TestA2AAgentSkills:

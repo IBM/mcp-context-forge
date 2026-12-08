@@ -832,6 +832,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Gateway Test Endpoint Security
     gateway_test_allowed_hosts: List[str] = Field(
         default_factory=list,
+        validation_alias=AliasChoices("MCP_SERVER_TEST_ALLOWED_HOSTS", "GATEWAY_TEST_ALLOWED_HOSTS", "gateway_test_allowed_hosts"),
         description=(
             "Allowlist of host patterns for /admin/gateways/test endpoint. Supports exact hostnames "
             "(example.com) and wildcards (*.example.com). Empty list = allow only registered gateways. "
@@ -842,6 +843,7 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     gateway_test_allow_registered_only: bool = Field(
         default=True,
+        validation_alias=AliasChoices("MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY", "GATEWAY_TEST_ALLOW_REGISTERED_ONLY", "gateway_test_allow_registered_only"),
         description=(
             "When true, /admin/gateways/test only allows testing URLs that match registered gateway "
             "base URLs in the database. When false, uses gateway_test_allowed_hosts patterns. "
@@ -850,6 +852,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     )
     gateway_test_dns_timeout: float = Field(
         default=5.0,
+        validation_alias=AliasChoices("MCP_SERVER_TEST_DNS_TIMEOUT", "GATEWAY_TEST_DNS_TIMEOUT", "gateway_test_dns_timeout"),
         gt=0.0,
         le=30.0,
         description="Timeout in seconds for DNS resolution performed during /admin/gateways/test validation.",
