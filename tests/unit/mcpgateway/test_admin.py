@@ -19422,6 +19422,29 @@ async def test_admin_list_tags(monkeypatch, mock_db):
 
 
 @pytest.mark.asyncio
+async def test_admin_list_tags_response_matches_route_model(monkeypatch, mock_db):
+    """The list the handler returns must pass the route's response validation (#7847)."""
+    # Third-Party
+    from fastapi.routing import serialize_response
+
+    # First-Party
+    from mcpgateway.admin import admin_router
+
+    stats = SimpleNamespace(tools=1, resources=0, prompts=0, servers=0, gateways=1, total=2)
+    tag_service = MagicMock()
+    tag_service.get_all_tags = AsyncMock(return_value=[SimpleNamespace(name="alpha", stats=stats, entities=[])])
+    monkeypatch.setattr("mcpgateway.admin.TagService", lambda: tag_service)
+
+    route = next(r for r in admin_router.routes if r.path.endswith("/tags") and "GET" in r.methods)
+    result = await admin_list_tags(entity_types=None, include_entities=False, db=mock_db, user={"email": "admin@example.com", "db": mock_db})
+
+    # Same serialization FastAPI runs before sending the response; it raised ResponseValidationError (HTTP 500).
+    body = await serialize_response(field=route.response_field, response_content=result)
+    assert body == [{"name": "alpha", "tools": 1, "resources": 0, "prompts": 0, "servers": 0, "gateways": 1, "total": 2}]
+    assert await serialize_response(field=route.response_field, response_content=[]) == []
+
+
+@pytest.mark.asyncio
 async def test_admin_list_tags_admin_bypass_context(monkeypatch, mock_db):
     """Admin context without token scoping should pass unrestricted visibility context."""
     stats = SimpleNamespace(tools=0, resources=0, prompts=0, servers=0, gateways=0, total=0)
