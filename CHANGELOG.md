@@ -9,7 +9,7 @@
 
 ## [Unreleased]
 
-## [1.1.3] - 2026-12-08 - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
+## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
 
