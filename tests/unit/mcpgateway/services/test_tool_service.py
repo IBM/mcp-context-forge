@@ -7877,6 +7877,61 @@ class TestRestToolQueryParamHandling:
             assert "cascade=true" in url
 
     @pytest.mark.asyncio
+    async def test_rest_tool_delete_without_body_arguments_sends_no_body(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A DELETE whose arguments all go to the URL path sends no body."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "DELETE"
+        mock_tool.url = "https://api.example.com/vms/{vmid}/snapshot/{snapname}"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 204
+        mock_response.text = ""
+        mock_response.json = Mock(return_value={})
+
+        tool_service._http_client.request = AsyncMock(return_value=mock_response)
+
+        mock_metrics_buffer = Mock()
+        mock_metrics_buffer.record_tool_metric = Mock()
+        with patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer):
+            await tool_service.invoke_tool(test_db, "test_tool", {"vmid": 200, "snapname": "s1"}, request_headers=None)
+
+            call_args = tool_service._http_client.request.call_args
+            assert call_args[0] == ("DELETE", "https://api.example.com/vms/200/snapshot/s1")
+            assert "json" not in call_args[1]
+
+    @pytest.mark.asyncio
+    async def test_rest_tool_delete_with_body_arguments_keeps_body(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A DELETE that still has body arguments sends them as the JSON body."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "DELETE"
+        mock_tool.url = "https://api.example.com/items/{item_id}"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={})
+
+        tool_service._http_client.request = AsyncMock(return_value=mock_response)
+
+        mock_metrics_buffer = Mock()
+        mock_metrics_buffer.record_tool_metric = Mock()
+        with patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer):
+            await tool_service.invoke_tool(test_db, "test_tool", {"item_id": "i1", "reason": "dup"}, request_headers=None)
+
+            call_args = tool_service._http_client.request.call_args
+            assert call_args[0] == ("DELETE", "https://api.example.com/items/i1")
+            assert call_args[1]["json"] == {"reason": "dup"}
+
+    @pytest.mark.asyncio
     async def test_rest_tool_get_param_conflict_logs_warning(self, tool_service, mock_tool, mock_global_config_obj, test_db, caplog):
         """GET request logs warning when input args conflict with URL query params."""
         # Standard
