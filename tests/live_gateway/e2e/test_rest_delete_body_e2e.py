@@ -79,6 +79,7 @@ def _call_delete_tool(client, token, arguments, *, tool_name, url_path):
             "integration_type": "REST",
             "url": f"http://127.0.0.1:{upstream.server_port}{url_path}",
             "request_type": "DELETE",
+            "headers": {"Content-Type": "application/json"},
             "visibility": "public",
             "input_schema": {"type": "object", "properties": {key: {} for key in arguments}},
         }
@@ -112,12 +113,12 @@ def _call_delete_tool(client, token, arguments, *, tool_name, url_path):
 
 
 def test_delete_with_path_arguments_only_sends_no_body(isolated_gateway):  # noqa: F811
-    """A DELETE whose arguments all go to the URL path sends no body."""
+    """A DELETE whose arguments all go to the URL path sends no body and no Content-Type."""
     client, token = isolated_gateway.client, isolated_gateway.token
     arguments = {"vmid": 200, "snapname": "s1"}
     with _call_delete_tool(client, token, arguments, tool_name="rest_delete_no_body_probe", url_path="/vms/{vmid}/snapshot/{snapname}") as result:
         assert result.get("isError") is not True, result
-        assert [(method, path, raw) for method, path, raw, _ in _DeleteHandler.requests] == [("DELETE", "/vms/200/snapshot/s1", b"")]
+        assert _DeleteHandler.requests == [("DELETE", "/vms/200/snapshot/s1", b"", None)]
 
 
 def test_delete_with_body_arguments_sends_json_body(isolated_gateway):  # noqa: F811

@@ -53,7 +53,7 @@
 
 ### Fixed
 
-- **REST tools send no body on a DELETE without body arguments** ([#7873](https://github.com/IBM/mcp-context-forge/issues/7873)) - A `DELETE` REST tool whose arguments all go to the URL path sent an empty JSON body (`{}`) with `Content-Type: application/json`. Some APIs reject any content on `DELETE`. The Proxmox VE API answers `501 Unexpected content for method 'DELETE'`. The gateway now sends no body in that case. A `DELETE` with arguments left for the body still sends them as JSON. `POST`, `PUT` and `PATCH` do not change.
+- **REST tools send no body on a DELETE without body arguments** ([#7873](https://github.com/IBM/mcp-context-forge/issues/7873)) - A `DELETE` REST tool whose arguments all go to the URL path sent an empty JSON body (`{}`) with `Content-Type: application/json`. Some APIs reject any content on `DELETE`. The Proxmox VE API answers `501 Unexpected content for method 'DELETE'`. The gateway now sends no body and no `Content-Type` in that case. A `DELETE` with arguments left for the body still sends them as JSON. `POST`, `PUT` and `PATCH` do not change.
 
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 

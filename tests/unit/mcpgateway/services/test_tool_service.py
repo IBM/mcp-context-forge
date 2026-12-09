@@ -7878,10 +7878,14 @@ class TestRestToolQueryParamHandling:
 
     @pytest.mark.asyncio
     async def test_rest_tool_delete_without_body_arguments_sends_no_body(self, tool_service, mock_tool, mock_global_config_obj, test_db):
-        """A DELETE whose arguments all go to the URL path sends no body."""
+        """A DELETE whose arguments all go to the URL path sends no body and no Content-Type."""
+        # Third-Party
+        import httpx
+
         mock_tool.integration_type = "REST"
         mock_tool.request_type = "DELETE"
         mock_tool.url = "https://api.example.com/vms/{vmid}/snapshot/{snapname}"
+        mock_tool.headers = {"Content-Type": "application/json"}
         mock_tool.jsonpath_filter = ""
         mock_tool.auth_value = None
 
@@ -7901,12 +7905,17 @@ class TestRestToolQueryParamHandling:
             await tool_service.invoke_tool(test_db, "test_tool", {"vmid": 200, "snapname": "s1"}, request_headers=None)
 
             call_args = tool_service._http_client.request.call_args
-            assert call_args[0] == ("DELETE", "https://api.example.com/vms/200/snapshot/s1")
-            assert "json" not in call_args[1]
+            sent = httpx.Request(*call_args[0], **call_args[1])
+            assert (sent.method, str(sent.url)) == ("DELETE", "https://api.example.com/vms/200/snapshot/s1")
+            assert sent.content == b""
+            assert "content-type" not in sent.headers
 
     @pytest.mark.asyncio
     async def test_rest_tool_delete_with_body_arguments_keeps_body(self, tool_service, mock_tool, mock_global_config_obj, test_db):
         """A DELETE that still has body arguments sends them as the JSON body."""
+        # Third-Party
+        import httpx
+
         mock_tool.integration_type = "REST"
         mock_tool.request_type = "DELETE"
         mock_tool.url = "https://api.example.com/items/{item_id}"
@@ -7928,8 +7937,10 @@ class TestRestToolQueryParamHandling:
             await tool_service.invoke_tool(test_db, "test_tool", {"item_id": "i1", "reason": "dup"}, request_headers=None)
 
             call_args = tool_service._http_client.request.call_args
-            assert call_args[0] == ("DELETE", "https://api.example.com/items/i1")
-            assert call_args[1]["json"] == {"reason": "dup"}
+            sent = httpx.Request(*call_args[0], **call_args[1])
+            assert (sent.method, str(sent.url)) == ("DELETE", "https://api.example.com/items/i1")
+            assert json.loads(sent.content) == {"reason": "dup"}
+            assert sent.headers["content-type"] == "application/json"
 
     @pytest.mark.asyncio
     async def test_rest_tool_get_param_conflict_logs_warning(self, tool_service, mock_tool, mock_global_config_obj, test_db, caplog):
