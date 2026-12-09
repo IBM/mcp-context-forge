@@ -44,7 +44,7 @@ Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tigh
   Team owners can search for candidates from the team member management view.
   See [RBAC and token scope](docs/docs/manage/rbac.md#token-scoping-contract).
 
-- **Web UI v0.4.0** ([release notes](https://github.com/contextforge-org/contextforge-web-ui/releases/tag/v0.4.0)) - The Web UI is updated to v0.4.0, which adds A2A agent management: stored Agent Cards with OAuth, edit agent, a Try it tab, skills, agents in the virtual server builder, and an A2A runtime card on the home page. The UI targets ContextForge API v1.1.3.
+- **Web UI v0.4.0** ([release notes](https://github.com/contextforge-org/contextforge-web-ui/releases/tag/v0.4.0)) - The Web UI is updated to v0.4.0, which adds A2A agent management: stored Agent Cards with OAuth, edit agent, a Try it tab, skills, agents in the virtual server builder, and an A2A runtime card on the home page.
 
 ### Fixed
 
