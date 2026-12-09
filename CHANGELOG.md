@@ -9,6 +9,16 @@
 
 ## [Unreleased]
 
+## [1.1.3] - A2A Agent Card Review, RBAC and Gateway Ownership Hardening, and Token Lifecycle Fixes
+
+### Overview
+
+Release 1.1.3 holds changed **A2A Agent Cards** for review before they become current. It also hardens **RBAC**, **gateway ownership**, and **API token lifecycle** rules, and fixes **mTLS**, **outbound DNS fallback**, and **A2A registration**.
+
+- **Security & Auth** - Role management needs `admin.user_management` and permission containment. Binding a tool to a gateway needs gateway ownership. Restricted API tokens cannot administer the platform. Virtual-server OAuth needs administrator approval. Configuration exports omit credentials.
+- **API & Platform** - A changed Agent Card stays pending until apply or reject. A2A registration fails when the gateway cannot create the agent tool. Virtual-server reads include disabled components.
+- **Operations & Tooling** - Outbound requests try all validated DNS addresses. mTLS works without a custom CA. The CEL sandbox rebuild no longer races the per-call timeout. Instana 3.12 to 3.19 accept `traceparent`.
+
 ### Security
 
 - **Role management requires `admin.user_management` and permission containment** - `POST /rbac/roles`, `PUT /rbac/roles/{role_id}` and `DELETE /rbac/roles/{role_id}` now require `admin.user_management`. Before, any administration permission (`admin.security_audit`, `admin.system_config`) satisfied these routes. Role create, update, delete, assign and revoke now also require the caller to hold every effective permission of the role, including permissions inherited through `inherits_from`. Only a `*` holder can manage a role that contains `*`. A failed check returns 403. Operators should review custom roles that a non-platform-admin created or changed, and check them for `*`, `admin.*` permissions or an `inherits_from` parent with high privileges.
