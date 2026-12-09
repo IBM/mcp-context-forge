@@ -1401,6 +1401,11 @@ def test_upstream_request_context_is_a_noop_without_otel_baggage(monkeypatch):
         pytest.param({"type": "http", "path": "/rpc"}, True, True, id="traced-path"),
         pytest.param({"type": "http", "path": "/servers/abc123/mcp"}, True, True, id="server-alias"),
         pytest.param({"type": "http", "path": "/tools/abc"}, True, False, id="rest-route"),
+        pytest.param({"type": "http", "path": "/health"}, True, True, id="health-probe"),
+        pytest.param({"type": "http", "path": "/healthz"}, True, True, id="healthz-probe"),
+        pytest.param({"type": "http", "path": "/ready"}, True, True, id="readiness-probe"),
+        pytest.param({"type": "http", "path": "/health/security"}, True, False, id="not-a-probe"),
+        pytest.param({"type": "http", "path": "/health"}, False, False, id="probe-gateway-tracing-off"),
         pytest.param({"type": "websocket", "path": "/rpc"}, True, False, id="websocket"),
         pytest.param({"type": "http", "path": "/rpc"}, False, False, id="gateway-tracing-off"),
         pytest.param({"type": "http"}, True, False, id="missing-path"),
@@ -1476,12 +1481,12 @@ def _record_server_spans(monkeypatch, telemetry, method, path):
         pytest.param("POST", "/servers/abc123/mcp", 200, [(_GATEWAY_SCOPE, "POST /servers/abc123/mcp", "OK")], id="server-alias"),
         pytest.param("POST", "/mcp/", 200, [(_GATEWAY_SCOPE, "POST /mcp/", "OK")], id="mounted-mcp-app"),
         pytest.param("POST", "/a2a/invoke", 500, [(_GATEWAY_SCOPE, "POST /a2a/invoke", "ERROR")], id="traced-path-server-error"),
-        pytest.param("GET", "/health", 200, [("fastapi", "GET /health", "UNSET")], id="untraced-health"),
+        pytest.param("GET", "/health", 200, [], id="probe-path-no-span"),
         pytest.param("GET", "/tools/abc", 200, [("fastapi", "GET /tools/{tool_id}", "UNSET")], id="untraced-rest-route"),
     ],
 )
 def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, method, path, expected_status, expected_server_spans):
-    """With FASTAPI_TELEMETRY_CONFIG, each request has 1 server span: from the gateway on traced paths, from FastAPI elsewhere."""
+    """With FASTAPI_TELEMETRY_CONFIG, each request has 1 server span: from the gateway on traced paths, from FastAPI elsewhere, none on probe paths."""
     status_code, server_spans = _record_server_spans(monkeypatch, FASTAPI_TELEMETRY_CONFIG, method, path)
 
     assert status_code == expected_status
