@@ -203,7 +203,8 @@ def _observability_timeseries_totals(client: httpx.Client) -> tuple[int, int, in
     assert response.status_code == 200, response.text
     payload = response.json()
     series_names = ("buckets", "values", "success_count", "error_count")
-    assert set(payload) == set(series_names)
+    assert set(payload) == {*series_names, "enabled"}
+    assert payload["enabled"] is True
     assert len({len(payload[name]) for name in series_names}) == 1
     assert all(isinstance(bucket, str) for bucket in payload["buckets"])
     assert all(isinstance(value, int) for name in series_names[1:] for value in payload[name])
