@@ -473,3 +473,73 @@ class TestResourceNameConflict:
         detail = update_resp.json()["detail"]
         assert "rename-target" in detail
         assert "already exists" in detail
+
+
+# ---------------------------------------------------------------------------
+# Integration test class: visibility-only public URI conflict (issue #7845)
+# ---------------------------------------------------------------------------
+
+
+class TestResourceVisibilityConflict:
+    """End-to-end coverage for issue #7845.
+
+    A visibility-only update that would leave two public resources on the same
+    URI must return 409. The stored row keeps its previous visibility, and the
+    original public resource stays readable.
+    """
+
+    @staticmethod
+    def _create(client, auth_headers, *, uri: str, name: str, content: str, visibility: str):
+        body = {
+            "resource": {
+                "uri": uri,
+                "name": name,
+                "description": name,
+                "content": content,
+                "mime_type": "text/plain",
+            },
+            "visibility": visibility,
+        }
+        return client.post("/resources/", json=body, headers=auth_headers)
+
+    def test_visibility_only_change_to_public_returns_409(self, client, auth_headers):
+        """Private -> public on an occupied URI is refused, and nothing moves."""
+        uri = "test://c21/vis"
+        public = self._create(client, auth_headers, uri=uri, name="c21-public", content="public-content", visibility="public")
+        assert public.status_code == 200, public.text
+        public_id = public.json()["id"]
+
+        private = self._create(client, auth_headers, uri=uri, name="c21-private", content="private-content", visibility="private")
+        assert private.status_code == 200, private.text
+        private_id = private.json()["id"]
+
+        update = client.put(f"/resources/{private_id}", json={"visibility": "public"}, headers=auth_headers)
+
+        assert update.status_code == 409, update.text
+        detail = update.json()["detail"]
+        assert uri in detail
+        assert "already exists" in detail
+
+        info = client.get(f"/resources/{private_id}/info", headers=auth_headers)
+        assert info.status_code == 200, info.text
+        assert info.json()["visibility"] == "private"
+
+        original = client.get(f"/resources/{public_id}", headers=auth_headers)
+        assert original.status_code == 200, original.text
+        assert original.json()["text"] == "public-content"
+
+    def test_public_scope_change_to_free_uri_keeps_public(self, client, auth_headers):
+        """The check only refuses occupied destinations; a free one still moves."""
+        public = self._create(client, auth_headers, uri="test://c21/free-public", name="c21-free-public", content="first", visibility="public")
+        assert public.status_code == 200, public.text
+
+        private = self._create(client, auth_headers, uri="test://c21/free-private", name="c21-free-private", content="second", visibility="private")
+        assert private.status_code == 200, private.text
+        private_id = private.json()["id"]
+
+        update = client.put(f"/resources/{private_id}", json={"visibility": "public"}, headers=auth_headers)
+
+        assert update.status_code == 200, update.text
+        info = client.get(f"/resources/{private_id}/info", headers=auth_headers)
+        assert info.status_code == 200, info.text
+        assert info.json()["visibility"] == "public"

@@ -3559,39 +3559,45 @@ class ResourceService(BaseService):
             if resource_update.team_id is not None and resource_update.team_id != resource.team_id:
                 _validate_resource_team_assignment(db, user_email, resource_update.team_id)
 
-            # # Check for uri conflict if uri is being changed and visibility is public
-            if resource_update.uri and resource_update.uri != resource.uri:
-                visibility = resource_update.visibility or resource.visibility
-                team_id = resource_update.team_id or resource.team_id
-                if visibility.lower() == "public":
-                    # Check for existing public resources with the same uri
-                    existing_resource = get_for_update(db, DbResource, where=and_(DbResource.uri == resource_update.uri, DbResource.visibility == "public", DbResource.id != resource_id))
+            # Resolve the scope the update would leave behind. A visibility or team change can
+            # collide even when the URI string itself does not change.
+            effective_uri = resource_update.uri if resource_update.uri is not None else resource.uri
+            effective_visibility = (resource_update.visibility if resource_update.visibility is not None else resource.visibility).lower()
+            effective_team_id = resource_update.team_id if resource_update.team_id is not None else resource.team_id
+            scope_changed = effective_uri != resource.uri or effective_visibility != (resource.visibility or "").lower()
+            team_changed = effective_team_id != resource.team_id
+
+            if effective_visibility == "public":
+                # Public URIs are unique across the gateway, so only a URI or visibility change matters.
+                if scope_changed:
+                    existing_resource = get_for_update(db, DbResource, where=and_(DbResource.uri == effective_uri, DbResource.visibility == "public", DbResource.id != resource_id))
                     if existing_resource:
-                        raise ResourceURIConflictError(resource_update.uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
-                elif visibility.lower() == "team" and team_id:
-                    # Check for existing team resource with the same uri
+                        raise ResourceURIConflictError(effective_uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
+            elif effective_visibility == "team" and effective_team_id:
+                # Team URIs are unique within the team, so a team move also matters.
+                if scope_changed or team_changed:
                     existing_resource = get_for_update(
-                        db, DbResource, where=and_(DbResource.uri == resource_update.uri, DbResource.visibility == "team", DbResource.team_id == team_id, DbResource.id != resource_id)
+                        db, DbResource, where=and_(DbResource.uri == effective_uri, DbResource.visibility == "team", DbResource.team_id == effective_team_id, DbResource.id != resource_id)
                     )
                     if existing_resource:
-                        raise ResourceURIConflictError(resource_update.uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
-                elif visibility.lower() == "private":
-                    # Scope the check to the DB constraint UniqueConstraint("team_id", "owner_email", "gateway_id", "uri").
-                    effective_owner = resource_update.owner_email or resource.owner_email
+                        raise ResourceURIConflictError(effective_uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
+            elif effective_visibility == "private":
+                # Scope the check to the DB constraint UniqueConstraint("team_id", "owner_email", "gateway_id", "uri").
+                if scope_changed or team_changed:
                     existing_resource = get_for_update(
                         db,
                         DbResource,
                         where=and_(
-                            DbResource.uri == resource_update.uri,
+                            DbResource.uri == effective_uri,
                             DbResource.visibility == "private",
-                            DbResource.owner_email == effective_owner,
-                            DbResource.team_id == team_id,
+                            DbResource.owner_email == resource.owner_email,
+                            DbResource.team_id == effective_team_id,
                             DbResource.gateway_id == resource.gateway_id,
                             DbResource.id != resource_id,
                         ),
                     )
                     if existing_resource:
-                        raise ResourceURIConflictError(resource_update.uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
+                        raise ResourceURIConflictError(effective_uri, enabled=existing_resource.enabled, resource_id=existing_resource.id, visibility=existing_resource.visibility)
 
             # Update fields if provided
             if resource_update.uri is not None:

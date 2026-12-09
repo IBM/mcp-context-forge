@@ -9978,6 +9978,52 @@ class TestResourceUriUniquenessScope:
 
         assert result.name == "Original"
 
+    @pytest.mark.asyncio
+    async def test_update_visibility_only_duplicate_public_uri_raises_conflict(self, service, db):
+        """Private -> public on a URI another public resource holds raises a conflict."""
+        owner = "owner@example.com"
+        public = await service.register_resource(db, self._create("file://visibility-shared.txt", "Public"), visibility="public", created_by=owner, owner_email=owner)
+        private = await service.register_resource(db, self._create("file://visibility-shared.txt", "Private"), visibility="private", created_by=owner, owner_email=owner)
+
+        with pytest.raises(ResourceURIConflictError) as exc_info:
+            await service.update_resource(db, private.id, ResourceUpdate(visibility="public"))
+
+        assert "file://visibility-shared.txt" in str(exc_info.value)
+        db.expire_all()
+        assert db.get(DbResource, private.id).visibility == "private"
+        assert db.get(DbResource, public.id).visibility == "public"
+
+    @pytest.mark.asyncio
+    async def test_update_visibility_only_duplicate_team_uri_raises_conflict(self, service, db):
+        """Private -> team on a URI the same team already holds raises a conflict."""
+        team = await service.register_resource(
+            db, self._create("file://team-shared.txt", "Team"), visibility="team", team_id="team-1", created_by="owner@example.com", owner_email="owner@example.com"
+        )
+        private = await service.register_resource(
+            db, self._create("file://team-shared.txt", "Private"), visibility="private", team_id="team-1", created_by="other@example.com", owner_email="other@example.com"
+        )
+
+        with pytest.raises(ResourceURIConflictError):
+            await service.update_resource(db, private.id, ResourceUpdate(visibility="team"))
+
+        db.expire_all()
+        assert db.get(DbResource, private.id).visibility == "private"
+        assert db.get(DbResource, team.id).visibility == "team"
+
+    @pytest.mark.asyncio
+    async def test_update_team_move_duplicate_uri_raises_conflict(self, service, db, monkeypatch):
+        """A team-only move into a team that already holds the URI raises a conflict."""
+        owner = "owner@example.com"
+        await service.register_resource(db, self._create("file://team-move.txt", "Source"), visibility="team", team_id="team-1", created_by=owner, owner_email=owner)
+        target = await service.register_resource(db, self._create("file://team-move.txt", "Target"), visibility="team", team_id="team-2", created_by=owner, owner_email=owner)
+        monkeypatch.setattr("mcpgateway.services.resource_service._validate_resource_team_assignment", lambda *args, **kwargs: None)
+
+        with pytest.raises(ResourceURIConflictError):
+            await service.update_resource(db, target.id, ResourceUpdate(team_id="team-1"))
+
+        db.expire_all()
+        assert db.get(DbResource, target.id).team_id == "team-2"
+
 
 class TestUpstreamReadCacheDirective:
     """The upstream read's ttlMs is kept for the read adapter; cacheScope is always private."""
