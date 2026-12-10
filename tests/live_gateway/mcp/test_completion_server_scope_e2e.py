@@ -159,8 +159,13 @@ def _rpc(client, params):
 
 def _mcp(gateway, server_id, params):
     """Send ``completion/complete`` to ``/servers/{id}/mcp`` on a fresh session and return the JSON-RPC body."""
+    return _mcp_at(gateway, f"/servers/{server_id}/mcp/", params)
+
+
+def _mcp_at(gateway, path, params):
+    """Send ``completion/complete`` to the streamable HTTP endpoint at ``path`` on a fresh session and return the JSON-RPC body."""
     headers = {**gateway.admin.headers, "Accept": "application/json, text/event-stream", "Content-Type": "application/json", "mcp-protocol-version": MCP_PROTOCOL_VERSION}
-    url = f"{gateway.base_url}/servers/{server_id}/mcp/"
+    url = f"{gateway.base_url}{path}"
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "scope-e2e", "version": "1"}}}
     opened = httpx.post(url, headers=headers, json=init, timeout=20)
     opened.raise_for_status()
@@ -214,8 +219,8 @@ def test_rpc_prompt_of_another_server_is_not_found_and_own_prompt_is_found(gatew
     own = {**_completion(_prompt("s1"), "arg"), "server_id": gateway.server_ids["s1"]}
     other = {**_completion(_prompt("s2"), "arg"), "server_id": gateway.server_ids["s1"]}
 
-    # A prompt that REST creates has no enum, so the own prompt may answer "Argument not found". It must still get past the prompt lookup.
-    assert "Prompt not found" not in json.dumps(_rpc(gateway.admin, own))
+    # A prompt that REST creates has no enum, so the lookup succeeds and the argument lookup then fails. That error proves the S1 prompt was found.
+    assert _rpc(gateway.admin, own)["error"]["message"] == "Argument not found: arg"
     _assert_not_found(_rpc(gateway.admin, other), "Prompt not found")
 
 
@@ -241,6 +246,41 @@ def test_streamable_http_uri_listing_is_limited_to_the_connected_server(gateway)
 
 def test_streamable_http_prompt_and_template_of_another_server_are_not_found(gateway):
     """A session on S1 cannot resolve the S2 prompt or the S2 template."""
-    for ref, argument in ((_prompt("s2"), "arg"), (_template("s2"), "name")):
-        body = _mcp(gateway, gateway.server_ids["s1"], _completion(ref, argument))
-        assert "error" in body, body
+    _assert_not_found(_mcp(gateway, gateway.server_ids["s1"], _completion(_prompt("s2"), "arg")), "Prompt not found")
+    _assert_not_found(_mcp(gateway, gateway.server_ids["s1"], _completion(_template("s2"), "name")), "Resource template not found")
+
+
+def test_server_scoped_token_cannot_name_another_server(gateway):
+    """A token scoped to S1 is denied with 403 when the request names S2."""
+    token = make_test_jwt("admin@example.com", is_admin=True, teams=None, scopes={"server_id": gateway.server_ids["s1"]}, secret=gateway.signing_key, algorithm="HS256")
+    params = {**_completion(_template("s2"), "name", "file:///"), "server_id": gateway.server_ids["s2"]}
+    with gateway.client(token) as scoped:
+        response = scoped.post("/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "completion/complete", "params": params})
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == -32003
+
+
+def test_unknown_server_is_reported_as_not_found(gateway):
+    """Naming a server that does not exist returns "Server not found", as tools/call does."""
+    params = {**_completion(_template("s1"), "name", "file:///"), "server_id": "ffffffffffffffffffffffffffffffff"}
+
+    body = _rpc(gateway.admin, params)
+
+    assert body["error"]["code"] == -32002, body
+    assert "Server not found" in body["error"]["message"]
+
+
+# --- global /mcp (no server in the path) keeps its gateway-wide behavior -----------------------
+
+
+def test_global_mcp_completion_stays_gateway_wide(gateway):
+    """Without a server in the path, completion still finds every visible resource, prompt and template."""
+    listing = _mcp_at(gateway, "/mcp/", _completion(_template("s1"), "name", "file:///"))
+    assert sorted(_values(listing)) == [OUT_OF_SCOPE_URI, IN_SCOPE_URI]
+
+    other_template = _mcp_at(gateway, "/mcp/", _completion(_template("s2"), "name", "file:///"))
+    assert "error" not in other_template, other_template
+
+    other_prompt = _mcp_at(gateway, "/mcp/", _completion(_prompt("s2"), "arg"))
+    assert other_prompt["error"]["message"] == "Argument not found: arg"

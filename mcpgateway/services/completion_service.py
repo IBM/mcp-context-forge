@@ -27,7 +27,8 @@ from mcp import MCPError as McpError, types
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.types import PromptReference, ResourceTemplateReference
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Session
+from sqlalchemy.sql import ColumnElement, Select
 
 # First-Party
 from mcpgateway.common.models import CompleteResult
@@ -549,11 +550,16 @@ class CompletionService:
         return bool(getattr(record, "gateway_id", None))
 
     @staticmethod
-    def _restrict_to_server(stmt, record_id, association_record_id, association_server_id, server_id: Optional[str]):
+    def _restrict_to_server(
+        stmt: Select[Any],
+        record_id: InstrumentedAttribute[Any],
+        association_record_id: ColumnElement[Any],
+        association_server_id: ColumnElement[Any],
+        server_id: Optional[str],
+    ) -> Select[Any]:
         """Limit a prompt or resource query to the records attached to one virtual server.
 
-        Uses a subquery, as ``prompts/get`` and ``resources/read`` do, so a record
-        attached to the server twice still yields one row.
+        Uses an ``IN`` subquery, so a record attached to the server twice still yields one row.
 
         Args:
             stmt: The query to narrow.

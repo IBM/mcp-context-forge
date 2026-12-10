@@ -4108,10 +4108,11 @@ class TestRPCEndpoints:
         assert response.json()["result"]["result"] == "done"
         mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="rpc-user@example.com", token_teams=["team-2"], server_id=None)
 
+    @patch("mcpgateway.main.server_service.ensure_server_access", new_callable=AsyncMock)
     @patch("mcpgateway.main.get_scoped_resource_access_context")
     @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
-    def test_rpc_completion_complete_passes_the_requested_server_id(self, mock_completion, mock_filter_context, test_client, auth_headers):
-        """RPC completion limits the request to the virtual server the caller names (PSIRT 4244750)."""
+    def test_rpc_completion_complete_passes_the_requested_server_id(self, mock_completion, mock_filter_context, mock_access, test_client, auth_headers):
+        """RPC completion limits the request to the virtual server the caller names, after checking that the caller can see it."""
         mock_filter_context.return_value = ("rpc-user@example.com", ["team-2"])
         mock_completion.return_value = {"result": "done"}
         params = {"server_id": "srv-1", "ref": {"type": "ref/resource", "uri": "template://s1"}, "argument": {"name": "uri", "value": ""}}
@@ -4120,7 +4121,59 @@ class TestRPCEndpoints:
         response = test_client.post("/rpc/", json=req, headers=auth_headers)
 
         assert response.status_code == 200
+        assert response.json()["result"]["result"] == "done"
         assert mock_completion.await_args.kwargs["server_id"] == "srv-1"
+        assert mock_access.await_args.args[1] == "srv-1"
+        assert mock_access.await_args.kwargs == {"user_email": "rpc-user@example.com", "token_teams": ["team-2"]}
+
+    @patch("mcpgateway.main.server_service.ensure_server_access", new_callable=AsyncMock)
+    @patch("mcpgateway.main.get_internal_mcp_auth_context", return_value={"scoped_server_id": "srv-token"})
+    @patch("mcpgateway.main.get_scoped_resource_access_context")
+    @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
+    def test_rpc_completion_complete_injects_server_id_from_token_scope(self, mock_completion, mock_filter_context, _mock_internal, mock_access, test_client, auth_headers):
+        """A server-scoped token limits completion to its server although the request names none."""
+        mock_filter_context.return_value = ("rpc-user@example.com", ["team-2"])
+        mock_completion.return_value = {"result": "done"}
+        req = {"jsonrpc": "2.0", "id": "test-id", "method": "completion/complete", "params": {"ref": {"type": "ref/prompt", "name": "p1"}, "argument": {"name": "arg", "value": ""}}}
+
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        assert mock_completion.await_args.kwargs["server_id"] == "srv-token"
+
+    @patch("mcpgateway.main.get_scoped_resource_access_context")
+    @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
+    def test_rpc_completion_complete_rejects_server_id_outside_token_scope(self, mock_completion, mock_filter_context, test_client, auth_headers):
+        """A server_id outside the token's server scope is denied with 403, and nothing is completed."""
+        mock_filter_context.return_value = ("rpc-user@example.com", ["team-2"])
+        params = {"server_id": "srv-other", "ref": {"type": "ref/prompt", "name": "p1"}, "argument": {"name": "arg", "value": ""}}
+        req = {"jsonrpc": "2.0", "id": "test-id", "method": "completion/complete", "params": params}
+
+        with patch("mcpgateway.main.validate_server_access", return_value=False):
+            response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == -32003
+        mock_completion.assert_not_awaited()
+
+    @patch("mcpgateway.main.server_service.ensure_server_access", new_callable=AsyncMock)
+    @patch("mcpgateway.main.get_scoped_resource_access_context")
+    @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
+    def test_rpc_completion_complete_reports_a_server_the_caller_cannot_see(self, mock_completion, mock_filter_context, mock_access, test_client, auth_headers):
+        """An unknown or invisible server returns "Server not found", as tools/call does, and nothing is completed."""
+        # First-Party
+        from mcpgateway.services.server_service import ServerNotFoundError
+
+        mock_filter_context.return_value = ("rpc-user@example.com", ["team-2"])
+        mock_access.side_effect = ServerNotFoundError("Server not found: srv-hidden")
+        params = {"server_id": "srv-hidden", "ref": {"type": "ref/prompt", "name": "p1"}, "argument": {"name": "arg", "value": ""}}
+        req = {"jsonrpc": "2.0", "id": "test-id", "method": "completion/complete", "params": params}
+
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.json()["error"]["code"] == -32002
+        assert "Server not found: srv-hidden" in response.json()["error"]["message"]
+        mock_completion.assert_not_awaited()
 
     @patch("mcpgateway.main.get_scoped_resource_access_context")
     @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)

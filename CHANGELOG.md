@@ -19,6 +19,7 @@
 - **Global log routes require global grants** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
   Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
   `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
+- **`completion/complete` honors the caller's virtual server** - The method searched every prompt and resource the caller could see, not only those attached to the caller's virtual server. On `/servers/{id}/mcp`, and on `/rpc` with a `server_id` (named in the request or set by a server-scoped token), completion now covers only the prompts and resources attached to that server. A prompt or resource template outside the server returns `Prompt not found` or `Resource template not found`, and the gateway sends no completion request to its upstream. The resource URI list contains only resources attached to the server. A client that relied on completing items of another server now receives these errors. Global `/mcp` and `POST /protocol/completion/complete` stay gateway-wide.
 
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
