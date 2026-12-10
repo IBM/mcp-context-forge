@@ -197,6 +197,18 @@ The `teams` claim in JWT tokens determines resource visibility. The system follo
 !!! warning "Admin Bypass Requirements"
     **API / legacy tokens:** Admin bypass requires **BOTH** `teams: null` (explicit null, not missing key) and `is_admin: true`. A missing `teams` key or `teams: []` results in public-only access, even for admins.
 
+    Any restricted team scope, including public-only scope, blocks platform `admin.*` permissions for API and legacy tokens.
+    These tokens also fail the generic admin and platform-admin checks. Database admin flags, role grants, and permission plugins cannot override this boundary.
+    A `*` permission in a role or token applies only within the allowed scope. Empty `scope.permissions` inherits eligible RBAC permissions.
+
+    A team-scoped token can use `admin.dashboard` when its team and role allow it.
+    Dedicated Admin UI A2A binding operations require `admin.plugins` for the target team.
+    Scoped callers can bind visible agents with a unique name in that team or use the team-wide `*` binding.
+
+    Platform user search at `/admin/users/search` requires eligible platform access under either permission alternative.
+    Team owners with `teams.manage_members` can search for candidates from the team member management view.
+    The non-member search checks the target team and requires at least two characters.
+
     **Session tokens:** Admin bypass is determined by the **database** `is_admin` flag, not the JWT `teams` claim. If the DB user is admin, `resolve_session_teams()` returns `None` (admin bypass) regardless of the JWT `teams` state. The JWT `teams` claim cannot narrow an admin session — it only narrows non-admin sessions.
 
 !!! note "External IdP tokens use session semantics"
@@ -377,6 +389,10 @@ Token scoping is enforced consistently across all access paths:
 | WebSocket | ✅ | ✅ | Forwards auth to /rpc |
 | MCP Transport | ✅ | N/A | Streamable HTTP protocol filtering |
 
+### Binding Tools to a Gateway
+
+A REST tool bound to a gateway (`gateway_id`) receives the gateway's credentials at its own URL. Visibility of the gateway and `tools.create` are not enough to bind a tool to it: the caller must also own the gateway, be an owner of the team of a team-visibility gateway, or be a platform administrator. A platform administrator cannot bind to the private gateway of another user. The same rule applies when a bound tool's `url`, `auth`, or `integration_type` changes, and again at invocation against the tool owner. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
+
 ### Method-Level RBAC Examples
 
 The `/rpc` endpoint applies method-level authorization for sensitive operations.
@@ -533,6 +549,8 @@ Permissions are defined in the `Permissions` class and control what actions user
 | **Tags** | tags.read, tags.create, tags.update, tags.delete |
 | **Wildcard** | `*` (all permissions) |
 
+`PUT /tokens/{token_id}` with `is_active=false` revokes the token, so it needs both `tokens.update` and `tokens.revoke`. Callers holding only `tokens.update` get HTTP 403. Other updates need only `tokens.update`.
+
 `POST /a2a/fetch-card` needs `a2a.create`, because it makes the gateway read an Agent Card from a caller-chosen host before the agent is registered. See [Reading an Agent Card Before Registration](../using/agents/a2a.md#reading-an-agent-card-before-registration).
 
 `tools.preview` sits strictly below `tools.execute`: it authorizes `POST /tools/preview/{name}`,
@@ -582,6 +600,24 @@ See [OAuth token retrieval](oauth.md#retrieve-your-stored-access-token) for conf
     them against global and personal roles only (`GLOBAL_ONLY_PERMISSIONS` in
     `mcpgateway/services/permission_service.py`), on every route. Grant them through a
     **global**-scope role. A team-scoped grant of these permissions has no effect.
+
+### Administration Permission Route Map
+
+Each administration route checks one specific permission. Holding one `admin.*` permission
+does not grant the routes of another.
+
+| Permission | Routes |
+|------------|--------|
+| `admin.user_management` | `GET`/`POST /rbac/roles`, `GET`/`PUT`/`DELETE /rbac/roles/{role_id}`, `GET`/`POST /rbac/users/{email}/roles`, `DELETE /rbac/users/{email}/roles/{role_id}`, `POST /admin/gateways/{gateway_id}/transfer-ownership` |
+| `admin.security_audit` | `POST /rbac/permissions/check`, `GET /rbac/permissions/user/{email}`, `/compliance/*`, `/admin/siem/*` |
+
+**You can only grant what you hold.** Role management also applies a containment check. The
+caller must hold every effective permission of the role it creates, updates, deletes, assigns
+or revokes. Effective permissions include the permissions the role inherits through
+`inherits_from`. Only a `*` holder can manage a role that contains `*` or inherits from
+`platform_admin`. The check covers the role's current permissions and its new permissions, so
+a delegate cannot weaken, disable or delete a stronger role either. A failed check returns
+`403`.
 
 ### Token Scope Semantics
 

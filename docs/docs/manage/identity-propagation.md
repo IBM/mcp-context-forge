@@ -130,7 +130,7 @@ The JWS payload holds every identity claim (`id`, `email`, `full_name`, `groups`
 | Claim | Value |
 |-------|-------|
 | `iss` | `mcpgateway-identity-propagation` |
-| `aud` | Target gateway id (for REST tools without a gateway: the tool id) |
+| `aud` | Target gateway id (for a REST tool without a gateway, or whose owner may not use the gateway: the tool id) |
 | `iat` / `exp` | Issue time and expiry, 60 seconds apart |
 | `jti` | Unique token id per request |
 
@@ -162,6 +162,8 @@ claims = jwt.decode(
 )
 if claims["is_admin"]: ...
 ```
+
+For a REST tool whose owner may not use its gateway, the audience is the tool id. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 To reject replays inside the 60-second window, cache seen `jti` values until their `exp`.
 

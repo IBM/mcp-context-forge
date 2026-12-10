@@ -454,6 +454,67 @@ async def verify_jwt_token(token: str) -> dict:
         )
 
 
+def get_cached_verified_jwt_payload(request: Optional[Request], token: str) -> Optional[dict[str, Any]]:
+    """Return a verified payload cached for the selected token.
+
+    Args:
+        request: Request that carries the verified payload cache.
+        token: Selected token.
+
+    Returns:
+        The cached payload for the token, or None.
+    """
+    cached = getattr(getattr(request, "state", None), "_jwt_verified_payload", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == token and isinstance(cached[1], dict):
+        return cached[1]
+    return None
+
+
+def is_scoped_jwt_for_admin_csrf(payload: dict[str, Any]) -> bool:
+    """Return whether a verified JWT needs scoped Admin CSRF validation.
+
+    Args:
+        payload: Claims of the selected, verified JWT.
+
+    Returns:
+        True when API or legacy token team scope restricts the caller.
+    """
+    # First-Party
+    from mcpgateway.auth_context import normalize_token_teams  # pylint: disable=import-outside-toplevel
+
+    return payload.get("token_use") != "session" and normalize_token_teams(payload) is not None
+
+
+async def resolve_jwt_csrf_binding(payload: dict[str, Any], authenticated_email: Optional[str] = None) -> Optional[tuple[str, str]]:
+    """Resolve the email and token ID for a verified browser JWT.
+
+    Args:
+        payload: Claims of the selected, verified JWT.
+        authenticated_email: Canonical email already resolved for this JWT.
+
+    Returns:
+        The authenticated email and token ID, or None for an incomplete binding.
+    """
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        return None
+
+    # First-Party
+    from mcpgateway.auth import _get_email_by_id_sync  # pylint: disable=import-outside-toplevel
+    from mcpgateway.auth_context import resolve_jwt_user_email_from_payload  # pylint: disable=import-outside-toplevel
+
+    async def resolve_uuid(uuid_subject: str) -> Optional[str]:
+        """Resolve an opaque JWT subject to the account email."""
+        if authenticated_email:
+            return authenticated_email
+        return await asyncio.to_thread(_get_email_by_id_sync, uuid_subject)
+
+    email = await resolve_jwt_user_email_from_payload(payload, uuid_email_resolver=resolve_uuid)
+    if not email or (authenticated_email and email != authenticated_email):
+        return None
+    return email, jti
+
+
 async def verify_jwt_token_cached(token: str, request: Optional[Request] = None) -> dict:
     """Verify JWT token with request-level caching.
 
@@ -473,13 +534,9 @@ async def verify_jwt_token_cached(token: str, request: Optional[Request] = None)
         HTTPException: If token is invalid, expired, or missing required claims.
     """
     # Check request.state cache first (safely handle non-Request objects)
-    if request is not None and hasattr(request, "state"):
-        cached = getattr(request.state, "_jwt_verified_payload", None)
-        # Verify cache is a valid tuple of (token, payload) before unpacking
-        if cached is not None and isinstance(cached, tuple) and len(cached) == 2:
-            cached_token, cached_payload = cached
-            if cached_token == token:
-                return cached_payload
+    cached_payload = get_cached_verified_jwt_payload(request, token)
+    if cached_payload is not None:
+        return cached_payload
 
     # Verify token (single decode)
     payload = await verify_jwt_token(token)

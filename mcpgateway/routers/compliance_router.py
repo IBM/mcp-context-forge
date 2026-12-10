@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway.db import get_db
-from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_admin_permission
+from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
 from mcpgateway.services.compliance_service import ComplianceFramework, get_compliance_service
 
 logger = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class FrameworkInfo(BaseModel):
 
 
 @router.get("/frameworks", response_model=List[FrameworkInfo])
-@require_admin_permission()
+@require_permission("admin.security_audit")
 async def list_frameworks(user=Depends(get_current_user_with_permissions)) -> List[FrameworkInfo]:  # pylint: disable=unused-argument
     """List all supported compliance frameworks.
 
@@ -141,7 +141,7 @@ async def list_frameworks(user=Depends(get_current_user_with_permissions)) -> Li
 
 
 @router.post("/reports", response_model=ComplianceReportResponse, status_code=status.HTTP_201_CREATED)
-@require_admin_permission()
+@require_permission("admin.security_audit")
 async def generate_report(body: GenerateReportRequest, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)) -> ComplianceReportResponse:  # pylint: disable=unused-argument
     """Generate a new compliance report.
 
@@ -185,7 +185,7 @@ async def generate_report(body: GenerateReportRequest, user=Depends(get_current_
 
 
 @router.get("/reports", response_model=List[ComplianceReportResponse])
-@require_admin_permission()
+@require_permission("admin.security_audit")
 async def list_reports(user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)) -> List[ComplianceReportResponse]:  # pylint: disable=unused-argument
     """List all stored compliance reports.
 
@@ -226,7 +226,7 @@ async def list_reports(user=Depends(get_current_user_with_permissions), db: Sess
 
 
 @router.get("/reports/{report_id}", response_model=ComplianceReportResponse)
-@require_admin_permission()
+@require_permission("admin.security_audit")
 async def get_report(report_id: str, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)) -> ComplianceReportResponse:  # pylint: disable=unused-argument
     """Get a specific compliance report by ID.
 
@@ -269,7 +269,7 @@ async def get_report(report_id: str, user=Depends(get_current_user_with_permissi
 
 
 @router.get("/reports/{report_id}/export")
-@require_admin_permission()
+@require_permission("admin.security_audit")
 async def export_report(  # pylint: disable=unused-argument
     report_id: str,
     user=Depends(get_current_user_with_permissions),

@@ -85,7 +85,7 @@ mcpContextForge:
 
   image:
     repository: ghcr.io/ibm/mcp-context-forge
-    tag: "v1.1.1"                # PRODUCTION: pin a specific immutable tag (e.g. "v1.0.0")
+    tag: "v1.1.3"                # PRODUCTION: pin a specific immutable tag (e.g. "v1.0.0")
     pullPolicy: Always          # Always pull to ensure latest security patches
 
   # Service that fronts the gateway
@@ -661,7 +661,7 @@ mcpContextForge:
     # OTEL_EMIT_LANGFUSE_ATTRIBUTES: ""     # empty = auto-enable only for Langfuse OTLP endpoints
     # OTEL_CAPTURE_IDENTITY_ATTRIBUTES: ""  # empty = follow Langfuse attribute policy
     # OTEL_COPY_RESOURCE_ATTRS_TO_SPANS: "false"
-    # OTEL_REDACT_FIELDS: "password,secret,token,api_key,authorization,credential,auth_value,access_token,refresh_token,auth_token,client_secret,cookie,set-cookie,private_key,session_token,secret_access_key,x-amz-security-token,x-amz-signature,x-amz-credential"
+    # OTEL_REDACT_FIELDS: "password,secret,token,api_key,authorization,credential,auth_value,access_token,refresh_token,auth_token,client_secret,cookie,set-cookie,private_key,session_id,sessionid,secret_access_key,session_token,x-amz-security-token,x-amz-signature,x-amz-credential"
     # OTEL_MAX_TRACE_PAYLOAD_SIZE: "32768"
     # OTEL_CAPTURE_INPUT_SPANS: ""          # comma-separated allowlist, e.g. tool.invoke,prompt.render
     # OTEL_CAPTURE_OUTPUT_SPANS: ""         # comma-separated allowlist, leave empty to disable output capture
@@ -728,6 +728,8 @@ mcpContextForge:
     CEL_EXECUTION: "subprocess" # where tool validation policies (CEL) run: subprocess (forked sandbox) or inprocess
     CEL_TIMEOUT_SECONDS: "1.0" # wall-clock limit for one policy evaluation (seconds, at most 1.0)
     CEL_WORKERS: "2" # policy sandbox worker processes per gateway process
+    CEL_FILTER_TIMEOUT_SECONDS: "2.0" # wall-clock limit for one tool response filter (seconds, at most 60)
+    CEL_FILTER_WORKERS: "2" # response-filter sandbox worker processes per gateway process
     DANGEROUS_PATTERNS: '["[;&|`$(){}\\[\\]<>]", "\\.\\.[\\\\/]", "[\\x00-\\x1f\\x7f-\\x9f]"]' # dangerous input patterns (JSON array)
     ALLOWED_MIME_TYPES: '["text/plain","text/markdown","text/html","application/json","application/xml","image/png","image/jpeg","image/gif"]' # allowed MIME types (JSON array)
 
@@ -1071,7 +1073,7 @@ migration:
   # Use same image as mcpgateway
   image:
     repository: ghcr.io/ibm/mcp-context-forge
-    tag: "v1.1.1"                            # Should match mcpContextForge.image.tag
+    tag: "v1.1.3"                            # Should match mcpContextForge.image.tag
     pullPolicy: Always                      # Always pull to ensure latest security patches
 
   # Resource limits for the migration job

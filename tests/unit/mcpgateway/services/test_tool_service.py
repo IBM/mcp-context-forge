@@ -48,13 +48,13 @@ from mcpgateway.services.tool_service import (
     _decrypt_tool_headers_for_runtime,
     _encrypt_tool_header_value,
     _get_validator_class_and_check,
-    _is_sensitive_tool_header_name,
     _protect_tool_headers_for_storage,
     _sync_meta_traceparent,
     _validate_header_mapping_targets,
     _validate_mapping_contents,
     apply_mapping_into_target,
-    extract_using_jq,
+    apply_response_filter,
+    ResponseFilterError,
     TextContent,
     TOOL_ERROR_CODE,
     ToolError,
@@ -66,6 +66,7 @@ from mcpgateway.services.tool_service import (
     ToolTimeoutError,
     ToolValidationError,
 )
+from mcpgateway.utils.header_filtering import is_sensitive_tool_header_name
 from mcpgateway.utils.pagination import decode_cursor
 from mcpgateway.utils.services_auth import encode_auth
 
@@ -300,22 +301,22 @@ class TestToolServiceHelpersExtended:
         assert validator_cls is BaseValidator
         assert calls["count"] == 2
 
-    def test_extract_using_jq_handles_none_result(self, monkeypatch):
-        """[None] result should map to error message."""
-        monkeypatch.setattr("mcpgateway.services.tool_service.run_jq_filter", lambda *_args: [None])
+    def test_apply_response_filter_reports_a_missing_field_as_an_error(self, monkeypatch):
+        """A path that does not exist in the response is an error, not a silent null."""
+        monkeypatch.setattr(settings, "cel_execution", "inprocess")
 
-        result = extract_using_jq({"a": 1}, ".a")
-        assert result == [TextContent(type="text", text="Error applying jsonpath filter")]
+        with pytest.raises(ResponseFilterError, match="Error applying jsonpath filter"):
+            apply_response_filter({"a": 1}, "response.missing")
 
-    def test_extract_using_jq_hides_engine_error_detail(self, monkeypatch):
+    def test_apply_response_filter_hides_engine_error_detail(self, monkeypatch):
         """Filter engine errors are logged, not returned to the caller."""
         # First-Party
-        from mcpgateway.utils.jq_runner import JqFilterError
+        from mcpgateway.utils.cel_runner import CelEvaluationError
 
-        monkeypatch.setattr("mcpgateway.services.tool_service.run_jq_filter", lambda *_args: (_ for _ in ()).throw(JqFilterError("boom")))
+        monkeypatch.setattr("mcpgateway.services.tool_service.evaluate_value", lambda *_args: (_ for _ in ()).throw(CelEvaluationError("boom")))
 
-        result = extract_using_jq({"a": 1}, ".a")
-        assert result == [TextContent(type="text", text="Error applying jsonpath filter")]
+        with pytest.raises(ResponseFilterError, match="^Error applying jsonpath filter$"):
+            apply_response_filter({"a": 1}, "response.a")
 
     def test_tool_service_plugin_env_override(self, monkeypatch):
         """PLUGINS_ENABLED env flag controls whether the plugin factory is available."""
@@ -935,12 +936,12 @@ class TestToolService:
 
     def test_sensitive_tool_header_patterns_avoid_non_secret_token_noise(self):
         """Sensitive matcher should avoid tracing/idempotency token false positives."""
-        assert _is_sensitive_tool_header_name("Authorization") is True
-        assert _is_sensitive_tool_header_name("X-Auth-Token") is True
-        assert _is_sensitive_tool_header_name("client-secret") is True
-        assert _is_sensitive_tool_header_name("X-Correlation-Token") is False
-        assert _is_sensitive_tool_header_name("X-Request-Token") is False
-        assert _is_sensitive_tool_header_name("X-Idempotency-Key") is False
+        assert is_sensitive_tool_header_name("Authorization") is True
+        assert is_sensitive_tool_header_name("X-Auth-Token") is True
+        assert is_sensitive_tool_header_name("client-secret") is True
+        assert is_sensitive_tool_header_name("X-Correlation-Token") is False
+        assert is_sensitive_tool_header_name("X-Request-Token") is False
+        assert is_sensitive_tool_header_name("X-Idempotency-Key") is False
 
     def test_non_secret_observability_headers_stay_plaintext_at_rest(self):
         """Only sensitive headers should be encrypted when storing custom headers."""
@@ -1036,12 +1037,13 @@ class TestToolService:
         tool_service.register_tool = AsyncMock(return_value=tool_read)
 
         tool_db = MagicMock()
-        test_db.get = Mock(return_value=tool_db)
+        test_db.get = Mock(side_effect=[agent, tool_db])
 
         result = await tool_service.create_tool_from_a2a_agent(
             test_db,
             agent,
             created_by="creator@example.com",
+            token_teams=[agent.team_id],
         )
 
         tool_service.register_tool.assert_awaited_once()
@@ -1049,7 +1051,7 @@ class TestToolService:
         assert kwargs["team_id"] == agent.team_id
         assert kwargs["owner_email"] == agent.owner_email
         assert kwargs["visibility"] == agent.visibility
-        test_db.get.assert_called_once_with(DbTool, tool_read.id)
+        test_db.get.assert_called_with(DbTool, tool_read.id)
         assert result == tool_db
 
     @pytest.mark.asyncio
@@ -1071,10 +1073,11 @@ class TestToolService:
         )
 
         # Should raise ToolError due to missing slug on NoneType
-        with pytest.raises(ToolError) as exc_info:
-            await tool_service.register_tool(test_db, tool_create)
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind, pytest.raises(ToolError) as exc_info:
+            await tool_service.register_tool(test_db, tool_create, created_by="owner@example.com", token_teams=["team-a"])
             # The service wraps exceptions, so check the message
             assert "Failed to register tool" in str(exc_info.value)
+        bind.assert_awaited_once_with(test_db, "1", "owner@example.com", ["team-a"], require_sigv4=False)
 
     @pytest.mark.asyncio
     async def test_register_tool_ignores_nested_team_and_owner(self, tool_service, test_db):
@@ -2043,8 +2046,10 @@ class TestToolService:
             description="An updated test tool",
         )
 
-        # Call method
-        result = await tool_service.update_tool(test_db, 1, tool_update)
+        # Call method; the URL change runs the gateway bind check
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind:
+            result = await tool_service.update_tool(test_db, 1, tool_update, modified_by="editor@example.com")
+        bind.assert_awaited_once_with(test_db, "1", "editor@example.com", None, require_sigv4=False)
 
         # Verify DB operations
         test_db.get.assert_called_once_with(DbTool, 1)
@@ -2167,6 +2172,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_extra_fields(self, tool_service, mock_tool, test_db):
         """Test updating extra fields in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2174,7 +2180,7 @@ class TestToolService:
         test_db.refresh = Mock()  # SQLAlchemy refresh is synchronous
 
         # Create update request
-        tool_update = ToolUpdate(integration_type="REST", request_type="POST", headers={"key": "value"}, input_schema={"key2": "value2"}, annotations={"key3": "value3"}, jsonpath_filter="test_filter")
+        tool_update = ToolUpdate(integration_type="REST", request_type="POST", headers={"key": "value"}, input_schema={"key2": "value2"}, annotations={"key3": "value3"}, jsonpath_filter="response.test")
 
         # The service wraps the exception in ToolError
         result = await tool_service.update_tool(test_db, "999", tool_update)
@@ -2184,11 +2190,12 @@ class TestToolService:
         assert result.headers == {"key": "value"}
         assert result.input_schema == {"key2": "value2"}
         assert result.annotations == {"key3": "value3"}
-        assert result.jsonpath_filter == "test_filter"
+        assert result.jsonpath_filter == "response.test"
 
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2215,6 +2222,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_bearer_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2236,6 +2244,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_empty_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2559,7 +2568,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "REST tool response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "REST tool response"}),
         ):
             # Invoke tool
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -2776,7 +2785,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", Mock(record_tool_metric=Mock())),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "multipart response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "multipart response"}),
             patch("mcpgateway.services.tool_service._build_pinned_rest_http_client", return_value=pinned_client) as build_pinned_client,
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -2815,7 +2824,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "form response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "form response"}),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -2847,7 +2856,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "multipart response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "multipart response"}),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -2885,7 +2894,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"ok": True}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
         ):
             args = {"nested": {"key": "val"}, "scalar": 42, "nothing": None}
             await tool_service.invoke_tool(test_db, "test_tool", args, request_headers=None)
@@ -2919,7 +2928,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"ok": True}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"name": "test"}, request_headers=None)
 
@@ -2954,7 +2963,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"uploaded": True}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"uploaded": True}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"file_name": "doc.pdf"}, request_headers=None)
 
@@ -2994,7 +3003,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"ok": True}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"q": "hello"}, request_headers=None)
 
@@ -3031,7 +3040,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"ok": True}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"ok": True}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"search": "hello"}, request_headers=None)
 
@@ -3072,7 +3081,7 @@ class TestToolService:
                 "mcpgateway.services.tool_service.decode_auth",
                 side_effect=lambda value: {"value": "Bearer runtime-secret"} if value == mock_tool.headers["Authorization"]["_mcpgateway_encrypted_header_value_v1"] else {},
             ),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "REST tool response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "REST tool response"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -3103,7 +3112,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer contaminated⁠token"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "REST tool response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "REST tool response"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -3260,10 +3269,10 @@ class TestToolService:
 
     @pytest.mark.asyncio
     async def test_invoke_tool_rest_jq_filter_error_returns_error(self, tool_service, mock_tool, mock_global_config_obj, test_db):
-        """Test REST tool invocation marks result as error when jq filter returns TextContent error."""
+        """Test REST tool invocation marks result as error when the filter returns TextContent error."""
         mock_tool.integration_type = "REST"
         mock_tool.request_type = "POST"
-        mock_tool.jsonpath_filter = ".invalid_path"
+        mock_tool.jsonpath_filter = "response.invalid_path"
         mock_tool.auth_value = None
 
         setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
@@ -3274,15 +3283,15 @@ class TestToolService:
         mock_response.json = Mock(return_value={"result": "some data"})
         tool_service._http_client.request.return_value = mock_response
 
-        # extract_using_jq returns TextContent error list (error case)
-        jq_error = [TextContent(type="text", text="Error applying jsonpath filter")]
+        # apply_response_filter raises (error case)
+        jq_error = ResponseFilterError("Error applying jsonpath filter")
 
         mock_metrics_buffer = Mock()
         mock_metrics_buffer.record_tool_metric = Mock()
         with (
             patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value=jq_error),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=jq_error),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -3295,11 +3304,11 @@ class TestToolService:
 
     @pytest.mark.asyncio
     async def test_invoke_tool_rest_refuses_stored_env_filter(self, tool_service, mock_tool, mock_global_config_obj, test_db, monkeypatch):
-        """A pre-seeded hostile jsonpath_filter is refused at call time on the REST sink.
+        """A stored filter that is not CEL fails loudly at call time on the REST sink.
 
-        Deliberately does not patch ``extract_using_jq``: the point is that a row
-        written before the schema validator existed still cannot read the gateway's
-        process environment when it is actually invoked.
+        Deliberately does not patch ``apply_response_filter``: the point is that a row
+        written in jq syntax before the engine change is reported as an error and
+        never exposes the gateway's process environment when it is invoked.
         """
         monkeypatch.setenv("JWT_SECRET_KEY", "rest-sink-canary-must-not-appear")
         mock_tool.integration_type = "REST"
@@ -3324,7 +3333,7 @@ class TestToolService:
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
         assert result.is_error is True
-        assert result.content[0].text == "jsonpath filter uses a restricted jq builtin"
+        assert result.content[0].text == "jsonpath filter is not a valid CEL expression"
         assert "rest-sink-canary-must-not-appear" not in str(result.content)
         assert mock_metrics_buffer.record_tool_metric.call_args[1]["success"] is False
 
@@ -3450,7 +3459,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=session_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             # ------------------------------------------------------------------
             # 4.  Act
@@ -3544,7 +3553,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=session_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             result = await tool_service.invoke_tool(test_db, "dummy_tool", {"param": "value"}, request_headers=None, progress_callback=callback)
 
@@ -3625,7 +3634,7 @@ class TestToolService:
             with (
                 patch("mcpgateway.services.tool_service.mcp_proxy_client", mock_streamable_client),
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", side_effect=RegistryNotInitializedError("not init")),
             ):
                 result = await tool_service.invoke_tool(test_db, "dummy_tool", {"p": "v"}, request_headers=None)
@@ -3708,7 +3717,7 @@ class TestToolService:
             with (
                 patch("mcpgateway.services.tool_service.mcp_proxy_client", mock_proxy_client),
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.inject_trace_context_headers", side_effect=inject_headers),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", side_effect=RegistryNotInitializedError("not init")),
             ):
@@ -3813,7 +3822,7 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.settings") as mock_settings,
             patch("mcpgateway.services.tool_service.mcp_proxy_client", mock_streamable_client),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
             patch("mcpgateway.services.tool_service.create_span", side_effect=record_span),
             patch("mcpgateway.services.tool_service.inject_trace_context_headers", side_effect=inject_headers),
             patch("mcpgateway.services.tool_service.get_correlation_id", return_value="corr-123"),
@@ -3925,7 +3934,7 @@ class TestToolService:
             with (
                 patch("mcpgateway.services.tool_service.settings") as mock_settings,
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.get_correlation_id", return_value="corr-456"),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=mock_registry),
             ):
@@ -4043,7 +4052,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.settings") as mock_settings,
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
             patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=mock_registry),
         ):
             mock_settings.default_passthrough_headers = []
@@ -4151,7 +4160,7 @@ class TestToolService:
         try:
             with (
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=mock_registry),
             ):
                 if allow_input_required:
@@ -4185,7 +4194,7 @@ class TestToolService:
         try:
             with (
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=mock_registry),
             ):
                 result = await tool_service.invoke_tool(test_db, "dummy_tool", {}, request_headers=None)
@@ -4226,7 +4235,7 @@ class TestToolService:
         headers_token = request_headers_var.set({"mcp-session-id": "downstream-sigv4"} if pooled else {})
         try:
             with (
-                patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+                patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
                 patch("mcpgateway.services.tool_service.get_upstream_session_registry", return_value=mock_registry),
                 patch("mcpgateway.services.tool_service.mcp_proxy_client", capture_connection),
             ):
@@ -4325,7 +4334,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=session_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             result = await tool_service.invoke_tool(test_db, "dummy_tool", {"param": "value"}, request_headers=None)
 
@@ -4334,18 +4343,10 @@ class TestToolService:
         assert result.content[0].text == "error from remote"
 
     @pytest.mark.asyncio
-    async def test_invoke_tool_mcp_refuses_stored_env_filter(self, tool_service, mock_tool, test_db, monkeypatch):
-        """A pre-seeded hostile jsonpath_filter is refused at call time on the MCP passthrough sink.
-
-        Also pins that a refused filter is reported as a failed invocation. The
-        passthrough sink used to take ``is_error`` from the upstream result only,
-        so a refusal came back as a *successful* call carrying the refusal string
-        where real tool output belonged.
-        """
+    async def _invoke_mcp_with_filter(self, tool_service, mock_tool, test_db, expression, structured=None):
+        """Call an MCP tool whose upstream returns one text block, and optionally structured content, through the given response filter."""
         # Standard
         from types import SimpleNamespace
-
-        monkeypatch.setenv("JWT_SECRET_KEY", "mcp-sink-canary-must-not-appear")
 
         mock_gateway = SimpleNamespace(
             id="42",
@@ -4363,7 +4364,7 @@ class TestToolService:
         )
         mock_tool.integration_type = "MCP"
         mock_tool.request_type = "StreamableHTTP"
-        mock_tool.jsonpath_filter = "$ENV"
+        mock_tool.jsonpath_filter = expression
         mock_tool.auth_type = None
         mock_tool.auth_value = None
         mock_tool.original_name = "dummy_tool"
@@ -4394,8 +4395,8 @@ class TestToolService:
         call_result.model_dump.return_value = {
             "content": [{"type": "text", "text": "upstream output"}],
             "isError": False,
-            "structuredContent": None,
-            "structured_content": None,
+            "structuredContent": structured,
+            "structured_content": structured,
         }
         call_result.meta = None
 
@@ -4415,11 +4416,58 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
         ):
             result = await tool_service.invoke_tool(test_db, "dummy_tool", {"param": "value"}, request_headers=None)
+        return result, mock_metrics_buffer
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_mcp_refuses_stored_env_filter(self, tool_service, mock_tool, test_db, monkeypatch):
+        """A stored filter that is not CEL fails loudly at call time on the MCP passthrough sink.
+
+        Also pins that a failed filter is reported as a failed invocation. The
+        passthrough sink used to take ``is_error`` from the upstream result only,
+        so a refusal came back as a *successful* call carrying the refusal string
+        where real tool output belonged.
+        """
+        monkeypatch.setenv("JWT_SECRET_KEY", "mcp-sink-canary-must-not-appear")
+
+        result, metrics = await self._invoke_mcp_with_filter(tool_service, mock_tool, test_db, "$ENV")
 
         assert result.is_error is True
-        assert result.content[0].text == "jsonpath filter uses a restricted jq builtin"
+        assert result.content[0].text == "jsonpath filter is not a valid CEL expression"
         assert "mcp-sink-canary-must-not-appear" not in str(result.content)
-        assert mock_metrics_buffer.record_tool_metric.call_args[1]["success"] is False
+        assert metrics.record_tool_metric.call_args[1]["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_mcp_filter_keeps_selected_content_blocks(self, tool_service, mock_tool, test_db):
+        """A filter that selects whole content blocks delivers them as blocks."""
+        result, metrics = await self._invoke_mcp_with_filter(tool_service, mock_tool, test_db, "response.filter(b, b.type == 'text')")
+
+        assert result.is_error is False
+        assert [block.text for block in result.content] == ["upstream output"]
+        assert metrics.record_tool_metric.call_args[1]["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_mcp_filter_replaces_structured_content_too(self, tool_service, mock_tool, test_db):
+        """A filter replaces the whole response, so upstream structured content does not slip past it."""
+        result, _metrics = await self._invoke_mcp_with_filter(tool_service, mock_tool, test_db, "response[0].text", structured={"ssn": "redact me"})
+
+        assert result.is_error is False
+        assert result.structured_content is None
+        assert "redact me" not in str(result)
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_mcp_without_filter_keeps_structured_content(self, tool_service, mock_tool, test_db):
+        """With no filter configured, upstream structured content passes through unchanged."""
+        result, _metrics = await self._invoke_mcp_with_filter(tool_service, mock_tool, test_db, "", structured={"total": 3})
+
+        assert result.structured_content == {"total": 3}
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_mcp_filter_value_is_delivered_as_one_text_block(self, tool_service, mock_tool, test_db):
+        """A filter that picks a value out of the content delivers it as one text block holding its JSON."""
+        result, _metrics = await self._invoke_mcp_with_filter(tool_service, mock_tool, test_db, "response[0].text")
+
+        assert result.is_error is False
+        assert [block.text for block in result.content] == ['"upstream output"']
 
     @pytest.mark.asyncio
     async def test_invoke_tool_mcp_preserves_empty_dict_structured_content(self, tool_service, mock_tool, test_db):
@@ -4495,7 +4543,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=session_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             result = await tool_service.invoke_tool(test_db, "dummy_tool", {"param": "value"}, request_headers=None)
 
@@ -4571,7 +4619,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=session_mock),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             result = await tool_service.invoke_tool(test_db, "dummy_tool", {"param": "value"}, request_headers=None)
 
@@ -4632,7 +4680,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             # ------------------------------------------------------------------
             # 4.  Act
@@ -4898,7 +4946,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=client_session_cm) as proxy_client_mock,
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
             patch("mcpgateway.services.tool_service.get_correlation_id", return_value=None),
         ):
             # ------------------------------------------------------------------
@@ -5419,7 +5467,7 @@ class TestToolService:
         # Mock metrics recording
         tool_service._record_tool_metric_sync = Mock()
 
-        with patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "OAuth success"}):
+        with patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "OAuth success"}):
             # Invoke tool
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -5502,7 +5550,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=client_session_cm),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
 
@@ -5547,7 +5595,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", side_effect=mock_passthrough),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "success with headers"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "success with headers"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=request_headers)
 
@@ -5600,7 +5648,7 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=client_session_cm),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", side_effect=mock_passthrough),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=request_headers)
 
@@ -5638,7 +5686,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, plugin_global_context=context)
 
@@ -5679,7 +5727,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=client_session_cm) as proxy_client,
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, plugin_global_context=context)
 
@@ -5733,7 +5781,7 @@ class TestToolService:
             patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=lookup_cache),
             patch("mcpgateway.services.tool_service.global_config_cache.get_passthrough_headers", return_value=[]),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
         ):
             await tool_service.invoke_tool(test_db, "cached_tool", {"param": "value"}, request_headers=None, plugin_global_context=context)
 
@@ -5779,7 +5827,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "original response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "original response"}),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, plugin_global_context=context)
@@ -5822,7 +5870,7 @@ class TestToolService:
         try:
             with (
                 patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-                patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+                patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
                 patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
             ):
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -5874,7 +5922,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "original response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "original response"}),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -5923,7 +5971,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "original response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "original response"}),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -5978,7 +6026,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "original response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "original response"}),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
         ):
             with pytest.raises(Exception) as exc_info:
@@ -6068,6 +6116,9 @@ class TestToolService:
         resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -6124,6 +6175,9 @@ class TestToolService:
         oauth_config = {"grant_type": "client_credentials"}
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -6150,6 +6204,77 @@ class TestToolService:
                 await tool_service.invoke_tool(test_db, "a2a-tool", {"query": "value"}, request_headers=None)
 
         resolve.assert_awaited_once_with("agent-1", "agent-one", "http://agent.example/a2a", oauth_config)
+
+    async def test_invoke_tool_a2a_excludes_gateway_auth_and_passes_protocol_binding(self, tool_service, test_db, monkeypatch):
+        """Filter gateway auth before the A2A tool hook and HTTP call."""
+        # First-Party
+        from mcpgateway.services.a2a_protocol import prepare_a2a_invocation
+        from mcpgateway.services.tool_service import ResolvedTool
+
+        tool_payload = {
+            "id": "a2a-tool",
+            "name": "a2a-tool",
+            "original_name": "a2a-tool",
+            "url": "",
+            "integration_type": "A2A",
+            "request_type": "POST",
+            "headers": {},
+            "input_schema": {"type": "object"},
+            "annotations": {"a2a_agent_id": "agent-1"},
+            "enabled": True,
+            "reachable": True,
+            "gateway_id": None,
+        }
+        resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
+        agent = SimpleNamespace(
+            enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
+            name="agent-one",
+            endpoint_url="http://agent.example/a2a/",
+            agent_type="generic",
+            protocol_version="1.0.0",
+            protocol_binding="http_json",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            oauth_config=None,
+            passthrough_headers=["Authorization", "X-Safe"],
+        )
+        agent_query = MagicMock()
+        agent_query.scalar_one_or_none.return_value = agent
+        test_db.execute = MagicMock(return_value=agent_query)
+        monkeypatch.setattr(settings, "auth_header_name", "Authorization")
+        monkeypatch.setattr(settings, "enable_header_passthrough", True)
+        monkeypatch.setattr(settings, "enable_sensitive_header_passthrough", True)
+        prepare = Mock(wraps=prepare_a2a_invocation)
+        plugin = MagicMock()
+        plugin.has_hooks_for.side_effect = lambda hook: hook == ToolHookType.TOOL_PRE_INVOKE
+        plugin.invoke_hook = AsyncMock(return_value=(PluginResult(continue_processing=True), None))
+        client = AsyncMock()
+        client.post.return_value = Mock(status_code=200, json=Mock(return_value={"response": "ok"}), text='{"response":"ok"}')
+        client_context = AsyncMock()
+        client_context.__aenter__.return_value = client
+        pin = AsyncMock(side_effect=lambda prepared: SimpleNamespace(endpoint_url=prepared.endpoint_url, headers=prepared.headers, extensions={}))
+
+        with (
+            patch.object(tool_service, "_resolve_tool_for_invocation", AsyncMock(return_value=resolved)),
+            patch.object(tool_service, "_pydantic_tool_from_payload", return_value=None),
+            patch("mcpgateway.services.tool_service.global_config_cache", MagicMock(get_passthrough_headers=MagicMock(return_value=[]))),
+            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=plugin)),
+            patch("mcpgateway.services.tool_service.prepare_a2a_invocation", prepare),
+            patch("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", pin),
+            patch("mcpgateway.services.tool_service.get_isolated_http_client", return_value=client_context),
+        ):
+            result = await tool_service.invoke_tool(test_db, "a2a-tool", {"query": "value"}, request_headers={"authorization": "gateway-value", "x-safe": "safe"})
+
+        assert not result.is_error
+        assert prepare.call_args.kwargs["protocol_binding"] == "http_json"
+        plugin_headers = plugin.invoke_hook.call_args.kwargs["payload"].headers.root
+        upstream_headers = client.post.call_args.kwargs["headers"]
+        for headers in (plugin_headers, upstream_headers):
+            assert {key.lower(): value for key, value in headers.items() if key.lower() in {"authorization", "x-safe"}} == {"x-safe": "safe"}
 
     async def test_invoke_tool_post_invoke_violation_emits_control_telemetry(self, tool_service, mock_tool, mock_global_config_obj, test_db):
         """Post-invoke policy denials flush a denied control result before raising."""
@@ -6181,7 +6306,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
             patch("mcpgateway.services.tool_service.record_control_telemetry") as record_telemetry,
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
         ):
@@ -6216,7 +6341,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "original response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "original response"}),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=pm)),
         ):
             result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -6266,7 +6391,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.mcp_proxy_client", return_value=client_session_cm),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=pm)),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
@@ -6313,7 +6438,7 @@ class TestToolService:
 
         with (
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "first attempt"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "first attempt"}),
             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
             patch.object(tool_service, "invoke_tool", side_effect=spy_invoke),
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
@@ -6593,7 +6718,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "REST tool response"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "REST tool response"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"query": "test"}, request_headers=None)
 
@@ -6641,7 +6766,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"query": "test"}, request_headers=None)
 
@@ -6673,7 +6798,7 @@ class TestToolService:
         with (
             patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=Mock()),
             patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
-            patch("mcpgateway.services.tool_service.extract_using_jq", return_value={"result": "ok"}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"id": "42", "other": "val"}, request_headers=None)
 
@@ -6686,29 +6811,29 @@ class TestToolService:
 
 
 # --------------------------------------------------------------------------- #
-#                               extract_using_jq                              #
+#                               apply_response_filter                              #
 # --------------------------------------------------------------------------- #
-def test_extract_using_jq_happy_path():
-    """Test jq filter extraction returns correct results through the sandbox."""
-    data = {"a": 123, "b": 456}
+def test_apply_response_filter_happy_path():
+    """A filter returns the value its expression builds, through the sandbox."""
+    data = {"a": 123, "b": [{"n": 1}, {"n": 2}]}
 
-    result = extract_using_jq(data, ".a")
-    assert result == [123]
-
-    result2 = extract_using_jq({"a": 999}, ".a")
-    assert result2 == [999]
+    assert apply_response_filter(data, "response.a") == 123
+    assert apply_response_filter(data, "response.b.map(i, i.n)") == [1, 2]
+    assert apply_response_filter(data, '{"total": response.a}') == {"total": 123}
 
 
-def test_extract_using_jq_short_circuits_and_errors():
+def test_apply_response_filter_short_circuits_and_errors():
     # Empty filter returns data unmodified
     orig = {"x": "y"}
-    assert extract_using_jq(orig) is orig
+    assert apply_response_filter(orig) is orig
 
     # Non-JSON string
-    assert extract_using_jq("this isn't json", ".foo") == ["Invalid JSON string provided."]
+    with pytest.raises(ResponseFilterError, match="Invalid JSON string provided."):
+        apply_response_filter("this isn't json", "response.foo")
 
     # Unsupported input type
-    assert extract_using_jq(42, ".foo") == ["Input data must be a JSON string, dictionary, or list."]
+    with pytest.raises(ResponseFilterError, match="Input data must be a JSON string, dictionary, or list."):
+        apply_response_filter(42, "response.foo")
 
 
 # --------------------------------------------------------------------------- #
@@ -6991,6 +7116,9 @@ class TestInvokeToolCancellationOutcome:
         resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -7073,7 +7201,7 @@ class TestInvokeToolCancellationOutcome:
 
         with (
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=asyncio.CancelledError()) as jq,
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=asyncio.CancelledError()) as jq,
         ):
             with pytest.raises(asyncio.CancelledError):
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
@@ -7088,7 +7216,7 @@ class TestInvokeToolCancellationOutcome:
 
         with (
             patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)),
-            patch("mcpgateway.services.tool_service.extract_using_jq", side_effect=asyncio.CancelledError()) as jq,
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=asyncio.CancelledError()) as jq,
         ):
             with pytest.raises(asyncio.CancelledError):
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
@@ -7457,29 +7585,29 @@ class TestMappingIntegrationSecurity:
 # --------------------------------------------------------------------------- #
 
 
-class TestJqFilterCaching:
-    """Tests for jq filter caching (#1813)."""
+class TestFilterCompileCaching:
+    """Tests for response filter compilation caching (#1813)."""
 
-    def test_jq_caching_works(self, monkeypatch):
-        """Verify jq filter compilation is cached within an executing process (#1813)."""
+    def test_filter_compile_caching_works(self, monkeypatch):
+        """Filter compilation is cached within an executing process (#1813)."""
         # First-Party
         from mcpgateway.config import settings
-        from mcpgateway.utils.jq_runner import _compile_jq_filter
+        from mcpgateway.utils.cel_runner import _compile
 
         # Caching lives with the compiler. In sandbox mode that is the worker
         # process, so assert it in the mode where the cache is observable.
-        monkeypatch.setattr(settings, "jq_filter_execution", "inprocess")
-        _compile_jq_filter.cache_clear()
+        monkeypatch.setattr(settings, "cel_execution", "inprocess")
+        _compile.cache_clear()
 
-        assert extract_using_jq({"a": 1}, ".a") == [1]
-        assert extract_using_jq({"a": 99}, ".a") == [99]
+        assert apply_response_filter({"a": 1}, "response.a") == 1
+        assert apply_response_filter({"a": 99}, "response.a") == 99
 
-        assert _compile_jq_filter.cache_info().hits == 1
+        assert _compile.cache_info().hits == 1
 
     def test_empty_filter_bypasses_cache(self):
         """Empty filter should return data directly without caching."""
         data = {"x": "y"}
-        result = extract_using_jq(data, "")
+        result = apply_response_filter(data, "")
         assert result is data
 
 
@@ -7488,44 +7616,36 @@ class TestJqFilterCaching:
 # --------------------------------------------------------------------------- #
 
 
-class TestJqFilterEmailValidation:
-    """Tests for JQ filter email address validation (#3855)."""
+class TestFilterFailsLoudly:
+    """A filter that cannot run is reported, never silently skipped."""
 
-    def test_extract_using_jq_rejects_email_addresses(self):
-        """Simple email addresses are detected and ignored as jq filters."""
+    def test_apply_response_filter_reports_a_non_cel_filter(self):
+        """Corrupted field content such as an email address is an error, not a pass-through (#3855)."""
         data = {"key": "value", "user": "test"}
 
-        result = extract_using_jq(data, "user@example.com")
-        assert result == data, "Simple email addresses should be ignored as jq filters"
+        for bad in ("user@example.com", "$.key"):
+            with pytest.raises(ResponseFilterError, match="jsonpath filter is not a valid CEL expression"):
+                apply_response_filter(data, bad)
 
-        result = extract_using_jq(data, "admin@test.org")
-        assert result == data
+    def test_apply_response_filter_reports_a_jq_path(self):
+        """A jq-era path like ``.key`` parses as an unknown name and is reported, not passed through."""
+        with pytest.raises(ResponseFilterError, match="Error applying jsonpath filter"):
+            apply_response_filter({"key": "value"}, ".key")
 
-        result = extract_using_jq(data, "testuser@domain.net")
-        assert result == data
-
-    def test_extract_using_jq_accepts_valid_filters(self):
-        """Valid jq filters still work after email validation."""
+    def test_apply_response_filter_accepts_valid_filters(self):
+        """Ordinary CEL filters return the selected value."""
         data = {"key": "value", "nested": {"field": 123}}
 
-        result = extract_using_jq(data, ".key")
-        assert result == ["value"]
+        assert apply_response_filter(data, "response.key") == "value"
+        assert apply_response_filter(data, "response.nested.field") == 123
 
-        result = extract_using_jq(data, ".nested.field")
-        assert result == [123]
-
-    def test_extract_using_jq_empty_whitespace_filters(self):
+    def test_apply_response_filter_empty_whitespace_filters(self):
         """Empty/whitespace filters are handled."""
         data = {"key": "value"}
 
-        result = extract_using_jq(data, "")
-        assert result == data
-
-        result = extract_using_jq(data, "   ")
-        assert result == data
-
-        result = extract_using_jq(data, "\t\n")
-        assert result == data
+        assert apply_response_filter(data, "") == data
+        assert apply_response_filter(data, "   ") == data
+        assert apply_response_filter(data, "\t\n") == data
 
 
 class TestRestToolQueryParamHandling:
@@ -8082,15 +8202,15 @@ class TestRestToolNonJsonResponses:
             assert "outputSchema defined but no structured output" not in result.content[0].text
 
     @pytest.mark.asyncio
-    async def test_rest_tool_non_json_with_output_schema_skips_jq_filter(self, tool_service, mock_tool, mock_global_config_obj, test_db, caplog):
-        """A non-JSON body on a schema tool reports the parse error without running the jq filter (#6199).
+    async def test_rest_tool_non_json_with_output_schema_skips_response_filter(self, tool_service, mock_tool, mock_global_config_obj, test_db, caplog):
+        """A non-JSON body on a schema tool reports the parse error without running the response filter (#6199).
 
-        Feeding the parse-error TextContent to jq fails serialization and would replace the
+        Feeding the parse-error TextContent to the filter fails serialization and would replace the
         useful truncation message with a generic "Error applying jsonpath filter".
         """
         mock_tool.integration_type = "REST"
         mock_tool.request_type = "GET"
-        mock_tool.jsonpath_filter = ".results"
+        mock_tool.jsonpath_filter = "response.results"
         mock_tool.auth_value = None
         mock_tool.output_schema = {"type": "object"}
 
@@ -8117,7 +8237,7 @@ class TestRestToolNonJsonResponses:
             assert "Response body is not valid JSON" in result.content[0].text
             assert f"Showing the first {settings.rest_response_text_max_length} of {len(large_text)} characters" in result.content[0].text
             assert "Error applying jsonpath filter" not in result.content[0].text
-            assert "jq filter failed" not in caplog.text
+            assert "Response filter failed" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_rest_tool_empty_body_with_output_schema_is_error(self, tool_service, mock_tool, mock_global_config_obj, test_db):
@@ -10177,7 +10297,7 @@ class TestToolServiceBulkImport:
             name="bulk_tool_update",
             displayName="Bulk Update",
             annotations={"title": "Bulk"},
-            jsonpath_filter="$.data",
+            jsonpath_filter="response.data",
             base_url="https://api.new",
             path_template="/new/{id}",
             query_mapping={"new": "query"},
@@ -10247,7 +10367,7 @@ class TestToolServiceBulkImport:
         assert existing_tool.headers == {"X-Test": "1"}
         assert existing_tool.input_schema["properties"]["q"]["type"] == "string"
         assert existing_tool.annotations == {"title": "Bulk"}
-        assert existing_tool.jsonpath_filter == "$.data"
+        assert existing_tool.jsonpath_filter == "response.data"
         assert existing_tool.auth_type == "bearer"
         assert existing_tool.auth_value == "token"
         assert existing_tool.tags == [{"id": "updated", "label": "updated"}]
@@ -10580,6 +10700,7 @@ class TestToolServiceBulkImport:
         lookup_cache = SimpleNamespace(invalidate=AsyncMock())
 
         with (
+            patch.object(service, "_require_gateway_bind_access", new=AsyncMock()) as bind,
             patch.object(service, "_process_tool_chunk", return_value={"created": 1, "updated": 0, "skipped": 0, "failed": 0, "errors": []}),
             patch("mcpgateway.services.tool_service._get_registry_cache", return_value=registry_cache),
             patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=lookup_cache),
@@ -10595,6 +10716,8 @@ class TestToolServiceBulkImport:
             )
 
         assert result["created"] == 1
+        bind.assert_awaited_once()
+        assert bind.await_args.args[1:] == ("gw-1", "creator@example.com", None)
         registry_cache.invalidate_tools.assert_awaited_once()
         lookup_cache.invalidate.assert_has_awaits(
             [
@@ -10824,6 +10947,8 @@ class TestToolServiceBulkImport:
         tool = _make_bulk_tool_create(name="owned-tool")
         existing_tool = SimpleNamespace(
             name=tool.name,
+            integration_type="REST",
+            gateway_id=None,
             team_id="owner-team",
             url="https://old",
             headers={},
@@ -11049,6 +11174,53 @@ class TestInvokeToolDirect:
             yield mock_db
 
         return mock_fresh_session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_header", "gateway_auth_type", "base", "expected_auth"),
+        [
+            ("Authorization", None, {}, {}),
+            ("X-Gateway-Auth", None, {"aUtHoRiZaTiOn": "stored"}, {"aUtHoRiZaTiOn": "stored"}),
+            ("X-Gateway-Auth", "oauth", {}, {}),
+            ("X-Gateway-Auth", "authheaders", {}, {}),
+            ("X-Gateway-Auth", "none", {}, {"AuThOrIzAtIoN": "downstream"}),
+        ],
+    )
+    async def test_direct_proxy_excludes_inbound_auth(self, tool_service, mock_direct_gateway, auth_header, gateway_auth_type, base, expected_auth):
+        """Reserve gateway auth and preserve eligible per-gateway passthrough."""
+        mock_direct_gateway.auth_type = gateway_auth_type
+        mock_direct_gateway.passthrough_headers = [auth_header.swapcase(), "AuThOrIzAtIoN", "X-Safe"]
+        session = AsyncMock()
+        session.session.call_tool = AsyncMock(return_value=MagicMock())
+        captured = {}
+
+        @asynccontextmanager
+        async def client(**kwargs):
+            captured.update(kwargs["headers"])
+            yield session
+
+        with (
+            patch("mcpgateway.services.tool_service.fresh_db_session", self._make_fresh_db_session(mock_direct_gateway)),
+            patch("mcpgateway.services.tool_service.settings") as mock_settings,
+            patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
+            patch("mcpgateway.services.tool_service.build_gateway_auth_headers", return_value=base.copy()),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", client),
+        ):
+            mock_settings.auth_header_name = auth_header
+            mock_settings.enable_header_passthrough = False
+            mock_settings.mcpgateway_direct_proxy_enabled = True
+            mock_settings.mcpgateway_direct_proxy_timeout = 30
+            await tool_service.invoke_tool_direct(
+                gateway_id="gw-direct-1",
+                name="remote_tool",
+                arguments={},
+                user_email="user@example.com",
+                token_teams=[],
+                request_headers={"authorization": "downstream", auth_header.lower(): "inbound", "x-safe": "safe"},
+            )
+        assert {key: value for key, value in captured.items() if key.lower() == "authorization"} == expected_auth
+        assert captured["X-Safe"] == "safe"
+        assert all(key.lower() != "x-gateway-auth" for key in captured)
 
     @pytest.mark.asyncio
     async def test_invoke_tool_direct_success(self, tool_service, mock_direct_gateway):

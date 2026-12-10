@@ -30,13 +30,12 @@ def _noop_decorator(permission: str, resource_type=None):
 
 
 with patch("mcpgateway.middleware.rbac.require_permission", _noop_decorator):
-    with patch("mcpgateway.middleware.rbac.require_admin_permission", lambda: lambda f: f):
-        from mcpgateway.db import EmailTeam, EmailTeamInvitation, EmailTeamMember, EmailUser
-        from mcpgateway.routers import teams
-        from mcpgateway.services.team_invitation_service import TeamInvitationService
-        from mcpgateway.services.team_management_service import JoinRequestNotFoundError, TeamManagementService, TeamSeedResult
+    from mcpgateway.db import EmailTeam, EmailTeamInvitation, EmailTeamMember, EmailUser
+    from mcpgateway.routers import teams
+    from mcpgateway.services.team_invitation_service import TeamInvitationService
+    from mcpgateway.services.team_management_service import JoinRequestNotFoundError, TeamManagementService, TeamSeedResult
 
-        importlib.reload(teams)
+    importlib.reload(teams)
 
 
 # ---------------------------------------------------------------------------

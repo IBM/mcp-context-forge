@@ -28,7 +28,6 @@ from cpex.framework.settings import settings
 from mcpgateway import config
 
 _ORIG_REQUIRE_PERMISSION = _rbac_mod.require_permission
-_ORIG_REQUIRE_ADMIN_PERMISSION = _rbac_mod.require_admin_permission
 _ORIG_REQUIRE_ANY_PERMISSION = _rbac_mod.require_any_permission
 
 
@@ -38,6 +37,7 @@ class MockPermissionService:
     # Class-level mock that can be patched by individual tests
     check_permission = AsyncMock(return_value=True)
     check_admin_permission = AsyncMock(return_value=True)
+    check_a2a_binding_permission = AsyncMock(return_value=False)
 
     def __init__(self, db=None):
         self.db = db
@@ -59,12 +59,12 @@ def mock_permission_service(monkeypatch):
     """
     # Restore real RBAC decorators (may have been replaced by noop in e2e test modules)
     monkeypatch.setattr(_rbac_mod, "require_permission", _ORIG_REQUIRE_PERMISSION)
-    monkeypatch.setattr(_rbac_mod, "require_admin_permission", _ORIG_REQUIRE_ADMIN_PERMISSION)
     monkeypatch.setattr(_rbac_mod, "require_any_permission", _ORIG_REQUIRE_ANY_PERMISSION)
 
     # Reset the mock before each test to ensure clean state
     MockPermissionService.check_permission = AsyncMock(return_value=True)
     MockPermissionService.check_admin_permission = AsyncMock(return_value=True)
+    MockPermissionService.check_a2a_binding_permission = AsyncMock(return_value=False)
     monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", MockPermissionService)
     return MockPermissionService
 
@@ -102,10 +102,8 @@ def _reset_plugin_framework_redis_provider():
 
 
 _SANDBOX_POOL_HOOKS = (
-    "start_jq_pool",
     "start_validation_pool",
     "start_cel_pool",
-    "shutdown_jq_pool",
     "shutdown_validation_pool",
     "shutdown_cel_pool",
 )
@@ -115,10 +113,10 @@ _SANDBOX_POOL_HOOKS = (
 def _skip_sandbox_pools_in_lifespan(request, monkeypatch):
     """Keep ``main.lifespan`` from forking sandbox worker pools.
 
-    On Linux each lifespan entry forks a jq, a validation and a CEL pool. That
+    On Linux each lifespan entry forks a validation and a CEL pool. That
     costs seconds per entry and no lifespan test checks the pools. The sandbox
     pools build their executors lazily on first use, so skipping the start
-    hooks is safe. Tests of the pools call ``jq_runner``, ``cel_runner`` and
+    hooks is safe. Tests of the pools call ``cel_runner`` and
     ``safe_jsonschema`` directly and do not go through ``main``.
 
     A test that needs the real pools carries the ``real_sandbox_pools`` marker.

@@ -348,6 +348,17 @@ def test_main_registers_otel_request_middleware_when_tracing_is_enabled():
     assert main_module.OpenTelemetryRequestMiddleware in middleware_classes
 
 
+def test_main_app_passes_fastapi_telemetry_config():
+    """The main app passes FASTAPI_TELEMETRY_CONFIG to FastAPI."""
+    # First-Party
+    import mcpgateway.main as main_module
+    from mcpgateway.observability import FASTAPI_TELEMETRY_CONFIG
+
+    telemetry = main_module.app._telemetry  # pylint: disable=protected-access
+    applied = {key: telemetry.get(key) for key in FASTAPI_TELEMETRY_CONFIG}
+    assert applied == FASTAPI_TELEMETRY_CONFIG, f"main.app does not pass FASTAPI_TELEMETRY_CONFIG to FastAPI(telemetry=...). Applied values: {applied}"
+
+
 def test_get_csp_nonce_from_request_with_none():
     """Test get_csp_nonce_from_request returns empty string when request is None."""
     # First-Party
@@ -3426,7 +3437,7 @@ class TestRPCEndpoints:
             request_headers=ANY,
             app_user_email="test_user@example.com",  # Updated: now uses email from JWT/RBAC
             user_email="test_user@example.com",
-            token_teams=[],
+            token_teams=None,
             jwt_teams_claim=None,
             server_id=None,
             plugin_context_table=None,
@@ -3981,6 +3992,24 @@ class TestRPCEndpoints:
         body = response.json()
         assert "error" in body
         assert body["error"]["code"] == -32601  # Method not found (Tool not found)
+
+    @pytest.mark.parametrize("method", ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"])
+    @patch("mcpgateway.main.tool_service.invoke_tool", new_callable=AsyncMock)
+    def test_rpc_tasks_methods_return_method_not_found(self, mock_invoke, method, test_client, auth_headers):
+        """The gateway does not advertise ``tasks``, so every ``tasks/*`` method returns -32601."""
+        # First-Party
+        from mcpgateway.services.tool_service import ToolNotFoundError
+
+        mock_invoke.side_effect = ToolNotFoundError(f"Tool not found: {method}")
+
+        req = {"jsonrpc": "2.0", "id": f"{method}-unsupported", "method": method, "params": {"id": "task-1"}}
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["jsonrpc"] == "2.0"
+        assert body["id"] == f"{method}-unsupported"
+        assert body["error"]["code"] == -32601
 
     def test_rpc_elicitation_disabled(self, test_client, auth_headers, monkeypatch):
         """Test elicitation/create JSON-RPC when feature disabled."""
@@ -4916,6 +4945,43 @@ class TestA2AAgentEndpoints:
         mock_service.get_agent.assert_called_once()
 
     @patch("mcpgateway.main.a2a_service")
+    def test_list_and_get_a2a_agents_include_card_version(self, mock_service, test_client, auth_headers):
+        """GET /a2a and GET /a2a/{id} serialize card_version as cardVersion."""
+        # First-Party
+        from mcpgateway.schemas import A2AAgentRead
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        agent = A2AAgentRead.model_validate(
+            {
+                "id": "agent-1",
+                "name": "agent-1",
+                "slug": "agent-1",
+                "description": "Test agent",
+                "endpoint_url": "https://example.com/agent",
+                "agent_type": "generic",
+                "protocol_version": PROTOCOL_VERSION,
+                "capabilities": {},
+                "config": {},
+                "enabled": True,
+                "reachable": True,
+                "created_at": now,
+                "updated_at": now,
+                "last_interaction": None,
+                "card_version": 3,
+            }
+        )
+        mock_service.list_agents = AsyncMock(return_value=([agent], None))
+        mock_service.get_agent = AsyncMock(return_value=agent)
+
+        listed = test_client.get("/a2a", headers=auth_headers)
+        assert listed.status_code == 200
+        assert listed.json()[0]["cardVersion"] == 3
+
+        got = test_client.get("/a2a/agent-1", headers=auth_headers)
+        assert got.status_code == 200
+        assert got.json()["cardVersion"] == 3
+
+    @patch("mcpgateway.main.a2a_service")
     def test_create_a2a_agent(self, mock_service, test_client, auth_headers):
         """Test creating A2A agent."""
         mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
@@ -4940,18 +5006,47 @@ class TestA2AAgentEndpoints:
         [
             ("name_conflict", 409),
             ("agent_error", 400),
+            ("tool_conflict", 409),
+            ("tool_failure", 500),
+            ("cleanup_failure", 500),
         ],
     )
     @patch("mcpgateway.main.a2a_service")
     def test_create_a2a_agent_error_branches(self, mock_service, exc, status_code, test_client, auth_headers):
-        """Test create A2A agent error handling."""
+        """Test create A2A agent error handling: the status code and the message reach the caller."""
         # First-Party
-        from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError
+        from mcpgateway.services.a2a_service import (
+            A2AAgentError,
+            A2AAgentNameConflictError,
+            A2ARegistrationCleanupError,
+            A2ARegistrationToolConflictError,
+            A2ARegistrationToolError,
+        )
 
-        error = A2AAgentNameConflictError("conflict") if exc == "name_conflict" else A2AAgentError("bad")
+        errors = {
+            "name_conflict": A2AAgentNameConflictError("conflict"),
+            "agent_error": A2AAgentError("bad"),
+            "tool_conflict": A2ARegistrationToolConflictError("Agent 'a' was not registered because its tool name conflicts with an existing tool. Change the agent name."),
+            "tool_failure": A2ARegistrationToolError("Agent 'a' was not registered because the gateway could not create its tool. Try again or contact an administrator."),
+            "cleanup_failure": A2ARegistrationCleanupError("Agent 'a' (ID: 1) was registered without a tool and the gateway could not remove it."),
+        }
+        error = errors[exc]
         mock_service.register_agent = AsyncMock(side_effect=error)
         response = test_client.post("/a2a", json=_a2a_create_payload(), headers=auth_headers)
         assert response.status_code == status_code
+        assert response.json()["detail"] == str(error)
+
+    @patch("mcpgateway.main.a2a_service")
+    def test_update_a2a_agent_tool_sync_failure_returns_400(self, mock_service, test_client, auth_headers):
+        """An update that is saved but cannot create the tool of the agent returns an error with the service message."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2AAgentToolSyncError
+
+        error = A2AAgentToolSyncError("Agent 'a' was updated, but the gateway could not create its tool. Change the agent name or contact an administrator.")
+        mock_service.update_agent = AsyncMock(side_effect=error)
+        response = test_client.put("/a2a/agent-1", json={"description": "Updated description"}, headers=auth_headers)
+        assert response.status_code == 400
+        assert response.json()["detail"] == str(error)
 
     @patch("mcpgateway.main.a2a_service")
     def test_update_a2a_agent(self, mock_service, test_client, auth_headers):
@@ -4976,6 +5071,34 @@ class TestA2AAgentEndpoints:
         response = test_client.delete("/a2a/agent-1", headers=auth_headers)
         assert response.status_code == 200
         mock_service.delete_agent.assert_called_once()
+
+    @patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", ["team-a"]))
+    @patch("mcpgateway.main.a2a_service")
+    def test_a2a_mutations_forward_token_teams(self, mock_service, _mock_scope, test_client, auth_headers):
+        """Update, state and delete pass the token's team scope to the service."""
+        mock_service.update_agent = AsyncMock(return_value=_make_a2a_agent_read(name="agent-1"))
+        mock_service.set_agent_state = AsyncMock(return_value=_make_a2a_agent_read(enabled=False))
+        mock_service.delete_agent = AsyncMock(return_value=None)
+
+        assert test_client.put("/a2a/agent-1", json={"description": "d"}, headers=auth_headers).status_code == 200
+        assert test_client.post("/a2a/agent-1/state?activate=false", headers=auth_headers).status_code == 200
+        assert test_client.delete("/a2a/agent-1", headers=auth_headers).status_code == 200
+
+        assert mock_service.update_agent.call_args.kwargs["token_teams"] == ["team-a"]
+        assert all(call.kwargs["token_teams"] == ["team-a"] for call in mock_service.set_agent_state.call_args_list)
+        assert mock_service.delete_agent.call_args.kwargs["token_teams"] == ["team-a"]
+
+    @patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", ["team-a"]))
+    @patch("mcpgateway.main.a2a_service")
+    def test_a2a_mutations_return_403_outside_token_team_scope(self, mock_service, _mock_scope, test_client, auth_headers):
+        """A service PermissionError from the token team check maps to 403."""
+        mock_service.update_agent = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+        mock_service.set_agent_state = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+        mock_service.delete_agent = AsyncMock(side_effect=PermissionError("Agent is outside the token's team scope"))
+
+        assert test_client.put("/a2a/agent-1", json={"description": "d"}, headers=auth_headers).status_code == 403
+        assert test_client.post("/a2a/agent-1/state?activate=false", headers=auth_headers).status_code == 403
+        assert test_client.delete("/a2a/agent-1", headers=auth_headers).status_code == 403
 
     @patch("mcpgateway.main.a2a_service")
     def test_test_a2a_agent_success(self, mock_service, test_client, auth_headers):
@@ -7174,13 +7297,13 @@ def _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, *, failing=None):
 
         return hook
 
-    for name in ("start_jq_pool", "start_validation_pool", "start_cel_pool", "shutdown_jq_pool", "shutdown_validation_pool", "shutdown_cel_pool"):
+    for name in ("start_validation_pool", "start_cel_pool", "shutdown_validation_pool", "shutdown_cel_pool"):
         monkeypatch.setattr(main_mod, name, make_hook(name))
 
 
 @pytest.mark.asyncio
 async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkeypatch):
-    """The lifespan starts the jq, validation and CEL pools before bootstrap, and stops them in the same order on exit."""
+    """The lifespan starts the validation and CEL pools before bootstrap, and stops them in the same order on exit."""
     # First-Party
     import mcpgateway.main as main_mod
 
@@ -7190,9 +7313,9 @@ async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkey
     monkeypatch.setattr("mcpgateway.bootstrap_db.main", AsyncMock(side_effect=lambda: calls.append("bootstrap_db")))
 
     async with main_mod.lifespan(main_mod.app):
-        assert calls == ["start_jq_pool", "start_validation_pool", "start_cel_pool", "bootstrap_db"]
+        assert calls == ["start_validation_pool", "start_cel_pool", "bootstrap_db"]
 
-    assert calls[4:] == ["shutdown_jq_pool", "shutdown_validation_pool", "shutdown_cel_pool"]
+    assert calls[3:] == ["shutdown_validation_pool", "shutdown_cel_pool"]
 
 
 @pytest.mark.asyncio
@@ -7203,15 +7326,15 @@ async def test_lifespan_aborts_boot_when_a_sandbox_pool_fails_to_start(monkeypat
 
     _stub_lifespan_dependencies(monkeypatch, main_mod)
     calls = []
-    _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, failing="start_jq_pool")
+    _record_sandbox_pool_hooks(monkeypatch, main_mod, calls, failing="start_validation_pool")
     bootstrap = AsyncMock()
     monkeypatch.setattr("mcpgateway.bootstrap_db.main", bootstrap)
 
-    with pytest.raises(RuntimeError, match="start_jq_pool failed"):
+    with pytest.raises(RuntimeError, match="start_validation_pool failed"):
         async with main_mod.lifespan(main_mod.app):
             pytest.fail("lifespan must not yield when a sandbox pool fails to start")
 
-    assert calls == ["start_jq_pool"]
+    assert calls == ["start_validation_pool"]
     bootstrap.assert_not_awaited()
 
 
@@ -7990,3 +8113,19 @@ class TestTokenExchangeActorRestDenyPaths:
         stored = self._stored_oauth_config(gateway_id)
         assert stored["actor"]["client_id"] == "contextforge"
         assert stored["actor"]["client_secret"] != "actor-plain-secret"  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize("method", ["post", "put"])
+@pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+def test_gateway_routes_forward_scope_and_map_denial(test_client, auth_headers, monkeypatch, method, scope):
+    """Forward normalized scope on both gateway write routes."""
+    from mcpgateway import main as module
+
+    monkeypatch.setattr(module, "get_scoped_resource_access_context", lambda request, user: ("test@example.com", scope))
+    service = AsyncMock(side_effect=PermissionError("Configuration rejected"))
+    monkeypatch.setattr(module.gateway_service, "register_gateway" if method == "post" else "update_gateway", service)
+    path = "/gateways/" if method == "post" else "/gateways/gateway-id"
+    response = getattr(test_client, method)(path, json={"name": "gateway", "url": "http://example.com", "visibility": "public"}, headers=auth_headers)
+    assert response.status_code == 403, response.text
+    service.assert_awaited_once()
+    assert service.call_args.kwargs["token_teams"] == scope

@@ -659,10 +659,49 @@ class TestInternalMcpHelperCoverage:
         """Permission-layer admins should short-circuit admin.system_config after scope enforcement."""
         request = MagicMock(spec=Request)
         request.headers = {}
-        request.state = SimpleNamespace(_jwt_verified_payload=("token", {"scopes": {"permissions": ["admin.system_config"]}}))
+        request.state = SimpleNamespace(token_teams=None, _jwt_verified_payload=("token", {"scopes": {"permissions": ["admin.system_config"]}}))
 
-        with patch("mcpgateway.main.PermissionChecker.has_permission", new=AsyncMock(side_effect=AssertionError("RBAC should be skipped"))):
-            await _ensure_rpc_permission({"permission_is_admin": True}, MagicMock(), "admin.system_config", "roots/list", request)
+        with (
+            patch("mcpgateway.main.is_unrestricted_platform_admin", new=AsyncMock(return_value=True)),
+            patch("mcpgateway.main.PermissionChecker.has_permission", new=AsyncMock(side_effect=AssertionError("RBAC should be skipped"))),
+        ):
+            await _ensure_rpc_permission({"email": "admin@example.com", "permission_is_admin": True}, MagicMock(), "admin.system_config", "roots/list", request)
+
+    @pytest.mark.asyncio
+    async def test_ensure_rpc_permission_denies_scoped_permission_admin(self):
+        """A team-scoped token cannot use the RPC platform admin shortcut."""
+        # First-Party
+        from mcpgateway.main import JSONRPCError  # pylint: disable=import-outside-toplevel
+        from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+        request = MagicMock(spec=Request)
+        request.headers = {}
+        request.state = SimpleNamespace(token_teams=["team-a"], token_use="api", _jwt_verified_payload=("token", {"scopes": {"permissions": ["admin.system_config"]}}))
+
+        with patch("mcpgateway.middleware.rbac.PermissionService", PermissionService), pytest.raises(JSONRPCError) as exc:
+            await _ensure_rpc_permission({"email": "admin@example.com", "permission_is_admin": True}, MagicMock(), "admin.system_config", "roots/list", request)
+        assert exc.value.code == -32003
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("permission,is_admin", [("admin.system_config", True), ("tools.read", False)])
+    async def test_ensure_rpc_permission_preserves_proxy_roles(self, permission, is_admin):
+        """Use proxy database roles without a token restriction."""
+        # First-Party
+        from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+        request = _make_request("/rpc", method="POST")
+        proxy_user = {"email": "proxy@example.com", "auth_method": "proxy", "team_id": "team-a"}
+        with (
+            patch("mcpgateway.middleware.rbac.PermissionService", PermissionService),
+            patch.object(PermissionService, "_is_user_admin", new=AsyncMock(return_value=is_admin)),
+            patch.object(PermissionService, "get_user_permissions", new=AsyncMock(return_value={"tools.read"})) as grants,
+        ):
+            await _ensure_rpc_permission(proxy_user, MagicMock(), permission, "proxy-control", request)
+
+        if is_admin:
+            grants.assert_not_awaited()
+        else:
+            grants.assert_awaited_once_with("proxy@example.com", "team-a", include_all_teams=False, token_teams=None)
 
     @pytest.mark.asyncio
     async def test_ensure_rpc_permission_enforces_rbac_for_authenticated_internal_dispatch(self):
@@ -1425,7 +1464,7 @@ class TestAdminAuthMiddleware:
         middleware = AdminAuthMiddleware(None)
         proxy_header = settings.proxy_user_header
         request = _make_request("/admin/tools", headers={proxy_header: "proxy@example.com"})
-        request.state = SimpleNamespace(token_teams=["team-1"])
+        request.state = SimpleNamespace(token_teams=[], token_use="api")
         call_next = AsyncMock(return_value="ok")
 
         monkeypatch.setattr(settings, "auth_required", True)
@@ -1520,6 +1559,25 @@ class TestAdminAuthMiddleware:
             response = await middleware.dispatch(request, call_next)
 
         assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_admin_auth_scoped_admin_requires_dashboard_grant(self, monkeypatch):
+        """A database admin flag cannot bypass the scoped dashboard gate."""
+        middleware = AdminAuthMiddleware(None)
+        request = _make_request("/admin/tools", headers={"Authorization": "Bearer token", "accept": "application/json"})
+        request.state.token_teams = ["team-1"]
+        request.state.token_use = "api"
+        call_next = AsyncMock()
+
+        monkeypatch.setattr(settings, "auth_required", True)
+        with (
+            patch("mcpgateway.main.validate_token_user", new=AsyncMock(return_value=SimpleNamespace(email="admin@example.com", is_admin=True))),
+            patch("mcpgateway.main.PermissionService.has_admin_permission", new=AsyncMock(return_value=False)) as permission,
+        ):
+            response = await middleware.dispatch(request, call_next)
+        assert response.status_code == 403
+        permission.assert_awaited_once_with("admin@example.com", team_id=None, token_teams=["team-1"], token_use="api")
+        call_next.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_admin_auth_public_only_admin_token_denied(self, monkeypatch):
@@ -1802,7 +1860,7 @@ class TestAdminAuthMiddleware:
     async def test_admin_auth_user_not_found_returns_401(self, monkeypatch):
         middleware = AdminAuthMiddleware(None)
         request = _make_request("/admin/tools", cookies={"jwt_token": "token"}, headers={"accept": "application/json"})
-        request.state.token_teams = ["team-1"]
+        request.state.token_teams = None
         call_next = AsyncMock(return_value="ok")
 
         monkeypatch.setattr(settings, "auth_required", True)
@@ -1829,7 +1887,7 @@ class TestAdminAuthMiddleware:
     async def test_admin_auth_user_not_found_browser_redirects_to_login(self, monkeypatch):
         middleware = AdminAuthMiddleware(None)
         request = _make_request("/admin/tools", cookies={"jwt_token": "token"}, headers={"accept": "text/html"})
-        request.state.token_teams = ["team-1"]
+        request.state.token_teams = None
         call_next = AsyncMock(return_value="ok")
 
         monkeypatch.setattr(settings, "auth_required", True)
@@ -1856,7 +1914,7 @@ class TestAdminAuthMiddleware:
     async def test_admin_auth_disabled_user_returns_403(self, monkeypatch):
         middleware = AdminAuthMiddleware(None)
         request = _make_request("/admin/tools", cookies={"jwt_token": "token"}, headers={"accept": "application/json"})
-        request.state.token_teams = ["team-1"]
+        request.state.token_teams = None
         call_next = AsyncMock(return_value="ok")
 
         monkeypatch.setattr(settings, "auth_required", True)
@@ -1957,7 +2015,7 @@ class TestAdminAuthMiddleware:
         assert response == "ok"
         # Verify has_admin_permission was called with the validated team_id
         mock_permission_service.has_admin_permission.assert_awaited_once_with(
-            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01", "fedcba9876543210fedcba9876543210"]  # pragma: allowlist secret
+            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01", "fedcba9876543210fedcba9876543210"], token_use=None  # pragma: allowlist secret
         )
 
     @pytest.mark.asyncio
@@ -1999,7 +2057,7 @@ class TestAdminAuthMiddleware:
 
         assert response.status_code == 403
         # team_id was not in token_teams, so should pass None
-        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"])  # pragma: allowlist secret
+        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None)  # pragma: allowlist secret
 
     @pytest.mark.asyncio
     async def test_admin_auth_no_team_id_uses_global_check(self, monkeypatch):
@@ -2038,7 +2096,7 @@ class TestAdminAuthMiddleware:
 
         assert response == "ok"
         # No team_id in request, so should pass None
-        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"])  # pragma: allowlist secret
+        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None)  # pragma: allowlist secret
 
     @pytest.mark.asyncio
     async def test_admin_auth_empty_string_team_id_ignored(self, monkeypatch):
@@ -2078,7 +2136,7 @@ class TestAdminAuthMiddleware:
 
         assert response == "ok"
         # Empty string is falsy, so team_id should be None
-        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"])  # pragma: allowlist secret
+        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None)  # pragma: allowlist secret
 
     @pytest.mark.asyncio
     async def test_admin_auth_admin_bypass_ignores_query_team_id(self, monkeypatch):
@@ -2162,7 +2220,7 @@ class TestAdminAuthMiddleware:
         assert response == "ok"
         # Hyphenated UUID should be normalized to hex and match token_teams
         mock_permission_service.has_admin_permission.assert_awaited_once_with(
-            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01"]  # pragma: allowlist secret
+            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None  # pragma: allowlist secret
         )  # pragma: allowlist secret
 
     @pytest.mark.asyncio
@@ -2204,7 +2262,7 @@ class TestAdminAuthMiddleware:
 
         assert response == "ok"
         # Invalid UUID is discarded, falls back to global check
-        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"])  # pragma: allowlist secret
+        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id=None, token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None)  # pragma: allowlist secret
 
     @pytest.mark.asyncio
     async def test_admin_auth_repeated_team_id_uses_last_value(self, monkeypatch):
@@ -2249,7 +2307,7 @@ class TestAdminAuthMiddleware:
         assert response == "ok"
         # .get() returns last value (hex UUID), which IS in token_teams
         mock_permission_service.has_admin_permission.assert_awaited_once_with(
-            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01"]  # pragma: allowlist secret
+            "dev@example.com", team_id="a1b2c3d4e5f6789012345678abcdef01", token_teams=["a1b2c3d4e5f6789012345678abcdef01"], token_use=None  # pragma: allowlist secret
         )  # pragma: allowlist secret
 
     @pytest.mark.asyncio
@@ -2291,7 +2349,7 @@ class TestAdminAuthMiddleware:
 
         assert response == "ok"
         # Non-UUID kept as-is, matches token_teams
-        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id="team-slug-123", token_teams=["team-slug-123"])
+        mock_permission_service.has_admin_permission.assert_awaited_once_with("dev@example.com", team_id="team-slug-123", token_teams=["team-slug-123"], token_use=None)
 
 
 class TestMCPPathRewriteMiddleware:
@@ -5784,6 +5842,35 @@ class TestA2ABranchCoverage:
         assert response.status_code == 403
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("membership", ["team-1", None, "lookup-error"], ids=["active-member", "missing-member", "lookup-error"])
+    async def test_create_a2a_agent_checks_membership_before_registration(self, monkeypatch, membership):
+        """Forward the caller scope only after confirming active membership."""
+        import mcpgateway.main as main_mod
+        from sqlalchemy.exc import SQLAlchemyError
+
+        request = _make_request("/a2a", method="POST")
+        request.state.token_teams = ["team-1"]
+        register = AsyncMock()
+        monkeypatch.setattr(main_mod.a2a_service, "register_agent", register)
+        db = MagicMock()
+        db.scalar.return_value = membership
+        if membership == "lookup-error":
+            db.scalar.side_effect = SQLAlchemyError("membership lookup failed")
+        agent = main_mod.A2AAgentCreate(name="agent", endpoint_url="https://agent.example.com")
+        kwargs = {"team_id": "team-1", "visibility": "team", "db": db, "user": {"email": "user@example.com"}}
+
+        if membership != "team-1":
+            with pytest.raises(HTTPException) as exc:
+                await main_mod.create_a2a_agent.__wrapped__(agent, request, **kwargs)
+            assert exc.value.status_code == 403
+            register.assert_not_awaited()
+        else:
+            await main_mod.create_a2a_agent.__wrapped__(agent, request, **kwargs)
+            register.assert_awaited_once()
+            assert register.call_args.kwargs["token_teams"] == ["team-1"]
+            assert register.call_args.kwargs["team_id"] == "team-1"
+            assert register.call_args.kwargs["owner_email"] == "user@example.com"
+
     async def test_create_a2a_agent_team_mismatch_and_service_unavailable(self, monkeypatch):
         # First-Party
         import mcpgateway.main as main_mod
@@ -5868,17 +5955,17 @@ class TestA2ABranchCoverage:
         svc.delete_agent = AsyncMock(side_effect=PermissionError("nope"))
         monkeypatch.setattr(main_mod, "a2a_service", svc)
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.delete_a2a_agent("agent-1", purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
+            await main_mod.delete_a2a_agent("agent-1", MagicMock(), purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
         assert excinfo.value.status_code == 403
 
         svc.delete_agent = AsyncMock(side_effect=A2AAgentNotFoundError("missing"))
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.delete_a2a_agent("agent-1", purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
+            await main_mod.delete_a2a_agent("agent-1", MagicMock(), purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
         assert excinfo.value.status_code == 404
 
         svc.delete_agent = AsyncMock(side_effect=A2AAgentError("bad"))
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.delete_a2a_agent("agent-1", purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
+            await main_mod.delete_a2a_agent("agent-1", MagicMock(), purge_metrics=False, db=MagicMock(), user={"email": "user@example.com"})
         assert excinfo.value.status_code == 400
 
     @pytest.mark.asyncio
@@ -5981,6 +6068,58 @@ class TestRpcHandling:
         if cursor is not None:
             result["nextCursor"] = cursor
         return result
+
+    @pytest.mark.parametrize("method", ["tools/call", "lookup"])
+    @pytest.mark.parametrize(
+        "jwt_payload,expected_scope,owner_teams",
+        [
+            pytest.param(None, None, [], id="non-jwt-admin"),
+            pytest.param({"is_admin": True, "teams": ["team-1"]}, ["team-1"], ["team-1"], id="scoped-admin"),
+            pytest.param({"is_admin": True, "teams": []}, [], [], id="public-only"),
+        ],
+    )
+    async def test_rpc_tool_uses_canonical_scope(self, monkeypatch, method, jwt_payload, expected_scope, owner_teams):
+        """Both RPC paths keep caller identity and use the canonical scope."""
+        import mcpgateway.main as main_mod
+
+        payload = {"jsonrpc": "2.0", "id": "scope-1", "method": method, "params": {"name": "lookup"} if method == "tools/call" else {}}
+        request = self._make_request(payload)
+        request.state = SimpleNamespace(_jwt_verified_payload=("test-token", jwt_payload) if jwt_payload is not None else None)
+        invoke = AsyncMock(return_value={"content": []})
+        register = AsyncMock()
+        monkeypatch.setattr(main_mod.settings, "mcpgateway_tool_cancellation_enabled", True)
+        monkeypatch.setattr(main_mod, "_ensure_rpc_permission", AsyncMock())
+        monkeypatch.setattr(main_mod.tool_service, "invoke_tool", invoke)
+        monkeypatch.setattr(main_mod.cancellation_service, "register_run", register)
+        monkeypatch.setattr(main_mod.cancellation_service, "get_status", AsyncMock(return_value=None))
+        monkeypatch.setattr(main_mod.cancellation_service, "unregister_run", AsyncMock())
+        user = {"email": "caller@example.com", "is_admin": True}
+        response = await main_mod.handle_rpc(request, db=MagicMock(), user=user)
+
+        assert "result" in response, response
+        invoke.assert_awaited_once()
+        assert invoke.call_args.kwargs["user_email"] == user["email"]
+        assert invoke.call_args.kwargs["token_teams"] == expected_scope
+        if method == "tools/call":
+            register.assert_awaited_once()
+            assert register.call_args.kwargs["owner_email"] == user["email"]
+            assert register.call_args.kwargs["owner_team_ids"] == owner_teams
+
+    async def test_app_bridge_uses_bound_agent_access_scope(self, monkeypatch):
+        """An app invocation uses the email and teams bound to its session."""
+        import mcpgateway.main as main_mod
+
+        invoke = AsyncMock(return_value={"content": []})
+        monkeypatch.setattr(main_mod.tool_service, "invoke_tool", invoke)
+        request = _make_request("/app-bridge", method="POST")
+        request.state.token_teams = ["ambient-team"]
+        session = SimpleNamespace(user_email="bound@example.com", token_teams=["bound-team"], server_id="server-1")
+        result = await main_mod._handle_app_bridge_tools_call(MagicMock(), request, session, {"name": "lookup"}, "bridge-id", "requester@example.com")
+
+        assert "result" in result
+        invoke.assert_awaited_once()
+        assert invoke.call_args.kwargs["user_email"] == session.user_email
+        assert invoke.call_args.kwargs["token_teams"] == session.token_teams
 
     async def test_handle_rpc_parse_error(self):
         request = MagicMock(spec=Request)
@@ -6301,6 +6440,7 @@ class TestRpcHandling:
 
         with (
             patch("mcpgateway.main.root_service.list_roots", new=AsyncMock(return_value=[])),
+            patch("mcpgateway.main.is_unrestricted_platform_admin", new=AsyncMock(return_value=True)),
             patch("mcpgateway.main.PermissionChecker.has_permission", new=AsyncMock(side_effect=AssertionError("RBAC lookup should be skipped for admins"))),
         ):
             result = await handle_rpc(request, db=MagicMock(), user={"email": "admin@example.com", "is_admin": True, "permission_is_admin": True})
@@ -7612,12 +7752,29 @@ class TestExportImportEndpoints:
 
         with pytest.raises(HTTPException) as excinfo:
             await main_mod.import_configuration.__wrapped__(
-                import_data=import_data, conflict_strategy="update", dry_run=dry_run, selected_entities=None, db=MagicMock(), user={"email": "admin@example.com"}
+                import_data=import_data, conflict_strategy="update", dry_run=dry_run, selected_entities={"tools": []}, db=MagicMock(), user={"email": "admin@example.com"}
             )
 
         assert excinfo.value.status_code == 403
         assert excinfo.value.detail == main_mod._ACCESS_DENIED_MSG
         import_service.import_configuration.assert_not_awaited()
+
+    async def test_import_configuration_rejects_null_rekey_option(self, monkeypatch):
+        """Reject a request that includes the retired option with a null value."""
+        # First-Party
+        import mcpgateway.main as main_mod
+
+        import_data = {"entities": {"tools": []}}
+        request = MagicMock(spec=Request, json=AsyncMock(return_value={"import_data": import_data, "rekey_secret": None}))
+        service = MagicMock(import_configuration=AsyncMock())
+        monkeypatch.setattr(main_mod, "import_service", service)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await main_mod.import_configuration.__wrapped__(request=request, import_data=import_data, db=MagicMock(), user={"email": "admin@example.com"})
+
+        assert excinfo.value.status_code == 400
+        assert "python -m mcpgateway.scripts.migrate_enc_secret" in excinfo.value.detail
+        service.import_configuration.assert_not_awaited()
 
     @pytest.mark.parametrize("dry_run", [True, False])
     async def test_import_configuration_allows_root_free_payload_when_root_gate_denies(self, monkeypatch, dry_run):
@@ -8313,13 +8470,21 @@ class TestRemainingCoverageGaps:
 
         status_obj = MagicMock()
         status_obj.to_dict.return_value = {"status": "ok"}
-        monkeypatch.setattr(main_mod.import_service, "get_import_status", MagicMock(return_value=status_obj))
-        result = await main_mod.get_import_status.__wrapped__("import-1", user={"email": "user@example.com"})
+        request = _make_request("/v1/import/status/import-1")
+        db = MagicMock()
+        user = {"email": "user@example.com"}
+        scope = AsyncMock(return_value=("user@example.com", ["team-1"], False))
+        monkeypatch.setattr(main_mod, "get_import_request_scope", scope)
+        get_status = MagicMock(return_value=status_obj)
+        monkeypatch.setattr(main_mod.import_service, "get_import_status", get_status)
+        result = await main_mod.get_import_status.__wrapped__("import-1", request=request, db=db, user=user)
         assert result["status"] == "ok"
+        scope.assert_awaited_once_with(request, user, db)
+        get_status.assert_called_once_with("import-1", imported_by="user@example.com", token_teams=["team-1"], unrestricted_admin=False)
 
         monkeypatch.setattr(main_mod.import_service, "get_import_status", MagicMock(return_value=None))
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.get_import_status.__wrapped__("import-2", user={"email": "user@example.com"})
+            await main_mod.get_import_status.__wrapped__("import-2", request=request, db=db, user=user)
         assert excinfo.value.status_code == 404
 
     async def test_list_and_cleanup_import_statuses(self, monkeypatch):
@@ -8330,13 +8495,20 @@ class TestRemainingCoverageGaps:
         s1.to_dict.return_value = {"id": "1"}
         s2 = MagicMock()
         s2.to_dict.return_value = {"id": "2"}
-        monkeypatch.setattr(main_mod.import_service, "list_import_statuses", MagicMock(return_value=[s1, s2]))
-        result = await main_mod.list_import_statuses.__wrapped__(user={"email": "user@example.com"})
+        db = MagicMock()
+        user = {"email": "user@example.com"}
+        monkeypatch.setattr(main_mod, "get_import_request_scope", AsyncMock(return_value=("user@example.com", ["team-1"], False)))
+        list_statuses = MagicMock(return_value=[s1, s2])
+        monkeypatch.setattr(main_mod.import_service, "list_import_statuses", list_statuses)
+        result = await main_mod.list_import_statuses.__wrapped__(request=_make_request("/v1/import/status"), db=db, user=user)
         assert result == [{"id": "1"}, {"id": "2"}]
+        list_statuses.assert_called_once_with(imported_by="user@example.com", token_teams=["team-1"], unrestricted_admin=False)
 
-        monkeypatch.setattr(main_mod.import_service, "cleanup_completed_imports", MagicMock(return_value=2))
-        result = await main_mod.cleanup_import_statuses.__wrapped__(max_age_hours=1, user={"email": "user@example.com"})
+        cleanup = MagicMock(return_value=2)
+        monkeypatch.setattr(main_mod.import_service, "cleanup_completed_imports", cleanup)
+        result = await main_mod.cleanup_import_statuses.__wrapped__(request=_make_request("/v1/import/cleanup", method="POST"), max_age_hours=1, db=db, user=user)
         assert result["removed_count"] == 2
+        cleanup.assert_called_once_with(1, imported_by="user@example.com", token_teams=["team-1"], unrestricted_admin=False)
 
     async def test_create_server_public_only_restrictions_and_team_id(self, monkeypatch):
         # First-Party
@@ -8433,14 +8605,15 @@ class TestRemainingCoverageGaps:
         from mcpgateway.services.resource_service import ResourceLockConflictError
         from mcpgateway.services.server_service import ServerError, ServerLockConflictError
 
+        request = _make_request("/servers/s1/state", method="POST")
         monkeypatch.setattr(main_mod.server_service, "set_server_state", AsyncMock(side_effect=ServerLockConflictError("locked")))
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.set_server_state.__wrapped__("s1", activate=True, db=MagicMock(), user={"email": "u"})
+            await main_mod.set_server_state.__wrapped__("s1", request, activate=True, db=MagicMock(), user={"email": "u"})
         assert excinfo.value.status_code == 409
 
         monkeypatch.setattr(main_mod.server_service, "set_server_state", AsyncMock(side_effect=ServerError("bad")))
         with pytest.raises(HTTPException) as excinfo:
-            await main_mod.set_server_state.__wrapped__("s1", activate=True, db=MagicMock(), user={"email": "u"})
+            await main_mod.set_server_state.__wrapped__("s1", request, activate=True, db=MagicMock(), user={"email": "u"})
         assert excinfo.value.status_code == 400
 
         monkeypatch.setattr(main_mod.resource_service, "set_resource_state", AsyncMock(side_effect=ResourceLockConflictError("locked")))
@@ -9167,9 +9340,14 @@ class TestRemainingCoverageGaps:
         # First-Party
         import mcpgateway.main as main_mod
 
-        monkeypatch.setattr(main_mod, "set_server_state", AsyncMock(return_value={"ok": True}))
+        request = _make_request("/servers/s1/toggle", method="POST")
+        db = MagicMock()
+        user = {"email": "u"}
+        set_server_state = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr(main_mod, "set_server_state", set_server_state)
         with pytest.warns(DeprecationWarning):
-            assert await main_mod.toggle_server_status.__wrapped__("s1", True, MagicMock(), {"email": "u"}) == {"ok": True}
+            assert await main_mod.toggle_server_status.__wrapped__("s1", request, True, db, user) == {"ok": True}
+        set_server_state.assert_awaited_once_with("s1", request, True, db, user)
 
         monkeypatch.setattr(main_mod, "set_tool_state", AsyncMock(return_value={"ok": True}))
         with pytest.warns(DeprecationWarning):
@@ -9412,7 +9590,6 @@ class TestRemainingCoverageGaps:
             import_data={"tools": []},
             conflict_strategy="update",
             dry_run=False,
-            rekey_secret=None,
             selected_entities=None,
             db=MagicMock(),
             user=user,
