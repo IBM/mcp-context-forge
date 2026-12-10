@@ -82,6 +82,7 @@ from mcpgateway.utils.jwt_config_helper import validate_jwt_algo_and_keys
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.paths import resolve_root_path
 from mcpgateway.utils.redis_client import get_redis_client
+from mcpgateway.utils.security_cookies import GATEWAY_AUTH_COOKIE_NAMES
 from mcpgateway.utils.time_restrictions import validate_time_restrictions
 
 basic_security = HTTPBasic(auto_error=False)
@@ -194,7 +195,7 @@ def get_request_cookie_token(request: Any) -> Optional[str]:
     cookies = getattr(request, "cookies", None)
     if not cookies:
         return None
-    for name in ("jwt_token", "access_token"):
+    for name in GATEWAY_AUTH_COOKIE_NAMES:
         value = cookies.get(name)
         if isinstance(value, str) and value.strip():
             return value.strip()

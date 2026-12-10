@@ -93,6 +93,7 @@ from mcpgateway.auth_context import (
     selective_selection_includes_roots,
 )
 from mcpgateway.cache import ResourceCache, SessionRegistry
+from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import InitializeResult
 from mcpgateway.common.models import JSONRPCError as PydanticJSONRPCError
 from mcpgateway.common.models import ListResourceTemplatesResult, LogLevel, Root
@@ -293,6 +294,7 @@ from mcpgateway.utils.error_formatter import (
     unexpected_error_detail,
 )
 from mcpgateway.utils.header_filtering import filter_sensitive_headers as _filter_sensitive_headers
+from mcpgateway.utils.header_filtering import is_tool_credential_header_name
 from mcpgateway.utils.internal_http import internal_loopback_base_url, internal_loopback_verify
 from mcpgateway.utils.metadata_capture import MetadataCapture
 from mcpgateway.utils.orjson_response import ORJSONResponse
@@ -2081,13 +2083,22 @@ async def setup_passthrough_headers():
             "🔐 SECURITY AUDIT: Sensitive Header Passthrough ENABLED - "
             "whitelisted sensitive headers (Authorization, X-API-Key, etc.) will be forwarded to downstream A2A agents. "
             "Monitor metric 'a2a.downstream_headers.forwarded' for visibility (requires OBSERVABILITY_ENABLED=true). "
-            "Only enable when trusted A2A agents require upstream credentials."
+            "MCP gateway tools can also inherit credential headers from the global allowlist. "
+            "Enable sensitive passthrough only for trusted recipients."
         )
 
     db_gen = get_db()
     db = next(db_gen)  # pylint: disable=stop-iteration-return
     try:
         await set_global_passthrough_headers(db)
+        if not settings.enable_sensitive_header_passthrough:
+            allowed_headers = global_config_cache.get_passthrough_headers(db, settings.default_passthrough_headers) or []
+            if any(is_tool_credential_header_name(name) for name in allowed_headers):
+                logger.warning(
+                    "The global passthrough allowlist contains credential headers. "
+                    "MCP gateway tools skip these inherited headers because ENABLE_SENSITIVE_HEADER_PASSTHROUGH is false. "
+                    "Use a gateway-specific allowlist to forward eligible credential headers to an individual gateway."
+                )
     finally:
         db.commit()  # End transaction cleanly
         db.close()

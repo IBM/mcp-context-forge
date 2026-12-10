@@ -134,6 +134,7 @@ from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cac
 from mcpgateway.utils.portable_credentials import without_file_credentials
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import validate_safely
+from mcpgateway.utils.security_cookies import without_gateway_auth_cookies
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, has_query_signature, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
@@ -1639,7 +1640,9 @@ class ToolService(BaseService):
                 "slug": gateway.slug,
                 "transport": gateway.transport,
                 "capabilities": gateway.capabilities or {},
+                # Older workers read this list from Redis and lack the inherited credential filter.
                 "passthrough_headers": gateway.passthrough_headers or [],
+                "inherits_passthrough_headers": gateway.passthrough_headers is None,
                 "auth_type": gateway.auth_type,
                 "ca_certificate": getattr(gateway, "ca_certificate", None),
                 "ca_certificate_sig": getattr(gateway, "ca_certificate_sig", None),
@@ -5789,6 +5792,9 @@ class ToolService(BaseService):
                 else:
                     await tool_lookup_cache.set(name, cache_payload, gateway_id=gateway_id)
 
+        if gateway_payload and gateway_payload.get("inherits_passthrough_headers") is True:
+            gateway_payload = {**gateway_payload, "passthrough_headers": None}
+
         if tool_payload.get("enabled") is False:
             raise ToolNotFoundError(f"Tool '{name}' exists but is inactive")
         if tool_payload.get("reachable") is False:
@@ -6849,13 +6855,15 @@ class ToolService(BaseService):
 
                     # Use cached passthrough headers (no DB query needed)
                     if request_headers:
+                        if gateway_passthrough is None and not settings.enable_sensitive_header_passthrough:
+                            passthrough_allowed = [name for name in passthrough_allowed if not is_tool_credential_header_name(name)]
                         # B3: when the gateway uses token-exchange, the exchanged Authorization header
                         # must win over any inbound user JWT that the passthrough config would otherwise
                         # forward verbatim.
                         effective_passthrough_allowed = self._sanitize_passthrough_for_token_exchange(passthrough_allowed, gateway_grant_type)
                         effective_gateway_passthrough = self._sanitize_passthrough_for_token_exchange(gateway_passthrough, gateway_grant_type)
                         headers = compute_passthrough_headers_cached(
-                            request_headers,
+                            without_gateway_auth_cookies(request_headers),
                             headers,
                             effective_passthrough_allowed,
                             gateway_auth_type=gateway_auth_type,

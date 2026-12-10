@@ -1470,7 +1470,7 @@ maxclients >= (num_gateway_instances × (REDIS_MAX_CONNECTIONS + RATELIMITER_RED
 | ------------------------------ | ------------------------------------------------ | --------------------- | ------- |
 | `ENABLE_HEADER_PASSTHROUGH`   | Enable HTTP header passthrough feature           | `false`               | bool    |
 | `ENABLE_OVERWRITE_BASE_HEADERS` | Enable overwriting of base headers             | `false`               | bool    |
-| `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` | Allow allowlisted sensitive headers to reach outbound A2A invocations. Tool pre-invoke plugin payloads still receive only non-sensitive headers. Requires `ENABLE_HEADER_PASSTHROUGH=true`. | `false` | bool |
+| `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` | Allow sensitive headers on explicit A2A agent allowlists and on global allowlists inherited by MCP gateway tools. Explicit MCP gateway lists can permit eligible credentials independently. A2A pre-invoke hooks receive only non-sensitive headers. Requires `ENABLE_HEADER_PASSTHROUGH=true`. | `false` | bool |
 | `DEFAULT_PASSTHROUGH_HEADERS` | Default headers to pass through for gateways. A2A agents require an explicit `passthrough_headers` allowlist. An unset or empty A2A list blocks request-header forwarding. | `["X-Tenant-Id", "X-Trace-Id"]` | JSON array |
 | `GLOBAL_CONFIG_CACHE_TTL`     | In-memory cache TTL for GlobalConfig (seconds)  | `60`                  | int     |
 

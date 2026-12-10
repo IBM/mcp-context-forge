@@ -20,6 +20,14 @@
   Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
   `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
 
+### Changed
+
+- **MCP gateway header inheritance on upgrade** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)).
+  With `ENABLE_HEADER_PASSTHROUGH=true`, existing gateways with an unset allowlist start forwarding eligible global headers on tool calls.
+  Set `passthrough_headers: []` on a gateway to keep blocking ordinary forwarding.
+  If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
+  During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview

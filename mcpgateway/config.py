@@ -4117,9 +4117,8 @@ Disallow: /
     enable_overwrite_base_headers: bool = Field(default=False, description="Enable overwriting of base headers")
     enable_sensitive_header_passthrough: bool = Field(
         default=False,
-        description="Enable passthrough of sensitive headers (Authorization, X-API-Key, etc.) when explicitly whitelisted. "
-        "Requires enable_header_passthrough=true. Default: false for security. "
-        "When enabled, whitelisted sensitive headers bypass router-level filtering.",
+        description="Allow sensitive headers on explicit A2A agent allowlists and on global allowlists inherited by MCP gateway tools. "
+        "Explicit MCP gateway allowlists can permit eligible credential headers independently. Requires enable_header_passthrough=true.",
     )
 
     # Passthrough headers configuration
