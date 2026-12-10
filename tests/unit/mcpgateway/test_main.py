@@ -4106,7 +4106,21 @@ class TestRPCEndpoints:
 
         assert response.status_code == 200
         assert response.json()["result"]["result"] == "done"
-        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="rpc-user@example.com", token_teams=["team-2"])
+        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="rpc-user@example.com", token_teams=["team-2"], server_id=None)
+
+    @patch("mcpgateway.main.get_scoped_resource_access_context")
+    @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
+    def test_rpc_completion_complete_passes_the_requested_server_id(self, mock_completion, mock_filter_context, test_client, auth_headers):
+        """RPC completion limits the request to the virtual server the caller names (PSIRT 4244750)."""
+        mock_filter_context.return_value = ("rpc-user@example.com", ["team-2"])
+        mock_completion.return_value = {"result": "done"}
+        params = {"server_id": "srv-1", "ref": {"type": "ref/resource", "uri": "template://s1"}, "argument": {"name": "uri", "value": ""}}
+        req = {"jsonrpc": "2.0", "id": "test-id", "method": "completion/complete", "params": params}
+
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        assert mock_completion.await_args.kwargs["server_id"] == "srv-1"
 
     @patch("mcpgateway.main.get_scoped_resource_access_context")
     @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
@@ -4124,7 +4138,7 @@ class TestRPCEndpoints:
 
         assert response.status_code == 200
         assert response.json()["result"]["result"] == "done"
-        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="admin@example.com", token_teams=None)
+        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="admin@example.com", token_teams=None, server_id=None)
 
     @patch("mcpgateway.main.get_scoped_resource_access_context")
     @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)
@@ -4138,7 +4152,7 @@ class TestRPCEndpoints:
 
         assert response.status_code == 200
         assert response.json()["result"]["result"] == "done"
-        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="viewer@example.com", token_teams=[])
+        mock_completion.assert_awaited_once_with(ANY, req["params"], user_email="viewer@example.com", token_teams=[], server_id=None)
 
     @patch("mcpgateway.main.get_scoped_resource_access_context")
     @patch("mcpgateway.main.completion_service.handle_completion", new_callable=AsyncMock)

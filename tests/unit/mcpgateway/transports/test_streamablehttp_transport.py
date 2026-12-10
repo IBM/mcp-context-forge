@@ -5840,6 +5840,7 @@ async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(mo
         assert result.completion.values == ["public"]
         assert mock_cs.handle_completion.await_args.kwargs["user_email"] == "viewer@example.com"
         assert mock_cs.handle_completion.await_args.kwargs["token_teams"] == []
+        assert mock_cs.handle_completion.await_args.kwargs["server_id"] == "server-1"
 
 
 @pytest.mark.asyncio

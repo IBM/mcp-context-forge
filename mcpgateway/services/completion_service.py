@@ -35,6 +35,7 @@ from mcpgateway.common.validators import without_progress_token
 from mcpgateway.config import settings
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
+from mcpgateway.db import server_prompt_association, server_resource_association
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.upstream_session_registry import (
     _categorize_upstream_error,
@@ -420,6 +421,7 @@ class CompletionService:
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         progress_callback: ProgressFnT | None = None,
+        server_id: Optional[str] = None,
     ) -> CompleteResult:
         """Handle completion request.
 
@@ -429,6 +431,7 @@ class CompletionService:
             user_email: Caller email used for owner/team visibility checks
             token_teams: Normalized token teams (`None` admin bypass, `[]` public-only, list for team scope)
             progress_callback: Optional callback that receives upstream progress notifications, forwarded to federated completions
+            server_id: Virtual server the caller is connected to or scoped to. When set, only prompts and resources attached to that server are completed or forwarded.
 
         Returns:
             Completion result with suggestions
@@ -466,11 +469,11 @@ class CompletionService:
             # Handle different reference types
             if ref_type == "ref/prompt":
                 result = await self._complete_prompt_argument(
-                    db, ref, arg_name, arg_value, user_email=user_email, token_teams=token_teams, context=context, meta=meta, progress_callback=progress_callback
+                    db, ref, arg_name, arg_value, user_email=user_email, token_teams=token_teams, context=context, meta=meta, progress_callback=progress_callback, server_id=server_id
                 )
             elif ref_type == "ref/resource":
                 result = await self._complete_resource_uri(
-                    db, ref, arg_value, user_email=user_email, token_teams=token_teams, arg_name=arg_name, context=context, meta=meta, progress_callback=progress_callback
+                    db, ref, arg_value, user_email=user_email, token_teams=token_teams, arg_name=arg_name, context=context, meta=meta, progress_callback=progress_callback, server_id=server_id
                 )
             else:
                 raise CompletionInvalidParamsError(f"Invalid reference type: {ref_type}")
@@ -545,6 +548,36 @@ class CompletionService:
         """
         return bool(getattr(record, "gateway_id", None))
 
+    @staticmethod
+    def _restrict_to_server(stmt, record_id, association_record_id, association_server_id, server_id: Optional[str]):
+        """Limit a prompt or resource query to the records attached to one virtual server.
+
+        Uses a subquery, as ``prompts/get`` and ``resources/read`` do, so a record
+        attached to the server twice still yields one row.
+
+        Args:
+            stmt: The query to narrow.
+            record_id: The ID column of the prompt or resource model.
+            association_record_id: The record ID column of the server association table.
+            association_server_id: The server ID column of the server association table.
+            server_id: Virtual server the caller is scoped to. ``None`` leaves the query unchanged.
+
+        Returns:
+            The query, limited to the server's records when ``server_id`` is set.
+
+        Examples:
+            >>> from sqlalchemy import select
+            >>> from mcpgateway.db import Prompt, server_prompt_association as assoc
+            >>> base = select(Prompt)
+            >>> CompletionService._restrict_to_server(base, Prompt.id, assoc.c.prompt_id, assoc.c.server_id, None) is base
+            True
+            >>> "server_prompt_association" in str(CompletionService._restrict_to_server(base, Prompt.id, assoc.c.prompt_id, assoc.c.server_id, "s1"))
+            True
+        """
+        if not server_id:
+            return stmt
+        return stmt.where(record_id.in_(select(association_record_id).where(association_server_id == server_id)))
+
     async def _complete_prompt_argument(
         self,
         db: Session,
@@ -556,6 +589,7 @@ class CompletionService:
         context: Optional[Dict[str, Any]] = None,
         meta: Optional[Dict[str, Any]] = None,
         progress_callback: ProgressFnT | None = None,
+        server_id: Optional[str] = None,
     ) -> CompleteResult:
         """Complete prompt argument value.
 
@@ -575,6 +609,7 @@ class CompletionService:
                 forwarded to a federated prompt's upstream.
             meta: Optional MCP request metadata forwarded to the upstream.
             progress_callback: Optional callback that receives upstream progress notifications.
+            server_id: Virtual server the caller is scoped to. A prompt not attached to it counts as not found.
 
         Returns:
             Completion suggestions
@@ -619,6 +654,7 @@ class CompletionService:
         team_ids = await self._resolve_team_ids(db, user_email, token_teams)
         stmt = select(DbPrompt).where(DbPrompt.name == prompt_name).where(DbPrompt.enabled)  # pylint: disable=comparison-with-callable
         stmt = self._apply_visibility_scope(stmt, DbPrompt, user_email=user_email, token_teams=token_teams, team_ids=team_ids, db=db)
+        stmt = self._restrict_to_server(stmt, DbPrompt.id, server_prompt_association.c.prompt_id, server_prompt_association.c.server_id, server_id)
         stmt = stmt.order_by(desc(DbPrompt.created_at), desc(DbPrompt.id)).limit(1)
         prompt = db.execute(stmt).scalar_one_or_none()
 
@@ -681,6 +717,7 @@ class CompletionService:
         context: Optional[Dict[str, Any]] = None,
         meta: Optional[Dict[str, Any]] = None,
         progress_callback: ProgressFnT | None = None,
+        server_id: Optional[str] = None,
     ) -> CompleteResult:
         """Complete resource URI.
 
@@ -701,6 +738,7 @@ class CompletionService:
                 forwarded to a federated resource template's upstream.
             meta: Optional MCP request metadata forwarded to the upstream.
             progress_callback: Optional callback that receives upstream progress notifications.
+            server_id: Virtual server the caller is scoped to. A template not attached to it counts as not found, and the URI listing contains only resources attached to it.
 
         Returns:
             URI completion suggestions
@@ -747,6 +785,7 @@ class CompletionService:
 
         owner_stmt = select(DbResource).where(DbResource.enabled).where(DbResource.uri_template.is_not(None)).where(DbResource.uri_template == uri_template)  # pylint: disable=comparison-with-callable
         owner_stmt = self._apply_visibility_scope(owner_stmt, DbResource, user_email=user_email, token_teams=token_teams, team_ids=team_ids, db=db)
+        owner_stmt = self._restrict_to_server(owner_stmt, DbResource.id, server_resource_association.c.resource_id, server_resource_association.c.server_id, server_id)
         owner_stmt = owner_stmt.order_by(desc(DbResource.created_at), desc(DbResource.id)).limit(1)
         owning_resource = db.execute(owner_stmt).scalar_one_or_none()
 
@@ -765,6 +804,7 @@ class CompletionService:
         # List matching resources visible to caller
         stmt = select(DbResource).where(DbResource.enabled)
         stmt = self._apply_visibility_scope(stmt, DbResource, user_email=user_email, token_teams=token_teams, team_ids=team_ids, db=db)
+        stmt = self._restrict_to_server(stmt, DbResource.id, server_resource_association.c.resource_id, server_resource_association.c.server_id, server_id)
         resources = db.execute(stmt).scalars().all()
 
         # Filter by URI pattern

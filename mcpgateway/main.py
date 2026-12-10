@@ -10258,7 +10258,7 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
             # MCP spec-compliant completion endpoint
             user_email, token_teams = get_scoped_resource_access_context(request, user)
             try:
-                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams)
+                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams, server_id=server_id)
             except CompletionError as e:
                 raise JSONRPCError(completion_error_code(e), str(e)) from e
         elif method.startswith("completion/"):
