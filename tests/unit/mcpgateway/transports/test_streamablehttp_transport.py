@@ -5806,6 +5806,40 @@ async def test_complete_forwards_request_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_server_id, expected",
+    [
+        pytest.param("default_server_id", None, id="global-mcp-sentinel"),
+        pytest.param(None, None, id="no-server"),
+        pytest.param("server-1", "server-1", id="named-server"),
+    ],
+)
+async def test_complete_passes_only_a_real_server_id_to_the_service(monkeypatch, request_server_id, expected):
+    """The unscoped /mcp endpoint sends the "default_server_id" sentinel. Completion treats it as no server, so it stays gateway-wide."""
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    # Third-Party
+    import mcp_types as mcp_types
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(
+        "mcpgateway.transports.streamablehttp_transport._get_request_context_or_default",
+        AsyncMock(return_value=(request_server_id, {}, {"email": "viewer@example.com", "teams": [], "is_admin": False, "is_authenticated": True})),
+    )
+    with patch("mcpgateway.transports.streamablehttp_transport.completion_service") as mock_cs:
+        mock_cs.handle_completion = AsyncMock(return_value={"completion": {"values": [], "total": 0, "hasMore": False}})
+        argument = MagicMock()
+        argument.model_dump.return_value = {"name": "arg", "value": ""}
+
+        await tr.complete(mcp_types.PromptReference(type="ref/prompt", name="test"), argument)
+
+    assert mock_cs.handle_completion.await_args.kwargs["server_id"] == expected
+
+
+@pytest.mark.asyncio
 async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(monkeypatch):
     """Completion should use public-only scope when non-admin context has teams=None."""
     monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
@@ -5840,6 +5874,7 @@ async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(mo
         assert result.completion.values == ["public"]
         assert mock_cs.handle_completion.await_args.kwargs["user_email"] == "viewer@example.com"
         assert mock_cs.handle_completion.await_args.kwargs["token_teams"] == []
+        assert mock_cs.handle_completion.await_args.kwargs["server_id"] == "server-1"
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 # Third-Party
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 from mcpgateway.common.models import (
     CompleteResult,
 )
-from mcpgateway.db import Base, Prompt as DbPrompt, Resource as DbResource
+from mcpgateway.db import Base, Prompt as DbPrompt, Resource as DbResource, Server as DbServer
 from mcpgateway.services.completion_service import (
     CompletionError,
     CompletionInternalError,
@@ -1044,3 +1044,196 @@ async def test_handle_completion_threads_progress_callback(monkeypatch):
     await service.handle_completion(_db_resource(owner=owner), {"ref": {"type": "ref/resource", "uri": "template://"}, "argument": {"name": "a", "value": ""}}, progress_callback=callback)
 
     assert seen == [callback, callback]
+
+
+# ---------------------------------------------------------------------------
+# Virtual-server scope: completion/complete honours the caller's server
+# ---------------------------------------------------------------------------
+
+S1_ID = "11111111111111111111111111111111"
+S2_ID = "22222222222222222222222222222222"
+SCHEMA = {"properties": {"arg": {"name": "arg", "enum": ["red", "green"]}}}
+IN_SCOPE_URI = "file://s1-doc.txt"
+OUT_OF_SCOPE_URI = "file://other-server-secret-plan.txt"
+
+
+def _prompt(name):
+    """Build a public prompt that completes ``arg`` with an enum."""
+    return DbPrompt(original_name=name, custom_name=name, custom_name_slug=name, name=name, template="x", argument_schema=SCHEMA, visibility="public", enabled=True)
+
+
+def _resource(uri, template=None):
+    """Build a public resource, or a public resource template when ``template`` is set."""
+    return DbResource(uri=uri, uri_template=template, name=uri, text_content="t", visibility="public", enabled=True)
+
+
+@pytest.fixture
+def scoped_db():
+    """Two virtual servers. S1 holds one template, one resource and one prompt. S2 holds the rest."""
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(bind=engine)()
+    s1_template, s1_doc = _resource("template://s1", template="template://s1"), _resource("file://s1-doc.txt")
+    s2_template, s2_doc = _resource("template://s2", template="template://s2"), _resource("file://other-server-secret-plan.txt")
+    s1_prompt, s2_prompt, unattached_prompt = _prompt("s1-prompt"), _prompt("s2-prompt"), _prompt("unattached-prompt")
+    db.add_all([s1_template, s1_doc, s2_template, s2_doc, s1_prompt, s2_prompt, unattached_prompt])
+    db.flush()
+    server_one = DbServer(id=S1_ID, name="S1", visibility="public", enabled=True)
+    server_one.resources, server_one.prompts = [s1_template, s1_doc], [s1_prompt]
+    server_two = DbServer(id=S2_ID, name="S2", visibility="public", enabled=True)
+    server_two.resources, server_two.prompts = [s2_template, s2_doc], [s2_prompt]
+    db.add_all([server_one, server_two])
+    db.commit()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _uri_request(template, value=""):
+    """Build a ref/resource completion request."""
+    return {"ref": {"type": "ref/resource", "uri": template}, "argument": {"name": "uri", "value": value}}
+
+
+def _prompt_request(name):
+    """Build a ref/prompt completion request."""
+    return {"ref": {"type": "ref/prompt", "name": name}, "argument": {"name": "arg", "value": ""}}
+
+
+@pytest.mark.asyncio
+async def test_resource_uri_completion_lists_only_the_connected_servers_resources(scoped_db):
+    """A client on S1 does not see the resource URIs of S2."""
+    result = await CompletionService().handle_completion(scoped_db, _uri_request("template://s1", "file://"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+
+    assert result.completion["values"] == ["file://s1-doc.txt"]
+
+
+@pytest.mark.asyncio
+async def test_resource_uri_completion_without_a_server_still_lists_every_visible_resource(scoped_db):
+    """A request with no server scope keeps the gateway-wide listing."""
+    result = await CompletionService().handle_completion(scoped_db, _uri_request("template://s1", "file://"), user_email="user@example.com", token_teams=[])
+
+    assert sorted(result.completion["values"]) == ["file://other-server-secret-plan.txt", "file://s1-doc.txt"]
+
+
+@pytest.mark.asyncio
+async def test_resource_template_not_on_the_connected_server_is_not_found(scoped_db):
+    """A client on S1 cannot resolve a template that only S2 holds."""
+    with pytest.raises(CompletionInvalidParamsError, match="Resource template not found: template://s2"):
+        await CompletionService().handle_completion(scoped_db, _uri_request("template://s2"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+
+
+@pytest.mark.asyncio
+async def test_prompt_on_the_connected_server_completes(scoped_db):
+    """A prompt attached to S1 completes for a client on S1."""
+    result = await CompletionService().handle_completion(scoped_db, _prompt_request("s1-prompt"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+
+    assert result.completion["values"] == ["red", "green"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["s2-prompt", "unattached-prompt"])
+async def test_prompt_not_on_the_connected_server_is_not_found(scoped_db, name):
+    """A prompt of another server, or of no server, is not found for a client on S1."""
+    with pytest.raises(CompletionInvalidParamsError, match=f"Prompt not found: {name}"):
+        await CompletionService().handle_completion(scoped_db, _prompt_request(name), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+
+
+@pytest.mark.asyncio
+async def test_prompt_without_a_server_scope_still_resolves(scoped_db):
+    """A request with no server scope keeps resolving any visible prompt."""
+    result = await CompletionService().handle_completion(scoped_db, _prompt_request("s2-prompt"), user_email="user@example.com", token_teams=[])
+
+    assert result.completion["values"] == ["red", "green"]
+
+
+@pytest.mark.asyncio
+async def test_admin_bypass_is_still_limited_to_the_connected_server(scoped_db):
+    """Admin visibility widens the teams, not the server: an admin on S1 sees only S1."""
+    result = await CompletionService().handle_completion(scoped_db, _uri_request("template://s1", "file://"), user_email="admin@example.com", token_teams=None, server_id=S1_ID)
+
+    assert result.completion["values"] == ["file://s1-doc.txt"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_server_fails_closed(scoped_db):
+    """A server ID that matches no server finds nothing, instead of widening the search."""
+    service = CompletionService()
+
+    with pytest.raises(CompletionInvalidParamsError, match="Prompt not found"):
+        await service.handle_completion(scoped_db, _prompt_request("s1-prompt"), user_email="user@example.com", token_teams=[], server_id="no-such-server")
+    with pytest.raises(CompletionInvalidParamsError, match="Resource template not found"):
+        await service.handle_completion(scoped_db, _uri_request("template://s1"), user_email="user@example.com", token_teams=[], server_id="no-such-server")
+
+
+@pytest.mark.asyncio
+async def test_server_without_other_resources_lists_no_uris(scoped_db):
+    """A server that holds only a template lists no resource URIs."""
+    template = _resource("docs://s3/{name}", template="docs://s3/{name}")
+    scoped_db.add(template)
+    scoped_db.flush()
+    server = DbServer(id="33333333333333333333333333333333", name="S3", visibility="public", enabled=True)
+    server.resources = [template]
+    scoped_db.add(server)
+    scoped_db.commit()
+
+    result = await CompletionService().handle_completion(scoped_db, _uri_request("docs://s3/{name}", "file://"), user_email="user@example.com", token_teams=[], server_id=server.id)
+
+    assert result.completion["values"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_server_id_means_no_server_scope(scoped_db):
+    """An empty server ID is the same as none: the search stays gateway-wide."""
+    result = await CompletionService().handle_completion(scoped_db, _uri_request("template://s1", "file://"), user_email="user@example.com", token_teams=[], server_id="")
+
+    assert sorted(result.completion["values"]) == [OUT_OF_SCOPE_URI, IN_SCOPE_URI]
+
+
+@pytest.mark.asyncio
+async def test_server_scope_only_narrows_team_and_private_visibility(scoped_db):
+    """On S1, a private or team resource stays hidden from a caller who cannot see it, and a team caller sees only its own."""
+    team_doc = DbResource(uri="file://s1-team.txt", name="s1-team", text_content="t", visibility="team", team_id="team-1", owner_email="teammate@example.com", enabled=True)
+    private_doc = DbResource(uri="file://s1-private.txt", name="s1-private", text_content="t", visibility="private", owner_email="owner@example.com", enabled=True)
+    other_team_doc = DbResource(uri="file://s1-other-team.txt", name="s1-other", text_content="t", visibility="team", team_id="team-2", owner_email="x@example.com", enabled=True)
+    scoped_db.add_all([team_doc, private_doc, other_team_doc])
+    scoped_db.flush()
+    server = scoped_db.get(DbServer, S1_ID)
+    server.resources = [*server.resources, team_doc, private_doc, other_team_doc]
+    scoped_db.commit()
+    service = CompletionService()
+
+    public_only = await service.handle_completion(scoped_db, _uri_request("template://s1", "file://s1"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+    team_member = await service.handle_completion(scoped_db, _uri_request("template://s1", "file://s1"), user_email="user@example.com", token_teams=["team-1"], server_id=S1_ID)
+    owner = await service.handle_completion(scoped_db, _uri_request("template://s1", "file://s1"), user_email="owner@example.com", token_teams=["team-1"], server_id=S1_ID)
+
+    assert public_only.completion["values"] == [IN_SCOPE_URI]
+    assert sorted(team_member.completion["values"]) == [IN_SCOPE_URI, "file://s1-team.txt"]
+    assert sorted(owner.completion["values"]) == [IN_SCOPE_URI, "file://s1-private.txt", "file://s1-team.txt"]
+
+
+@pytest.mark.asyncio
+async def test_an_item_outside_the_server_is_never_forwarded_upstream(monkeypatch, scoped_db):
+    """The scope check runs before the gateway forwards. An in-scope prompt and template are forwarded, and an out-of-scope one is not."""
+    for model in (DbPrompt, DbResource):
+        scoped_db.execute(update(model).values(gateway_id="gw-1"))
+    scoped_db.commit()
+    forwarded = []
+
+    async def record_forward(self, gateway, ref, argument, context=None, **kwargs):
+        forwarded.append(ref)
+        return CompleteResult(completion={"values": ["from-upstream"], "total": 1, "hasMore": False})
+
+    monkeypatch.setattr(CompletionService, "_forward_completion_upstream", record_forward)
+    service = CompletionService()
+
+    with pytest.raises(CompletionInvalidParamsError):
+        await service.handle_completion(scoped_db, _prompt_request("s2-prompt"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+    with pytest.raises(CompletionInvalidParamsError):
+        await service.handle_completion(scoped_db, _uri_request("template://s2"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+    assert forwarded == []
+
+    await service.handle_completion(scoped_db, _prompt_request("s1-prompt"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+    await service.handle_completion(scoped_db, _uri_request("template://s1"), user_email="user@example.com", token_teams=[], server_id=S1_ID)
+    assert [getattr(ref, "name", None) or getattr(ref, "uri", None) for ref in forwarded] == ["s1-prompt", "template://s1"]

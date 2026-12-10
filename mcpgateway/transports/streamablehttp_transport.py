@@ -3829,6 +3829,7 @@ async def complete(
                     user_email=user_email,
                     token_teams=token_teams,
                     progress_callback=progress_relay,
+                    server_id=None if server_id == "default_server_id" else server_id,
                 )
             finally:
                 await _drain_progress(progress_relay)

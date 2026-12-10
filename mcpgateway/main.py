@@ -10268,8 +10268,13 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
             await _ensure_rpc_permission(user, db, "tools.read", method, request=request)
             # MCP spec-compliant completion endpoint
             user_email, token_teams = get_scoped_resource_access_context(request, user)
+            if server_id and not _trusted_internal_mcp_dispatch:
+                try:
+                    await server_service.ensure_server_access(db, server_id, user_email=user_email, token_teams=token_teams)
+                except ServerNotFoundError as exc:
+                    raise JSONRPCError(-32002, f"Server not found: {server_id}", {"server_id": server_id}) from exc
             try:
-                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams)
+                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams, server_id=server_id)
             except CompletionError as e:
                 raise JSONRPCError(completion_error_code(e), str(e)) from e
         elif method.startswith("completion/"):

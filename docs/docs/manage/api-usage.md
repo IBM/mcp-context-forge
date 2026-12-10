@@ -16,6 +16,9 @@ Before upgrading, grant `tools.read` to each completion caller's role through th
 roles already include this permission. For tokens with explicit `scope.permissions`,
 include `tools.read` when creating replacement tokens. Empty token scopes inherit
 RBAC permissions. Token visibility still limits accessible prompts and resources.
+With a `server_id` (named in the `/rpc` request, set by a server-scoped token, or taken from the
+`/servers/{id}/mcp` path), completion covers only the prompts and resources attached to that server.
+`POST /protocol/completion/complete` stays gateway-wide.
 Verify an authorized completion request and an insufficient-permission request before
 moving production callers to the new release. No database migration is required.
 
