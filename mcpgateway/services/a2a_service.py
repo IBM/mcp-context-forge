@@ -4817,8 +4817,7 @@ class A2AAgentService(BaseService):
             metrics = None
 
         # Build dict from ORM model
-        agent_data = {k: getattr(db_agent, k, None) for k in A2AAgentRead.model_fields.keys()}
-        agent_data["metrics"] = metrics
+        agent_data = {k: (metrics if k == "metrics" else getattr(db_agent, k, None)) for k in A2AAgentRead.model_fields.keys()}
         agent_data["skills"] = get_agent_skills(db_agent)
         agent_data["team"] = getattr(db_agent, "team", None)
         # Include auth_query_params for the _mask_query_param_auth validator
