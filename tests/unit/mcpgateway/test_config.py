@@ -2866,3 +2866,18 @@ def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, capl
         Settings()
 
     assert not any(_CONFLICT_WARNING in record.getMessage() for record in caplog.records)
+
+
+def test_a2a_task_retention_defaults_and_bounds(monkeypatch):
+    """The A2A task retention windows default to 30 days, accept 0 to disable, and reject a negative value (#7797)."""
+    for name in ("A2A_TASK_RETENTION_DAYS", "A2A_TASK_EVENT_RETENTION_DAYS"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None)
+    assert (defaults.a2a_task_retention_days, defaults.a2a_task_event_retention_days) == (30, 30)
+
+    monkeypatch.setenv("A2A_TASK_RETENTION_DAYS", "0")
+    assert Settings(_env_file=None).a2a_task_retention_days == 0
+
+    monkeypatch.setenv("A2A_TASK_RETENTION_DAYS", "-1")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

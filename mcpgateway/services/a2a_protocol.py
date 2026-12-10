@@ -79,6 +79,10 @@ _V1_TASK_STATE_TO_LEGACY = {
 
 _TERMINAL_TASK_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
 
+# Every lowercase spelling of a terminal state that a stored task can carry: the 0.3 name, the
+# British "cancelled", and the 1.0 ``TASK_STATE_`` name. A SQL filter compares ``lower(state)`` to these.
+TERMINAL_TASK_STATE_SPELLINGS = frozenset(spelling for state in _TERMINAL_TASK_STATES | {"cancelled"} for spelling in (state, f"task_state_{state}"))
+
 
 def is_terminal_task_state(state: Any) -> bool:
     """Return True when ``state`` is a terminal A2A task state in the 0.3 or 1.0 spelling."""
