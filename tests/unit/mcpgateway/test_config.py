@@ -2780,3 +2780,18 @@ def test_mcp_server_test_endpoint_settings_accept_field_names(monkeypatch):
     monkeypatch.delenv("GATEWAY_TEST_ALLOWED_HOSTS", raising=False)
     monkeypatch.delenv("MCP_SERVER_TEST_ALLOWED_HOSTS", raising=False)
     assert Settings(gateway_test_allowed_hosts=["c.example.com"], _env_file=None).gateway_test_allowed_hosts == ["c.example.com"]
+
+
+def test_mcp_server_test_endpoint_settings_environment_beats_dotenv_across_prefixes(monkeypatch, tmp_path):
+    """A variable in the environment beats the .env file, even when the file uses the MCP_SERVER_ name (#6544)."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("MCP_SERVER_TEST_DNS_TIMEOUT=7\n")
+    monkeypatch.delenv("MCP_SERVER_TEST_DNS_TIMEOUT", raising=False)
+    monkeypatch.setenv("GATEWAY_TEST_DNS_TIMEOUT", "9")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 9.0
+
+    monkeypatch.delenv("GATEWAY_TEST_DNS_TIMEOUT")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 7.0
+
+    dotenv.write_text("GATEWAY_TEST_DNS_TIMEOUT=6\nMCP_SERVER_TEST_DNS_TIMEOUT=7\n")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 7.0

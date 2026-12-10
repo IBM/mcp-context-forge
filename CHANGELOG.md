@@ -48,7 +48,7 @@ Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tigh
 
 ### Added
 
-- **Product-terminology aliases for virtual server IDs and test-endpoint settings** ([#6544](https://github.com/IBM/mcp-context-forge/issues/6544)) - Each protocol interface in a virtual server response now carries `virtual_server_id` next to `server_id`, with the same value. `POST /tools/preview/{name}` accepts `virtual_server_id` (and `virtualServerId`) for `server_id`. A body with different values under both spellings returns `422`. The settings `GATEWAY_TEST_ALLOWED_HOSTS`, `GATEWAY_TEST_ALLOW_REGISTERED_ONLY` and `GATEWAY_TEST_DNS_TIMEOUT` also read from `MCP_SERVER_TEST_ALLOWED_HOSTS`, `MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY` and `MCP_SERVER_TEST_DNS_TIMEOUT`. When both names are set, the `MCP_SERVER_` name wins. The original names keep working.
+- **Product-terminology aliases for virtual server IDs and test-endpoint settings** ([#6544](https://github.com/IBM/mcp-context-forge/issues/6544)) - Each protocol interface in a virtual server response now carries `virtual_server_id` next to `server_id`, with the same value. `POST /tools/preview/{name}` accepts `virtual_server_id` (and `virtualServerId`) for `server_id`. A body with different values under both spellings returns `422`. The settings `GATEWAY_TEST_ALLOWED_HOSTS`, `GATEWAY_TEST_ALLOW_REGISTERED_ONLY` and `GATEWAY_TEST_DNS_TIMEOUT` also read from `MCP_SERVER_TEST_ALLOWED_HOSTS`, `MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY` and `MCP_SERVER_TEST_DNS_TIMEOUT`. A variable in the environment beats the same setting in `.env`, whichever name each uses. When both names are in the same source, the `MCP_SERVER_` name wins. The original names keep working.
 
 ### Fixed
 

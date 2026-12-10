@@ -78,9 +78,18 @@ returns `422`.
 | `gateway_id` | `mcp_server_id` | Request bodies and list filters. Tool, resource, and prompt responses also carry `mcpServerId`. |
 | `server` | `virtual_server` | Top-level key of the virtual server create body. |
 | `server_id` | `virtual_server_id` | Tool preview request body. Each protocol interface in a virtual server response also carries `virtual_server_id`. |
-| `GATEWAY_TEST_ALLOWED_HOSTS` | `MCP_SERVER_TEST_ALLOWED_HOSTS` | Environment variable. The same applies to `..._ALLOW_REGISTERED_ONLY` and `..._DNS_TIMEOUT`. When both names are set, the `MCP_SERVER_` name wins. |
+| `GATEWAY_TEST_ALLOWED_HOSTS` | `MCP_SERVER_TEST_ALLOWED_HOSTS` | Environment variable. The same applies to `..._ALLOW_REGISTERED_ONLY` and `..._DNS_TIMEOUT`. See the precedence rule below. |
 
 See [API usage](../manage/api-usage.md) for the request and response rules.
+
+### Precedence of the environment variable aliases
+
+The source decides first. The prefix decides only between two names in the same source.
+
+1. A variable in the process environment beats the same setting in the `.env` file. This holds whichever name each one uses.
+2. When both names are in the same source, the `MCP_SERVER_` name beats the `GATEWAY_` name.
+
+For example, take `GATEWAY_TEST_DNS_TIMEOUT=9` in the environment and `MCP_SERVER_TEST_DNS_TIMEOUT=7` in `.env`. The timeout is `9`. With both names in `.env`, the timeout is `7`.
 
 ## Status
 
