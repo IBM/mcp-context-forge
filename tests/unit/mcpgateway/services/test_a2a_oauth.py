@@ -405,7 +405,7 @@ class TestA2AOAuthCredentialsRequiredOnCreate:
         "config",
         [
             {"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "token_endpoint_auth_method": "none"},
-            {"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "client_id": "c", "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"},
+            {"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "client_id": "c", "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"},  # pragma: allowlist secret
         ],
         ids=["none-no-credentials", "private_key_jwt-client_id-only"],
     )
@@ -414,7 +414,7 @@ class TestA2AOAuthCredentialsRequiredOnCreate:
 
     def test_private_key_jwt_still_requires_client_id(self):
         with pytest.raises(ValidationError, match="oauth_config.client_id is required"):
-            _create({"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"})
+            _create({"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"})  # pragma: allowlist secret
 
     @pytest.mark.parametrize("auth_type, auth", [("bearer", {"auth_token": "t"}), ("basic", {"auth_username": "u", "auth_password": "p"}), ("none", {})])  # pragma: allowlist secret
     def test_non_oauth_auth_type_ignores_partial_oauth_config(self, auth_type, auth):
