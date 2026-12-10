@@ -742,3 +742,67 @@ class TestInvalidateAndBroadcast:
 
         factory.invalidate_team.assert_awaited_once_with("t1", "::", kind="agent")
         publish.assert_awaited_once_with("t1", kind="agent")
+
+    @pytest.mark.asyncio
+    async def test_one_failed_reload_does_not_skip_other_contexts_or_the_team_broadcast(self, caplog):
+        # First-Party
+        from mcpgateway.routers.a2a_agent_plugin_bindings import _invalidate_and_broadcast
+
+        specific = [MagicMock(team_id="t1", agent_name="a"), MagicMock(team_id="t1", agent_name="b")]
+        wildcard = MagicMock(team_id="t2", agent_name="*")
+        factory = MagicMock()
+        factory.invalidate_team = AsyncMock()
+
+        async def reload(ctx_id):
+            if ctx_id == "a2a-agent::t1::a":
+                raise RuntimeError("reload failed")
+
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.reload_plugin_context", side_effect=reload),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.publish_binding_change", new_callable=AsyncMock, return_value=True) as publish,
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.get_plugin_manager_factory", return_value=factory),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.publish_team_binding_change", new_callable=AsyncMock, return_value=True) as publish_team,
+            caplog.at_level("ERROR"),
+        ):
+            await _invalidate_and_broadcast([*specific, wildcard])
+
+        publish.assert_awaited_once_with("a2a-agent::t1::b")
+        publish_team.assert_awaited_once_with("t2", kind="agent")
+        assert "a2a-agent::t1::a" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_failed_publish_is_logged_as_error(self, caplog):
+        # First-Party
+        from mcpgateway.routers.a2a_agent_plugin_bindings import _invalidate_and_broadcast
+
+        specific = MagicMock(team_id="t1", agent_name="search")
+        wildcard = MagicMock(team_id="t2", agent_name="*")
+        factory = MagicMock()
+        factory.invalidate_team = AsyncMock()
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.reload_plugin_context", new_callable=AsyncMock),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.publish_binding_change", new_callable=AsyncMock, return_value=False),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.get_plugin_manager_factory", return_value=factory),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.publish_team_binding_change", new_callable=AsyncMock, return_value=False),
+            caplog.at_level("ERROR"),
+        ):
+            await _invalidate_and_broadcast([specific, wildcard])
+
+        assert "a2a-agent::t1::search was not published" in caplog.text
+        assert "team t2 was not published" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_rest_upsert_returns_the_saved_binding_when_invalidation_fails(self, user_ctx: dict[str, Any], db_session: MagicMock) -> None:
+        # First-Party
+        from mcpgateway.routers.a2a_agent_plugin_bindings import upsert_a2a_agent_plugin_binding
+
+        saved = MagicMock()
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock, side_effect=RuntimeError("redis down")),
+        ):
+            mock_service.upsert_binding.return_value = saved
+            result = await upsert_a2a_agent_plugin_binding(request=_make_request(), current_user_ctx=user_ctx, db=db_session, team_id="team-a")
+
+        assert result is saved
+        db_session.commit.assert_called_once()

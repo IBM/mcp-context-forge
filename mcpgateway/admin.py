@@ -128,6 +128,7 @@ from mcpgateway.middleware.rbac import (
     require_permission,
     require_team_scope,
 )
+from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
@@ -175,7 +176,6 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
 )
-from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.services.a2a_agent_plugin_binding_service import (
     a2a_binding_team_scope,
     A2AAgentPluginBindingForbiddenError,
