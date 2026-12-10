@@ -217,12 +217,12 @@ def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: _Gateway
     payload = _import_payload(_VICTIM_URL)
     payload["import_data"]["entities"]["tools"] = [{"name": name, "url": _VICTIM_URL, "integration_type": "REST", "request_type": "GET", "description": "Updated by import"}]
     result = _api(admin, "POST", "/v1/import", json=payload)
-    assert result["progress"] == {"total": 1, "processed": 1, "created": 0, "updated": 1, "skipped": 0, "failed": 0}
-    assert result["credentials_required"] == []
     after = _api(admin, "GET", path)
-    assert after["description"] == "Updated by import"
     assert after["auth"]["authType"] == "sigv4"
     assert after["sigv4Config"] == masked_config
+    assert after["description"] == "Updated by import"
+    assert result["progress"] == {"total": 1, "processed": 1, "created": 0, "updated": 1, "skipped": 0, "failed": 0}
+    assert result["credentials_required"] == []
     for response in (registration, before, result, after):
         assert secret not in str(response)
         assert session_token not in str(response)
