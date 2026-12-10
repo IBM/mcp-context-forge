@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 # Third-Party
 from fastapi import HTTPException
 import pytest
+from pydantic import ValidationError
 
 # First-Party
 from mcpgateway.routers.a2a_agent_plugin_bindings import (
@@ -81,7 +82,7 @@ class TestA2AAgentPluginBindingsRouter:
     @pytest.fixture(autouse=True)
     def setup_rbac_mocks(self) -> Any:
         originals = patch_rbac_decorators()
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings.check_permission_inline", new_callable=AsyncMock, return_value=True):
+        with patch("mcpgateway.middleware.rbac.check_permission_inline", new_callable=AsyncMock, return_value=True):
             yield
         restore_rbac_decorators(originals)
 
@@ -124,10 +125,13 @@ class TestA2AAgentPluginBindingsRouter:
     async def test_upsert_success(self, user_ctx: dict[str, Any], db_session: MagicMock) -> None:
         request = _make_request()
         expected = self._make_binding_response()
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
-        ) as mock_invalidate:
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ) as mock_invalidate,
+        ):
             mock_service.upsert_binding.return_value = expected
 
             result = await upsert_a2a_agent_plugin_binding(
@@ -154,9 +158,12 @@ class TestA2AAgentPluginBindingsRouter:
         first = self._make_binding_response(mode="enforce", priority=50, config={"enabled": True})
         second = self._make_binding_response(mode="permissive", priority=99, config={"enabled": True, "max_chars": 500})
 
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ),
         ):
             mock_service.upsert_binding.side_effect = [first, second]
 
@@ -183,9 +190,12 @@ class TestA2AAgentPluginBindingsRouter:
     async def test_upsert_wildcard_agent(self, user_ctx: dict[str, Any], db_session: MagicMock) -> None:
         request = _make_request(agent_name="*", plugin_id="RateLimiterPlugin")
         expected = self._make_binding_response(agent_name="*", plugin_id="RateLimiterPlugin")
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ),
         ):
             mock_service.upsert_binding.return_value = expected
 
@@ -611,10 +621,13 @@ class TestA2AAgentPluginBindingsRouter:
     @pytest.mark.asyncio
     async def test_delete_by_id_success(self, user_ctx, db_session):
         created = self._make_binding_response()
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
-        ) as mock_invalidate:
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ) as mock_invalidate,
+        ):
             mock_service.delete_binding.return_value = created
 
             deleted = await delete_a2a_agent_plugin_binding(
@@ -634,6 +647,7 @@ class TestA2AAgentPluginBindingsRouter:
         # Third-Party
 
         with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service:
+            # First-Party
             from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingNotFoundError
 
             mock_service.delete_binding.side_effect = A2AAgentPluginBindingNotFoundError("not found")
@@ -651,6 +665,7 @@ class TestA2AAgentPluginBindingsRouter:
 
         user_ctx_b = {**user_ctx, "is_admin": False, "token_teams": {"team-b"}}
         with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service:
+            # First-Party
             from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError
 
             mock_service.delete_binding.side_effect = A2AAgentPluginBindingForbiddenError("forbidden")
@@ -669,10 +684,13 @@ class TestA2AAgentPluginBindingsRouter:
     @pytest.mark.asyncio
     async def test_delete_by_reference_success(self, user_ctx, db_session):
         deleted_binding = self._make_binding_response(binding_reference_id="ref-001")
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
-        ) as mock_invalidate:
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ) as mock_invalidate,
+        ):
             mock_service.delete_bindings_by_reference.return_value = [deleted_binding]
 
             deleted = await delete_a2a_agent_plugin_bindings_by_reference(
@@ -692,9 +710,12 @@ class TestA2AAgentPluginBindingsRouter:
     async def test_delete_by_reference_scoped_to_team(self, user_ctx, db_session):
         deleted_binding = self._make_binding_response(team_id="team-a", binding_reference_id="ref-001")
         user_ctx_a = {**user_ctx, "is_admin": False, "token_teams": {"team-a"}}
-        with patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service, patch(
-            "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
-            new_callable=AsyncMock,
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as mock_service,
+            patch(
+                "mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast",
+                new_callable=AsyncMock,
+            ),
         ):
             mock_service.delete_bindings_by_reference.return_value = [deleted_binding]
 
@@ -707,6 +728,58 @@ class TestA2AAgentPluginBindingsRouter:
         assert deleted.total == 1
         assert deleted.bindings[0].team_id == "team-a"
         mock_service.delete_bindings_by_reference.assert_called_once_with(db_session, "ref-001", allowed_teams={"team-a"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["upsert", "delete"])
+    async def test_member_without_management_permission_cannot_mutate(self, operation, user_ctx, db_session):
+        """A visible team requires its own plugin management grant."""
+        # Third-Party
+        from fastapi import HTTPException
+
+        member = {**user_ctx, "is_admin": False, "token_teams": ["team-a", "unrelated-team"]}
+        db_session.get.return_value = self._make_binding_response(team_id="team-a")
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings.get_authorized_teams", new_callable=AsyncMock, return_value=set()) as check,
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as service,
+        ):
+            with pytest.raises(HTTPException) as exc:
+                if operation == "upsert":
+                    await upsert_a2a_agent_plugin_binding(request=_make_request(), team_id="team-a", current_user_ctx=member, db=db_session)
+                else:
+                    await delete_a2a_agent_plugin_binding(binding_id="binding-1", current_user_ctx=member, db=db_session)
+        assert exc.value.status_code == 403
+        check.assert_awaited_once()
+        assert check.await_args.kwargs["candidate_teams"] == {"team-a"}
+        service.upsert_binding.assert_not_called()
+        service.delete_binding.assert_not_called()
+        db_session.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reference_deletion_checks_each_visible_team(self, db_session):
+        """Reference deletion excludes teams without a management grant."""
+        member = {"email": "member@example.com", "is_admin": False, "token_teams": ["team-a", "team-b"], "team_id": "team-a"}
+        with (
+            patch("mcpgateway.middleware.rbac.check_permission_inline", new_callable=AsyncMock, side_effect=lambda *args, **kwargs: kwargs["team_id"] == "team-a"),
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as service,
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock),
+        ):
+            service.delete_bindings_by_reference.return_value = []
+            result = await delete_a2a_agent_plugin_bindings_by_reference(binding_reference_id="shared-reference", current_user_ctx=member, db=db_session)
+        service.delete_bindings_by_reference.assert_called_once_with(db_session, "shared-reference", allowed_teams={"team-a"})
+        assert result.total == 0
+
+    @pytest.mark.asyncio
+    async def test_upsert_forwards_reference_id(self, user_ctx, db_session):
+        """A2A POST preserves the reference ID for later filtering and deletion."""
+        request = _make_request().model_copy(update={"binding_reference_id": "external-ref"})
+        with (
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._service") as service,
+            patch("mcpgateway.routers.a2a_agent_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock),
+        ):
+            service.upsert_binding.return_value = self._make_binding_response(binding_reference_id="external-ref")
+            result = await upsert_a2a_agent_plugin_binding(request=request, team_id="team-a", current_user_ctx=user_ctx, db=db_session)
+        assert result.binding_reference_id == "external-ref"
+        assert service.upsert_binding.call_args.kwargs["binding_reference_id"] == "external-ref"
 
 
 class TestInvalidateAndBroadcast:
@@ -807,3 +880,10 @@ class TestInvalidateAndBroadcast:
 
         assert result is saved
         db_session.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("reference", ["", "-invalid", "x" * 256])
+def test_a2a_reference_id_rejects_invalid_values(reference):
+    """A2A reference IDs use the same validation as tool reference IDs."""
+    with pytest.raises(ValidationError):
+        A2AAgentPluginBindingRequest(agent_name="*", plugin_id="OutputLengthGuardPlugin", binding_reference_id=reference)

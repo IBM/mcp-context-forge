@@ -2805,7 +2805,7 @@ def test_rbac_get_db_emits_deprecation_warning():
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         gen = rbac.get_db()
-        db = next(gen)
+        next(gen)
 
         # Verify deprecation warning was issued
         assert len(w) == 1
@@ -2897,7 +2897,7 @@ def test_rbac_get_db_only_commits_owned_sessions():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         gen = rbac.get_db(request=mock_request)
-        db = next(gen)
+        next(gen)
 
         try:
             next(gen)
@@ -2916,7 +2916,7 @@ def test_rbac_get_db_only_commits_owned_sessions():
             mock_session_local.return_value = mock_new_session
 
             gen = rbac.get_db(request=None)
-            db = next(gen)
+            next(gen)
 
             try:
                 next(gen)
@@ -2937,7 +2937,7 @@ def test_rbac_get_db_handles_rollback_on_exception():
             mock_session_local.return_value = mock_new_session
 
             gen = rbac.get_db(request=None)
-            db = next(gen)
+            next(gen)
 
             # Simulate exception
             try:
@@ -3319,3 +3319,29 @@ class TestUserIdKeyedPermissionChecks:
 
         assert granted is True
         assert self._SpyPS.last_check_kwargs["user_email"] == "u-1"
+
+
+class TestAuthorizedTeams:
+    """Team authorization preserves visibility and checks only requested targets."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("allowed", "candidates", "expected", "checked"),
+        [
+            (None, {"foreign"}, None, []),
+            (set(), {"team-a"}, set(), []),
+            ({"team-a", "team-b"}, {"team-a", "foreign"}, {"team-a"}, ["team-a"]),
+            ({"team-a", "team-b"}, None, {"team-a"}, ["team-a", "team-b"]),
+        ],
+    )
+    async def test_targeted_permission_checks(self, allowed, candidates, expected, checked):
+        """Permission in another team cannot authorize the target team."""
+
+        async def permission_check(_ctx, _permission, *, team_id, check_any_team, db):
+            """Grant access through team A or an unsafe aggregate check."""
+            return check_any_team or team_id == "team-a"
+
+        with patch.object(rbac, "check_permission_inline", side_effect=permission_check) as check:
+            result = await rbac.get_authorized_teams({"email": "user@example.com"}, "tools.manage_plugins", allowed, db=MagicMock(), candidate_teams=candidates)
+        assert result == expected
+        assert [call.kwargs["team_id"] for call in check.await_args_list] == checked

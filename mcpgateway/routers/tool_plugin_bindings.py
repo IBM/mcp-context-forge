@@ -23,8 +23,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 # First-Party
-from mcpgateway.db import get_db
-from mcpgateway.middleware.rbac import check_permission_inline, get_current_user_with_permissions, require_permission
+from mcpgateway.db import get_db, ToolPluginBinding
+from mcpgateway.middleware.rbac import get_authorized_teams, get_current_user_with_permissions, require_permission
 from mcpgateway.plugins import get_plugin_manager_factory, publish_binding_change, publish_team_binding_change, reload_plugin_context
 from mcpgateway.plugins.gateway_plugin_manager import CONTEXT_ID_SEPARATOR, make_context_id
 from mcpgateway.schemas import ToolPluginBindingListResponse, ToolPluginBindingRequest, ToolPluginBindingResponse
@@ -51,26 +51,6 @@ def _allowed_teams_from_ctx(ctx: Dict[str, Any]) -> Optional[set[str]]:
     if is_admin and token_teams is None:
         return None
     return set(token_teams or [])
-
-
-async def _writable_teams_from_ctx(ctx: Dict[str, Any], db: Session) -> Optional[set[str]]:
-    """Return visible teams where the caller can manage plugin bindings.
-
-    Args:
-        ctx: Authenticated user context.
-        db: Database session for permission checks.
-
-    Returns:
-        Authorized team identifiers, or None for unrestricted admins.
-    """
-    allowed_teams = _allowed_teams_from_ctx(ctx)
-    if allowed_teams is None:
-        return None
-    writable_teams: set[str] = set()
-    for team_id in allowed_teams:
-        if await check_permission_inline(ctx, "tools.manage_plugins", team_id=team_id, db=db):
-            writable_teams.add(team_id)
-    return writable_teams
 
 
 async def _invalidate_and_broadcast(bindings: List[ToolPluginBindingResponse]) -> None:
@@ -135,7 +115,7 @@ async def upsert_tool_plugin_bindings(
     """
     try:
         caller_email: str = current_user_ctx["email"]
-        allowed_teams = await _writable_teams_from_ctx(current_user_ctx, db)
+        allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", _allowed_teams_from_ctx(current_user_ctx), db=db, candidate_teams=set(request.teams))
         user_teams: set = set() if allowed_teams is None else allowed_teams
 
         if allowed_teams is not None:
@@ -274,7 +254,7 @@ async def delete_tool_plugin_bindings_by_reference(
         >>> asyncio.iscoroutinefunction(delete_tool_plugin_bindings_by_reference)
         True
     """
-    allowed_teams = await _writable_teams_from_ctx(current_user_ctx, db)
+    allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", _allowed_teams_from_ctx(current_user_ctx), db=db)
     deleted: List[ToolPluginBindingResponse] = _service.delete_bindings_by_reference(db, binding_reference_id, allowed_teams=allowed_teams)
     db.commit()
     await _invalidate_and_broadcast(deleted)
@@ -316,7 +296,14 @@ async def delete_tool_plugin_binding(
         True
     """
     try:
-        allowed_teams = await _writable_teams_from_ctx(current_user_ctx, db)
+        allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
+        if allowed_teams is not None:
+            binding = db.get(ToolPluginBinding, binding_id)
+            if binding is None:
+                raise ToolPluginBindingNotFoundError(f"Binding '{binding_id}' not found")
+            allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", allowed_teams, db=db, candidate_teams={binding.team_id})
+            if allowed_teams is not None and binding.team_id not in allowed_teams:
+                raise ToolPluginBindingForbiddenError(f"Not authorized to delete binding '{binding_id}' for team '{binding.team_id}'")
         deleted = _service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
         await _invalidate_and_broadcast([deleted])

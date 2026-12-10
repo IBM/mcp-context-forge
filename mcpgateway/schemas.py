@@ -11160,6 +11160,7 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
         priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
+        binding_reference_id: Optional external reference ID.
     """
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
@@ -11171,6 +11172,12 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")
     on_error: Optional[Literal["fail", "ignore", "disable"]] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    binding_reference_id: Optional[str] = Field(
+        None,
+        max_length=255,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+        description="Optional external reference ID for correlating with an upstream system",
+    )
 
 
 class A2AAgentPluginBindingResponse(BaseModelWithConfigDict):

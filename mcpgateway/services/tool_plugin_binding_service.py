@@ -153,7 +153,7 @@ class ToolPluginBindingService:
         existing_rows = db.query(ToolPluginBinding).filter(ToolPluginBinding.team_id.in_(team_ids)).all()
         existing_map: dict = {(b.team_id, b.tool_name, b.plugin_id): b for b in existing_rows}
 
-        ref_plugin_tool_names: dict = {}
+        ref_plugin_tool_names: dict[tuple[str, str, str], set[str]] = {}
 
         for team_id, team_policies in request.teams.items():
             for policy in team_policies.policies:

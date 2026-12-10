@@ -993,6 +993,36 @@ async def check_permission_inline(
     return granted
 
 
+async def get_authorized_teams(
+    user_context: dict[str, Any],
+    permission: str,
+    allowed_teams: Optional[set[str]],
+    *,
+    db: Session,
+    candidate_teams: Optional[set[str]] = None,
+) -> Optional[set[str]]:
+    """Return visible teams that grant the requested permission.
+
+    Args:
+        user_context: Authenticated principal and token scope.
+        permission: Permission required in each team.
+        allowed_teams: Derived visibility scope, or None for unrestricted admins.
+        db: Database session for permission checks.
+        candidate_teams: Target teams, or None to check every visible team.
+
+    Returns:
+        Authorized team IDs, or None for unrestricted admins.
+    """
+    if allowed_teams is None:
+        return None
+    targets = allowed_teams if candidate_teams is None else allowed_teams & candidate_teams
+    authorized: set[str] = set()
+    for team_id in sorted(targets):
+        if await check_permission_inline(user_context, permission, team_id=team_id, check_any_team=False, db=db):
+            authorized.add(team_id)
+    return authorized
+
+
 async def check_admin_a2a_binding_permission(user_context: dict[str, Any], team_id: Optional[str], *, db: Session, request: Request) -> bool:
     """Check Admin UI binding permission for one eligible team.
 

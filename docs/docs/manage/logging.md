@@ -414,6 +414,13 @@ When `STRUCTURED_LOGGING_DATABASE_ENABLED=true`, you get:
 | **Audit Trails** | `GET /api/logs/audit-trails` | CRUD operations, data access compliance logging |
 | **Recent Activity** | `GET /api/logs/activity` | Unified newest-first feed merging audit trails and security events (powers the UI home page) |
 
+`POST /api/logs/search` and `GET /api/logs/trace/{correlation_id}` require a global `logs:read` grant.
+`GET /api/logs/security-events` requires a global `security:read` grant.
+`GET /api/logs/audit-trails` requires a global `audit:read` grant.
+These routes expose platform-wide data and return HTTP 403 for team-scoped grants.
+`/api/logs/activity` and `/api/logs/performance-metrics` retain their existing team-scoped permission checks.
+
+
 ### Example: Search Logs via API
 
 ```bash

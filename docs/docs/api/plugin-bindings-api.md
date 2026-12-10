@@ -56,9 +56,13 @@ calls without permission to change those policies.
 
 Read access also requires visibility of the binding's owning team within the caller's token scope. Team membership
 alone does not bypass the `tools.read` permission check. Unrestricted admins can read bindings across all teams.
-Public-only tokens cannot read team bindings.
+Public-only API tokens cannot read team bindings.
+Out-of-scope team reads return HTTP 403 for tool bindings and an empty list for A2A bindings.
 
 Treat `config` as data visible to team readers. Do not store secrets in binding configuration.
+
+REST binding mutations require `tools.manage_plugins`. Admin UI binding actions retain their separate
+`admin.plugins` permission. Both paths apply permission hooks and enforce the target team's visibility.
 
 This policy applies to both tool and A2A agent bindings:
 
@@ -83,6 +87,14 @@ List routes return only bindings within the caller's token scope, including when
 **Stale tool pruning**: a policy with a `binding_reference_id` replaces the tool list for that reference and plugin
 within the target team. Existing bindings for tools absent from the incoming `tool_names` list are deleted.
 Bindings in other teams remain unchanged.
+
+Removing a team from an upsert request does not delete that team's bindings. To remove an external reference across teams,
+use `DELETE /v1/tools/plugin_bindings/?binding_reference_id=<reference>` with a token that can see each target team and
+holds `tools.manage_plugins` in each team. Deletion skips teams without that permission. Use deletion by ID for selective
+cleanup, because deletion by reference removes every matching binding in the authorized teams.
+
+A2A POST requests also accept the optional `binding_reference_id` field. Use the same reference for subsequent updates.
+The A2A list and deletion routes support `binding_reference_id` under `/v1/a2a-agents/plugin-bindings/`.
 
 On success, returns **all created/updated** bindings and immediately invalidates the in-process plugin cache so the new config takes effect on the very next tool call.
 
