@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Retention for A2A task and event rows** ([#7797](https://github.com/IBM/mcp-context-forge/issues/7797)) - The `a2a_tasks` and `a2a_task_events` tables grew without limit. A cleanup job on the primary worker now deletes a terminal task, together with its events, once it is older than `A2A_TASK_RETENTION_DAYS` (default `30`). It deletes an event of a terminal or missing task once it is older than `A2A_TASK_EVENT_RETENTION_DAYS` (default `30`). A task that is not terminal is never deleted, and neither are the events of such a task. A window of `0` disables that part of the pass. `A2A_TASK_CLEANUP_INTERVAL_HOURS` (default `6`) and `A2A_TASK_CLEANUP_BATCH_SIZE` (default `1000`) tune the job. Each pass logs the number of task and event rows it deleted. **Upgrade note:** the default windows delete terminal tasks older than 30 days. Set both windows to `0` to keep every row.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview
