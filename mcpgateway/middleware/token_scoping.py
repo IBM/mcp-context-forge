@@ -62,7 +62,7 @@ _A2A_AGENT_ID = r"(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})"
 
 # Resource ID extraction patterns (IDs are UUID hex strings)
 _RESOURCE_PATTERNS: List[Tuple[Pattern[str], str]] = [
-    (re.compile(r"^/admin/grpc/([a-f0-9-]+)(?:/|$)"), "grpc_service"),
+    (re.compile(r"^/admin/grpc/([^/]+)(?:/|$)"), "grpc_service"),
     (re.compile(r"/servers/?([a-f0-9\-]+)"), "server"),
     (re.compile(r"/tools/?([a-f0-9\-]+)"), "tool"),
     (re.compile(r"/resources/?([a-f0-9\-]+)"), "resource"),

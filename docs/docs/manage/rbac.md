@@ -549,6 +549,10 @@ Permissions are defined in the `Permissions` class and control what actions user
 | **Tags** | tags.read, tags.create, tags.update, tags.delete |
 | **Wildcard** | `*` (all permissions) |
 
+gRPC management routes evaluate `admin.grpc` for the registered service's team. A grant in another team does not
+permit management. Team-less registrations require a global or personal grant. Visibility scope applies separately.
+See [gRPC team management](../using/grpc-services.md#team-management).
+
 `PUT /tokens/{token_id}` with `is_active=false` revokes the token, so it needs both `tokens.update` and `tokens.revoke`. Callers holding only `tokens.update` get HTTP 403. Other updates need only `tokens.update`.
 
 `POST /a2a/fetch-card` needs `a2a.create`, because it makes the gateway read an Agent Card from a caller-chosen host before the agent is registered. See [Reading an Agent Card Before Registration](../using/agents/a2a.md#reading-an-agent-card-before-registration).

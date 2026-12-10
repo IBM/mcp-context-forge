@@ -616,7 +616,7 @@ def _get_resource_param_to_model():
         dict: Mapping of URL parameter names to SQLAlchemy model classes.
     """
     # First-Party
-    from mcpgateway.db import A2AAgent, Gateway, GrpcService, Prompt, Resource, Server, Tool  # pylint: disable=import-outside-toplevel
+    from mcpgateway.db import A2AAgent, Gateway, Prompt, Resource, Server, Tool  # pylint: disable=import-outside-toplevel
 
     return {
         "tool_id": Tool,
@@ -625,11 +625,10 @@ def _get_resource_param_to_model():
         "prompt_id": Prompt,
         "gateway_id": Gateway,
         "agent_id": A2AAgent,
-        "service_id": GrpcService,
     }
 
 
-def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
+def _derive_team_from_resource(kwargs, db_session, resource_type: Optional[str] = None) -> Optional[str]:
     """Look up resource's team_id from DB for RBAC context (Tier 1).
 
     For endpoints that target a specific resource (get, update, delete, execute),
@@ -638,11 +637,17 @@ def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
     Args:
         kwargs: Endpoint function kwargs containing resource ID params
         db_session: Active SQLAlchemy session
+        resource_type: Explicit route resource type, when supplied.
 
     Returns:
         team_id string if found, None otherwise
     """
     mapping = _get_resource_param_to_model()
+    if resource_type == "grpc_service":
+        # First-Party
+        from mcpgateway.db import GrpcService  # pylint: disable=import-outside-toplevel
+
+        mapping = {"service_id": GrpcService}
     for param_name, model_cls in mapping.items():
         resource_id = kwargs.get(param_name)
         if resource_id:
@@ -656,19 +661,21 @@ def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
     return None  # No resource ID param
 
 
-async def _derive_team_from_payload(kwargs) -> Optional[str]:
+async def _derive_team_from_payload(kwargs, resource_type: Optional[str] = None) -> Optional[str]:
     """Extract team_id from create payload objects or form data (Tier 3).
 
     For create endpoints, derive team context from the Pydantic payload or form data.
 
     Args:
         kwargs: Endpoint function kwargs
+        resource_type: Explicit route resource type, when supplied.
 
     Returns:
         team_id string if found, None otherwise
     """
     # Try Pydantic payload objects (API endpoints)
-    for param_name in ("gateway", "tool", "server", "resource", "prompt", "agent", "service"):
+    payload_names = ("service",) if resource_type == "grpc_service" else ("gateway", "tool", "server", "resource", "prompt", "agent")
+    for param_name in payload_names:
         payload_obj = kwargs.get(param_name)
         if payload_obj and hasattr(payload_obj, "team_id"):
             tid = getattr(payload_obj, "team_id", None)
@@ -693,7 +700,7 @@ async def _derive_team_from_payload(kwargs) -> Optional[str]:
     return None
 
 
-async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict) -> tuple[Optional[str], bool]:
+async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict, resource_type: Optional[str] = None) -> tuple[Optional[str], bool]:
     """Resolve team_id and determine whether to check any team for RBAC.
 
     Shared by ``require_permission`` and ``require_any_permission`` to avoid
@@ -713,9 +720,9 @@ async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict) -> tupl
         if token_use in ("session", "api"):
             db_session = kwargs.get("db") or user_context.get("db")
             if db_session:
-                team_id = _derive_team_from_resource(kwargs, db_session)
+                team_id = _derive_team_from_resource(kwargs, db_session, resource_type=resource_type)
                 if team_id is None:
-                    team_id = await _derive_team_from_payload(kwargs)
+                    team_id = await _derive_team_from_payload(kwargs, resource_type=resource_type)
         # Tokens without team_id (including legacy tokens with no token_use)
         # fall through here.  Authorization ("does this user have the
         # permission?") is separate from resource scoping ("which team owns
@@ -1120,7 +1127,7 @@ def require_permission(permission: str, resource_type: Optional[str] = None, all
             if global_only:
                 team_id, check_any_team = None, False
             else:
-                team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs)
+                team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs, resource_type=resource_type)
 
             granted = await check_permission_inline(
                 user_context,
@@ -1228,7 +1235,7 @@ def require_any_permission(permissions: List[str], resource_type: Optional[str] 
                 logger.warning(f"API token scope check failed: user={user_context['email']}, required_any_of={permissions}, token_scopes={token_scopes}")
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
 
-            team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs)
+            team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs, resource_type=resource_type)
 
             # Get db session: prefer endpoint's db param, then user_context["db"], then create fresh
             db_session = kwargs.get("db") or user_context.get("db")

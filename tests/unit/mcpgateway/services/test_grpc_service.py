@@ -40,12 +40,6 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not GRPC_AVAILABLE, reason="gRPC packages not installed")
 
 
-@pytest.fixture(autouse=True)
-def stub_grpc_management_permission(monkeypatch):
-    """Isolate persistence tests from permission checks covered by authorization regressions."""
-    monkeypatch.setattr(GrpcService, "_require_management_permission", AsyncMock())
-
-
 class TestGrpcService:
     """Test suite for gRPC Service."""
 
@@ -61,6 +55,7 @@ class TestGrpcService:
         from pathlib import Path
 
         monkeypatch.setattr("mcpgateway.services.grpc_service._validate_tls_path", lambda path_str, label="TLS path": Path(path_str).resolve())
+        monkeypatch.setattr("mcpgateway.utils.grpc_validation._validate_tls_path", lambda path_str, label="TLS path": Path(path_str).resolve())
 
     @pytest.fixture
     def service(self):
@@ -113,7 +108,7 @@ class TestGrpcService:
             visibility="public",
         )
 
-    async def test_register_service_success(self, service, mock_db, sample_service_create):
+    async def test_register_service_success(self, service, mock_db, sample_service_create, stub_grpc_management_permission):
         """Test successful service registration."""
         # Mock database queries
         mock_db.execute.return_value.scalar_one_or_none.return_value = None  # No existing service
@@ -169,7 +164,7 @@ class TestGrpcService:
         assert db_obj.created_via == "ui"
         assert db_obj.created_user_agent == "test/1.0"
 
-    async def test_register_service_name_conflict(self, service, mock_db, sample_service_create, sample_db_service):
+    async def test_register_service_name_conflict(self, service, mock_db, sample_service_create, sample_db_service, stub_grpc_management_permission):
         """Test registration with conflicting name."""
         # Mock existing service
         mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_service
@@ -209,7 +204,9 @@ class TestGrpcService:
 
         assert len(result) == 1
         assert next_cursor is None
-        assert mock_paginate.await_args.kwargs["query"] is not None
+        query = str(mock_paginate.await_args.kwargs["query"].compile(compile_kwargs={"literal_binds": True}))
+        assert "grpc_services.team_id" in query and "team-123" in query
+        assert "grpc_services.visibility" in query
 
     async def test_list_services_with_team_names(self, service, mock_db, sample_db_service):
         """Test listing services with team name resolution."""
@@ -404,7 +401,7 @@ class TestGrpcService:
         with pytest.raises(GrpcServiceNotFoundError):
             await service.get_service(mock_db, "non-existent-id")
 
-    async def test_update_service_success(self, service, mock_db, sample_db_service):
+    async def test_update_service_success(self, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test successful service update."""
         mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_service
         mock_db.commit = MagicMock()
@@ -425,7 +422,7 @@ class TestGrpcService:
         assert result.description == "Updated description"
         mock_db.commit.assert_called()
 
-    async def test_update_service_name_conflict(self, service, mock_db, sample_db_service):
+    async def test_update_service_name_conflict(self, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test update with conflicting name."""
         # First call returns the service being updated
         # Second call returns an existing service with the new name
@@ -460,7 +457,7 @@ class TestGrpcService:
         with pytest.raises(GrpcServiceNameConflictError):
             await service.update_service(mock_db, sample_db_service.id, update_data)
 
-    async def test_set_service_state(self, service, mock_db, sample_db_service):
+    async def test_set_service_state(self, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test setting service enabled state."""
         mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_service
         mock_db.commit = MagicMock()
@@ -471,7 +468,7 @@ class TestGrpcService:
         assert result.enabled is False
         mock_db.commit.assert_called()
 
-    async def test_delete_service_success(self, service, mock_db, sample_db_service):
+    async def test_delete_service_success(self, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test successful service deletion."""
         mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_service
         mock_db.commit = MagicMock()
@@ -481,7 +478,7 @@ class TestGrpcService:
         mock_db.delete.assert_called_once_with(sample_db_service)
         mock_db.commit.assert_called()
 
-    async def test_delete_service_not_found(self, service, mock_db):
+    async def test_delete_service_not_found(self, service, mock_db, stub_grpc_management_permission):
         """Test deleting non-existent service."""
         mock_db.execute.return_value.scalar_one_or_none.return_value = None
 
@@ -490,7 +487,7 @@ class TestGrpcService:
 
     @patch("mcpgateway.services.grpc_service.grpc")
     @patch("mcpgateway.services.grpc_service.reflection_pb2_grpc")
-    async def test_reflect_service_success(self, mock_reflection_grpc, mock_grpc, service, mock_db, sample_db_service):
+    async def test_reflect_service_success(self, mock_reflection_grpc, mock_grpc, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test successful service reflection."""
         # Mock gRPC channel and stub
         mock_channel = MagicMock()
@@ -522,7 +519,7 @@ class TestGrpcService:
         assert result.reachable is True
         mock_db.commit.assert_called()
 
-    async def test_reflect_service_not_found(self, service, mock_db):
+    async def test_reflect_service_not_found(self, service, mock_db, stub_grpc_management_permission):
         """Test reflecting non-existent service."""
         mock_db.execute.return_value.scalar_one_or_none.return_value = None
 
@@ -530,7 +527,7 @@ class TestGrpcService:
             await service.reflect_service(mock_db, "non-existent-id")
 
     @patch("mcpgateway.services.grpc_service.grpc")
-    async def test_reflect_service_connection_error(self, mock_grpc, service, mock_db, sample_db_service):
+    async def test_reflect_service_connection_error(self, mock_grpc, service, mock_db, sample_db_service, stub_grpc_management_permission):
         """Test reflection with connection error."""
         mock_grpc.insecure_channel.side_effect = Exception("Connection failed")
 
@@ -577,7 +574,7 @@ class TestGrpcService:
 
         assert len(result) == 0
 
-    async def test_register_service_with_tls(self, service, mock_db):
+    async def test_register_service_with_tls(self, service, mock_db, stub_grpc_management_permission):
         """Test registering service with TLS configuration."""
         service_data = GrpcServiceCreate(
             name="tls-service",
@@ -804,7 +801,7 @@ class TestGrpcService:
         assert existing_tool.original_description == "gRPC method test.TestService.GetItem"
         assert existing_tool.description == "My custom description"
 
-    async def test_delete_service_removes_tools(self, service, mock_db):
+    async def test_delete_service_removes_tools(self, service, mock_db, stub_grpc_management_permission):
         """Test that deleting a gRPC service also removes its associated tools."""
         # Use a MagicMock for the service to avoid SQLAlchemy relationship issues
         mock_service = MagicMock()
@@ -827,7 +824,7 @@ class TestGrpcService:
         mock_db.delete.assert_called_once_with(mock_service)
         mock_db.commit.assert_called()
 
-    async def test_delete_service_no_tools(self, service, mock_db):
+    async def test_delete_service_no_tools(self, service, mock_db, stub_grpc_management_permission):
         """Test deleting a gRPC service that has no tools."""
         mock_service = MagicMock()
         mock_service.id = "svc-id"
@@ -1496,7 +1493,7 @@ class TestUpdateServiceVisibilityPropagation:
         monkeypatch.setattr("mcpgateway.services.grpc_service._validate_grpc_target", lambda _t: None)
 
     @pytest.mark.asyncio
-    async def test_update_service_propagates_visibility_to_child_tools(self):
+    async def test_update_service_propagates_visibility_to_child_tools(self, stub_grpc_management_permission):
         # First-Party
         from mcpgateway.schemas import GrpcServiceUpdate
         from mcpgateway.services.grpc_service import GrpcService
@@ -1554,7 +1551,7 @@ class TestDeleteServiceChunkedBulkDelete:
         monkeypatch.setattr("mcpgateway.services.grpc_service._validate_grpc_target", lambda _t: None)
 
     @pytest.mark.asyncio
-    async def test_delete_service_chunked_bulk_delete(self):
+    async def test_delete_service_chunked_bulk_delete(self, stub_grpc_management_permission):
         """Test that delete_service chunks tool deletion when >500 tools exist."""
         # Create a service with 1200 tools
         sample_db_service = MagicMock(spec=DbGrpcService)
@@ -1904,7 +1901,7 @@ class TestToolCacheInvalidation:
             stub.ServerReflectionInfo.return_value = iter([])
             yield stub
 
-    async def test_register_with_reflection_invalidates_tools(self, db, invalidate_tools, reflection_stub):
+    async def test_register_with_reflection_invalidates_tools(self, db, invalidate_tools, reflection_stub, stub_grpc_management_permission):
         db.execute.return_value.scalar_one_or_none.return_value = None
 
         def refresh(obj):
@@ -1917,14 +1914,14 @@ class TestToolCacheInvalidation:
 
         invalidate_tools.assert_awaited_once()
 
-    async def test_reflect_service_invalidates_tools(self, db, invalidate_tools, reflection_stub):
+    async def test_reflect_service_invalidates_tools(self, db, invalidate_tools, reflection_stub, stub_grpc_management_permission):
         db.execute.return_value.scalar_one_or_none.return_value = _db_grpc_service()
 
         await GrpcService().reflect_service(db, "svc-1")
 
         invalidate_tools.assert_awaited_once()
 
-    async def test_failed_reflection_does_not_invalidate_tools(self, db, invalidate_tools, reflection_stub):
+    async def test_failed_reflection_does_not_invalidate_tools(self, db, invalidate_tools, reflection_stub, stub_grpc_management_permission):
         db.execute.return_value.scalar_one_or_none.return_value = _db_grpc_service()
         reflection_stub.ServerReflectionInfo.side_effect = RuntimeError("unreachable")
 
@@ -1933,21 +1930,21 @@ class TestToolCacheInvalidation:
 
         invalidate_tools.assert_not_awaited()
 
-    async def test_update_scoping_change_invalidates_tools(self, db, invalidate_tools):
+    async def test_update_scoping_change_invalidates_tools(self, db, invalidate_tools, stub_grpc_management_permission):
         db.execute.return_value.scalar_one_or_none.return_value = _db_grpc_service()
 
         await GrpcService().update_service(db, "svc-1", GrpcServiceUpdate(visibility="private"))
 
         invalidate_tools.assert_awaited_once()
 
-    async def test_update_without_scoping_change_keeps_tools_cache(self, db, invalidate_tools):
+    async def test_update_without_scoping_change_keeps_tools_cache(self, db, invalidate_tools, stub_grpc_management_permission):
         db.execute.return_value.scalar_one_or_none.return_value = _db_grpc_service()
 
         await GrpcService().update_service(db, "svc-1", GrpcServiceUpdate(description="new"))
 
         invalidate_tools.assert_not_awaited()
 
-    async def test_delete_with_tools_invalidates_tools(self, db, invalidate_tools):
+    async def test_delete_with_tools_invalidates_tools(self, db, invalidate_tools, stub_grpc_management_permission):
         doomed = MagicMock(spec=DbGrpcService)
         doomed.name = "svc"
         doomed.tools = [MagicMock(id="tool-1")]

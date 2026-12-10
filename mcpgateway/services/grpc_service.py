@@ -43,7 +43,6 @@ from mcpgateway.db import GrpcService as DbGrpcService
 from mcpgateway.db import server_tool_association
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import ToolMetric
-from mcpgateway.middleware.rbac import check_permission_inline
 from mcpgateway.schemas import GrpcServiceCreate, GrpcServiceRead, GrpcServiceUpdate
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.logging_service import LoggingService
@@ -51,7 +50,7 @@ from mcpgateway.services.team_management_service import TeamManagementService
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.display_name import generate_display_name
 from mcpgateway.utils.error_formatter import unexpected_error_detail
-from mcpgateway.utils.grpc_validation import _validate_grpc_target, _validate_tls_path, GrpcServiceError
+from mcpgateway.utils.grpc_validation import _validate_grpc_target, _validate_tls_path, _validate_tls_paths, GrpcServiceError, GrpcServiceValidationError
 from mcpgateway.utils.pagination import unified_paginate
 
 # Initialize logging
@@ -147,9 +146,29 @@ class GrpcServiceNameConflictError(GrpcServiceError):
 
 
 class GrpcService(BaseService):
-    """Service for managing gRPC services with reflection-based discovery."""
+    """Manage gRPC services with canonical visibility scopes.
+
+    ``token_teams=None`` permits administrator visibility or resolves a known user's DB teams.
+    ``[]`` permits public services only. A nonempty list permits its teams and the caller's private services.
+    An absent identity always receives public-only visibility. Routes derive scope with ``get_scoped_resource_access_context()``.
+    Management of team-less services requires a global or personal ``admin.grpc`` grant.
+    """
 
     _visibility_model_cls = DbGrpcService
+
+    async def _scoped_query(self, db: Session, user_email: Optional[str], token_teams: Optional[List[str]], team_id: Optional[str] = None) -> Any:
+        """Build a service query with public-only visibility for an absent identity.
+
+        Args:
+            db: Database session.
+            user_email: Authenticated caller email, or None.
+            token_teams: Canonical scope described by this service's contract.
+            team_id: Optional additional team filter.
+
+        Returns:
+            The visibility-filtered service query.
+        """
+        return await self._apply_access_control(select(DbGrpcService), db, user_email, token_teams if user_email else [], team_id)
 
     async def _get_service(self, db: Session, service_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> DbGrpcService:
         """Fetch a service within the caller's visibility scope.
@@ -158,7 +177,7 @@ class GrpcService(BaseService):
             db: Database session.
             service_id: Requested service ID.
             user_email: Authenticated caller email.
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             The visible service row.
@@ -166,7 +185,7 @@ class GrpcService(BaseService):
         Raises:
             GrpcServiceNotFoundError: If the service is absent or hidden.
         """
-        query = await self._apply_access_control(select(DbGrpcService).where(DbGrpcService.id == service_id), db, user_email, token_teams if user_email else [])
+        query = (await self._scoped_query(db, user_email, token_teams)).where(DbGrpcService.id == service_id)
         service = db.execute(query).scalar_one_or_none()
         if not service:
             raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
@@ -184,6 +203,10 @@ class GrpcService(BaseService):
         Raises:
             PermissionError: If identity, token scope, or permission excludes the operation.
         """
+        # Service authorization also protects non-HTTP callers. Route decorators provide an additional check.
+        # First-Party
+        from mcpgateway.middleware.rbac import check_permission_inline  # pylint: disable=import-outside-toplevel
+
         if not user_context or not user_email or get_user_email(user_context) != user_email:
             raise PermissionError("gRPC management permission required")
         if not await check_permission_inline(user_context, "admin.grpc", team_id=team_id, check_any_team=False, db=db, allow_admin_bypass=False):
@@ -206,13 +229,14 @@ class GrpcService(BaseService):
             service_data: gRPC service creation data
             user_email: Email of the user creating the service
             metadata: Additional metadata (IP, user agent, etc.)
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
             user_context: Verified permission context.
 
         Returns:
             GrpcServiceRead: The created service
 
         Raises:
+            GrpcServiceValidationError: If the target, TLS path, or metadata is invalid.
             PermissionError: If the caller lacks management authority.
             GrpcServiceNameConflictError: If service name already exists
         """
@@ -222,9 +246,7 @@ class GrpcService(BaseService):
         if service_data.team_id and await TeamManagementService(db).verify_team_for_user(user_email, service_data.team_id) != service_data.team_id:
             raise PermissionError("gRPC management permission required")
         _validate_grpc_target(service_data.target)
-        for path, label in ((service_data.tls_cert_path, "TLS cert path"), (service_data.tls_key_path, "TLS key path")):
-            if path:
-                _validate_tls_path(path, label)
+        _validate_tls_paths(service_data.tls_cert_path, service_data.tls_key_path)
 
         # Check for name conflicts
         existing = db.execute(select(DbGrpcService).where(DbGrpcService.name == service_data.name)).scalar_one_or_none()  # pylint: disable=comparison-with-callable
@@ -293,18 +315,15 @@ class GrpcService(BaseService):
             limit: Maximum number of services to return. None for default, 0 for unlimited
             page: Page number for page-based pagination (1-indexed). Mutually exclusive with cursor
             per_page: Items per page for page-based pagination
-            user_email: Filter by user email for team access control
+            user_email: Authenticated identity for ownership checks, or None for public-only visibility.
             team_id: Filter by team ID
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             If page is provided: Dict with {"data": [...], "pagination": {...}, "links": {...}}
             If cursor is provided or neither: tuple of (list of GrpcServiceRead objects, next_cursor)
         """
-        # Build base query with ordering
-        query = select(DbGrpcService).order_by(desc(DbGrpcService.created_at), desc(DbGrpcService.id))
-
-        query = await self._apply_access_control(query, db, user_email, token_teams if user_email else [], team_id)
+        query = (await self._scoped_query(db, user_email, token_teams, team_id)).order_by(desc(DbGrpcService.created_at), desc(DbGrpcService.id))
 
         # Apply active filter
         if not include_inactive:
@@ -374,7 +393,7 @@ class GrpcService(BaseService):
             db: Database session
             service_id: Service ID
             user_email: Email for team access control
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             The gRPC service
@@ -405,13 +424,14 @@ class GrpcService(BaseService):
             service_data: Update data
             user_email: Email of user performing update
             metadata: Audit metadata
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
             user_context: Verified permission context.
 
         Returns:
             Updated service
 
         Raises:
+            GrpcServiceValidationError: If the target, TLS path, or metadata is invalid.
             PermissionError: If the caller lacks management authority.
             GrpcServiceNotFoundError: If service not found
             GrpcServiceNameConflictError: If new name conflicts
@@ -430,17 +450,15 @@ class GrpcService(BaseService):
         update_data = service_data.model_dump(exclude_unset=True)
         if "target" in update_data:
             _validate_grpc_target(update_data["target"])
-        for field in ("tls_cert_path", "tls_key_path"):
-            if update_data.get(field):
-                _validate_tls_path(update_data[field], field)
+        _validate_tls_paths(update_data.get("tls_cert_path"), update_data.get("tls_key_path"))
         if "grpc_metadata" in update_data:
             metadata_values = update_data["grpc_metadata"]
             if metadata_values is None:
-                raise GrpcServiceError("gRPC metadata must be an object")
+                raise GrpcServiceValidationError("gRPC metadata must be an object")
             stored_metadata = service.grpc_metadata or {}
-            if any(value == "*****" and key not in stored_metadata for key, value in metadata_values.items()):
-                raise GrpcServiceError("Masked gRPC metadata requires an existing value")
-            update_data["grpc_metadata"] = {key: stored_metadata[key] if value == "*****" else value for key, value in metadata_values.items()}
+            if any(value == settings.masked_auth_value and key not in stored_metadata for key, value in metadata_values.items()):
+                raise GrpcServiceValidationError("Masked gRPC metadata requires an existing value")
+            update_data["grpc_metadata"] = {key: stored_metadata[key] if value == settings.masked_auth_value else value for key, value in metadata_values.items()}
         # Layer 1 invariant: visibility/team/owner changes on the parent service must propagate
         # to every child tool in the same transaction, or already-discovered tools will keep the
         # old token-scoping. Snapshot the previous values before mutation so we know what changed.
@@ -489,10 +507,10 @@ class GrpcService(BaseService):
         Args:
             db: Database session
             service_id: Service ID
-            user_email: Authenticated caller email.
-            token_teams: Canonical visibility scope.
-            user_context: Verified permission context.
             activate: True to enable, False to disable, or None to toggle.
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Returns:
             Updated service
@@ -534,7 +552,7 @@ class GrpcService(BaseService):
             db: Database session
             service_id: Service ID to delete
             user_email: Authenticated caller email.
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
             user_context: Verified permission context.
 
         Raises:
@@ -576,7 +594,7 @@ class GrpcService(BaseService):
             db: Database session
             service_id: Service ID
             user_email: Authenticated caller email.
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
             user_context: Verified permission context.
 
         Returns:
@@ -593,6 +611,8 @@ class GrpcService(BaseService):
         try:
             await self._perform_reflection(db, service)
             logger.info("Reflection completed for %s: %s services, %s methods", service.name, service.service_count, service.method_count)
+        except GrpcServiceValidationError:
+            raise
         except Exception as e:
             logger.error("Reflection failed for %s: %s", service.name, e)
             service.reachable = False
@@ -615,7 +635,7 @@ class GrpcService(BaseService):
             db: Database session
             service_id: Service ID
             user_email: Authenticated caller email.
-            token_teams: Canonical visibility scope.
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             List of method descriptors

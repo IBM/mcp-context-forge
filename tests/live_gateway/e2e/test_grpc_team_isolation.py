@@ -19,6 +19,9 @@ import pytest
 from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
 from tests.live_gateway.e2e.test_global_only_admin_permissions import _Actor, _api
 
+pytest.importorskip("grpc")
+pytest.importorskip("grpc_reflection")
+
 pytestmark = pytest.mark.e2e
 
 
@@ -64,7 +67,7 @@ def test_grpc_delegate_cannot_manage_another_team(isolated_gateway: _GatewayFixt
                 ("POST", "/delete", {}),
             ):
                 denied = client.request(method, path + suffix, json=kwargs.get("json"))
-                assert denied.status_code in (403, 404), (method, suffix, denied.status_code, denied.text)
+                assert denied.status_code == 403, (method, suffix, denied.status_code, denied.text)
                 assert "lab-metadata-value" not in denied.text
             listed = _api(client, "GET", f"{prefix}/admin/grpc")["data"]
             assert service_id not in {row["id"] for row in listed}

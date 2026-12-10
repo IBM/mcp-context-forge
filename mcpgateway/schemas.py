@@ -20,6 +20,7 @@ gateway-specific extensions for federation support.
 
 # Standard
 import base64
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 import logging
@@ -9937,7 +9938,7 @@ class GrpcServiceCreate(BaseModel):
 
     # Team scoping fields
     team_id: Optional[str] = Field(None, description="ID of the team that owns this resource")
-    owner_email: Optional[str] = Field(None, description="Email of the user who owns this resource")
+    owner_email: Optional[str] = Field(None, deprecated=True, description="Ignored. Ownership comes from the authenticated caller.")
     visibility: Literal["private", "team", "public"] = Field(default="public", description="Visibility level: private, team, or public")
 
     @field_validator("name")
@@ -10001,7 +10002,7 @@ class GrpcServiceUpdate(BaseModel):
     tls_enabled: Optional[bool] = Field(None, description="Enable TLS")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="gRPC metadata headers")
+    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="Metadata replacement. Omit to preserve. An existing masked value preserves its stored value. An empty object clears metadata.")
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="Service tags")
     visibility: Optional[Literal["private", "team", "public"]] = Field(None, description="Visibility level: private, team, or public")
 
@@ -10076,12 +10077,14 @@ class GrpcServiceRead(BaseModel):
     tls_enabled: bool = Field(..., description="TLS enabled")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="gRPC metadata")
+    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="Metadata header names with every value replaced by the configured masked_auth_value.")
 
     @field_validator("grpc_metadata", mode="before")
     @classmethod
-    def mask_grpc_metadata(cls, value: Any) -> Dict[str, str]:
-        """Mask stored metadata values in all service responses.
+    def mask_grpc_metadata(cls, value: Optional[Mapping[str, str]]) -> Dict[str, str]:
+        """Mask every metadata value because header names cannot reliably identify credentials.
+
+        The configured mask is a reserved update marker for existing headers. Unknown masked headers are rejected.
 
         Args:
             value: Stored metadata headers.
@@ -10089,7 +10092,9 @@ class GrpcServiceRead(BaseModel):
         Returns:
             Header names with masked values.
         """
-        return {key: "*****" for key in (value or {})}
+        if value is not None and not isinstance(value, Mapping):
+            raise ValueError("gRPC metadata must be an object")
+        return {key: settings.masked_auth_value for key in (value or {})}
 
     # Status
     enabled: bool = Field(..., description="Service enabled")

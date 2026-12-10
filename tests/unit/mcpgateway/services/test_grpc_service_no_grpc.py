@@ -28,12 +28,6 @@ _ORIGINAL_VALIDATE_TLS_PATH = grpc_service_module._validate_tls_path
 
 
 @pytest.fixture(autouse=True)
-def stub_grpc_management_permission(monkeypatch):
-    """Isolate persistence tests from permission checks covered by authorization regressions."""
-    monkeypatch.setattr(GrpcService, "_require_management_permission", AsyncMock())
-
-
-@pytest.fixture(autouse=True)
 def _skip_grpc_target_validation(monkeypatch):
     """Disable SSRF target validation for unit tests that use localhost targets."""
     monkeypatch.setattr("mcpgateway.services.grpc_service._validate_grpc_target", lambda _target: None)
@@ -46,6 +40,7 @@ def _skip_tls_path_validation(monkeypatch):
     from pathlib import Path
 
     monkeypatch.setattr("mcpgateway.services.grpc_service._validate_tls_path", lambda path_str, label="TLS path": Path(path_str).resolve())
+    monkeypatch.setattr("mcpgateway.utils.grpc_validation._validate_tls_path", lambda path_str, label="TLS path": Path(path_str).resolve())
 
 
 @pytest.fixture
@@ -71,7 +66,7 @@ def test_grpc_service_name_conflict_error_message():
 
 
 @pytest.mark.asyncio
-async def test_register_service_no_conflict(service, db):
+async def test_register_service_no_conflict(service, db, stub_grpc_management_permission):
     db.execute.return_value = _mock_execute_scalar(None)
 
     def refresh(obj):
@@ -109,7 +104,7 @@ async def test_register_service_no_conflict(service, db):
 
 
 @pytest.mark.asyncio
-async def test_register_service_sets_metadata_and_handles_reflection_error(service, db):
+async def test_register_service_sets_metadata_and_handles_reflection_error(service, db, stub_grpc_management_permission):
     db.execute.return_value = _mock_execute_scalar(None)
 
     def refresh(obj):
@@ -157,7 +152,7 @@ async def test_register_service_sets_metadata_and_handles_reflection_error(servi
 
 
 @pytest.mark.asyncio
-async def test_register_service_conflict(service, db):
+async def test_register_service_conflict(service, db, stub_grpc_management_permission):
     db.execute.return_value = _mock_execute_scalar(MagicMock(id="s1", enabled=True))
     service_data = GrpcServiceCreate(name="svc", target="localhost:50051", description="desc")
 
@@ -166,7 +161,7 @@ async def test_register_service_conflict(service, db):
 
 
 @pytest.mark.asyncio
-async def test_update_service_not_found(service, db):
+async def test_update_service_not_found(service, db, stub_grpc_management_permission):
     db.execute.return_value = _mock_execute_scalar(None)
 
     with pytest.raises(GrpcServiceNotFoundError):
@@ -174,7 +169,7 @@ async def test_update_service_not_found(service, db):
 
 
 @pytest.mark.asyncio
-async def test_update_service_success(service, db):
+async def test_update_service_success(service, db, stub_grpc_management_permission):
     db_service = DbGrpcService(
         id="svc-1",
         name="svc",
@@ -206,7 +201,7 @@ async def test_update_service_success(service, db):
 
 
 @pytest.mark.asyncio
-async def test_update_service_sets_metadata(service, db):
+async def test_update_service_sets_metadata(service, db, stub_grpc_management_permission):
     db_service = DbGrpcService(
         id="svc-1",
         name="svc",
@@ -250,7 +245,7 @@ async def test_update_service_sets_metadata(service, db):
 
 
 @pytest.mark.asyncio
-async def test_set_service_state_and_delete(service, db):
+async def test_set_service_state_and_delete(service, db, stub_grpc_management_permission):
     db_service = DbGrpcService(
         id="svc-1",
         name="svc",
@@ -297,6 +292,9 @@ async def test_list_services_team_filter(service, db):
 
     assert len(result) == 1
     assert next_cursor is None
+    query = str(mock_paginate.await_args.kwargs["query"].compile(compile_kwargs={"literal_binds": True}))
+    assert "grpc_services.team_id" in query and "team-1" in query
+    assert "grpc_services.visibility" in query
 
 
 @pytest.mark.asyncio
@@ -323,10 +321,13 @@ async def test_get_service_with_team_filter(service, db):
         result = await service.get_service(db, "svc-1", user_email="user@example.com", token_teams=["team-1"])
 
     assert result is not None
+    query = str(db.execute.call_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "grpc_services.team_id" in query and "team-1" in query
+    assert "grpc_services.visibility" in query
 
 
 @pytest.mark.asyncio
-async def test_delete_service_not_found(service, db):
+async def test_delete_service_not_found(service, db, stub_grpc_management_permission):
     db.execute.return_value.scalar_one_or_none.return_value = None
 
     with pytest.raises(GrpcServiceNotFoundError):
@@ -334,7 +335,7 @@ async def test_delete_service_not_found(service, db):
 
 
 @pytest.mark.asyncio
-async def test_reflect_service_not_found(service, db):
+async def test_reflect_service_not_found(service, db, stub_grpc_management_permission):
     db.execute.return_value.scalar_one_or_none.return_value = None
 
     with pytest.raises(GrpcServiceNotFoundError):
@@ -350,7 +351,7 @@ async def test_get_service_methods_not_found(service, db):
 
 
 @pytest.mark.asyncio
-async def test_reflect_service_success(service, db):
+async def test_reflect_service_success(service, db, stub_grpc_management_permission):
     db_service = DbGrpcService(
         id="svc-1",
         name="svc",
@@ -380,7 +381,7 @@ async def test_reflect_service_success(service, db):
 
 
 @pytest.mark.asyncio
-async def test_reflect_service_error(service, db):
+async def test_reflect_service_error(service, db, stub_grpc_management_permission):
     db_service = DbGrpcService(
         id="svc-1",
         name="svc",
