@@ -38,7 +38,7 @@ import shlex
 import signal
 import sys
 from typing import Any, cast, Dict, List, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 import uuid
 
 # Third-Party
@@ -352,7 +352,7 @@ class ReverseProxyClient:
 
         # Add reverse proxy endpoint
         if "/reverse-proxy" not in ws_url:
-            ws_url = urljoin(ws_url, "/reverse-proxy/ws")
+            ws_url = ws_url.rstrip("/") + "/reverse-proxy/ws"  # keep any path prefix such as APP_ROOT_PATH
 
         # Build headers
         headers = {}
