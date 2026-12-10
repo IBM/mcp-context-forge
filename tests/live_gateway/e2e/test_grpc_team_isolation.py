@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 # Copyright contributors to the MCP-CONTEXT-FORGE project
 # SPDX-License-Identifier: Apache-2.0
-"""Black-box regression tests for gRPC management isolation and metadata masking."""
+"""Location: ./tests/live_gateway/e2e/test_grpc_team_isolation.py
+Copyright contributors to the MCP-CONTEXT-FORGE project
+SPDX-License-Identifier: Apache-2.0
+
+Black-box regression tests for gRPC management isolation and metadata masking.
+"""
 
 # Standard
 import uuid

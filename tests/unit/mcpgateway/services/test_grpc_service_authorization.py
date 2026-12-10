@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 # Copyright contributors to the MCP-CONTEXT-FORGE project
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for gRPC service isolation and metadata disclosure."""
+"""Location: ./tests/unit/mcpgateway/services/test_grpc_service_authorization.py
+Copyright contributors to the MCP-CONTEXT-FORGE project
+SPDX-License-Identifier: Apache-2.0
+
+Regression tests for gRPC service isolation and metadata disclosure.
+"""
 
 # Standard
 from unittest.mock import AsyncMock, patch
