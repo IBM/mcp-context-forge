@@ -7874,6 +7874,54 @@ class TestInvokeResourceCoverageEdges:
         cs_session.read_resource.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_invoke_resource_fallback_refuses_a_rebound_address(self):
+        """The per-call fallback must not dial a gateway whose hostname now resolves to a blocked address."""
+        # First-Party
+        from mcpgateway.common.validators import SecurityValidator
+        from mcpgateway.services.resource_service import ResourceService
+
+        svc = ResourceService()
+        db = MagicMock()
+        resource = MagicMock(id="res-1", name="R", gateway_id="gw-1")
+        gateway = MagicMock()
+        gateway.id = "gw-1"
+        gateway.name = "GW"
+        gateway.url = "http://gw.test"
+        gateway.transport = "sse"
+        gateway.ca_certificate = None
+        gateway.ca_certificate_sig = None
+        gateway.auth_type = None
+        gateway.auth_value = {}
+        gateway.oauth_config = None
+        gateway.auth_query_params = None
+
+        with (
+            patch(
+                "mcpgateway.services.resource_service.settings",
+                MagicMock(
+                    enable_ed25519_signing=False,
+                    platform_admin_email="admin@test.com",
+                    httpx_max_connections=10,
+                    httpx_max_keepalive_connections=5,
+                    httpx_keepalive_expiry=30,
+                    mcp_session_pool_enabled=False,
+                    health_check_timeout=1,
+                ),
+            ),
+            patch("mcpgateway.services.resource_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=MagicMock()),
+            patch.object(SecurityValidator, "_resolve_hostname_for_connection_pinning", AsyncMock(return_value=["169.254.169.254"])) as resolver,
+            patch("mcpgateway.utils.mcp_proxy_client.sse_client") as dial,
+        ):
+            mock_trace.get = MagicMock(return_value=None)
+
+            with pytest.raises(Exception, match="could not be resolved"):
+                await svc.invoke_resource(db, "res-1", "test://resource/1", resource_obj=resource, gateway_obj=gateway)
+
+        resolver.assert_awaited()
+        dial.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_invoke_resource_oauth_authorization_code_without_user_identity_skips_token_lookup(self):
         """OAuth auth_code flow should not use fallback identities for token lookup."""
         # First-Party

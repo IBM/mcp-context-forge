@@ -1855,3 +1855,22 @@ async def test_mcp_proxy_client_pins_a_caller_factory_and_keeps_its_tls_context(
         assert client._transport._pool._ssl_context is marker_ctx
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+async def test_prompt_fallback_refuses_a_rebound_address(fake_resolver, monkeypatch, transport):
+    """A prompt fetched with no downstream session reaches the gateway through mcp_proxy_client()."""
+    # First-Party
+    from mcpgateway.services.prompt_service import PromptError, PromptService
+
+    fake_resolver(["169.254.169.254"])
+    dial = Mock()
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", dial)
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", dial)
+    gateway = MagicMock(id="gw-1", url="https://rebind.example/mcp", transport=transport, auth_type=None, auth_query_params=None)
+    prompt = SimpleNamespace(gateway_id="gw-1", gateway=gateway, original_name="p", name="p", description="d")
+
+    with pytest.raises(PromptError, match="blocked by URL policy"):
+        await PromptService()._fetch_gateway_prompt_result(prompt, None)
+
+    dial.assert_not_called()

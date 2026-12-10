@@ -4859,6 +4859,7 @@ class ToolService(BaseService):
                     headers=traced_headers,
                     timeout=settings.mcpgateway_direct_proxy_timeout,
                     httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, direct_proxy_sigv4_auth),
+                    pinned_target=pinned_target,
                     session_info=session_info,
                 ) as client:
                     session_info.annotate(call_span)
@@ -7035,6 +7036,7 @@ class ToolService(BaseService):
                                         headers=request_headers,
                                         timeout=effective_timeout,
                                         httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, gateway_sigv4_auth),
+                                        pinned_target=pinned_target,
                                         transport="sse" if transport_type is TransportType.SSE else "streamablehttp",
                                         session_info=session_info,
                                     )

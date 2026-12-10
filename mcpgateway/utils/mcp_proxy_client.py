@@ -27,7 +27,7 @@ from __future__ import annotations
 # Standard
 import contextlib
 import logging
-from typing import Any, AsyncGenerator, Callable, Literal, Optional
+from typing import Any, AsyncGenerator, Callable, Literal, Optional, TYPE_CHECKING
 
 # Third-Party
 import httpx2
@@ -39,9 +39,11 @@ from mcp_types import CLIENT_CAPABILITIES_META_KEY
 # First-Party
 from mcpgateway.config import settings
 from mcpgateway.observability import create_span, upstream_request_context
-from mcpgateway.services.http_client_service import get_default_verify
-from mcpgateway.utils.ssrf_pinning import build_pinned_httpx_client_factory, resolve_pinned_target, wrap_httpx_client_factory
 from mcpgateway.utils.streamable_http_compat import ErrorResponseHook, UpstreamSessionInfo
+
+if TYPE_CHECKING:
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,7 @@ async def mcp_proxy_client(
     transport: Literal["streamablehttp", "sse"] = "streamablehttp",
     mode: str | None = None,
     session_info: UpstreamSessionInfo | None = None,
+    pinned_target: PinnedTarget | None = None,
 ) -> AsyncGenerator[Client, None]:
     """Yield an MCP v2 ``Client`` connected via streamable-http transport.
 
@@ -130,6 +133,8 @@ async def mcp_proxy_client(
             resolves to ``settings.mcp_client_connect_mode``.
 
         session_info: Optional connection-local upstream session ID tracker.
+        pinned_target: Target the caller already validated for ``url``. ``None`` (default)
+            validates and pins ``url`` here.
 
     Yields:
         An ``mcp.Client`` instance with an established transport.
@@ -143,10 +148,16 @@ async def mcp_proxy_client(
 
     # Validate and pin at connection time: the registration-time check alone does not
     # stop a hostname from re-resolving to a blocked address afterwards (DNS rebinding).
-    try:
-        pinned_target = await resolve_pinned_target(url, "Upstream MCP URL")
-    except ValueError as exc:
-        raise RuntimeError("Outbound URL blocked by URL policy") from exc
+    # The ssrf_pinning import chain reaches mcpgateway.services, which imports this module.
+    # First-Party
+    from mcpgateway.services.http_client_service import get_default_verify  # pylint: disable=import-outside-toplevel
+    from mcpgateway.utils.ssrf_pinning import build_pinned_httpx_client_factory, resolve_pinned_target, wrap_httpx_client_factory  # pylint: disable=import-outside-toplevel
+
+    if pinned_target is None:
+        try:
+            pinned_target = await resolve_pinned_target(url, "Upstream MCP URL")
+        except ValueError as exc:
+            raise RuntimeError("Outbound URL blocked by URL policy") from exc
     if httpx_client_factory is not None:
         httpx_client_factory = wrap_httpx_client_factory(pinned_target, httpx_client_factory)
 

@@ -265,6 +265,7 @@ class CompletionService:
                 headers=headers,
                 timeout=settings.health_check_timeout,
                 httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth),
+                pinned_target=pinned_target,
                 transport="sse" if transport == "sse" else "streamablehttp",
             ) as client:
                 yield client.session

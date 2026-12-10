@@ -21,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess  # nosec B404
+import sys
 from unittest.mock import MagicMock, patch
 
 # Third-Party
@@ -521,3 +523,28 @@ def test_upstream_request_context_limits_sdk_baggage(monkeypatch, enabled, exter
     finally:
         context.detach(token)
         provider.shutdown()
+
+
+def test_module_imports_in_a_fresh_interpreter() -> None:
+    """The module must not import ``mcpgateway.services`` at load time: that package imports this module back."""
+    subprocess.run([sys.executable, "-c", "import mcpgateway.utils.mcp_proxy_client"], check=True, capture_output=True)  # nosec B603
+
+
+@pytest.mark.asyncio
+async def test_caller_pinned_target_skips_resolution() -> None:
+    """Given a target the caller already validated, no second DNS lookup runs."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
+
+    target = PinnedTarget(validated_url=_URL, hostname="", original_authority="", resolved_ips=())
+
+    with (
+        patch("mcpgateway.utils.ssrf_pinning.resolve_pinned_target") as resolve,
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()),
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+    ):
+        with pytest.raises(RuntimeError, match="stop"):
+            async with mcp_proxy_client(_URL, pinned_target=target):
+                pass
+
+    resolve.assert_not_called()
