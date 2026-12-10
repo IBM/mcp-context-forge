@@ -400,6 +400,7 @@ class TestOpenApiTypes:
     """The task routes declare typed responses (issue #7796)."""
 
     def test_task_routes_reference_models(self):
+        """Each task route names its response model in OpenAPI."""
         schema = app.openapi()
         path = "/v1/a2a/{agent_id}/tasks"
 
@@ -410,9 +411,13 @@ class TestOpenApiTypes:
         assert ref(f"{path}/{{task_id}}", "get").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/cancel", "post").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs", "get").endswith("/A2APushNotificationConfigListResponse")
+        register = schema["paths"][f"{path}/{{task_id}}/pushNotificationConfigs"]["post"]["responses"]
+        for status in ("200", "201"):
+            assert register[status]["content"]["application/json"]["schema"]["$ref"].endswith("/A2APushNotificationConfigRead")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs/{{config_id}}", "get").endswith("/A2APushNotificationConfigRead")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs/{{config_id}}", "delete").endswith("/A2APushNotificationConfigDeleteResponse")
 
     def test_task_model_requires_severity_and_state(self):
+        """The task model marks the id, status, and metadata as required."""
         props = app.openapi()["components"]["schemas"]["A2ATaskResponse"]["required"]
         assert {"id", "status", "metadata"} <= set(props)

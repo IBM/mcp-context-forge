@@ -6091,7 +6091,7 @@ async def _require_visible_a2a_task(service: A2AAgentService, db: Session, reque
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
 
-@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201, response_model=A2APushNotificationConfigRead)
+@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201, response_model=A2APushNotificationConfigRead, responses={200: {"model": A2APushNotificationConfigRead}})
 @require_permission("a2a.update")
 async def create_a2a_push_config(
     agent_id: str,

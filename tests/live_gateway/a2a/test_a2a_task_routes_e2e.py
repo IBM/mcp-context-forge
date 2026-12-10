@@ -254,10 +254,15 @@ def test_task_responses_carry_times_and_severity(task_gateway):
 
 def test_openapi_types_task_routes(task_gateway):
     """OpenAPI describes a typed response for the task routes."""
-    admin, _other, agent_id = task_gateway
-    schemas = admin.get("/openapi.json").json()["components"]["schemas"]
+    admin, _other, _agent_id = task_gateway
+    document = admin.get("/openapi.json").json()
+    schemas = document["components"]["schemas"]
     assert {"A2ATaskResponse", "A2ATaskListResponse", "A2APushNotificationConfigListResponse"} <= set(schemas)
     assert schemas["A2ATaskResponse"]["properties"]["metadata"]["$ref"].endswith("A2ATaskResponseMetadata")
+
+    register = document["paths"]["/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs"]["post"]["responses"]
+    for status in ("200", "201"):
+        assert register[status]["content"]["application/json"]["schema"]["$ref"].endswith("A2APushNotificationConfigRead")
 
 
 def test_push_config_crud(task_gateway):

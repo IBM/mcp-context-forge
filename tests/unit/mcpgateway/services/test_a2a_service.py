@@ -4126,6 +4126,7 @@ class TestA2ATaskWireAndUpsert:
         assert result["status"]["message"]["parts"][0]["text"] == "boom"
 
     def test_task_to_wire_emits_times_and_severity(self, service):
+        """The wire task carries the state time, the creation and completion times, and the severity."""
         created = datetime(2026, 1, 1, tzinfo=timezone.utc)
         updated = datetime(2026, 1, 2, tzinfo=timezone.utc)
         done = datetime(2026, 1, 3, tzinfo=timezone.utc)
@@ -4137,6 +4138,7 @@ class TestA2ATaskWireAndUpsert:
         assert result["metadata"] == {"severity": "success", "createdAt": created.isoformat(), "completedAt": done.isoformat()}
 
     def test_task_to_wire_marks_naive_times_as_utc(self, service):
+        """A naive database datetime is emitted as UTC."""
         naive = datetime(2026, 1, 1, 12, 0, 0)
         task = SimpleNamespace(task_id="t1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, created_at=naive, updated_at=naive, completed_at=None)
 
@@ -4146,6 +4148,7 @@ class TestA2ATaskWireAndUpsert:
         assert result["metadata"]["createdAt"] == "2026-01-01T12:00:00+00:00"
 
     def test_task_to_wire_omits_completed_at_for_non_terminal_task(self, service):
+        """A task that is not terminal has no completion time."""
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         task = SimpleNamespace(task_id="t1", context_id=None, state="input-required", latest_message=None, last_error=None, payload=None, created_at=now, updated_at=now, completed_at=None)
 

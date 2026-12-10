@@ -14,7 +14,6 @@ import pytest
 
 # First-Party
 from mcpgateway.services.a2a_protocol import (
-    task_state_severity,
     _build_default_message,
     _normalize_message,
     _normalize_part,
@@ -32,6 +31,7 @@ from mcpgateway.services.a2a_protocol import (
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
+    task_state_severity,
 )
 
 # ── is_v1_a2a_protocol ──────────────────────────────────────────────────────
@@ -1201,4 +1201,5 @@ class TestTaskStateSeverity:
         ],
     )
     def test_maps_state(self, state, severity):
+        """Each task state maps to its severity."""
         assert task_state_severity(state) == severity
