@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from mcpgateway.db import get_db
 from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
 from mcpgateway.plugins import get_plugin_manager_factory, publish_binding_change, publish_team_binding_change, reload_plugin_context
-from mcpgateway.plugins.gateway_plugin_manager import CONTEXT_ID_SEPARATOR, make_context_id
+from mcpgateway.plugins.gateway_plugin_manager import CONTEXT_ID_SEPARATOR, make_agent_context_id
 from mcpgateway.schemas import A2AAgentPluginBindingListResponse, A2AAgentPluginBindingRequest, A2AAgentPluginBindingResponse
 from mcpgateway.services.a2a_agent_plugin_binding_service import a2a_binding_team_scope as _allowed_teams_from_ctx
 from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
@@ -39,27 +39,72 @@ router = APIRouter(prefix="/v1/a2a-agents/plugin-bindings", tags=["A2A Agent Plu
 _service = A2AAgentPluginBindingService()
 
 
+async def _reload_and_publish_agent_context(ctx_id: str) -> None:
+    """Reload one agent context locally and publish the change to peers.
+
+    Args:
+        ctx_id: Agent context ID to refresh.
+    """
+    await reload_plugin_context(ctx_id)
+    if not await publish_binding_change(ctx_id):
+        logger.error("A2A agent plugin binding change for %s was not published to peer workers", ctx_id)
+
+
+async def _invalidate_and_publish_team_agents(team_id: str) -> None:
+    """Evict every cached agent context of a team and publish the team-wide change.
+
+    Args:
+        team_id: Team whose agent contexts a wildcard binding affects.
+    """
+    factory = get_plugin_manager_factory()
+    if factory is not None:
+        await factory.invalidate_team(team_id, CONTEXT_ID_SEPARATOR, kind="agent")
+    if not await publish_team_binding_change(team_id, kind="agent"):
+        logger.error("A2A agent plugin binding change for team %s was not published to peer workers", team_id)
+
+
 async def _invalidate_and_broadcast(bindings: List[A2AAgentPluginBindingResponse]) -> None:
     """Evict local caches and broadcast pub/sub frames for a batch of bindings.
 
     Wildcard bindings (``agent_name == "*"``) affect every cached context for
     the team, so they go through the team-wide channel; specific bindings only
-    evict the one context.
+    evict the one context. Each context and team runs in its own ``try`` so one
+    failure never skips the others. A failed publish is logged as an error.
+
+    Args:
+        bindings: Bindings that were created, updated, or deleted.
     """
     wildcard_teams = {b.team_id for b in bindings if b.agent_name == "*"}
-    specific_ctx_ids = {make_context_id(b.team_id, b.agent_name) for b in bindings if b.agent_name != "*"}
+    specific_ctx_ids = {make_agent_context_id(b.team_id, b.agent_name) for b in bindings if b.agent_name != "*"}
 
     for ctx_id in specific_ctx_ids:
-        await reload_plugin_context(ctx_id)
-        await publish_binding_change(ctx_id)
+        try:
+            await _reload_and_publish_agent_context(ctx_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("A2A agent plugin binding cache invalidation failed for %s after commit: %s", ctx_id, exc)
 
-    if wildcard_teams:
-        factory = get_plugin_manager_factory()
-        if factory is not None:
-            for team_id in wildcard_teams:
-                await factory.invalidate_team(team_id, CONTEXT_ID_SEPARATOR)
-        for team_id in wildcard_teams:
-            await publish_team_binding_change(team_id)
+    for team_id in wildcard_teams:
+        try:
+            await _invalidate_and_publish_team_agents(team_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("A2A agent plugin binding cache invalidation failed for team %s after commit: %s", team_id, exc)
+
+
+async def invalidate_committed_bindings(bindings: List[A2AAgentPluginBindingResponse]) -> None:
+    """Evict and broadcast caches after bindings are committed, logging any failure.
+
+    The binding rows are already saved when this runs, so a cache or Redis
+    failure must not fail the caller's request. Peers converge on the next
+    invalidation or listener reconnect. Every REST and Admin write path uses
+    this one policy.
+
+    Args:
+        bindings: Bindings that were created, updated, or deleted.
+    """
+    try:
+        await _invalidate_and_broadcast(bindings)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("A2A agent plugin binding cache invalidation failed after commit: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +166,7 @@ async def upsert_a2a_agent_plugin_binding(
             caller_email=caller_email,
         )
         db.commit()
-        await _invalidate_and_broadcast([binding])
+        await invalidate_committed_bindings([binding])
         return binding
     except ValueError as exc:
         logger.error("Failed to upsert A2A agent plugin binding: %s", exc)
@@ -137,6 +182,7 @@ async def upsert_a2a_agent_plugin_binding(
 @require_permission("tools.read")
 async def list_a2a_agent_plugin_bindings(
     binding_reference_id: Optional[str] = None,
+    agent_name: Optional[str] = Query(None, description="Return only bindings for this agent name"),
     limit: Optional[int] = Query(None, ge=1, le=1000, description="Maximum number of results"),
     offset: Optional[int] = Query(None, ge=0, description="Number of results to skip"),
     current_user_ctx: Dict[str, Any] = Depends(get_current_user_with_permissions),
@@ -146,6 +192,7 @@ async def list_a2a_agent_plugin_bindings(
 
     Args:
         binding_reference_id: Optional filter — return only bindings with this reference ID.
+        agent_name: Optional filter — return only bindings for this agent name.
         limit: Maximum number of results to return.
         offset: Number of results to skip.
         current_user_ctx: Authenticated user context.
@@ -162,7 +209,9 @@ async def list_a2a_agent_plugin_bindings(
     limit_val = limit if isinstance(limit, int) else 100
     offset_val = offset if isinstance(offset, int) else 0
     allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
-    bindings, total = _service.list_bindings(db, team_id=None, binding_reference_id=binding_reference_id, limit=limit_val, offset=offset_val, allowed_teams=allowed_teams)
+    bindings, total = _service.list_bindings(
+        db, team_id=None, binding_reference_id=binding_reference_id, limit=limit_val, offset=offset_val, allowed_teams=allowed_teams, agent_name=agent_name if isinstance(agent_name, str) else None
+    )
     return A2AAgentPluginBindingListResponse(bindings=bindings, total=total)
 
 
@@ -176,6 +225,7 @@ async def list_a2a_agent_plugin_bindings(
 async def list_a2a_agent_plugin_bindings_for_team(
     team_id: str,
     binding_reference_id: Optional[str] = None,
+    agent_name: Optional[str] = Query(None, description="Return only bindings for this agent name"),
     limit: Optional[int] = Query(None, ge=1, le=1000, description="Maximum number of results"),
     offset: Optional[int] = Query(None, ge=0, description="Number of results to skip"),
     current_user_ctx: Dict[str, Any] = Depends(get_current_user_with_permissions),
@@ -186,6 +236,7 @@ async def list_a2a_agent_plugin_bindings_for_team(
     Args:
         team_id: Team identifier to filter by.
         binding_reference_id: Optional filter — return only bindings with this reference ID.
+        agent_name: Optional filter — return only bindings for this agent name.
         limit: Maximum number of results to return.
         offset: Number of results to skip.
         current_user_ctx: Authenticated user context.
@@ -202,7 +253,9 @@ async def list_a2a_agent_plugin_bindings_for_team(
     allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
     limit_val = limit if isinstance(limit, int) else 100
     offset_val = offset if isinstance(offset, int) else 0
-    bindings, total = _service.list_bindings(db, team_id=team_id, binding_reference_id=binding_reference_id, limit=limit_val, offset=offset_val, allowed_teams=allowed_teams)
+    bindings, total = _service.list_bindings(
+        db, team_id=team_id, binding_reference_id=binding_reference_id, limit=limit_val, offset=offset_val, allowed_teams=allowed_teams, agent_name=agent_name if isinstance(agent_name, str) else None
+    )
     return A2AAgentPluginBindingListResponse(bindings=bindings, total=total)
 
 
@@ -245,7 +298,7 @@ async def delete_a2a_agent_plugin_bindings_by_reference(
     allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
     deleted: List[A2AAgentPluginBindingResponse] = _service.delete_bindings_by_reference(db, binding_reference_id, allowed_teams=allowed_teams)
     db.commit()
-    await _invalidate_and_broadcast(deleted)
+    await invalidate_committed_bindings(deleted)
     return A2AAgentPluginBindingListResponse(bindings=deleted, total=len(deleted))
 
 
@@ -287,7 +340,7 @@ async def delete_a2a_agent_plugin_binding(
         allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
         deleted = _service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
-        await _invalidate_and_broadcast([deleted])
+        await invalidate_committed_bindings([deleted])
         return deleted
     except A2AAgentPluginBindingNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

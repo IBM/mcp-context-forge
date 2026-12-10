@@ -128,6 +128,7 @@ from mcpgateway.middleware.rbac import (
     require_permission,
     require_team_scope,
 )
+from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
@@ -18432,7 +18433,7 @@ async def admin_create_a2a_plugin_binding(
             raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         service = A2AAgentPluginBindingService()
         try:
-            service.upsert_binding(
+            saved_binding = service.upsert_binding(
                 db=db,
                 team_id=team_id,
                 agent_name=binding_request.agent_name,
@@ -18459,6 +18460,7 @@ async def admin_create_a2a_plugin_binding(
             status_code=500,
         )
 
+    await invalidate_committed_bindings([saved_binding])
     return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id if allowed_teams is not None else None)
 
 
@@ -18498,9 +18500,9 @@ async def admin_delete_a2a_plugin_binding(
         if allowed_teams == set():
             raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         if target is not None and allowed_teams is not None:
-            service.delete_scoped_binding(db, target, allowed_teams, get_user_email(user))
+            deleted_binding = service.delete_scoped_binding(db, target, allowed_teams, get_user_email(user))
         else:
-            service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
+            deleted_binding = service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
 
     except A2AAgentPluginBindingNotFoundError as e:
@@ -18526,6 +18528,7 @@ async def admin_delete_a2a_plugin_binding(
             status_code=500,
         )
 
+    await invalidate_committed_bindings([deleted_binding])
     return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id)
 
 

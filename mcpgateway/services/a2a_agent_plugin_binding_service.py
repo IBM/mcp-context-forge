@@ -320,8 +320,9 @@ class A2AAgentPluginBindingService:
         limit: Optional[int] = None,
         offset: int = 0,
         allowed_teams: Optional[set[str]] = None,
+        agent_name: Optional[str] = None,
     ) -> tuple[List[A2AAgentPluginBindingResponse], int]:
-        """Return all bindings, optionally filtered by team or binding_reference_id.
+        """Return all bindings, optionally filtered by team, agent, or binding_reference_id.
 
         When ``binding_reference_id`` is provided it takes precedence and
         ``team_id`` is ignored — a reference ID is globally unique so scoping
@@ -338,11 +339,15 @@ class A2AAgentPluginBindingService:
             allowed_teams: When non-None, only bindings whose ``team_id`` is in
                 this set are returned. Pass ``None`` for admin callers (unrestricted).
                 This enforces multi-tenant isolation at the data layer.
+            agent_name: If provided, return only bindings whose ``agent_name``
+                equals this value. Wildcard rows match only ``"*"``.
 
         Returns:
             Tuple of (List[A2AAgentPluginBindingResponse], total_count).
         """
         query = db.query(A2AAgentPluginBinding)
+        if agent_name:
+            query = query.filter(A2AAgentPluginBinding.agent_name == agent_name)
 
         # Filter by allowed_teams first (multi-tenant isolation)
         if allowed_teams is not None:
