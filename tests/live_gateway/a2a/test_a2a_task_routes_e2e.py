@@ -200,7 +200,7 @@ def task_gateway(tmp_path_factory, stub_agent):
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
                         )
-                    for row_id, task_id, state in (("creator-row-0", "creator-task", "input-required"), ("creator-row-1", "creator-cancel", "working")):
+                    for row_id, task_id, state in (("creator-row-0", "creator-task", "input-required"), ("creator-row-1", "creator-cancel", "working"), ("creator-row-2", "creator-manager", "input-required")):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, owner_email, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-2', 'creator@example.com', ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
@@ -397,7 +397,7 @@ def test_creator_who_does_not_own_the_agent_reads_only_their_own_tasks(task_gate
     base = f"/v1/a2a/{stub_agent_id}/tasks"
     listed = creator.get(base, params={"pageSize": 100})
     assert listed.status_code == 200, listed.text
-    assert sorted(task["id"] for task in listed.json()["tasks"]) == ["creator-cancel", "creator-task"]
+    assert sorted(task["id"] for task in listed.json()["tasks"]) == ["creator-cancel", "creator-manager", "creator-task"]
     assert creator.get(f"{base}/creator-task").status_code == 200
     assert creator.get(f"{base}/ask-3").status_code == 404
     assert len(task_gateway[0].get(base, params={"pageSize": 100}).json()["tasks"]) > 2
@@ -425,10 +425,16 @@ def test_follow_up_does_not_change_the_task_creator(task_gateway):
     """A manager who continues the creator's task does not take over the task."""
     admin, creator, stub_agent_id = task_gateway[0], task_gateway.creator, task_gateway.stub_agent_id
     base = f"/v1/a2a/{stub_agent_id}/tasks"
-    assert admin.post(_messages_url(stub_agent_id, "creator-task"), json={"text": "manager reply"}).status_code in (200, 409)
-    assert creator.get(f"{base}/creator-task").status_code == 200
+    sent = len(_StubAgent.received)
+    followed = admin.post(_messages_url(stub_agent_id, "creator-manager"), json={"text": "manager reply"})
+    assert followed.status_code == 200, followed.text
+    assert len(_StubAgent.received) == sent + 1
+    message = _StubAgent.received[sent]["params"]["message"]
+    assert message["taskId"] == "creator-manager"
+    assert message["parts"][0]["text"] == "manager reply"
+    assert creator.get(f"{base}/creator-manager").status_code == 200
     with sqlite3.connect(task_gateway.db_path) as conn:
-        assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = 'creator-task'").fetchone()[0] == "creator@example.com"
+        assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = 'creator-manager'").fetchone()[0] == "creator@example.com"
 
 
 def test_a_call_records_its_caller_as_the_task_creator(task_gateway):
