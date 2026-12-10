@@ -93,6 +93,8 @@ The source decides first. The prefix decides only between two names in the same 
 
 For example, take `GATEWAY_TEST_DNS_TIMEOUT=9` in the environment and `MCP_SERVER_TEST_DNS_TIMEOUT=7` in `.env`. The timeout is `9`. With both names in `.env`, the timeout is `7`.
 
+When both names are set with different values in the same source, the gateway logs a warning at startup. The warning names both settings, says which one is used, and does not print the values. Remove the `GATEWAY_TEST_` name to clear it.
+
 ## Status
 
 The API vocabulary is unchanged except for the aliases above. These parts still use the

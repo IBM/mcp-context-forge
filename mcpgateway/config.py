@@ -55,13 +55,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import Annotated, Any, ClassVar, Dict, List, Literal, NotRequired, Optional, Self, Set, TypedDict
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Mapping, NotRequired, Optional, Self, Set, TypedDict
 from urllib.parse import urlparse, urlsplit
 
 # Third-Party
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 import orjson
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, field_validator, HttpUrl, model_validator, SecretStr, ValidationInfo
 from pydantic_settings import NoDecode
 
@@ -114,6 +115,32 @@ def _test_endpoint_alias(suffix: str) -> AliasChoices:
         ['MCP_SERVER_TEST_DNS_TIMEOUT', 'GATEWAY_TEST_DNS_TIMEOUT', 'gateway_test_dns_timeout']
     """
     return AliasChoices(f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}", f"gateway_test_{suffix.lower()}")
+
+
+_TEST_ENDPOINT_SUFFIXES = ("ALLOWED_HOSTS", "ALLOW_REGISTERED_ONLY", "DNS_TIMEOUT")
+
+
+def _warn_on_conflicting_test_endpoint_names(sources: Mapping[str, Mapping[str, Optional[str]]]) -> None:
+    """Warn when both names of a ``/admin/gateways/test`` setting are set with different values in one source.
+
+    The ``MCP_SERVER_TEST_`` name wins over ``GATEWAY_TEST_`` inside one source, so the other value is
+    ignored without a sign. The warning names the settings and never prints their values. Names match
+    without regard to case, as ``Settings`` reads them.
+
+    Args:
+        sources: Source label (for example ``"the environment"``) mapped to the variables that source holds.
+
+    Examples:
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"MCP_SERVER_TEST_DNS_TIMEOUT": "7", "GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+    """
+    for label, variables in sources.items():
+        lowered = {name.lower(): value for name, value in variables.items()}
+        for suffix in _TEST_ENDPOINT_SUFFIXES:
+            preferred, ignored = f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}"
+            preferred_value, ignored_value = lowered.get(preferred.lower()), lowered.get(ignored.lower())
+            if preferred_value is not None and ignored_value is not None and preferred_value != ignored_value:
+                logger.warning("%s and %s are both set with different values in %s. %s is used and %s is ignored. Remove %s.", preferred, ignored, label, preferred, ignored, ignored)
 
 
 def _normalize_env_list_vars() -> None:
@@ -2773,6 +2800,20 @@ class Settings(  # pylint: disable=too-many-ancestors
         if not validated:
             logger.info("SIEM URL allowlist is empty — all outbound destination URLs are permitted")
         return validated
+
+    @model_validator(mode="after")
+    def warn_on_conflicting_test_endpoint_names(self) -> Self:
+        """Warn when both names of a test endpoint setting disagree within the environment or the ``.env`` file.
+
+        Returns:
+            Self: The settings instance, unchanged.
+        """
+        dotenv_path = self.model_config.get("env_file")
+        sources: Dict[str, Mapping[str, Optional[str]]] = {"the environment": os.environ}
+        if dotenv_path:
+            sources["the .env file"] = dotenv_values(dotenv_path)
+        _warn_on_conflicting_test_endpoint_names(sources)
+        return self
 
     @model_validator(mode="after")
     def load_siem_destinations_from_file(self) -> Self:

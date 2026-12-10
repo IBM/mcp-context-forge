@@ -2813,3 +2813,56 @@ def test_mcp_server_test_endpoint_settings_environment_beats_dotenv_across_prefi
 
     dotenv.write_text("GATEWAY_TEST_DNS_TIMEOUT=6\nMCP_SERVER_TEST_DNS_TIMEOUT=7\n")
     assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 7.0
+
+
+_CONFLICT_WARNING = "are both set with different values"
+
+
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_conflicting_test_endpoint_names_in_the_environment_log_a_warning(monkeypatch, caplog, suffix):
+    """Warn, without printing the values, when both names differ within the environment (#6544)."""
+    setting = _TEST_ENDPOINT_ENV[suffix]
+    _clear_test_endpoint_env(monkeypatch)
+    monkeypatch.setenv(f"GATEWAY_TEST_{suffix}", setting.legacy_value)
+    monkeypatch.setenv(f"MCP_SERVER_TEST_{suffix}", setting.new_value)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings(_env_file=None)
+
+    warning = next(record.getMessage() for record in caplog.records if _CONFLICT_WARNING in record.getMessage())
+    assert f"MCP_SERVER_TEST_{suffix}" in warning and f"GATEWAY_TEST_{suffix}" in warning and "the environment" in warning
+    assert setting.legacy_value not in warning and setting.new_value not in warning
+
+
+def test_conflicting_test_endpoint_names_in_the_dotenv_file_log_a_warning(monkeypatch, caplog, tmp_path):
+    """Warn when both names differ within the .env file (#6544)."""
+    _clear_test_endpoint_env(monkeypatch)
+    (tmp_path / ".env").write_text("GATEWAY_TEST_DNS_TIMEOUT=6\nmcp_server_test_dns_timeout=7\n")
+    monkeypatch.chdir(tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings()
+
+    assert any(_CONFLICT_WARNING in record.getMessage() and "the .env file" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "dotenv_text, environment",
+    [
+        pytest.param("", {"GATEWAY_TEST_DNS_TIMEOUT": "7", "MCP_SERVER_TEST_DNS_TIMEOUT": "7"}, id="same-value-in-the-environment"),
+        pytest.param("", {"GATEWAY_TEST_DNS_TIMEOUT": "7"}, id="one-name-only"),
+        pytest.param("MCP_SERVER_TEST_DNS_TIMEOUT=7\n", {"GATEWAY_TEST_DNS_TIMEOUT": "9"}, id="different-names-in-different-sources"),
+    ],
+)
+def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, caplog, tmp_path, dotenv_text, environment):
+    """A source that agrees with itself, or sets one name, does not warn. The environment-over-.env rule needs no warning."""
+    _clear_test_endpoint_env(monkeypatch)
+    (tmp_path / ".env").write_text(dotenv_text)
+    monkeypatch.chdir(tmp_path)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings()
+
+    assert not any(_CONFLICT_WARNING in record.getMessage() for record in caplog.records)
