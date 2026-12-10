@@ -631,6 +631,41 @@ def test_build_ollama_request_native_no_options(service):
     assert "options" not in body
 
 
+def test_build_ollama_request_native_request_max_tokens(service):
+    """Ollama native API maps the request max_tokens to options.num_predict."""
+    request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")], max_tokens=200)
+    provider = _make_provider(
+        provider_type=LLMProviderType.OLLAMA,
+        api_base="http://ollama.local",
+        default_temperature=None,
+        default_max_tokens=77,
+    )
+    model = _make_model(model_id="llama3")
+
+    url, headers, body = service._build_ollama_request(request, provider, model)
+
+    assert url.endswith("/api/chat")
+    assert body["options"] == {"num_predict": 200}
+    assert "max_tokens" not in body
+
+
+def test_build_ollama_request_native_default_max_tokens(service):
+    """Ollama native API falls back to the provider default_max_tokens for options.num_predict."""
+    request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")])
+    provider = _make_provider(
+        provider_type=LLMProviderType.OLLAMA,
+        api_base="http://ollama.local",
+        default_temperature=None,
+        default_max_tokens=77,
+    )
+    model = _make_model(model_id="llama3")
+
+    url, headers, body = service._build_ollama_request(request, provider, model)
+
+    assert url.endswith("/api/chat")
+    assert body["options"] == {"num_predict": 77}
+
+
 def test_build_ollama_openai_compat_request_max_tokens(service):
     """Ollama OpenAI-compat endpoint with request max_tokens (lines 372-375)."""
     request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")], max_tokens=200)
