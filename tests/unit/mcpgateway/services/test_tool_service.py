@@ -5664,9 +5664,9 @@ class TestToolService:
             ([], True, set()),
             (["X-Other", "Cookie", "X-API-Key", "Authorization"], False, {"X-Other", "Cookie", "X-API-Key"}),
         ],
-        ids=["inherited", "inherited-sensitive", "empty", "explicit-sensitive"],
+        ids=["inherited", "inherited-sensitive", "empty", "explicit-credentials-with-flag-off"],
     )
-    async def test_invoke_tool_mcp_applies_global_passthrough_when_gateway_allowlist_unset(self, tool_service, mock_tool, mock_gateway, test_db, gateway_allowlist, sensitive_enabled, expected):
+    async def test_invoke_tool_mcp_applies_gateway_allowlist_policy(self, tool_service, mock_tool, mock_gateway, test_db, gateway_allowlist, sensitive_enabled, expected):
         """Apply the credential policy to the inherited MCP gateway allowlist."""
         mock_tool.integration_type = "MCP"
         mock_tool.request_type = "sse"
@@ -5704,6 +5704,7 @@ class TestToolService:
             patch("mcpgateway.services.tool_service.global_config_cache.get_passthrough_headers", return_value=["X-Tenant-Id", "Cookie", "X-API-Key", "Authorization"]),
             patch.object(passthrough_headers_module.settings, "enable_header_passthrough", True),
             patch.object(passthrough_headers_module.settings, "enable_sensitive_header_passthrough", sensitive_enabled),
+            patch.object(passthrough_headers_module.settings, "auth_header_name", "Authorization"),
             patch.object(passthrough_headers_module.settings, "enable_overwrite_base_headers", False),
         ):
             await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=request_headers)
@@ -5794,6 +5795,28 @@ class TestToolService:
         assert ("user" in sent_meta) is expect_identity
         if not expect_identity:
             assert "alice@example.com" not in str(sent_headers) + str(sent_meta)
+
+    @pytest.mark.parametrize("allowlist, legacy", [(None, False), ([], False), ([], True), (["X-Trace-Id"], True)], ids=["inherited", "empty", "legacy-empty", "legacy-list"])
+    async def test_gateway_allowlist_on_tool_cache_hit(self, tool_service, mock_tool, mock_gateway, test_db, monkeypatch, allowlist, legacy):
+        """Read current and legacy allowlists without changing the entry seen by older workers."""
+        monkeypatch.setattr(settings, "tool_lookup_cache_enabled", True)
+        monkeypatch.setattr(settings, "tool_lookup_cache_l2_enabled", False)
+        cache = ToolLookupCache()
+        mock_gateway.passthrough_headers = allowlist
+        payload = tool_service._build_tool_cache_payload(mock_tool, mock_gateway)
+        if legacy:
+            del payload["gateway"]["inherits_passthrough_headers"]
+        await cache.set(mock_tool.name, payload)
+        with (
+            patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=cache),
+            patch.object(tool_service, "_select_invocable_tool") as db_lookup,
+        ):
+            resolved = await tool_service._resolve_tool_for_invocation(test_db, mock_tool.name, None, None, None, None, False, False)
+
+        assert cache.stats()["l1_hit_count"] == 1
+        db_lookup.assert_not_called()
+        assert resolved.gateway_payload["passthrough_headers"] == allowlist
+        assert (await cache.get(mock_tool.name))["gateway"]["passthrough_headers"] == (allowlist or [])
 
     async def test_invoke_tool_cache_hit_without_identity_propagation_key_falls_back_to_global(self, tool_service, test_db, monkeypatch):
         """A cache payload from an older worker lacks the key and must follow the global setting, not disable identity."""
@@ -10165,10 +10188,12 @@ class TestToolServiceHelpers:
         assert payload["tool"]["header_mapping"] == {}
         assert "auth_value" not in payload["tool"]
         assert "oauth_config" not in payload["tool"]
-        # None must survive: compute_passthrough_headers_cached() treats any list as a per-gateway
-        # override of the global allowlist, so an unset value coerced to [] would disable global
-        # passthrough headers for every gateway tool.
-        assert payload["gateway"]["passthrough_headers"] is None
+        assert payload["gateway"]["passthrough_headers"] == []
+        assert payload["gateway"]["inherits_passthrough_headers"] is True
+        gateway.passthrough_headers = []
+        empty_gateway = service._build_tool_cache_payload(tool, gateway)["gateway"]
+        assert empty_gateway["passthrough_headers"] == []
+        assert empty_gateway["inherits_passthrough_headers"] is False
         gateway.passthrough_headers = ["X-Tenant-Id"]
         assert service._build_tool_cache_payload(tool, gateway)["gateway"]["passthrough_headers"] == ["X-Tenant-Id"]
         # auth_value is now included in gateway cache payload (required by Gateway Pydantic model)

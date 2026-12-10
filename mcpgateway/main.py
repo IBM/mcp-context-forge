@@ -2092,7 +2092,7 @@ async def setup_passthrough_headers():
     try:
         await set_global_passthrough_headers(db)
         if not settings.enable_sensitive_header_passthrough:
-            allowed_headers = global_config_cache.get_passthrough_headers(db, settings.default_passthrough_headers)
+            allowed_headers = global_config_cache.get_passthrough_headers(db, settings.default_passthrough_headers) or []
             if any(is_tool_credential_header_name(name) for name in allowed_headers):
                 logger.warning(
                     "The global passthrough allowlist contains credential headers. "

@@ -20,6 +20,14 @@
   Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
   `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
 
+### Changed
+
+- **MCP gateway header inheritance on upgrade** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)).
+  With `ENABLE_HEADER_PASSTHROUGH=true`, existing gateways with an unset allowlist start forwarding eligible global headers on tool calls.
+  Set `passthrough_headers: []` on a gateway to keep blocking ordinary forwarding.
+  If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
+  During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
@@ -101,8 +109,6 @@ Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tigh
   raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
   the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
 - **A2A agent reads report the stored card version** ([#7605](https://github.com/IBM/mcp-context-forge/issues/7605), [#7719](https://github.com/IBM/mcp-context-forge/pull/7719)) - `A2AAgentRead` now includes `card_version`, set to the highest version in `a2a_agent_cards` for that agent across every card kind (public and extended) and status, or `null` when no card is stored. This can differ from the public card version returned by `GET /a2a/{id}/stored-card`. List requests resolve versions in one batched query, with large ID lists queried in chunks. Card refresh invalidates the agent list cache after a new card record is committed so subsequent `GET /a2a` responses are not stale.
-
-- **Global passthrough header inheritance** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)) - MCP gateway tool calls inherit the global allowlist when the gateway allowlist is unset. Inherited credential headers require `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`. An explicit gateway list replaces the global list, and an empty list blocks ordinary forwarding.
 
 ### Breaking Changes
 
