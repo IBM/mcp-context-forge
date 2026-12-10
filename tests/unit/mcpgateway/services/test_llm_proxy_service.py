@@ -632,12 +632,12 @@ def test_build_ollama_request_native_no_options(service):
 
 
 def test_build_ollama_request_native_request_max_tokens(service):
-    """Ollama native API maps the request max_tokens to options.num_predict."""
-    request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")], max_tokens=200)
+    """Ollama native API maps the request max_tokens to options.num_predict next to the temperature."""
+    request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")], max_tokens=200, temperature=0.4)
     provider = _make_provider(
         provider_type=LLMProviderType.OLLAMA,
         api_base="http://ollama.local",
-        default_temperature=None,
+        default_temperature=0.1,
         default_max_tokens=77,
     )
     model = _make_model(model_id="llama3")
@@ -645,7 +645,7 @@ def test_build_ollama_request_native_request_max_tokens(service):
     url, headers, body = service._build_ollama_request(request, provider, model)
 
     assert url.endswith("/api/chat")
-    assert body["options"] == {"num_predict": 200}
+    assert body["options"] == {"temperature": 0.4, "num_predict": 200}
     assert "max_tokens" not in body
 
 
@@ -654,7 +654,7 @@ def test_build_ollama_request_native_default_max_tokens(service):
     request = ChatCompletionRequest(model="llama3", messages=[ChatMessage(role="user", content="hi")])
     provider = _make_provider(
         provider_type=LLMProviderType.OLLAMA,
-        api_base="http://ollama.local",
+        api_base="http://ollama.local/",
         default_temperature=None,
         default_max_tokens=77,
     )
@@ -662,8 +662,9 @@ def test_build_ollama_request_native_default_max_tokens(service):
 
     url, headers, body = service._build_ollama_request(request, provider, model)
 
-    assert url.endswith("/api/chat")
+    assert url == "http://ollama.local/api/chat"
     assert body["options"] == {"num_predict": 77}
+    assert "max_tokens" not in body
 
 
 def test_build_ollama_openai_compat_request_max_tokens(service):
