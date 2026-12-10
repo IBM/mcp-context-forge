@@ -9,6 +9,17 @@
 
 ## [Unreleased]
 
+### Security
+
+- **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
+  Team membership alone cannot authorize writes. Tool pruning preserves bindings in other teams that share a reference ID.
+  Removing a team from an upsert preserves that team's bindings. Delete those bindings explicitly with an authorized token.
+  Reference deletion removes bindings only in teams where the caller holds `tools.manage_plugins`.
+  A2A POST requests accept `binding_reference_id` for reference filtering and deletion.
+- **Global log routes require global grants** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
+  Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
+  `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview

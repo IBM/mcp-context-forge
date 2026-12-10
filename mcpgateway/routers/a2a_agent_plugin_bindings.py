@@ -22,8 +22,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 # First-Party
-from mcpgateway.db import get_db
-from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
+from mcpgateway.db import A2AAgentPluginBinding, get_db
+from mcpgateway.middleware.rbac import get_authorized_teams, get_current_user_with_permissions, require_permission
 from mcpgateway.plugins import get_plugin_manager_factory, publish_binding_change, publish_team_binding_change, reload_plugin_context
 from mcpgateway.plugins.gateway_plugin_manager import CONTEXT_ID_SEPARATOR, make_agent_context_id
 from mcpgateway.schemas import A2AAgentPluginBindingListResponse, A2AAgentPluginBindingRequest, A2AAgentPluginBindingResponse
@@ -145,7 +145,7 @@ async def upsert_a2a_agent_plugin_binding(
     """
     try:
         caller_email: str = current_user_ctx["email"]
-        allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
+        allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", _allowed_teams_from_ctx(current_user_ctx), db=db, candidate_teams={team_id})
         user_teams: set = set() if allowed_teams is None else allowed_teams
 
         if allowed_teams is not None and team_id not in user_teams:
@@ -164,6 +164,7 @@ async def upsert_a2a_agent_plugin_binding(
             config=request.config,
             on_error=request.on_error,
             caller_email=caller_email,
+            binding_reference_id=request.binding_reference_id,
         )
         db.commit()
         await invalidate_committed_bindings([binding])
@@ -189,6 +190,9 @@ async def list_a2a_agent_plugin_bindings(
     db: Session = Depends(get_db),
 ) -> A2AAgentPluginBindingListResponse:
     """List all A2A agent plugin bindings across all teams.
+
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
 
     Args:
         binding_reference_id: Optional filter — return only bindings with this reference ID.
@@ -232,6 +236,9 @@ async def list_a2a_agent_plugin_bindings_for_team(
     db: Session = Depends(get_db),
 ) -> A2AAgentPluginBindingListResponse:
     """List all A2A agent plugin bindings for a specific team.
+
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
 
     Args:
         team_id: Team identifier to filter by.
@@ -279,8 +286,8 @@ async def delete_a2a_agent_plugin_bindings_by_reference(
 
     Returns the deleted records (empty list if none matched — not an error).
 
-    Non-admin callers may only delete bindings belonging to their own teams;
-    bindings on other teams are silently skipped.
+    Non-admin callers can delete bindings only in teams where they can manage plugins.
+    Skip bindings in other teams.
 
     Args:
         binding_reference_id: The external reference ID whose bindings to delete.
@@ -295,7 +302,7 @@ async def delete_a2a_agent_plugin_bindings_by_reference(
         >>> asyncio.iscoroutinefunction(delete_a2a_agent_plugin_bindings_by_reference)
         True
     """
-    allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
+    allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", _allowed_teams_from_ctx(current_user_ctx), db=db)
     deleted: List[A2AAgentPluginBindingResponse] = _service.delete_bindings_by_reference(db, binding_reference_id, allowed_teams=allowed_teams)
     db.commit()
     await invalidate_committed_bindings(deleted)
@@ -328,7 +335,7 @@ async def delete_a2a_agent_plugin_binding(
         A2AAgentPluginBindingResponse: The deleted binding record.
 
     Raises:
-        HTTPException: 403 if the caller is not a member of the binding's team.
+        HTTPException: 403 if the caller cannot manage plugins in the binding's team.
         HTTPException: 404 if no binding with the given ID exists.
 
     Examples:
@@ -338,6 +345,13 @@ async def delete_a2a_agent_plugin_binding(
     """
     try:
         allowed_teams = _allowed_teams_from_ctx(current_user_ctx)
+        if allowed_teams is not None:
+            binding = db.get(A2AAgentPluginBinding, binding_id)
+            if binding is None:
+                raise A2AAgentPluginBindingNotFoundError(f"Binding '{binding_id}' not found")
+            allowed_teams = await get_authorized_teams(current_user_ctx, "tools.manage_plugins", allowed_teams, db=db, candidate_teams={binding.team_id})
+            if allowed_teams is not None and binding.team_id not in allowed_teams:
+                raise A2AAgentPluginBindingForbiddenError(f"Not authorized to delete binding '{binding_id}' for team '{binding.team_id}'")
         deleted = _service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
         await invalidate_committed_bindings([deleted])

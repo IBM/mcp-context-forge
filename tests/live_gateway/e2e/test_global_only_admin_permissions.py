@@ -196,3 +196,44 @@ def test_team_scoped_sso_provider_grant_cannot_create_provider(isolated_gateway:
     with actor.client() as client:
         _api(client, "POST", "/auth/sso/admin/providers", expected=(403,), json=provider)
     assert all(existing["id"] != provider_id for existing in _api(actor.admin, "GET", "/auth/sso/admin/providers"))
+
+
+@pytest.mark.parametrize("isolated_gateway", [{"STRUCTURED_LOGGING_DATABASE_ENABLED": "true", "LOG_LEVEL": "INFO"}], indirect=True)
+@pytest.mark.parametrize("session", [False, True], ids=["api", "session"])
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs", "permission"),
+    [
+        ("POST", "/api/logs/search", {"json": {"limit": 10}}, "logs:read"),
+        ("GET", "/api/logs/trace/test-correlation", {}, "logs:read"),
+        ("GET", "/api/logs/security-events", {}, "security:read"),
+        ("GET", "/api/logs/audit-trails", {}, "audit:read"),
+    ],
+)
+def test_global_log_routes_reject_team_scoped_readers(
+    isolated_gateway: _GatewayFixture,  # noqa: F811
+    session: bool,
+    method: str,
+    path: str,
+    kwargs: dict[str, Any],
+    permission: str,
+) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Global log routes require global grants for API and session tokens."""
+    actor = _Actor(isolated_gateway)
+    with httpx.Client(base_url=actor.base_url, timeout=30, trust_env=False) as client:
+        _api(client, method, path, expected=(401,), **kwargs)
+    with actor.client(session=session) as client:
+        _api(client, method, path, expected=(403,), **kwargs)
+        actor.grant([permission], scope="team")
+        _api(client, method, path, expected=(403,), **kwargs)
+        actor.grant([permission], scope="global")
+        body = _api(client, method, path, expected=(200,), **kwargs)
+    if path.endswith("/search"):
+        assert isinstance(body["results"], list)
+        assert isinstance(body["total"], int)
+    elif "/trace/" in path:
+        assert body["correlation_id"] == "test-correlation"
+        assert isinstance(body["logs"], list)
+        assert isinstance(body["security_events"], list)
+        assert isinstance(body["audit_trails"], list)
+    else:
+        assert isinstance(body, list)
