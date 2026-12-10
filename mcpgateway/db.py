@@ -67,7 +67,7 @@ from sqlalchemy.pool import NullPool, QueuePool
 from sqlalchemy.types import TypeDecorator
 
 # First-Party
-from mcpgateway.common.validators import SecurityValidator
+from mcpgateway.common.validators import A2A_ENDPOINT_URL_MAX_LENGTH, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.db_isready import wait_for_db_ready
@@ -5016,7 +5016,7 @@ class A2AAgent(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
-    endpoint_url: Mapped[str] = mapped_column(String(2048), nullable=False)  # matches settings.validation_max_url_length; PostgreSQL enforces it
+    endpoint_url: Mapped[str] = mapped_column(String(A2A_ENDPOINT_URL_MAX_LENGTH), nullable=False)  # the A2A validator caps URLs at this length
     agent_type: Mapped[str] = mapped_column(String(50), nullable=False, default="generic")  # e.g., "openai", "anthropic", "custom"
     protocol_binding: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default=None)  # "jsonrpc" or "http_json"; NULL uses the URL heuristic
     protocol_version: Mapped[str] = mapped_column(String(10), nullable=False, default="1.0")
