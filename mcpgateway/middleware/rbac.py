@@ -616,7 +616,7 @@ def _get_resource_param_to_model():
         dict: Mapping of URL parameter names to SQLAlchemy model classes.
     """
     # First-Party
-    from mcpgateway.db import A2AAgent, Gateway, Prompt, Resource, Server, Tool  # pylint: disable=import-outside-toplevel
+    from mcpgateway.db import A2AAgent, Gateway, GrpcService, Prompt, Resource, Server, Tool  # pylint: disable=import-outside-toplevel
 
     return {
         "tool_id": Tool,
@@ -625,6 +625,7 @@ def _get_resource_param_to_model():
         "prompt_id": Prompt,
         "gateway_id": Gateway,
         "agent_id": A2AAgent,
+        "service_id": GrpcService,
     }
 
 
@@ -667,7 +668,7 @@ async def _derive_team_from_payload(kwargs) -> Optional[str]:
         team_id string if found, None otherwise
     """
     # Try Pydantic payload objects (API endpoints)
-    for param_name in ("gateway", "tool", "server", "resource", "prompt", "agent"):
+    for param_name in ("gateway", "tool", "server", "resource", "prompt", "agent", "service"):
         payload_obj = kwargs.get(param_name)
         if payload_obj and hasattr(payload_obj, "team_id"):
             tid = getattr(payload_obj, "team_id", None)

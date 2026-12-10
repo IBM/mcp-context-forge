@@ -10078,6 +10078,19 @@ class GrpcServiceRead(BaseModel):
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
     grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="gRPC metadata")
 
+    @field_validator("grpc_metadata", mode="before")
+    @classmethod
+    def mask_grpc_metadata(cls, value: Any) -> Dict[str, str]:
+        """Mask stored metadata values in all service responses.
+
+        Args:
+            value: Stored metadata headers.
+
+        Returns:
+            Header names with masked values.
+        """
+        return {key: "*****" for key in (value or {})}
+
     # Status
     enabled: bool = Field(..., description="Service enabled")
     reachable: bool = Field(..., description="Service reachable")

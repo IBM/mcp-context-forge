@@ -28,6 +28,12 @@ _ORIGINAL_VALIDATE_TLS_PATH = grpc_service_module._validate_tls_path
 
 
 @pytest.fixture(autouse=True)
+def stub_grpc_management_permission(monkeypatch):
+    """Isolate persistence tests from permission checks covered by authorization regressions."""
+    monkeypatch.setattr(GrpcService, "_require_management_permission", AsyncMock())
+
+
+@pytest.fixture(autouse=True)
 def _skip_grpc_target_validation(monkeypatch):
     """Disable SSRF target validation for unit tests that use localhost targets."""
     monkeypatch.setattr("mcpgateway.services.grpc_service._validate_grpc_target", lambda _target: None)
@@ -231,6 +237,7 @@ async def test_update_service_sets_metadata(service, db):
         "svc-1",
         GrpcServiceUpdate(description="updated"),
         user_email="user@example.com",
+        token_teams=["team-1"],
         metadata={"modified_from_ip": "10.0.0.1", "modified_via": "tests", "modified_user_agent": "pytest"},
     )
 
@@ -283,12 +290,10 @@ async def test_list_services_team_filter(service, db):
     db.execute.return_value.scalars.return_value.all.return_value = [mock_svc]
     db.commit = MagicMock()
 
-    with patch("mcpgateway.services.grpc_service.TeamManagementService") as mock_team:
-        mock_team.return_value.build_team_filter_clause = AsyncMock(return_value=DbGrpcService.id == "svc-1")
-        with patch("mcpgateway.services.grpc_service.GrpcServiceRead.model_validate", side_effect=lambda svc: svc):
-            with patch("mcpgateway.services.grpc_service.unified_paginate", new_callable=AsyncMock) as mock_paginate:
-                mock_paginate.return_value = ([mock_svc], None)
-                result, next_cursor = await service.list_services(db, include_inactive=False, user_email="user@example.com", team_id="team-1")
+    with patch("mcpgateway.services.grpc_service.GrpcServiceRead.model_validate", side_effect=lambda svc: svc):
+        with patch("mcpgateway.services.grpc_service.unified_paginate", new_callable=AsyncMock) as mock_paginate:
+            mock_paginate.return_value = ([mock_svc], None)
+            result, next_cursor = await service.list_services(db, include_inactive=False, user_email="user@example.com", team_id="team-1", token_teams=["team-1"])
 
     assert len(result) == 1
     assert next_cursor is None
@@ -314,10 +319,8 @@ async def test_list_services_team_id_only(service, db):
 async def test_get_service_with_team_filter(service, db):
     db.execute.return_value.scalar_one_or_none.return_value = MagicMock()
 
-    with patch("mcpgateway.services.grpc_service.TeamManagementService") as mock_team:
-        mock_team.return_value.build_team_filter_clause = AsyncMock(return_value=DbGrpcService.id == "svc-1")
-        with patch("mcpgateway.services.grpc_service.GrpcServiceRead.model_validate", side_effect=lambda svc: svc):
-            result = await service.get_service(db, "svc-1", user_email="user@example.com")
+    with patch("mcpgateway.services.grpc_service.GrpcServiceRead.model_validate", side_effect=lambda svc: svc):
+        result = await service.get_service(db, "svc-1", user_email="user@example.com", token_teams=["team-1"])
 
     assert result is not None
 

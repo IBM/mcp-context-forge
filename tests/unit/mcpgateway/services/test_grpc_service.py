@@ -40,6 +40,12 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not GRPC_AVAILABLE, reason="gRPC packages not installed")
 
 
+@pytest.fixture(autouse=True)
+def stub_grpc_management_permission(monkeypatch):
+    """Isolate persistence tests from permission checks covered by authorization regressions."""
+    monkeypatch.setattr(GrpcService, "_require_management_permission", AsyncMock())
+
+
 class TestGrpcService:
     """Test suite for gRPC Service."""
 
@@ -191,22 +197,19 @@ class TestGrpcService:
         sample_db_service.team_id = None
         mock_db.commit = MagicMock()
 
-        with patch("mcpgateway.services.grpc_service.TeamManagementService") as mock_team_service_class:
-            mock_team_instance = mock_team_service_class.return_value
-            mock_team_instance.build_team_filter_clause = AsyncMock(return_value=None)
+        with patch("mcpgateway.services.grpc_service.unified_paginate", new_callable=AsyncMock) as mock_paginate:
+            mock_paginate.return_value = ([sample_db_service], None)
+            result, next_cursor = await service.list_services(
+                mock_db,
+                include_inactive=False,
+                user_email="test@example.com",
+                team_id="team-123",
+                token_teams=["team-123"],
+            )
 
-            with patch("mcpgateway.services.grpc_service.unified_paginate", new_callable=AsyncMock) as mock_paginate:
-                mock_paginate.return_value = ([sample_db_service], None)
-                result, next_cursor = await service.list_services(
-                    mock_db,
-                    include_inactive=False,
-                    user_email="test@example.com",
-                    team_id="team-123",
-                )
-
-            assert len(result) == 1
-            assert next_cursor is None
-            mock_team_instance.build_team_filter_clause.assert_called_once()
+        assert len(result) == 1
+        assert next_cursor is None
+        assert mock_paginate.await_args.kwargs["query"] is not None
 
     async def test_list_services_with_team_names(self, service, mock_db, sample_db_service):
         """Test listing services with team name resolution."""
