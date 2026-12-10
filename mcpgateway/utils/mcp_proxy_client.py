@@ -39,6 +39,8 @@ from mcp_types import CLIENT_CAPABILITIES_META_KEY
 # First-Party
 from mcpgateway.config import settings
 from mcpgateway.observability import create_span, upstream_request_context
+from mcpgateway.services.http_client_service import get_default_verify
+from mcpgateway.utils.ssrf_pinning import build_pinned_httpx_client_factory, resolve_pinned_target, wrap_httpx_client_factory
 from mcpgateway.utils.streamable_http_compat import ErrorResponseHook, UpstreamSessionInfo
 
 logger = logging.getLogger(__name__)
@@ -133,17 +135,25 @@ async def mcp_proxy_client(
         An ``mcp.Client`` instance with an established transport.
 
     Raises:
-        RuntimeError: If the transport initialization fails.
+        RuntimeError: If the URL is blocked by the outbound URL policy, or the
+            transport initialization fails.
     """
     session_info = session_info if session_info is not None else UpstreamSessionInfo()
     resolved_mode = settings.mcp_client_connect_mode if mode is None else mode
 
+    # Validate and pin at connection time: the registration-time check alone does not
+    # stop a hostname from re-resolving to a blocked address afterwards (DNS rebinding).
+    try:
+        pinned_target = await resolve_pinned_target(url, "Upstream MCP URL")
+    except ValueError as exc:
+        raise RuntimeError("Outbound URL blocked by URL policy") from exc
+    if httpx_client_factory is not None:
+        httpx_client_factory = wrap_httpx_client_factory(pinned_target, httpx_client_factory)
+
     if transport == "sse":
         # sse_client owns its httpx client lifecycle internally.
-        if httpx_client_factory is not None:
-            sse_acm = sse_client(url, headers=headers, timeout=timeout, httpx_client_factory=httpx_client_factory, on_session_created=session_info.capture_sse)
-        else:
-            sse_acm = sse_client(url, headers=headers, timeout=timeout, on_session_created=session_info.capture_sse)
+        sse_factory = httpx_client_factory or build_pinned_httpx_client_factory(pinned_target)
+        sse_acm = sse_client(url, headers=headers, timeout=timeout, httpx_client_factory=sse_factory, on_session_created=session_info.capture_sse)
         async with contextlib.AsyncExitStack() as stack:
             with create_span("mcp.client.initialize", {"contextforge.transport": "sse", "contextforge.runtime": "python"}) as init_span:
                 try:
@@ -173,6 +183,7 @@ async def mcp_proxy_client(
                 write=settings.httpx_write_timeout,
                 pool=settings.httpx_pool_timeout,
             ),
+            **pinned_target.client_kwargs(verify=get_default_verify()),
         )
 
     session_info.install(http_client)

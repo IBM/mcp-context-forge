@@ -446,6 +446,76 @@ def build_pinned_httpx_client_factory(pinned_target: PinnedTarget) -> HttpxClien
     return _pinned_factory
 
 
+def wrap_httpx_client_factory(pinned_target: PinnedTarget, inner_factory: HttpxClientFactory) -> HttpxClientFactory:
+    """Wrap a caller-supplied httpx client factory so its client dials the pinned address.
+
+    A caller that passed its own factory did so for its TLS settings (custom
+    CA, client certs); building a fresh client here instead would silently
+    drop those and break mTLS gateways. This builds the caller's client
+    unchanged and only swaps its transport, reusing the TLS context the
+    caller's factory already configured on it.
+
+    Args:
+        pinned_target: The target validated for the session's URL.
+        inner_factory: The caller's own httpx client factory.
+
+    Returns:
+        HttpxClientFactory: A factory that pins the caller's client when
+        ``pinned_target`` is pinned, and returns it unchanged otherwise.
+    """
+
+    def _pinned_factory(
+        headers: Optional[dict[str, str]] = None,
+        timeout: Optional[httpx2.Timeout] = None,
+        auth: Optional[httpx2.Auth] = None,
+    ) -> httpx2.AsyncClient:
+        """Build the caller's client, then pin its transport.
+
+        Args:
+            headers: Optional headers for the client.
+            timeout: Optional timeout for the client.
+            auth: Optional auth for the client.
+
+        Returns:
+            httpx2.AsyncClient: The caller's client, pinned when applicable.
+
+        Raises:
+            RuntimeError: If ``pinned_target`` is pinned but the caller's
+                built client carries no discoverable TLS context. Failing
+                closed here avoids silently dialing with default trust
+                material in place of whatever the caller configured.
+        """
+        client = inner_factory(headers=headers, timeout=timeout, auth=auth)
+        if not pinned_target.is_pinned:
+            return client
+        # A transport with no connection pool (e.g. an in-process ASGITransport in
+        # tests) never dials the network, so there is no DNS-rebinding surface to pin.
+        inner_pool = getattr(client._transport, "_pool", None)  # pylint: disable=protected-access
+        if inner_pool is None:
+            return client
+        # The caller's factory already built the correct TLS trust material (custom CA,
+        # client cert) into its transport's connection pool. Reusing it here is what keeps
+        # this wrap from silently breaking mTLS gateways. Fail closed rather than fall back
+        # to get_default_verify() if that material can't be found: with SKIP_SSL_VERIFY=true,
+        # get_default_verify() returns False, so a silent fallback would downgrade a caller's
+        # strict custom-CA context to no verification at all.
+        verify = getattr(inner_pool, "_ssl_context", None)
+        if verify is None:
+            raise RuntimeError("Cannot pin the caller's httpx client: its TLS context was not found; refusing to dial with default trust material")
+        pinned_kwargs = pinned_target.client_kwargs(
+            verify=verify,
+            limits=httpx2.Limits(
+                max_connections=settings.httpx_max_connections,
+                max_keepalive_connections=settings.httpx_max_keepalive_connections,
+                keepalive_expiry=settings.httpx_keepalive_expiry,
+            ),
+        )
+        client._transport = pinned_kwargs["transport"]  # pylint: disable=protected-access
+        return client
+
+    return _pinned_factory
+
+
 async def resolve_pinned_target(url: str, field_name: str = "URL") -> PinnedTarget:
     """Validate an outbound URL and keep the addresses that passed the check.
 
