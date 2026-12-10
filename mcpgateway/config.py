@@ -97,6 +97,25 @@ logger = logging.getLogger(__name__)
 FRONTEND_MOUNT_PREFIX = "/app"
 
 
+def _test_endpoint_alias(suffix: str) -> AliasChoices:
+    """Return the accepted names of one ``/admin/gateways/test`` setting.
+
+    The ``MCP_SERVER_TEST_`` name comes first and wins over ``GATEWAY_TEST_`` when both are in
+    the same source. The field name comes last, so ``Settings(gateway_test_<suffix>=...)`` keeps working.
+
+    Args:
+        suffix: Upper-case setting name after the prefix, for example ``DNS_TIMEOUT``.
+
+    Returns:
+        AliasChoices: The three accepted names.
+
+    Examples:
+        >>> _test_endpoint_alias("DNS_TIMEOUT").choices
+        ['MCP_SERVER_TEST_DNS_TIMEOUT', 'GATEWAY_TEST_DNS_TIMEOUT', 'gateway_test_dns_timeout']
+    """
+    return AliasChoices(f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}", f"gateway_test_{suffix.lower()}")
+
+
 def _normalize_env_list_vars() -> None:
     """Normalize list-typed env vars to valid JSON arrays.
 
@@ -832,7 +851,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Gateway Test Endpoint Security
     gateway_test_allowed_hosts: List[str] = Field(
         default_factory=list,
-        validation_alias=AliasChoices("MCP_SERVER_TEST_ALLOWED_HOSTS", "GATEWAY_TEST_ALLOWED_HOSTS", "gateway_test_allowed_hosts"),
+        validation_alias=_test_endpoint_alias("ALLOWED_HOSTS"),
         description=(
             "Allowlist of host patterns for /admin/gateways/test endpoint. Supports exact hostnames "
             "(example.com) and wildcards (*.example.com). Empty list = allow only registered gateways. "
@@ -843,7 +862,7 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     gateway_test_allow_registered_only: bool = Field(
         default=True,
-        validation_alias=AliasChoices("MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY", "GATEWAY_TEST_ALLOW_REGISTERED_ONLY", "gateway_test_allow_registered_only"),
+        validation_alias=_test_endpoint_alias("ALLOW_REGISTERED_ONLY"),
         description=(
             "When true, /admin/gateways/test only allows testing URLs that match registered gateway "
             "base URLs in the database. When false, uses gateway_test_allowed_hosts patterns. "
@@ -852,7 +871,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     )
     gateway_test_dns_timeout: float = Field(
         default=5.0,
-        validation_alias=AliasChoices("MCP_SERVER_TEST_DNS_TIMEOUT", "GATEWAY_TEST_DNS_TIMEOUT", "gateway_test_dns_timeout"),
+        validation_alias=_test_endpoint_alias("DNS_TIMEOUT"),
         gt=0.0,
         le=30.0,
         description="Timeout in seconds for DNS resolution performed during /admin/gateways/test validation.",

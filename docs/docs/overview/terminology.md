@@ -65,7 +65,7 @@ vocabularies should reconcile elsewhere.
 
 The remaining exposure of raw API terms is in request/response schemas, RBAC
 permission strings, and raw audit/log fields — none of which are translated before
-they reach a client.
+they reach a client, except the aliases listed in [Aliases that exist today](#aliases-that-exist-today).
 
 ## Aliases that exist today
 
@@ -78,7 +78,9 @@ returns `422`.
 | `gateway_id` | `mcp_server_id` | Request bodies and list filters. Tool, resource, and prompt responses also carry `mcpServerId`. |
 | `server` | `virtual_server` | Top-level key of the virtual server create body. |
 | `server_id` | `virtual_server_id` | Tool preview request body. Each protocol interface in a virtual server response also carries `virtual_server_id`. |
-| `GATEWAY_TEST_ALLOWED_HOSTS` | `MCP_SERVER_TEST_ALLOWED_HOSTS` | Environment variable. The same applies to `..._ALLOW_REGISTERED_ONLY` and `..._DNS_TIMEOUT`. See the precedence rule below. |
+| `GATEWAY_TEST_ALLOWED_HOSTS` | `MCP_SERVER_TEST_ALLOWED_HOSTS` | Environment variable. See the precedence rule below. |
+| `GATEWAY_TEST_ALLOW_REGISTERED_ONLY` | `MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY` | Environment variable. See the precedence rule below. |
+| `GATEWAY_TEST_DNS_TIMEOUT` | `MCP_SERVER_TEST_DNS_TIMEOUT` | Environment variable. See the precedence rule below. |
 
 See [API usage](../manage/api-usage.md) for the request and response rules.
 
@@ -96,6 +98,8 @@ For example, take `GATEWAY_TEST_DNS_TIMEOUT=9` in the environment and `MCP_SERVE
 The API vocabulary is unchanged except for the aliases above. These parts still use the
 original names:
 
+- Request and response fields that the alias table above does not list.
+- Configuration names other than the three `GATEWAY_TEST_*` settings above, such as the other `GATEWAY_*` settings.
 - RBAC permission strings (`gateways.*`, `servers.*`).
 - Audit `resource_type` values (`gateway`, `server`). `_RESOURCE_LABELS` translates them for display.
 - The models and tables.

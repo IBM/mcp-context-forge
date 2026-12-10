@@ -2574,6 +2574,11 @@ class TestVirtualServerIdAlias:
     def test_tool_preview_request_accepts_every_spelling(self, key):
         assert ToolPreviewRequest.model_validate({key: "srv-1"}).server_id == "srv-1"
 
+    @pytest.mark.parametrize("mode", ["validation", "serialization"])
+    def test_tool_preview_request_schema_keeps_its_property_name(self, mode):
+        """The aliases do not rename the OpenAPI property, so generated clients keep their wire name (#6544)."""
+        assert list(ToolPreviewRequest.model_json_schema(mode=mode)["properties"]) == ["arguments", "serverId"]
+
     def test_tool_preview_request_without_a_server_stays_global(self):
         assert ToolPreviewRequest().server_id is None
 

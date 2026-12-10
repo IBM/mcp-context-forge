@@ -11,6 +11,7 @@ Author: Mihai Criveti
 import logging
 import os
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 # Third-Party
@@ -2748,38 +2749,55 @@ def test_argon2id_defaults_meet_owasp_floor(monkeypatch):
     assert s.argon2id_memory_cost >= 19456  # KiB (19 MiB)
 
 
+class _TestEndpointSetting(NamedTuple):
+    """One ``/admin/gateways/test`` setting: its field, and an env value with the value it parses to."""
+
+    field: str
+    legacy_value: str
+    legacy_expected: object
+    new_value: str
+    new_expected: object
+    constructor_value: object
+
+
 _TEST_ENDPOINT_ENV = {
-    "ALLOWED_HOSTS": ("gateway_test_allowed_hosts", '["a.example.com"]', ["a.example.com"], '["b.example.com"]', ["b.example.com"]),
-    "ALLOW_REGISTERED_ONLY": ("gateway_test_allow_registered_only", "false", False, "true", True),
-    "DNS_TIMEOUT": ("gateway_test_dns_timeout", "7", 7.0, "9", 9.0),
+    "ALLOWED_HOSTS": _TestEndpointSetting("gateway_test_allowed_hosts", '["a.example.com"]', ["a.example.com"], '["b.example.com"]', ["b.example.com"], ["c.example.com"]),
+    "ALLOW_REGISTERED_ONLY": _TestEndpointSetting("gateway_test_allow_registered_only", "false", False, "true", True, False),
+    "DNS_TIMEOUT": _TestEndpointSetting("gateway_test_dns_timeout", "7", 7.0, "9", 9.0, 11.0),
 }
+
+
+def _clear_test_endpoint_env(monkeypatch):
+    """Remove every name of the ``/admin/gateways/test`` settings from the environment."""
+    for name in _TEST_ENDPOINT_ENV:
+        monkeypatch.delenv(f"GATEWAY_TEST_{name}", raising=False)
+        monkeypatch.delenv(f"MCP_SERVER_TEST_{name}", raising=False)
 
 
 @pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
 def test_mcp_server_test_endpoint_settings_accept_both_prefixes(monkeypatch, suffix):
     """Read the MCP-server name, the legacy gateway name, and prefer the MCP-server name (#6544)."""
-    field, legacy_value, legacy_expected, new_value, new_expected = _TEST_ENDPOINT_ENV[suffix]
+    setting = _TEST_ENDPOINT_ENV[suffix]
     legacy, new = f"GATEWAY_TEST_{suffix}", f"MCP_SERVER_TEST_{suffix}"
-    for name in _TEST_ENDPOINT_ENV:
-        monkeypatch.delenv(f"GATEWAY_TEST_{name}", raising=False)
-        monkeypatch.delenv(f"MCP_SERVER_TEST_{name}", raising=False)
+    _clear_test_endpoint_env(monkeypatch)
 
-    monkeypatch.setenv(legacy, legacy_value)
-    assert getattr(Settings(_env_file=None), field) == legacy_expected
+    monkeypatch.setenv(legacy, setting.legacy_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.legacy_expected
 
     monkeypatch.delenv(legacy)
-    monkeypatch.setenv(new, new_value)
-    assert getattr(Settings(_env_file=None), field) == new_expected
+    monkeypatch.setenv(new, setting.new_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.new_expected
 
-    monkeypatch.setenv(legacy, legacy_value)
-    assert getattr(Settings(_env_file=None), field) == new_expected
+    monkeypatch.setenv(legacy, setting.legacy_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.new_expected
 
 
-def test_mcp_server_test_endpoint_settings_accept_field_names(monkeypatch):
-    """Keep the field name usable as a constructor argument."""
-    monkeypatch.delenv("GATEWAY_TEST_ALLOWED_HOSTS", raising=False)
-    monkeypatch.delenv("MCP_SERVER_TEST_ALLOWED_HOSTS", raising=False)
-    assert Settings(gateway_test_allowed_hosts=["c.example.com"], _env_file=None).gateway_test_allowed_hosts == ["c.example.com"]
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_mcp_server_test_endpoint_settings_accept_field_names(monkeypatch, suffix):
+    """Keep every field name usable as a constructor argument."""
+    setting = _TEST_ENDPOINT_ENV[suffix]
+    _clear_test_endpoint_env(monkeypatch)
+    assert getattr(Settings(_env_file=None, **{setting.field: setting.constructor_value}), setting.field) == setting.constructor_value
 
 
 def test_mcp_server_test_endpoint_settings_environment_beats_dotenv_across_prefixes(monkeypatch, tmp_path):

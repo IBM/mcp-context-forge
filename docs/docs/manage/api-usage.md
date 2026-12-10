@@ -692,7 +692,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 
 #### Virtual-server-scoped preview
 
-Add `server_id` to preview a tool attached to a specific virtual server. The server must be
+Add `server_id` to preview a tool attached to a specific virtual server. The body also accepts
+`virtual_server_id` (and `serverId` or `virtualServerId`) with the same meaning. The server must be
 visible to the caller, and the tool must be attached to that server. Omitting `server_id` or
 setting it to `null` keeps the existing global tool lookup. Surrounding whitespace is
 stripped; the resulting ID must contain between 1 and 36 characters.
@@ -725,7 +726,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 | `401` | Authentication is missing or invalid. |
 | `403` | The caller lacks `tools.preview`, or token restrictions deny the request (including server-scoped API tokens). |
 | `404` | Preview is disabled, the tool is missing or inaccessible, or it is not attached to the requested server. Missing and inaccessible servers both return `{"detail":"Server not found: <server_id>"}`. |
-| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`. |
+| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`, or two spellings of the server ID with different values. |
 
 Response shape (`pre_hooks_run` lists the names of `preview_safe`-tagged plugins that actually
 ran — not a fixed set of built-in stages, so it's empty on a gateway with no such plugins
