@@ -48,10 +48,13 @@ def _indexes(conn: sa.engine.Connection) -> set[str]:
 
 
 def test_alembic_has_a_single_head():
-    """The migration follows the previous head and leaves one head."""
+    """The migration follows the previous head, and the repository keeps one head that includes it."""
     module = importlib.import_module(MODULE_NAME)
     assert (module.revision, module.down_revision) == (REVISION, DOWN_REVISION)
-    assert ScriptDirectory.from_config(Config(str(ALEMBIC_INI))).get_heads() == [REVISION]
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert REVISION in {revision.revision for revision in script.walk_revisions(base="base", head=heads[0])}
 
 
 def test_upgrade_adds_the_column_and_leaves_existing_rows_without_an_owner():
