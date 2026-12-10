@@ -1220,6 +1220,7 @@ class TestRegisterTool:
         tool_create = MagicMock()
         tool_create.name = "test_tool"
         tool_create.auth = None
+        tool_create.gateway_id = None
 
         with pytest.raises(ToolNameConflictError):
             await tool_service.register_tool(db, tool_create, visibility="team", team_id="team-1")
@@ -1238,6 +1239,7 @@ class TestRegisterTool:
         tool_create = MagicMock()
         tool_create.name = "test_tool"
         tool_create.auth = None
+        tool_create.gateway_id = None
 
         with pytest.raises(ToolNameConflictError):
             await tool_service.register_tool(db, tool_create, visibility="public")
@@ -1252,6 +1254,7 @@ class TestRegisterTool:
         tool_create = MagicMock()
         tool_create.name = "test_tool"
         tool_create.auth = None
+        tool_create.gateway_id = None
         tool_create.url = "http://example.com"
         tool_create.description = "desc"
         tool_create.integration_type = "MCP"
@@ -1290,6 +1293,7 @@ class TestRegisterTool:
         tool_create = MagicMock()
         tool_create.name = "test_tool"
         tool_create.auth = None
+        tool_create.gateway_id = None
         tool_create.url = "http://example.com"
         tool_create.description = "desc"
         tool_create.integration_type = "MCP"
@@ -1331,6 +1335,7 @@ class TestRegisterTool:
         tool_create = MagicMock()
         tool_create.name = "test_tool"
         tool_create.auth = None
+        tool_create.gateway_id = None
         tool_create.url = "http://example.com"
         tool_create.description = "desc"
         tool_create.integration_type = "MCP"
@@ -2748,6 +2753,7 @@ class TestUpdateToolAdditional:
         mock_tool.version = 1
         mock_tool.name = "old-name"
         mock_tool.custom_name = "old-name"
+        mock_tool.gateway_id = None
 
         existing_conflict = MagicMock()
         existing_conflict.custom_name = "new-name"
@@ -4409,6 +4415,7 @@ class TestRegisterToolBranches:
         tool.auth = None
         tool.tags = []
         tool.team_id = "team-1"
+        tool.gateway_id = None
 
         existing = MagicMock()
         existing.name = "my_tool"
@@ -4430,6 +4437,7 @@ class TestRegisterToolBranches:
         tool.team_id = "team-99"
         tool.owner_email = "default@test.com"
         tool.visibility = "team"  # will be used as default since visibility=None
+        tool.gateway_id = None
 
         existing = MagicMock()
         existing.name = "dup_tool_defaults"
@@ -6204,8 +6212,11 @@ class TestRegisterToolsBulkEdge:
         tool_no_name = MagicMock()
         del tool_no_name.name  # getattr(tool, "name", None) returns None
 
+        tool_no_name.gateway_id = None
+
         tool_with_name = MagicMock()
         tool_with_name.name = "good_tool"
+        tool_with_name.gateway_id = None
 
         db = MagicMock()
         db.execute = MagicMock(return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))))

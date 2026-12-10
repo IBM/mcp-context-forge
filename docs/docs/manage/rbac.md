@@ -197,6 +197,18 @@ The `teams` claim in JWT tokens determines resource visibility. The system follo
 !!! warning "Admin Bypass Requirements"
     **API / legacy tokens:** Admin bypass requires **BOTH** `teams: null` (explicit null, not missing key) and `is_admin: true`. A missing `teams` key or `teams: []` results in public-only access, even for admins.
 
+    Any restricted team scope, including public-only scope, blocks platform `admin.*` permissions for API and legacy tokens.
+    These tokens also fail the generic admin and platform-admin checks. Database admin flags, role grants, and permission plugins cannot override this boundary.
+    A `*` permission in a role or token applies only within the allowed scope. Empty `scope.permissions` inherits eligible RBAC permissions.
+
+    A team-scoped token can use `admin.dashboard` when its team and role allow it.
+    Dedicated Admin UI A2A binding operations require `admin.plugins` for the target team.
+    Scoped callers can bind visible agents with a unique name in that team or use the team-wide `*` binding.
+
+    Platform user search at `/admin/users/search` requires eligible platform access under either permission alternative.
+    Team owners with `teams.manage_members` can search for candidates from the team member management view.
+    The non-member search checks the target team and requires at least two characters.
+
     **Session tokens:** Admin bypass is determined by the **database** `is_admin` flag, not the JWT `teams` claim. If the DB user is admin, `resolve_session_teams()` returns `None` (admin bypass) regardless of the JWT `teams` state. The JWT `teams` claim cannot narrow an admin session — it only narrows non-admin sessions.
 
 !!! note "External IdP tokens use session semantics"
@@ -376,6 +388,10 @@ Token scoping is enforced consistently across all access paths:
 | Service Layer | ✅ | N/A | Database query filtering |
 | WebSocket | ✅ | ✅ | Forwards auth to /rpc |
 | MCP Transport | ✅ | N/A | Streamable HTTP protocol filtering |
+
+### Binding Tools to a Gateway
+
+A REST tool bound to a gateway (`gateway_id`) receives the gateway's credentials at its own URL. Visibility of the gateway and `tools.create` are not enough to bind a tool to it: the caller must also own the gateway, be an owner of the team of a team-visibility gateway, or be a platform administrator. A platform administrator cannot bind to the private gateway of another user. The same rule applies when a bound tool's `url`, `auth`, or `integration_type` changes, and again at invocation against the tool owner. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 ### Method-Level RBAC Examples
 

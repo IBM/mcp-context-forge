@@ -7372,6 +7372,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Creation/update timestamps
     - Enabled/reachable status
     - Metrics
+    - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
     - Authentication value: username/password or token or custom headers
     - OAuth configuration for OAuth 2.0 authentication
@@ -7398,6 +7399,10 @@ class A2AAgentRead(BaseModelWithConfigDict):
     protocol_version: str
     capabilities: Dict[str, Any]
     skills: Optional[List[Dict[str, Any]]] = Field(default=None, description="Skills the agent advertises; falls back to capabilities.skills for older agents")
+    card_version: Optional[int] = Field(
+        None,
+        description="Highest stored Agent Card version for this agent across every card kind (public and extended) and status, or null when no card is stored. This can differ from the public card version returned by GET /a2a/{id}/stored-card.",
+    )
     config: Dict[str, Any]
     enabled: bool
     reachable: bool
@@ -11155,6 +11160,7 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
         priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
+        binding_reference_id: Optional external reference ID.
     """
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
@@ -11166,6 +11172,12 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")
     on_error: Optional[Literal["fail", "ignore", "disable"]] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    binding_reference_id: Optional[str] = Field(
+        None,
+        max_length=255,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+        description="Optional external reference ID for correlating with an upstream system",
+    )
 
 
 class A2AAgentPluginBindingResponse(BaseModelWithConfigDict):

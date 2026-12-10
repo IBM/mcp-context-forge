@@ -21,6 +21,7 @@ import asyncio
 import base64
 import binascii
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 import csv
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
@@ -120,12 +121,14 @@ from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import utc_now
 from mcpgateway.middleware.rbac import (
     _ACCESS_DENIED_MSG,
+    check_admin_a2a_binding_permission,
     get_current_user_with_permissions,
     get_team_management_scope,
     require_any_permission,
     require_permission,
     require_team_scope,
 )
+from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
@@ -173,7 +176,13 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
 )
-from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
+from mcpgateway.services.a2a_agent_plugin_binding_service import (
+    a2a_binding_team_scope,
+    A2AAgentPluginBindingForbiddenError,
+    A2AAgentPluginBindingNotFoundError,
+    A2AAgentPluginBindingService,
+    visible_a2a_binding_targets,
+)
 from mcpgateway.services.a2a_service import (
     a2a_enabled,
     A2AAgentError,
@@ -188,7 +197,7 @@ from mcpgateway.services.argon2_service import Argon2PasswordService
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.catalog_service import catalog_service, CatalogRegistrationPermissionError
 from mcpgateway.services.content_security import ContentSizeError, ContentTypeError, TemplateValidationError
-from mcpgateway.services.csrf_service import get_csrf_service
+from mcpgateway.services.csrf_service import ADMIN_CSRF_COOKIE_NAME, get_csrf_service
 from mcpgateway.services.email_auth_service import AuthenticationError, EmailAuthService, PasswordValidationError
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.export_service import ExportError, ExportService
@@ -212,7 +221,7 @@ from mcpgateway.services.observability_service import ensure_timezone_aware
 from mcpgateway.services.openapi_service import fetch_and_extract_schemas
 from mcpgateway.services.password_policy_service import PasswordPolicyService
 from mcpgateway.services.performance_service import get_performance_service
-from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.services.permission_service import PermissionService, restricted_platform_permission
 from mcpgateway.services.plugin_service import get_plugin_service, sync_plugin_service_from_runtime
 from mcpgateway.services.prompt_service import PromptArgumentsJSONError, PromptNameConflictError, PromptNotFoundError, PromptService
 from mcpgateway.services.resource_service import ResourceError, ResourceNotFoundError, ResourceService, ResourceURIConflictError, ResourceValidationError
@@ -239,7 +248,16 @@ from mcpgateway.utils.security_cookies import clear_auth_cookie, CookieTooLargeE
 from mcpgateway.utils.services_auth import encode_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.validate_signature import sign_data
-from mcpgateway.utils.verify_credentials import verify_jwt_token_cached
+from mcpgateway.utils.verify_credentials import (
+    get_auth_bearer_token_from_request,
+    get_cached_verified_jwt_payload,
+    get_request_cookie_token,
+    is_proxy_auth_trust_active,
+    is_scoped_jwt_for_admin_csrf,
+    resolve_jwt_csrf_binding,
+    verify_credentials_cached,
+    verify_jwt_token_cached,
+)
 
 # Conditional imports for gRPC support (only if grpcio is installed)
 try:
@@ -671,6 +689,7 @@ async def get_hidden_sections_for_user(
     is_admin: bool,
     token_teams: Optional[List[str]],
     static_hidden: set[str],
+    token_use: Optional[str] = None,
 ) -> set[str]:
     """Determine which menu sections should be hidden based on user permissions.
 
@@ -684,6 +703,7 @@ async def get_hidden_sections_for_user(
         is_admin: Whether the user is a platform admin
         token_teams: Normalized token team scope (None for unrestricted admin, [] for public-only)
         static_hidden: Sections already hidden by static configuration (UI_HIDDEN_SECTIONS)
+        token_use: Verified token provenance.
 
     Returns:
         set[str]: Complete set of sections to hide (static + permission-based)
@@ -736,9 +756,7 @@ async def get_hidden_sections_for_user(
             continue
 
         if user_permissions is not None:
-            # SECURITY: Mirror check_permission() behavior — public-only tokens
-            # (token_teams=[]) must never satisfy admin.* permissions.
-            if required_permission.startswith("admin.") and token_teams is not None and len(token_teams) == 0:
+            if restricted_platform_permission(required_permission, token_teams, token_use):
                 has_permission = False
             else:
                 # In-memory check after a single batched permission fetch.
@@ -749,6 +767,7 @@ async def get_hidden_sections_for_user(
                     user_email=user_email,
                     permission=required_permission,
                     token_teams=token_teams,
+                    token_use=token_use,
                     allow_admin_bypass=False,
                     check_any_team=True,
                 )
@@ -795,6 +814,7 @@ async def get_user_action_permissions(
     user_email: str,
     is_admin: bool,
     token_teams: Optional[List[str]],
+    token_use: Optional[str] = None,
 ) -> Dict[str, bool]:
     """Batch-check all UI action permissions for a user.
 
@@ -806,6 +826,7 @@ async def get_user_action_permissions(
         user_email: User's email
         is_admin: Whether user is platform admin
         token_teams: Normalized token team scope (None for unrestricted admin, [] for public-only)
+        token_use: Verified token provenance.
 
     Returns:
         Dict mapping permission flags (e.g., "can_create_team") to bool
@@ -836,6 +857,7 @@ async def get_user_action_permissions(
                 user_email=user_email,
                 permission=permission,
                 token_teams=token_teams,
+                token_use=token_use,
                 allow_admin_bypass=False,  # UI visibility matches team-scoped permissions (no admin bypass)
                 check_any_team=True,
             )
@@ -2114,7 +2136,6 @@ def validate_password_strength(password: str, email: str = "", is_admin: bool = 
             return False, str(e)
 
 
-ADMIN_CSRF_COOKIE_NAME = "mcpgateway_csrf_token"
 ADMIN_CSRF_HEADER_NAME = "x-csrf-token"
 ADMIN_CSRF_FORM_FIELD = "csrf_token"
 
@@ -2266,7 +2287,10 @@ async def enforce_admin_csrf(request: Request) -> None:
     if request.method.upper() in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         return
 
-    session_cookie = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+    session_cookie = get_request_cookie_token(request)
+    proxy_auth = is_proxy_auth_trust_active(settings) and bool(request.headers.get(settings.proxy_user_header))
+    if not proxy_auth and get_auth_bearer_token_from_request(request):
+        session_cookie = None
     request_path = getattr(request.url, "path", "") or ""
     is_login_post = request_path.rstrip("/").endswith("/admin/login")
     if not session_cookie and not is_login_post:
@@ -2298,6 +2322,25 @@ async def enforce_admin_csrf(request: Request) -> None:
 
     if not isinstance(submitted_token, str) or not submitted_token or not secrets.compare_digest(submitted_token, csrf_cookie):
         raise HTTPException(status_code=403, detail="CSRF token validation failed")
+
+    if session_cookie and not proxy_auth and not is_login_post:
+        # The legacy Admin mount relies on this dependency for CSRF checks.
+        try:
+            payload = get_cached_verified_jwt_payload(request, session_cookie)
+            authenticated_email = None
+            if payload is None:
+                payload = await verify_credentials_cached(session_cookie, request)
+            elif getattr(request.state, "bearer_token", None) == session_cookie:
+                authenticated_user = getattr(request.state, "user", None)
+                if authenticated_user:
+                    authenticated_email = get_user_email(authenticated_user)
+            if not is_scoped_jwt_for_admin_csrf(payload):
+                return
+            binding = await resolve_jwt_csrf_binding(payload, authenticated_email)
+        except Exception as exc:
+            raise HTTPException(status_code=403, detail="CSRF token validation failed") from exc
+        if binding is None or not get_csrf_service().validate_csrf_token(csrf_cookie, *binding):
+            raise HTTPException(status_code=403, detail="CSRF token validation failed")
 
 
 admin_router = APIRouter(
@@ -2496,6 +2539,7 @@ async def _has_permission(
         permission=permission,
         team_id=team_id,
         token_teams=user.get("token_teams"),
+        token_use=user.get("token_use"),
         ip_address=user.get("ip_address"),
         user_agent=user.get("user_agent"),
         allow_admin_bypass=allow_admin_bypass,
@@ -4282,8 +4326,8 @@ async def admin_ui(
     service listing functions (preferred). If the service API does not accept a
     team_id parameter we fall back to post-filtering the returned items.
 
-    The endpoint also sets a JWT token as a cookie for authentication in subsequent
-    requests. This token is HTTP-only for security reasons.
+    The endpoint sets an HTTP-only session cookie for eligible authentication methods.
+    Scoped API and legacy tokens keep their existing authentication.
 
     Args:
         request (Request): FastAPI request object.
@@ -4335,14 +4379,20 @@ async def admin_ui(
     # --------------------------------------------------------------------------------
     is_admin_user = bool(user.get("is_admin", False) if isinstance(user, dict) else getattr(user, "is_admin", False))
     token_teams = user.get("token_teams") if isinstance(user, dict) else getattr(user, "token_teams", None)
+    token_use = user.get("token_use") if isinstance(user, dict) else getattr(user, "token_use", None)
+    scoped_api_teams = token_teams if token_use != "session" else None
+    resource_scope = {"token_teams": scoped_api_teams} if scoped_api_teams is not None else {}
+    if scoped_api_teams is not None and team_id is not None and team_id not in scoped_api_teams:
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
 
-    if getattr(settings, "email_auth_enabled", False):
+    if getattr(settings, "email_auth_enabled", False) or resource_scope:
         permission_hidden_sections = await get_hidden_sections_for_user(
             db=db,
             user_email=user_email,
             is_admin=is_admin_user,
             token_teams=token_teams,
             static_hidden=hidden_sections,
+            token_use=token_use,
         )
 
         # Merge permission-based hiding with query-param and static config
@@ -4351,18 +4401,21 @@ async def admin_ui(
     can_manage_roots = await is_unrestricted_platform_admin(request, user, db)
     if not can_manage_roots:
         hidden_sections.add("roots")
+    if a2a_enabled() and "a2a_agent_plugin_bindings" not in hidden_sections and not await _can_show_a2a_bindings(request, db, user):
+        hidden_sections.add("a2a_agent_plugin_bindings")
 
     # --------------------------------------------------------------------------------
     # Get user action permissions for UI button visibility
     # Only check permissions when email auth is enabled (same as section hiding)
     # When email auth is disabled, default to all permissions enabled
     # --------------------------------------------------------------------------------
-    if getattr(settings, "email_auth_enabled", False):
+    if getattr(settings, "email_auth_enabled", False) or resource_scope:
         user_permissions = await get_user_action_permissions(
             db=db,
             user_email=user_email,
             is_admin=is_admin_user,
             token_teams=token_teams,
+            token_use=token_use,
         )
     else:
         # Default to all permissions enabled when email auth is disabled
@@ -4380,6 +4433,8 @@ async def admin_ui(
             team_service = TeamManagementService(db)
             if user_email and "@" in user_email:
                 raw_teams = await team_service.get_user_teams(user_email)
+                if scoped_api_teams is not None:
+                    raw_teams = [team for team in raw_teams if team.id in scoped_api_teams]
 
                 # Batch fetch all data in 2 queries instead of 2N queries (N+1 elimination)
                 team_ids = [str(team.id) for team in raw_teams]
@@ -4408,10 +4463,8 @@ async def admin_ui(
 
     # --------------------------------------------------------------------------------
     # Validate team_id if provided (only when email-based teams are enabled).
-    # Platform admins with unrestricted tokens (is_admin AND token_teams is None)
-    # bypass the membership check. Team-scoped admin tokens can still view any
-    # team for governance. Non-admins get their team filter reset when they
-    # supply a team_id they do not belong to.
+    # Unrestricted platform admins bypass this membership check. Scoped API
+    # and legacy credentials already passed the token-team check above.
     # --------------------------------------------------------------------------------
     selected_team_id = team_id
     admin_viewing_non_member_team = False
@@ -4439,7 +4492,7 @@ async def admin_ui(
     # If the method signature doesn't accept team_id, fall back to calling it without
     # and then (optionally) filter the returned results.
     # --------------------------------------------------------------------------------
-    async def _call_list_with_team_support(method, *args, **kwargs):
+    async def _call_list_with_team_support(method: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """
         Attempt to call a method with an optional `team_id` parameter.
 
@@ -4586,7 +4639,7 @@ async def admin_ui(
     raw_tools = []
     if "tools" not in hidden_sections:
         try:
-            raw_tools = await _call_list_with_team_support(tool_service.list_tools, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_tools = await _call_list_with_team_support(tool_service.list_tools, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             if isinstance(raw_tools, tuple):
                 raw_tools = raw_tools[0]
         except Exception as e:
@@ -4595,7 +4648,7 @@ async def admin_ui(
     raw_servers = []
     if "servers" not in hidden_sections:
         try:
-            raw_servers = await _call_list_with_team_support(server_service.list_servers, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_servers = await _call_list_with_team_support(server_service.list_servers, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(raw_servers, tuple):
                 raw_servers = raw_servers[0]
@@ -4605,7 +4658,7 @@ async def admin_ui(
     raw_resources = []
     if "resources" not in hidden_sections:
         try:
-            raw_resources = await _call_list_with_team_support(resource_service.list_resources, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_resources = await _call_list_with_team_support(resource_service.list_resources, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             if isinstance(raw_resources, tuple):
                 raw_resources = raw_resources[0]
         except Exception as e:
@@ -4614,7 +4667,7 @@ async def admin_ui(
     raw_prompts = []
     if "prompts" not in hidden_sections:
         try:
-            raw_prompts = await _call_list_with_team_support(prompt_service.list_prompts, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_prompts = await _call_list_with_team_support(prompt_service.list_prompts, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(raw_prompts, tuple):
                 raw_prompts = raw_prompts[0]
@@ -4624,7 +4677,7 @@ async def admin_ui(
     gateways_raw = []
     if "gateways" not in hidden_sections:
         try:
-            gateways_raw = await _call_list_with_team_support(gateway_service.list_gateways, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            gateways_raw = await _call_list_with_team_support(gateway_service.list_gateways, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(gateways_raw, tuple):
                 gateways_raw = gateways_raw[0]
@@ -4708,11 +4761,11 @@ async def admin_ui(
     # Load A2A agents if enabled
     a2a_agents = []
     if "agents" not in hidden_sections and a2a_service and settings.mcpgateway_a2a_enabled:
-        a2a_agents_raw = await a2a_service.list_agents_for_user(
-            db,
-            user_info=user_email,
-            include_inactive=include_inactive,
-        )
+        if scoped_api_teams is not None:
+            a2a_result = await a2a_service.list_agents(db, user_email=user_email, include_inactive=include_inactive, limit=100, token_teams=scoped_api_teams)
+            a2a_agents_raw = a2a_result[0] if isinstance(a2a_result, tuple) else []
+        else:
+            a2a_agents_raw = await a2a_service.list_agents_for_user(db, user_info={"email": user_email}, include_inactive=include_inactive)
         a2a_agents = [agent.model_dump(by_alias=True) for agent in a2a_agents_raw]
         a2a_agents = _to_dict_and_filter(a2a_agents) if isinstance(a2a_agents, (list, tuple)) else a2a_agents
 
@@ -4793,6 +4846,42 @@ async def admin_ui(
         },
     )
 
+    cookie_action = ui_visibility_config.get("cookie_action")
+    if cookie_action:
+        scope_root_path = _resolve_root_path(request)
+        ui_cookie_path = f"{scope_root_path}/admin" if scope_root_path else "/admin"
+        use_secure = (settings.environment == "production") or settings.secure_cookies
+        samesite = settings.cookie_samesite
+        if cookie_action == "set":
+            response.set_cookie(
+                key=UI_HIDE_SECTIONS_COOKIE_NAME,
+                value=ui_visibility_config.get("cookie_value", ""),
+                max_age=UI_HIDE_SECTIONS_COOKIE_MAX_AGE,
+                path=ui_cookie_path,
+                httponly=True,
+                secure=use_secure,
+                samesite=samesite,
+            )
+        elif cookie_action == "delete":
+            response.delete_cookie(
+                key=UI_HIDE_SECTIONS_COOKIE_NAME,
+                path=ui_cookie_path,
+                secure=use_secure,
+                httponly=True,
+                samesite=samesite,
+            )
+
+    # Session tokens resolve team scope from the database.
+    if scoped_api_teams is not None:
+        if not get_auth_bearer_token_from_request(request):
+            cookie_token = get_request_cookie_token(request)
+            payload = get_cached_verified_jwt_payload(request, cookie_token) if cookie_token else None
+            if payload is not None:
+                binding = await resolve_jwt_csrf_binding(payload, user_email)
+                if binding is not None:
+                    _set_admin_csrf_cookie(request, response, user_id=binding[0], session_id=binding[1])
+        return response
+
     csrf_user_id: str | None = None
     csrf_session_id: str | None = None
     try:
@@ -4821,7 +4910,7 @@ async def admin_ui(
         # Fall back to the current jwt_token cookie payload before refreshing it,
         # but only reuse cookie metadata after confirming it matches this user.
         existing_payload: dict[str, Any] | None = None
-        jwt_cookie = request.cookies.get("jwt_token")
+        jwt_cookie = get_request_cookie_token(request)
         if isinstance(jwt_cookie, str) and jwt_cookie:
             try:
                 existing_payload = await verify_jwt_token_cached(jwt_cookie, request)
@@ -4891,31 +4980,6 @@ async def admin_ui(
         LOGGER.exception("Failed to initialize admin browser session for user %s", get_user_email(user))
         raise HTTPException(status_code=500, detail="Unable to initialize admin session") from e
 
-    cookie_action = ui_visibility_config.get("cookie_action")
-    if cookie_action:
-        scope_root_path = _resolve_root_path(request)
-        ui_cookie_path = f"{scope_root_path}/admin" if scope_root_path else "/admin"
-        use_secure = (settings.environment == "production") or settings.secure_cookies
-        samesite = settings.cookie_samesite
-        if cookie_action == "set":
-            response.set_cookie(
-                key=UI_HIDE_SECTIONS_COOKIE_NAME,
-                value=ui_visibility_config.get("cookie_value", ""),
-                max_age=UI_HIDE_SECTIONS_COOKIE_MAX_AGE,
-                path=ui_cookie_path,
-                httponly=True,
-                secure=use_secure,
-                samesite=samesite,
-            )
-        elif cookie_action == "delete":
-            response.delete_cookie(
-                key=UI_HIDE_SECTIONS_COOKIE_NAME,
-                path=ui_cookie_path,
-                secure=use_secure,
-                httponly=True,
-                samesite=samesite,
-            )
-
     _set_admin_csrf_cookie(request, response, user_id=csrf_user_id, session_id=csrf_session_id)
     return response
 
@@ -4967,7 +5031,7 @@ async def admin_login_page(request: Request) -> Response:
     # intentionally (e.g. admin_required, account_disabled).
     clear_invalid_cookies = False
     if not request.query_params.get("error"):
-        jwt_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+        jwt_token = get_request_cookie_token(request)
         if jwt_token:
             try:
                 # First-Party
@@ -4975,20 +5039,21 @@ async def admin_login_page(request: Request) -> Response:
 
                 auth_user = await validate_token_user(request, jwt_token)
                 token_teams = getattr(request.state, "token_teams", None)
+                token_use = getattr(request.state, "token_use", None)
 
                 # Preserve public-only denial invariant — same as AdminAuthMiddleware
                 if token_teams is not None and len(token_teams) == 0:
                     pass  # Render login page; do not redirect to /admin
-                elif auth_user.is_admin:
+                elif auth_user.is_admin and (token_teams is None or token_use == "session"):
                     return RedirectResponse(url=f"{root_path}/admin", status_code=303)
                 else:
-                    # Non-admin with valid token: check RBAC admin permission
                     with SessionLocal() as db:
                         permission_service = PermissionService(db)
                         has_admin_access = await permission_service.has_admin_permission(
                             auth_user.email,
                             team_id=None,
                             token_teams=token_teams,
+                            token_use=token_use,
                         )
                         if has_admin_access:
                             return RedirectResponse(url=f"{root_path}/admin", status_code=303)
@@ -7030,7 +7095,7 @@ async def _require_team_owner_or_admin(team_id: str, user: dict, db: Session) ->
         HTTPException: If the caller has neither authority.
     """
     user_email = get_user_email(user)
-    is_admin = await PermissionService(db).check_platform_admin_permission(user_email, token_teams=user.get("token_teams"))
+    is_admin = await PermissionService(db).check_platform_admin_permission(user_email, token_teams=user.get("token_teams"), token_use=user.get("token_use"))
     if not is_admin and await TeamManagementService(db).get_user_role_in_team(user_email, team_id) != "owner":
         raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
     return is_admin
@@ -8754,6 +8819,8 @@ async def admin_search_users(
     Returns:
         JSONResponse: Dictionary containing list of matching users and count
     """
+    if restricted_platform_permission("admin.user_management", user.get("token_teams"), user.get("token_use")):
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
     search_query = _normalize_search_query(q)
     if not settings.email_auth_enabled:
         return _build_search_response(entity_key="users", entity_type="users", items=[], query=search_query, tags="", tag_groups=[])
@@ -11923,13 +11990,17 @@ async def admin_a2a_partial_html(
     for p in a2a_agents_db:
         p.team = team_map.get(p.team_id) if p.team_id else None
 
+    # Batch-fetch stored card versions so the list view does not fall through
+    # to card_version=null when an agent has a stored card.
+    card_version_map = a2a_service.batch_get_card_versions(db, [a.id for a in a2a_agents_db])
+
     # Batch convert to Pydantic models using a2a service
     # This eliminates the N+1 query problem from calling get_a2a_details() in a loop
     a2a_agents_pydantic = []
     failed_count = 0
     for a in a2a_agents_db:
         try:
-            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False))
+            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False, card_version_map=card_version_map))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert a2a agent {getattr(a, 'id', 'unknown')} ({getattr(a, 'name', 'unknown')}): {e}")
@@ -12795,6 +12866,7 @@ async def admin_add_tool(
             owner_email=user_email,
             visibility=visibility,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(
             content={"message": "Tool registered successfully!", "success": True},
@@ -12952,6 +13024,7 @@ async def admin_edit_tool(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(content={"message": "Edit tool successfully", "success": True}, status_code=200)
     except HTTPException:
@@ -18174,7 +18247,6 @@ async def get_plugins_partial(request: Request, db: Session = Depends(get_db), u
 
 
 @admin_router.get("/a2a/plugin-bindings/partial")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def get_a2a_plugin_bindings_partial(
     request: Request,
     team_id: Optional[str] = None,
@@ -18197,9 +18269,12 @@ async def get_a2a_plugin_bindings_partial(
     """
     raise_if_a2a_disabled()
     LOGGER.debug(f"User {get_user_email(user)} requested A2A plugin bindings partial")
+    allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+    if allowed_teams == set():
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
 
     try:
-        return await _render_a2a_plugin_bindings_partial(request, db, team_id=team_id)
+        return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id)
 
     except Exception as e:
         LOGGER.error(f"Error rendering A2A plugin bindings partial: {e}")
@@ -18212,22 +18287,72 @@ async def get_a2a_plugin_bindings_partial(
         return HTMLResponse(content=error_html, status_code=500)
 
 
-async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, team_id: Optional[str] = None) -> HTMLResponse:
-    """Build and return the A2A agent plugin bindings partial template."""
+async def _can_show_a2a_bindings(request: Request, db: Session, user: dict[str, Any]) -> bool:
+    """Check for one authorized team before showing the binding tab."""
+    teams = a2a_binding_team_scope(user)
+    if teams is None:
+        return await check_admin_a2a_binding_permission(user, None, db=db, request=request)
+    for team_id in sorted(teams):
+        if await check_admin_a2a_binding_permission(user, team_id, db=db, request=request):
+            return True
+    return False
+
+
+async def _authorized_a2a_binding_teams(request: Request, db: Session, user: dict[str, Any], team_id: Optional[str] = None) -> Optional[set[str]]:
+    """Return teams where the caller has the Admin UI binding permission.
+
+    Args:
+        request: Authenticated Admin UI request.
+        db: Database session.
+        user: Verified permission context.
+        team_id: Selected team ID, or None for all eligible teams.
+
+    Returns:
+        None for unrestricted authority, or the set of authorized team IDs.
+    """
+    teams = a2a_binding_team_scope(user)
+    if teams is None:
+        return None if await check_admin_a2a_binding_permission(user, team_id, db=db, request=request) else set()
+    if team_id is not None:
+        teams &= {team_id}
+    return {team for team in sorted(teams) if await check_admin_a2a_binding_permission(user, team, db=db, request=request)}
+
+
+async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, user: dict[str, Any], allowed_teams: Optional[set[str]], team_id: Optional[str] = None) -> HTMLResponse:
+    """Render the authorized binding rows and form choices.
+
+    Args:
+        request: Authenticated Admin UI request.
+        db: Database session.
+        user: Verified permission context.
+        allowed_teams: Authorized teams, or None for unrestricted access.
+        team_id: Selected team ID, if present.
+
+    Returns:
+        The rendered Admin UI partial.
+    """
     plugin_service = get_plugin_service()
     await sync_plugin_service_from_runtime(request, plugin_service)
     binding_service = A2AAgentPluginBindingService()
-    bindings, _ = binding_service.list_bindings(db, team_id=team_id)
-    agents = db.query(DbA2AAgent.name).distinct().order_by(DbA2AAgent.name).all()
-    agent_names = [a[0] for a in agents]
-    plugin_ids = [p["name"] for p in plugin_service.get_all_plugins()]
-    teams = db.execute(select(EmailTeam.id, EmailTeam.name).where(EmailTeam.is_active.is_(True))).all()
+    bindings, _ = binding_service.list_bindings(db, team_id=team_id, allowed_teams=allowed_teams)
+    teams_query = select(EmailTeam.id, EmailTeam.name).where(EmailTeam.is_active.is_(True))
+    agent_choices: list[tuple[str, str]] = []
+    if allowed_teams is None:
+        agent_names = list(db.scalars(select(DbA2AAgent.name).distinct().order_by(DbA2AAgent.name)))
+    else:
+        targets = visible_a2a_binding_targets(db, allowed_teams, get_user_email(user))
+        bindings = [binding for binding in bindings if binding.agent_name == "*" or (binding.team_id, binding.agent_name) in targets]
+        agent_names = []
+        agent_choices = sorted(targets, key=lambda target: (target[1], target[0]))
+        teams_query = teams_query.where(EmailTeam.id.in_(allowed_teams))
+    display_fields = {"id", "team_id", "agent_name", "plugin_id", "mode", "priority", "on_error", "created_by"}
     context = {
         "request": request,
-        "bindings": bindings,
+        "bindings": [binding.model_dump(include=display_fields) for binding in bindings],
         "agent_names": agent_names,
-        "plugin_ids": plugin_ids,
-        "teams": teams,
+        "agent_choices": agent_choices,
+        "plugin_ids": sorted({name for plugin in plugin_service.get_all_plugins() if isinstance(name := plugin.get("name"), str) and 1 <= len(name) <= 64}),
+        "teams": db.execute(teams_query.order_by(EmailTeam.name, EmailTeam.id)).all(),
         "selected_team_id": team_id,
         "root_path": _resolve_root_path(request),
     }
@@ -18235,7 +18360,6 @@ async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, tea
 
 
 @admin_router.post("/a2a/plugin-bindings")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def admin_create_a2a_plugin_binding(
     request: Request,
     db: Session = Depends(get_db),
@@ -18248,7 +18372,11 @@ async def admin_create_a2a_plugin_binding(
     raise_if_a2a_disabled()
     try:
         form = await request.form()
-        team_id = form.get("team_id", "")
+        team_value = form.get("team_id")
+        team_id = team_value if isinstance(team_value, str) else ""
+        allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+        if allowed_teams == set():
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         agent_name = form.get("agent_name", "")
         plugin_id = form.get("plugin_id", "")
         mode = form.get("mode", "enforce")
@@ -18297,9 +18425,15 @@ async def admin_create_a2a_plugin_binding(
             )
 
         caller_email = get_user_email(user)
+        if (
+            allowed_teams is not None
+            and binding_request.agent_name != "*"
+            and (team_id, binding_request.agent_name) not in visible_a2a_binding_targets(db, allowed_teams, caller_email, binding_request.agent_name)
+        ):
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         service = A2AAgentPluginBindingService()
         try:
-            service.upsert_binding(
+            saved_binding = service.upsert_binding(
                 db=db,
                 team_id=team_id,
                 agent_name=binding_request.agent_name,
@@ -18317,6 +18451,8 @@ async def admin_create_a2a_plugin_binding(
             )
         db.commit()
 
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error creating A2A plugin binding: {e}")
         return HTMLResponse(
@@ -18324,11 +18460,11 @@ async def admin_create_a2a_plugin_binding(
             status_code=500,
         )
 
-    return await _render_a2a_plugin_bindings_partial(request, db)
+    await invalidate_committed_bindings([saved_binding])
+    return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id if allowed_teams is not None else None)
 
 
 @admin_router.post("/a2a/plugin-bindings/{binding_id}/delete")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def admin_delete_a2a_plugin_binding(
     request: Request,
     binding_id: str,
@@ -18341,6 +18477,9 @@ async def admin_delete_a2a_plugin_binding(
     the refreshed partial.
     """
     raise_if_a2a_disabled()
+    credential_teams = a2a_binding_team_scope(user)
+    team_id = None
+    target = None
     try:
         # Validate that binding_id is a valid UUID
         try:
@@ -18351,25 +18490,37 @@ async def admin_delete_a2a_plugin_binding(
                 status_code=400,
             )
 
-        # Derive team-scoped access from the authenticated user
-        is_admin = user.get("is_admin", False)
-        token_teams = user.get("token_teams")
-        allowed_teams = None if (is_admin and token_teams is None) else set(token_teams or [])
-
         service = A2AAgentPluginBindingService()
-        service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
+        if credential_teams is not None:
+            target = service.get_scoped_binding_target(db, binding_id, credential_teams)
+            if target is None:
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
+            team_id = target.team_id
+        allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+        if allowed_teams == set():
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
+        if target is not None and allowed_teams is not None:
+            deleted_binding = service.delete_scoped_binding(db, target, allowed_teams, get_user_email(user))
+        else:
+            deleted_binding = service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
 
     except A2AAgentPluginBindingNotFoundError as e:
+        if credential_teams is not None:
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from e
         return HTMLResponse(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Not found: {html.escape(str(e))}</div>',
             status_code=404,
         )
     except A2AAgentPluginBindingForbiddenError as e:
+        if credential_teams is not None:
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from e
         return HTMLResponse(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Forbidden: {html.escape(str(e))}</div>',
             status_code=403,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error deleting A2A plugin binding {binding_id}: {e}")
         return HTMLResponse(
@@ -18377,7 +18528,8 @@ async def admin_delete_a2a_plugin_binding(
             status_code=500,
         )
 
-    return await _render_a2a_plugin_bindings_partial(request, db)
+    await invalidate_committed_bindings([deleted_binding])
+    return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id)
 
 
 @admin_router.get("/plugins", response_model=PluginListResponse)

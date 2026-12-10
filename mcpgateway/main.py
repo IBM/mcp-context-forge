@@ -61,7 +61,7 @@ from jsonpath_ng.ext import parse
 from jsonpath_ng.jsonpath import JSONPath
 import orjson
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -74,6 +74,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from mcpgateway import __version__
 from mcpgateway.auth import get_current_user, get_user_team_roles, TokenValidationError, validate_token_user
 from mcpgateway.auth_context import (
+    _has_verified_jwt_payload,
     configuration_export_includes_roots,
     decode_internal_mcp_auth_context,
     encode_internal_mcp_auth_context,
@@ -710,20 +711,26 @@ async def _ensure_rpc_permission(user, db: Session, permission: str, method: str
     # by RBAC. Mirrors _authorize_internal_mcp_request(). This only fires for HMAC-trusted internal
     # requests (the auth context is set on request.state only after the trust gate passes); the
     # public /rpc path and authenticated internal callers (is_authenticated True) fall through.
-    if request is not None:
-        _internal_ctx = get_internal_mcp_auth_context(request)
-        if isinstance(_internal_ctx, dict) and _internal_ctx.get("is_authenticated", True) is False:
-            return
+    internal_context = get_internal_mcp_auth_context(request) if request is not None else None
+    if isinstance(internal_context, dict) and internal_context.get("is_authenticated", True) is False:
+        return
 
-    # Layer 1: Token scope cap
-    if request is not None:
+    permission_user = _build_rpc_permission_user(user, db)
+    token_request = None
+    if request is not None and (isinstance(internal_context, dict) or (permission_user.get("auth_method") != "proxy" and _has_verified_jwt_payload(request))):
+        token_request = request
         scoped = _extract_scoped_permissions(request)
         if scoped is not None and "*" not in scoped and permission not in scoped:
             logger.warning("RPC permission denied (token scope): method=%s, required=%s", method, permission)
             raise JSONRPCError(-32003, _ACCESS_DENIED_MSG, {"method": method})
+        permission_user["token_teams"] = get_token_teams_from_request(request)
+        permission_user["token_use"] = getattr(request.state, "token_use", permission_user.get("token_use"))
 
     if permission == "admin.system_config" and _is_permission_admin_user(user):
-        return
+        if token_request is None and permission_user.get("token_teams") is None:
+            return
+        if token_request is not None and await is_unrestricted_platform_admin(token_request, user, db):
+            return
 
     # Layer 2: RBAC check
     # /rpc payloads never carry a resource with an owning team, so we skip
@@ -737,7 +744,7 @@ async def _ensure_rpc_permission(user, db: Session, permission: str, method: str
         team_id = user.get("team_id")
         if not team_id:
             check_any_team = True
-    checker = PermissionChecker(_build_rpc_permission_user(user, db))
+    checker = PermissionChecker(permission_user)
     if not await checker.has_permission(permission, check_any_team=check_any_team, team_id=team_id):
         logger.warning("RPC permission denied (RBAC): method=%s, required=%s", method, permission)
         raise JSONRPCError(-32003, _ACCESS_DENIED_MSG, {"method": method})
@@ -1301,6 +1308,43 @@ def _restore_default_sighup_handler() -> None:
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
 
+_WITHHELD_CREDENTIAL_SAMPLE_SIZE = 20
+
+
+async def _warn_tools_without_gateway_credentials() -> None:
+    """Log REST tools that get no gateway credential because their owner fails the gateway bind check.
+
+    Each candidate gets the same decision as at invocation time: the gateway must have a credential
+    at stake, and ``ToolService._owner_may_use_gateway_credential`` must deny the tool owner.
+    """
+    # First-Party
+    from mcpgateway.services.tool_service import _gateway_credential_at_stake  # pylint: disable=import-outside-toplevel
+
+    query = (
+        select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
+        .join(DbGateway, DbGateway.id == DbTool.gateway_id)
+        .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
+    )
+    try:
+        with SessionLocal() as db:
+            tool_ids = []
+            for tool_id, owner_email, tool_auth_type, tool_sigv4_config, gateway in db.execute(query).all():
+                inherits_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway.auth_type == "sigv4"
+                if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
+                    continue
+                if not await tool_service._owner_may_use_gateway_credential(db, owner_email, gateway):  # pylint: disable=protected-access
+                    tool_ids.append(tool_id)
+    except SQLAlchemyError:
+        logger.warning("Gateway credential check skipped: database unavailable")
+        return
+    if tool_ids:
+        logger.warning(
+            "%d REST tool(s) get no gateway credential because their owner may not use the gateway. The gateway owner can create them again. Tool ids: %s",
+            len(tool_ids),
+            ", ".join(str(tool_id) for tool_id in tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE]),
+        )
+
+
 def _check_url_scheme_compliance() -> None:
     """Check active gateway, tool, and A2A agent URLs against the configured scheme allowlist.
 
@@ -1744,6 +1788,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         refresh_slugs_on_startup()
 
         await asyncio.to_thread(_check_url_scheme_compliance)
+        if is_primary_worker():
+            await _warn_tools_without_gateway_credentials()
 
         # Initialize experimental dataplane publisher to send config data to redis
         if settings.dataplane_publisher:
@@ -2959,7 +3005,8 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
             if not auth_user_email:
                 return self._error_response(request, root_path, 401, "Authentication required")
 
-            token_teams = getattr(request.state, "token_teams", None)
+            token_teams = getattr(request.state, "token_teams", None) if raw_token else None
+            token_use = getattr(request.state, "token_use", None) if raw_token else None
 
             # Preserve public-only denial invariant.
             if token_teams is not None and len(token_teams) == 0:
@@ -2983,17 +3030,18 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
                 except (ValueError, AttributeError):
                     pass
 
-            validated_team_id = request_team_id if token_teams and request_team_id and request_team_id in token_teams else None
+            validated_team_id = request_team_id if request_team_id and request_team_id in (token_teams or ()) else None
 
             # validate_token_user already returned DB-authoritative is_admin,
             # including platform-admin bootstrap.
-            if not auth_user_is_admin:
+            if not auth_user_is_admin or (token_teams is not None and token_use != "session"):
                 with SessionLocal() as db:
                     permission_service = PermissionService(db)
                     has_admin_access = await permission_service.has_admin_permission(
                         auth_user_email,
                         team_id=validated_team_id,
                         token_teams=token_teams,
+                        token_use=token_use,
                     )
 
                 if not has_admin_access:

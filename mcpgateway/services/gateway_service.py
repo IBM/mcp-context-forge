@@ -55,6 +55,7 @@ import socket
 import ssl
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
@@ -1597,7 +1598,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # First-Party
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
-        if not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None if token_teams is None else list(token_teams)):
+        if token_teams is not None or not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None):
             raise PermissionError("Filesystem client certificate and key paths require platform administrator privileges. Supply inline PEM instead.")
 
     @staticmethod
@@ -7389,6 +7390,20 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         previous_owner = gateway.owner_email
         previous_team = gateway.team_id
 
+        # Security: a REST tool moves only when its owner could use the gateway credentials before the
+        # transfer. A REST tool that another user bound keeps its owner, so it cannot gain the credentials
+        # of the new owner. Only REST tools receive gateway credentials at their own URL, so other tools
+        # always move. The ownership lookups commit and release the row lock, so the lock is taken again
+        # and the gateway must be unchanged before the validation and the writes.
+        previous_gateway = SimpleNamespace(owner_email=previous_owner, team_id=previous_team, visibility=gateway.visibility)
+        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
+        rest_tools = [tool for tool in tools if tool.integration_type == "REST"]
+        owners_allowed = {owner: await self.tool_service._owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in {tool.owner_email for tool in rest_tools}}  # pylint: disable=protected-access
+        tools_kept = [tool.id for tool in rest_tools if not owners_allowed[tool.owner_email]]
+        db.refresh(gateway, with_for_update=True)
+        if (gateway.owner_email, gateway.team_id, gateway.visibility) != (previous_owner, previous_team, previous_gateway.visibility):
+            raise PublicValidationError("The gateway changed during the transfer. Try again.")
+
         # For team-visibility gateways, validate team membership
         effective_team_id = target_team_id or gateway.team_id
         if gateway.visibility == "team" and effective_team_id:
@@ -7425,9 +7440,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if target_team_id:
             _apply_team_transfer(gateway)
 
-        # Update linked tools
-        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
         for tool in tools:
+            if tool.id in tools_kept:
+                continue
             tool.owner_email = target_owner_email
             if target_team_id:
                 _apply_team_transfer(tool)
@@ -7452,6 +7467,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         cache = _get_registry_cache()
         await cache.invalidate_gateways()
         await cache.invalidate_tools()
+        await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
         await cache.invalidate_resources()
         await cache.invalidate_prompts()
 
@@ -7468,6 +7484,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 "new_owner": target_owner_email,
                 "previous_team": previous_team,
                 "new_team": target_team_id or gateway.team_id,
+                "tools_kept": tools_kept,
             },
         )
 

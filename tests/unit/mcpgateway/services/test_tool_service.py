@@ -1073,10 +1073,11 @@ class TestToolService:
         )
 
         # Should raise ToolError due to missing slug on NoneType
-        with pytest.raises(ToolError) as exc_info:
-            await tool_service.register_tool(test_db, tool_create)
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind, pytest.raises(ToolError) as exc_info:
+            await tool_service.register_tool(test_db, tool_create, created_by="owner@example.com", token_teams=["team-a"])
             # The service wraps exceptions, so check the message
             assert "Failed to register tool" in str(exc_info.value)
+        bind.assert_awaited_once_with(test_db, "1", "owner@example.com", ["team-a"], require_sigv4=False)
 
     @pytest.mark.asyncio
     async def test_register_tool_ignores_nested_team_and_owner(self, tool_service, test_db):
@@ -2045,8 +2046,10 @@ class TestToolService:
             description="An updated test tool",
         )
 
-        # Call method
-        result = await tool_service.update_tool(test_db, 1, tool_update)
+        # Call method; the URL change runs the gateway bind check
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind:
+            result = await tool_service.update_tool(test_db, 1, tool_update, modified_by="editor@example.com")
+        bind.assert_awaited_once_with(test_db, "1", "editor@example.com", None, require_sigv4=False)
 
         # Verify DB operations
         test_db.get.assert_called_once_with(DbTool, 1)
@@ -2169,6 +2172,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_extra_fields(self, tool_service, mock_tool, test_db):
         """Test updating extra fields in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2191,6 +2195,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2217,6 +2222,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_bearer_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2238,6 +2244,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_empty_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -10755,6 +10762,7 @@ class TestToolServiceBulkImport:
         lookup_cache = SimpleNamespace(invalidate=AsyncMock())
 
         with (
+            patch.object(service, "_require_gateway_bind_access", new=AsyncMock()) as bind,
             patch.object(service, "_process_tool_chunk", return_value={"created": 1, "updated": 0, "skipped": 0, "failed": 0, "errors": []}),
             patch("mcpgateway.services.tool_service._get_registry_cache", return_value=registry_cache),
             patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=lookup_cache),
@@ -10770,6 +10778,8 @@ class TestToolServiceBulkImport:
             )
 
         assert result["created"] == 1
+        bind.assert_awaited_once()
+        assert bind.await_args.args[1:] == ("gw-1", "creator@example.com", None)
         registry_cache.invalidate_tools.assert_awaited_once()
         lookup_cache.invalidate.assert_has_awaits(
             [
@@ -11000,6 +11010,7 @@ class TestToolServiceBulkImport:
         existing_tool = SimpleNamespace(
             name=tool.name,
             integration_type="REST",
+            gateway_id=None,
             team_id="owner-team",
             url="https://old",
             headers={},

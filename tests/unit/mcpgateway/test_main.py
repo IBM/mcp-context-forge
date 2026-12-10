@@ -4945,6 +4945,43 @@ class TestA2AAgentEndpoints:
         mock_service.get_agent.assert_called_once()
 
     @patch("mcpgateway.main.a2a_service")
+    def test_list_and_get_a2a_agents_include_card_version(self, mock_service, test_client, auth_headers):
+        """GET /a2a and GET /a2a/{id} serialize card_version as cardVersion."""
+        # First-Party
+        from mcpgateway.schemas import A2AAgentRead
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        agent = A2AAgentRead.model_validate(
+            {
+                "id": "agent-1",
+                "name": "agent-1",
+                "slug": "agent-1",
+                "description": "Test agent",
+                "endpoint_url": "https://example.com/agent",
+                "agent_type": "generic",
+                "protocol_version": PROTOCOL_VERSION,
+                "capabilities": {},
+                "config": {},
+                "enabled": True,
+                "reachable": True,
+                "created_at": now,
+                "updated_at": now,
+                "last_interaction": None,
+                "card_version": 3,
+            }
+        )
+        mock_service.list_agents = AsyncMock(return_value=([agent], None))
+        mock_service.get_agent = AsyncMock(return_value=agent)
+
+        listed = test_client.get("/a2a", headers=auth_headers)
+        assert listed.status_code == 200
+        assert listed.json()[0]["cardVersion"] == 3
+
+        got = test_client.get("/a2a/agent-1", headers=auth_headers)
+        assert got.status_code == 200
+        assert got.json()["cardVersion"] == 3
+
+    @patch("mcpgateway.main.a2a_service")
     def test_create_a2a_agent(self, mock_service, test_client, auth_headers):
         """Test creating A2A agent."""
         mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
