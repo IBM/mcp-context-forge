@@ -17727,6 +17727,36 @@ async def test_admin_create_grpc_service_error_handlers(monkeypatch, mock_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,method,extra",
+    [
+        (admin_get_grpc_service, "get_service", {}),
+        (admin_set_grpc_service_state, "set_service_state", {"activate": False}),
+        (admin_delete_grpc_service, "delete_service", {}),
+        (admin_reflect_grpc_service, "reflect_service", {}),
+        (admin_get_grpc_methods, "get_service_methods", {}),
+    ],
+)
+async def test_admin_grpc_permission_error_is_generic(monkeypatch, mock_db, endpoint, method, extra):
+    """Translate service authorization failures to 403 without exposing the underlying detail."""
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: (user["email"], ["team-a"]))
+    denied = AsyncMock(side_effect=PermissionError("private service detail"))
+    monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", SimpleNamespace(**{method: denied}))
+    request = MagicMock(spec=Request)
+    user = {"email": "user@example.com", "db": mock_db}
+    with pytest.raises(HTTPException) as excinfo:
+        await endpoint(service_id="svc-1", request=request, db=mock_db, user=user, **extra)
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.detail == "Access denied"
+    assert isinstance(excinfo.value.__cause__, PermissionError)
+    denied.assert_awaited_once()
+    assert denied.await_args.kwargs["user_email"] == user["email"]
+    assert denied.await_args.kwargs["token_teams"] == ["team-a"]
+
+
+@pytest.mark.asyncio
 async def test_admin_get_grpc_service_not_found(monkeypatch, mock_db):
     """Cover GrpcServiceNotFoundError translation in admin_get_grpc_service."""
     # First-Party

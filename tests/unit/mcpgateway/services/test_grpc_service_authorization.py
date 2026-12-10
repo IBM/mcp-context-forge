@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 # Third-Party
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import Session
 
 # First-Party
@@ -23,6 +23,7 @@ from mcpgateway.db import Role, UserRole
 from mcpgateway.schemas import GrpcServiceCreate, GrpcServiceUpdate
 from mcpgateway.services.grpc_service import GrpcService, GrpcServiceNotFoundError
 from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.utils.grpc_validation import GrpcServiceError
 
 
 @pytest.fixture
@@ -208,10 +209,51 @@ async def test_metadata_can_be_replaced_and_cleared(grpc_world):
 
 async def test_invalid_target_does_not_change_storage(grpc_world):
     """Validate the new target before changing the service."""
-    # First-Party
-    from mcpgateway.utils.grpc_validation import GrpcServiceError
-
     db, service, user = grpc_world
     with pytest.raises(GrpcServiceError):
         await service.update_service(db, "service-a", GrpcServiceUpdate(target="unix:/tmp/grpc.sock"), user_email=user["email"], token_teams=["team-a"], user_context=user)
     assert db.get(DbGrpcService, "service-a").target == "93.184.215.14:443"
+
+
+@pytest.mark.parametrize("context", [None, {"email": "b@example.com"}])
+async def test_visible_service_requires_matching_caller_context(grpc_world, context):
+    """Reject absent or mismatched permission contexts before changing a visible service."""
+    db, service, user = grpc_world
+    with pytest.raises(PermissionError):
+        await service.update_service(db, "service-a", GrpcServiceUpdate(description="denied"), user_email=user["email"], token_teams=["team-a"], user_context=context)
+    unchanged = db.get(DbGrpcService, "service-a")
+    assert unchanged.description is None
+    assert unchanged.version == 1
+
+
+async def test_public_only_scope_cannot_create_team_service(grpc_world):
+    """Reject team placement even when the session's DB role grants management permission."""
+    db, service, user = grpc_world
+    body = GrpcServiceCreate(name="denied-service", target="93.184.215.14:443", team_id="team-a", reflection_enabled=False)
+    with pytest.raises(PermissionError):
+        await service.register_service(db, body, user_email=user["email"], token_teams=[], user_context=user)
+    assert db.execute(select(DbGrpcService).where(DbGrpcService.name == body.name)).scalar_one_or_none() is None
+
+
+async def test_revoked_membership_cannot_create_team_service(grpc_world):
+    """Reject stale team scope when the caller's membership no longer exists."""
+    db, service, user = grpc_world
+    db.execute(delete(EmailTeamMember).where(EmailTeamMember.user_email == user["email"]))
+    db.commit()
+    body = GrpcServiceCreate(name="denied-service", target="93.184.215.14:443", team_id="team-a", reflection_enabled=False)
+    with pytest.raises(PermissionError):
+        await service.register_service(db, body, user_email=user["email"], token_teams=["team-a"], user_context=user)
+    assert db.execute(select(DbGrpcService).where(DbGrpcService.name == body.name)).scalar_one_or_none() is None
+
+
+@pytest.mark.parametrize("update", [{"grpc_metadata": None}, {"grpc_metadata": {"unknown-header": "*****"}}, {"tls_cert_path": "/tmp/untrusted-grpc.pem"}, {"tls_key_path": "/tmp/untrusted-grpc.key"}])
+async def test_invalid_configuration_preserves_service(grpc_world, update):
+    """Reject invalid metadata and TLS paths without changing stored configuration."""
+    db, service, user = grpc_world
+    with pytest.raises(GrpcServiceError):
+        await service.update_service(db, "service-a", GrpcServiceUpdate(**update), user_email=user["email"], token_teams=["team-a"], user_context=user)
+    unchanged = db.get(DbGrpcService, "service-a")
+    assert unchanged.grpc_metadata == {"authorization": "lab-value"}
+    assert unchanged.tls_cert_path is None
+    assert unchanged.tls_key_path is None
+    assert unchanged.version == 1
