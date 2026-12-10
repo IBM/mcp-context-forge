@@ -876,7 +876,7 @@ clean:
 
 .PHONY: smoketest test-e2e test-mcp-cli test-mcp-protocol-e2e test-mcp-rbac test-mcp-plugin-parity \
 	test-mcp-session-isolation-load test-e2e-sso test-oauth-status-live \
-	test-private-key-jwt-live test-sigv4-live \
+	test-private-key-jwt-live test-sigv4-live test-dns-pinning-live \
 	test-live-gateway test test-verbose test-profile coverage test-docs pytest-examples \
 	test-curl htmlcov doctest doctest-verbose doctest-coverage doctest-check test-db-perf \
 	test-db-perf-verbose dev-query-log query-log-tail query-log-analyze query-log-clear \
@@ -982,6 +982,15 @@ test-sigv4-live: uv  ## Black-box test for AWS SigV4 (auth_type=sigv4) gateways 
 	@LIVE_GATEWAY_REQUIRED=1 $(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_sigv4_gateway_e2e.py -v -s --tb=short \
 		|| { echo "❌ SigV4 live tests failed!"; exit 1; }
 	@echo "✅ SigV4 live tests passed!"
+
+# help: test-dns-pinning-live  - Black-box regression for outbound DNS pinning (no Docker stack required; spins up an isolated gateway)
+test-dns-pinning-live: uv  ## Black-box regression for outbound DNS pinning — spins up an isolated gateway subprocess with SSRF on
+	@echo "🧪 Running DNS pinning live tests (self-contained; no Docker required)..."
+	@echo "   The tests boot their own ephemeral gateway subprocess with SSRF_PROTECTION_ENABLED=true."
+	@echo "   Each test verifies that 169.254.169.254 (metadata) is blocked and localhost upstreams succeed."
+	@$(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_dns_pinning_live.py -v -s --tb=short \
+		|| { echo "❌ DNS pinning live tests failed!"; exit 1; }
+	@echo "✅ DNS pinning live tests passed!"
 
 test-e2e-sso: uv  ## E2E tests requiring a live Keycloak SSO identity provider
 	@echo "🔐 Running SSO-dependent E2E tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
