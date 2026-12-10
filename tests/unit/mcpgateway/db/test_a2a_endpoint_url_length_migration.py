@@ -19,7 +19,7 @@ import sqlalchemy as sa
 
 MODULE_NAME = "mcpgateway.alembic.versions.c3d4e5f6a7b8_widen_a2a_agent_endpoint_url"
 REVISION = "c3d4e5f6a7b8"  # pragma: allowlist secret
-DOWN_REVISION = "b7e291a4c630"  # pragma: allowlist secret
+DOWN_REVISION = "8edbbca3e19d"  # pragma: allowlist secret
 ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
 OLD_URL = "https://example.com/" + "a" * (767 - len("https://example.com/"))
 

@@ -63,7 +63,7 @@ from mcpgateway.common.oauth import (
     SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
     SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
 )
-from mcpgateway.common.validators import SecurityValidator, validate_core_url
+from mcpgateway.common.validators import SecurityValidator, validate_a2a_endpoint_url, validate_core_url
 from mcpgateway.config import settings
 from mcpgateway.utils.base_models import BaseModelWithConfigDict
 from mcpgateway.utils.cel_runner import CelError, check_expression, evaluate_expression, MAX_EXPRESSION_LENGTH
@@ -6763,7 +6763,7 @@ class A2AAgentCreate(BaseModel):
         Returns:
             str: Value if validated as safe
         """
-        return validate_core_url(v, "Agent endpoint URL")
+        return validate_a2a_endpoint_url(v)
 
     @field_validator("description")
     @classmethod
@@ -7132,7 +7132,7 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
         Returns:
             str: Value if validated as safe
         """
-        return validate_core_url(v, "Agent endpoint URL")
+        return validate_a2a_endpoint_url(v)
 
     @field_validator("description")
     @classmethod

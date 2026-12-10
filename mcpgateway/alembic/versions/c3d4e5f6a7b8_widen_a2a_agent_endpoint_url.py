@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 Widen a2a_agents.endpoint_url to the length the URL validator accepts.
 
 Revision ID: c3d4e5f6a7b8
-Revises: b7e291a4c630
+Revises: 8edbbca3e19d
 """
 
 # Third-Party
@@ -14,7 +14,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "c3d4e5f6a7b8"  # pragma: allowlist secret
-down_revision = "b7e291a4c630"  # pragma: allowlist secret
+down_revision = "8edbbca3e19d"  # pragma: allowlist secret
 branch_labels = None
 depends_on = None
 
