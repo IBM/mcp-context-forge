@@ -5222,8 +5222,8 @@ class A2AAgentService(BaseService):
         Returns:
             Map from stored task state to task count. A state without tasks has no key.
         """
-        rows = db.query(A2ATask.state, func.count(A2ATask.id)).filter(A2ATask.a2a_agent_id == agent_id).group_by(A2ATask.state).all()
-        return {state: count for state, count in rows}
+        rows = db.query(A2ATask.state, func.count(A2ATask.id)).filter(A2ATask.a2a_agent_id == agent_id).group_by(A2ATask.state).all()  # pylint: disable=not-callable
+        return dict(rows)
 
     async def check_agent_manage_access(
         self,
