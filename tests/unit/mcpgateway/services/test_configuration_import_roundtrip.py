@@ -795,6 +795,46 @@ async def test_full_and_selected_portable_references(registry, importer, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_rest_passthrough_settings_survive_export_and_import(registry, importer, tmp_path):
+    """Keep REST passthrough settings through full and selective export and a fresh import."""
+    passthrough = {
+        "query_mapping": {"q": "query"},
+        "header_mapping": {"trace": "X-Trace-Id"},
+        "timeout_ms": 7000,
+        "expose_passthrough": False,
+        "allowlist": ["localhost"],
+        "plugin_chain_pre": ["deny_filter"],
+        "plugin_chain_post": ["response_shape"],
+    }
+    await importer.import_configuration(registry, envelope(tools=[tool("passthrough")]), imported_by=ACTOR)
+    row = registry.scalars(select(Tool)).one()
+    for field, value in passthrough.items():
+        setattr(row, field, value)
+    registry.commit()
+
+    exporter = ExportService()
+    full = await exporter.export_configuration(registry, include_types=["tools"])
+    selective = await exporter.export_selective(registry, {"tools": [row.id]})
+    for sequence, data in enumerate((full, selective)):
+        [exported] = data["entities"]["tools"]
+        assert {field: exported.get(field) for field in passthrough} == passthrough
+        dest_engine = create_engine(f"sqlite:///{tmp_path / f'passthrough-{sequence}.db'}")
+        Base.metadata.create_all(dest_engine)
+        with Session(dest_engine) as destination:
+            destination.add(EmailUser(email=ACTOR, password_hash="unused", full_name="Importer"))
+            destination.flush()
+            destination.add(EmailTeam(id="new-personal", name="Personal", slug="personal", created_by=ACTOR, is_personal=True))
+            destination.flush()
+            destination.add(EmailTeamMember(team_id="new-personal", user_email=ACTOR, role="owner"))
+            destination.commit()
+            status = await importer.import_configuration(destination, data, imported_by=ACTOR)
+            assert status.created_entities == 1 and not status.errors
+            restored = destination.scalars(select(Tool)).one()
+            assert {field: getattr(restored, field) for field in passthrough} == passthrough
+        dest_engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("selective", [False, True])
 @pytest.mark.parametrize("visibility", ["private", "disabled"])
 async def test_filtered_export_preserves_existing_tool_bindings(registry, importer, selective, visibility):
