@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 # First-Party
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
-from mcpgateway.services.openapi_service import fetch_and_extract_schemas
+from mcpgateway.services.openapi_service import fetch_and_extract_schemas, wrap_non_object_body
 from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.safe_jsonschema import warn_unprovable_patterns
 
@@ -113,6 +113,7 @@ async def generate_schemas_from_openapi(
             status_code=500,
         )
 
+    input_schema, body_argument = wrap_non_object_body(input_schema, body.request_type)
     warn_unprovable_patterns(input_schema, source=f"openapi:{spec_url}")
     warn_unprovable_patterns(output_schema, source=f"openapi:{spec_url}")
 
@@ -122,6 +123,7 @@ async def generate_schemas_from_openapi(
             "success": True,
             "input_schema": input_schema,
             "output_schema": output_schema,
+            "body_argument": body_argument,
             "spec_url": spec_url,
         },
         status_code=200,

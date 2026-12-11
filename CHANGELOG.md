@@ -51,6 +51,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Fixed
+
+- **REST tools could not send a JSON body that is not an object** ([#7783](https://github.com/IBM/mcp-context-forge/issues/7783)) - MCP tool arguments are always a JSON object, and REST invocation always sent that object as the body. An API that expects an array or another value as the whole body could not be called. OpenAPI schema generation copied such a request body into `input_schema` unchanged, which gave a tool that MCP clients cannot call. New optional tool field `body_argument` names an input property whose value is the whole JSON body. Path arguments still fill the URL and `header_mapping` arguments still go to headers. Any other argument fails the call before the upstream request. Registration rejects the field for `GET` tools, for form or multipart bodies, and together with `query_mapping`. An update that makes the field invalid fails. Schema generation from OpenAPI now puts a non-object body into a required `body` property and returns `body_argument`. Alembic revision `d7a2fb050215` adds `tools.body_argument`. Its downgrade disables each tool that has a body argument, because older code sends a wrong body for it.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
