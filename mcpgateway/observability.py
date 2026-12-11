@@ -1310,11 +1310,17 @@ def _should_trace_request_path(path: str) -> bool:
     return False
 
 
+# Liveness and readiness probes. Neither FastAPI nor the gateway traces them.
+_UNTRACED_PROBE_PATHS = frozenset({"/health", "/healthz", "/ready"})
+
+
 def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
     """Return whether OpenTelemetryRequestMiddleware creates the server span for the request.
 
     FastAPI native tracing calls this predicate as ``TelemetryConfig["exclude"]``. FastAPI skips
     its own server span when the predicate returns ``True``, so each request gets 1 server span.
+    Probe paths (``/health``, ``/healthz``, ``/ready``) also return ``True``: the gateway
+    middleware does not trace them either, so a probe produces no span at all.
 
     Args:
         scope: ASGI connection scope.
@@ -1331,6 +1337,9 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
         ...     gateway_owns_request_span({"type": "http", "path": "/tools/abc"})
         False
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/health"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
         ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
         False
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
@@ -1340,7 +1349,10 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
 
     if scope.get("type") != "http" or not otel_tracing_enabled():
         return False
-    return _should_trace_request_path(str(scope.get("path", "") or ""))
+    path = str(scope.get("path", "") or "")
+    if path in _UNTRACED_PROBE_PATHS:
+        return True
+    return _should_trace_request_path(path)
 
 
 FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"exclude": gateway_owns_request_span}
