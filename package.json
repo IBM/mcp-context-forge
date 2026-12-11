@@ -6,7 +6,7 @@
         "@tailwindcss/postcss": "^4.0.0",
         "@vitest/coverage-istanbul": "^4.1.12",
         "@vitest/ui": "^4.1.12",
-        "cssnano": "^7.0.2",
+        "cssnano": "^10.1.1",
         "esbuild": "^0.28.1",
         "eslint": "^9.39.3",
         "eslint-config-prettier": "^10.1.8",
