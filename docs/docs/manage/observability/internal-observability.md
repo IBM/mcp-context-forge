@@ -395,6 +395,7 @@ Tune which paths are traced:
 
 ```bash
 # Limit tracing to MCP/A2A endpoints (default include list)
+# A2A management and task routes are excluded; only the invocation and jsonrpc routes are traced by default.
 OBSERVABILITY_INCLUDE_PATHS=["^/rpc/?$","^/sse$","^/message$","^/mcp(?:/|$)","^/servers/[^/]+/mcp/?$","^/servers/[^/]+/sse$","^/servers/[^/]+/message$","^/a2a/invoke/?$","^/a2a/[^/]+/invoke/?$","^/a2a/[^/]+/jsonrpc/?$","^/v1/a2a/invoke/?$","^/v1/a2a/[^/]+/invoke/?$","^/v1/a2a/[^/]+/jsonrpc/?$"]
 
 # Trace all endpoints (leave include list empty)

@@ -676,7 +676,7 @@ mcpContextForge:
     # OBSERVABILITY_TRACE_RETENTION_DAYS: "7"
     # OBSERVABILITY_MAX_TRACES: "100000"
     # OBSERVABILITY_SAMPLE_RATE: "1.0"
-    # OBSERVABILITY_INCLUDE_PATHS: '["^/rpc/?$", "^/sse$", "^/message$", "^/mcp(?:/|$)", "^/servers/[^/]+/mcp/?$", "^/servers/[^/]+/sse$", "^/servers/[^/]+/message$", "^/a2a(?:/|$)"]'
+    # OBSERVABILITY_INCLUDE_PATHS: '["^/rpc/?$", "^/sse$", "^/message$", "^/mcp(?:/|$)", "^/servers/[^/]+/mcp/?$", "^/servers/[^/]+/sse$", "^/servers/[^/]+/message$", "^/a2a/invoke/?$", "^/a2a/[^/]+/invoke/?$", "^/a2a/[^/]+/jsonrpc/?$", "^/v1/a2a/invoke/?$", "^/v1/a2a/[^/]+/invoke/?$", "^/v1/a2a/[^/]+/jsonrpc/?$"]'
     # OBSERVABILITY_EXCLUDE_PATHS: '["/health", "/healthz", "/ready", "/metrics", "/static/.*"]'
     # OBSERVABILITY_METRICS_ENABLED: "true"
     # OBSERVABILITY_EVENTS_ENABLED: "true"
