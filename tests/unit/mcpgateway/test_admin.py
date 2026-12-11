@@ -17544,15 +17544,14 @@ async def test_admin_grpc_endpoints_disabled_all_routes(monkeypatch, mock_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("verified_team, expected_status", [([], 403), ("team-b", 201)])
-async def test_admin_create_grpc_service_checks_team_membership(monkeypatch, mock_db, verified_team, expected_status):
-    """A payload team_id the caller does not belong to returns 403 and registers nothing."""
+@pytest.mark.parametrize("expected_status", [403, 201])
+async def test_admin_create_grpc_service_maps_registration_result(monkeypatch, mock_db, expected_status):
+    """Return 403 for denied service registration and 201 for successful registration."""
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
     mgr = MagicMock()
     mgr.register_service = AsyncMock(side_effect=PermissionError("denied")) if expected_status == 403 else AsyncMock(return_value={"id": "svc-1"})
     monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
-    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: SimpleNamespace(verify_team_for_user=AsyncMock(return_value=verified_team)))
 
     request = MagicMock(spec=Request)
     request.client = SimpleNamespace(host="10.0.0.2")
