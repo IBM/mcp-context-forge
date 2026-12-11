@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - **Forwarded headers use the direct proxy allowlist.** The gateway accepts `X-Forwarded-For`,
   `X-Forwarded-Proto`, and `X-Forwarded-Host` from peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
   The chart default is loopback-only. For HTTP, the gateway ignores invalid, repeated, or list protocol values.
-  Send one `http` or `https` value. Bundled nginx sends its incoming scheme and clears inbound forwarded host.
+  Send one lowercase `http` or `https` value. Bundled nginx sends its incoming scheme and clears inbound forwarded host.
   If an external TLS terminator sends HTTP to bundled nginx, use HTTPS to nginx where available.
   On OpenShift, use a re-encrypt Route. To keep the HTTP hop, configure custom nginx to accept origin headers
   only from identified ingress peers that replace incoming values. See [the chart README](README.md#forwarded-origin-and-tls).

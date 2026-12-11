@@ -28,14 +28,17 @@ Kubernetes: `>=1.21.0-0`
 ## Forwarded origin and TLS
 
 Bundled nginx sends its incoming scheme as `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`.
-If external TLS termination sends HTTP to bundled nginx, OAuth discovery uses HTTP. Connect to nginx over
-HTTPS where available. On OpenShift, use `route.tls.termination=reencrypt` with `nginxProxy.tls.enabled=true`.
-Allowlist the direct nginx peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
+The standard chart Ingress routes directly to the gateway Service. Add the ingress controller's direct peers to
+`mcpContextForge.config.FORWARDED_ALLOW_IPS` only if the controller replaces client-supplied origin headers.
 
-To keep the HTTP hop, use a custom nginx configuration that accepts origin values only from identified
-ingress peers. Configure those peers to replace incoming values and send one `http` or `https` value.
-If an external ingress connects directly to the gateway, apply the same replacement policy before adding
-the ingress peers to the gateway allowlist.
+If a custom ingress or load balancer terminates TLS and sends HTTP to bundled nginx, OAuth discovery uses HTTP.
+To preserve HTTPS discovery, configure one of these paths:
+
+- Connect to nginx over HTTPS. On OpenShift, use `route.tls.termination=reencrypt` and `nginxProxy.tls.enabled=true`.
+  Allowlist the direct nginx peers. See the [OpenShift re-encrypt guide](../../docs/docs/deployment/openshift-pgo.md#required-proxy-allowlist-for-https-discovery).
+- Keep the HTTP hop and use a custom nginx configuration. Accept origin headers only from identified ingress peers.
+  Require those peers to replace incoming values and send one lowercase `http` or `https` value. See the
+  [trusted upstream proxy guidance](../../docs/docs/deployment/compose.md#external-tls-termination).
 
 ## SSRF and In-Cluster Tool Registration
 

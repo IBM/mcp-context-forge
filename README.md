@@ -855,7 +855,8 @@ uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 4444 --work
 ```
 
 The application checks the direct peer against `FORWARDED_ALLOW_IPS` before accepting forwarded origin headers. Configure any ingress on that allowlist to replace client-supplied origin headers. For chained proxies, use a custom proxy configuration that accepts origin headers only from identified upstream ingress peers. Restrict access to the inner proxy to those peers.
-Keep server-level proxy processing disabled when a custom launcher wraps the gateway.
+`FORWARDED_ALLOW_IPS` requires the original connection peer. Disable server-level proxy processing
+in custom launchers. When you launch the gateway with bare Uvicorn, pass `--no-proxy-headers`.
 
 ---
 

@@ -397,7 +397,7 @@ async def test_origin_peer_policy(peer, allowlist, trusted):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "values,expected",
-    [([], "http"), (["https"], "https"), ([" https "], "https"), (["http"], "http"), (["wss"], "http"), (["https,http"], "http"), (["https", "http"], "http")],
+    [([], "http"), (["https"], "https"), ([" https "], "https"), (["http"], "http"), (["wss"], "http"), (["HtTpS"], "http"), (["https,http"], "http"), (["https", "http"], "http")],
 )
 async def test_origin_protocol_policy(values, expected):
     scope = _make_scope()

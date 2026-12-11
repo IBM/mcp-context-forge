@@ -40,7 +40,7 @@
 
 - **Bundled nginx derives the forwarded origin from the incoming connection.** It sends its local scheme as
   `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`. The gateway accepts one HTTP protocol value of
-  `http` or `https` from an allowlisted proxy and ignores invalid, repeated, or list values.
+  lowercase `http` or `https` from an allowlisted proxy. It uses the native scheme for invalid, repeated, or list values.
   If external TLS termination sends HTTP to bundled nginx, route HTTPS into nginx where available.
   On OpenShift, use a re-encrypt Route. To keep the HTTP hop, use a custom nginx configuration that
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming

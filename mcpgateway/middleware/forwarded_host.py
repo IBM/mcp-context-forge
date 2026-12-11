@@ -29,12 +29,14 @@ from __future__ import annotations
 # Standard
 import ipaddress
 import logging
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 # Third-Party
 from starlette.types import ASGIApp, Receive, Scope, Send
-from uvicorn._types import ASGI3Application
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+if TYPE_CHECKING:
+    from uvicorn._types import ASGI3Application
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ class ForwardedOriginMiddleware:
         trusted_hosts = trusted_hosts.strip()
         self.trust_all = trusted_hosts == "*"
         self.networks = [] if self.trust_all else [ipaddress.ip_network(entry.strip()) for entry in trusted_hosts.split(",") if entry.strip()]
-        proxy = ProxyHeadersMiddleware(cast(ASGI3Application, ForwardedHostMiddleware(app)), trusted_hosts=trusted_hosts)
+        proxy = ProxyHeadersMiddleware(cast("ASGI3Application", ForwardedHostMiddleware(app)), trusted_hosts=trusted_hosts)
         self.app = cast(ASGIApp, proxy)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:

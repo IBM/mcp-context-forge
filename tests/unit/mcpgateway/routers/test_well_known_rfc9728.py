@@ -303,12 +303,15 @@ class TestDeprecatedServerScopedEndpoint:
         ("127.0.0.1", True, "https://public.example:8443"),
     ],
 )
-def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded, origin):
+@pytest.mark.parametrize("app_root_path", ["/gateway", ""], ids=["configured-root", "empty-mounted-root"])
+def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded, origin, app_root_path):
     """Apply the direct-peer policy to all three discovery outputs."""
+    monkeypatch.setattr(app, "root_path", "/gateway")
+    monkeypatch.setattr(streamablehttp_transport.settings, "app_root_path", "/gateway")
     monkeypatch.setattr(streamablehttp_transport, "SessionLocal", db.SessionLocal)
     with db.SessionLocal.begin() as session:
         server = db.Server(
-            name=f"discovery-{peer}-{forwarded}",
+            name=f"discovery-{peer}-{forwarded}-{bool(app_root_path)}",
             visibility="public",
             oauth_enabled=True,
             oauth_config_approved=True,
@@ -322,23 +325,28 @@ def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded
     resource_path = f"{server_path}/mcp"
     metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
     headers = {"X-Forwarded-Host": "public.example:8443", "X-Forwarded-Proto": "https"} if forwarded else {}
-    client = TestClient(app, base_url="http://gateway.example:8080", root_path="/edge", client=(peer, 1234))
 
-    metadata = client.get(metadata_path, headers=headers)
+    async def mounted_app(scope, receive, send):
+        """Supply the app root path from the enclosing ASGI mount."""
+        await app({**scope, "app_root_path": app_root_path}, receive, send)
+
+    client = TestClient(mounted_app, base_url="http://gateway.example:8080", root_path="/gateway", client=(peer, 1234))
+
+    metadata = client.get(f"/gateway{metadata_path}", headers=headers)
     assert metadata.status_code == 200
-    assert metadata.json()["resource"] == f"{origin}/edge{resource_path}"
+    assert metadata.json()["resource"] == f"{origin}{app_root_path}{resource_path}"
 
-    redirect = client.get(f"{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
+    redirect = client.get(f"/gateway{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
     assert redirect.status_code == 301
-    assert redirect.headers["location"] == f"{origin}/edge{metadata_path}"
+    assert redirect.headers["location"] == f"{origin}{app_root_path}{metadata_path}"
 
     challenge = client.post(
-        resource_path,
+        f"/gateway{resource_path}",
         headers={**headers, "Accept": "application/json, text/event-stream"},
         json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
     )
     assert challenge.status_code == 401
-    assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}/edge{metadata_path}"'
+    assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}{app_root_path}{metadata_path}"'
 
 
 class TestServiceLayerRFC9728Compliance:
