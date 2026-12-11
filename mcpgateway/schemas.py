@@ -3976,8 +3976,8 @@ class GatewayCreate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field("ed25519", description="Algorithm used for signing the CA certificate")
 
     # mTLS client certificate/key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway refresh configuration
     refresh_interval_seconds: Optional[int] = Field(None, ge=60, description="Per-gateway refresh interval in seconds (minimum 60); uses global default if not set")
@@ -4451,8 +4451,8 @@ class GatewayUpdate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field(None, description="Algorithm used for signing the CA certificate")
 
     # mTLS client TLS certificate and key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS gateway authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS gateway authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway identity propagation configuration
     identity_propagation: Optional[Dict[str, Any]] = Field(None, description="Per-gateway identity propagation config: {enabled, mode, headers_prefix, sign_claims, allowed_attributes}")
@@ -4775,8 +4775,8 @@ class GatewayRead(BaseModelWithConfigDict):
     ca_certificate: Optional[str] = Field(default=None, description="Custom CA certificate for TLS verification")
     ca_certificate_sig: Optional[str] = Field(default=None, description="Signature of the custom CA certificate")
     signing_algorithm: Optional[str] = Field(default="ed25519", description="Algorithm used for signing the CA certificate")
-    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(default=None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate as inline PEM or a filesystem reference")
+    client_key: Optional[str] = Field(default=None, description="Masked client TLS key when configured")
     # Authorizations
     auth_type: Optional[str] = Field(None, description="auth_type: basic, bearer, authheaders, oauth, query_param, or None")
     auth_value: Optional[str] = Field(None, description="auth value: username/password or token or custom headers")
@@ -7372,6 +7372,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Creation/update timestamps
     - Enabled/reachable status
     - Metrics
+    - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
     - Authentication value: username/password or token or custom headers
     - OAuth configuration for OAuth 2.0 authentication
@@ -7398,6 +7399,10 @@ class A2AAgentRead(BaseModelWithConfigDict):
     protocol_version: str
     capabilities: Dict[str, Any]
     skills: Optional[List[Dict[str, Any]]] = Field(default=None, description="Skills the agent advertises; falls back to capabilities.skills for older agents")
+    card_version: Optional[int] = Field(
+        None,
+        description="Highest stored Agent Card version for this agent across every card kind (public and extended) and status, or null when no card is stored. This can differ from the public card version returned by GET /a2a/{id}/stored-card.",
+    )
     config: Dict[str, Any]
     enabled: bool
     reachable: bool
@@ -9318,7 +9323,7 @@ class TokenCreateRequest(BaseModel):
         scope: Optional token scoping configuration
         tags: Optional organizational tags
         team_id: Optional team ID for team-scoped tokens
-        is_active: Token active status (defaults to True)
+        is_active: Must be True (the default). A token cannot be created in an inactive state.
         user_email: Optional email of user to create token for (admin only)
 
     Examples:
@@ -9338,7 +9343,7 @@ class TokenCreateRequest(BaseModel):
     scope: Optional[TokenScopeRequest] = Field(None, description="Token scoping configuration")
     tags: List[Union[str, Dict[str, str]]] = Field(default_factory=list, description="Organizational tags")
     team_id: Optional[str] = Field(None, description="Team ID for team-scoped tokens")
-    is_active: bool = Field(default=True, description="Token active status")
+    is_active: bool = Field(default=True, description="Must be true. A token cannot be created in an inactive state.")
     user_email: Optional[EmailStr] = Field(None, description="Email of user to create token for (admin only)")
 
 
@@ -9348,9 +9353,11 @@ class TokenUpdateRequest(BaseModel):
     Attributes:
         name: New token name
         description: New token description
-        scope: New token scoping configuration
+        scope: Token scoping configuration. Must match the scope the token was issued with. Every scope
+            field, including usage limits, is fixed once issued.
         tags: New organizational tags
-        is_active: New token active status
+        is_active: Set to false to deactivate (revoke) the token. Deactivation is permanent and requires
+            the ``tokens.revoke`` permission as well as ``tokens.update``.
 
     Examples:
         >>> request = TokenUpdateRequest(
@@ -9363,9 +9370,13 @@ class TokenUpdateRequest(BaseModel):
 
     name: Optional[str] = Field(None, description="New token name", min_length=1, max_length=255)
     description: Optional[str] = Field(None, description="New token description", max_length=1000)
-    scope: Optional[TokenScopeRequest] = Field(None, description="New token scoping configuration")
+    scope: Optional[TokenScopeRequest] = Field(
+        None, description="Token scoping configuration. Must match the scope the token was issued with. The scope of an issued token cannot be changed, and that includes usage limits."
+    )
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="New organizational tags")
-    is_active: Optional[bool] = Field(None, description="New token active status")
+    is_active: Optional[bool] = Field(
+        None, description="Set to false to deactivate (revoke) the token. Requires the tokens.revoke permission. Deactivation is permanent; a deactivated token cannot be reactivated."
+    )
 
 
 class TokenResponse(BaseModel):
@@ -11149,6 +11160,7 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
         priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
+        binding_reference_id: Optional external reference ID.
     """
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
@@ -11160,6 +11172,12 @@ class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")
     on_error: Optional[Literal["fail", "ignore", "disable"]] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    binding_reference_id: Optional[str] = Field(
+        None,
+        max_length=255,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+        description="Optional external reference ID for correlating with an upstream system",
+    )
 
 
 class A2AAgentPluginBindingResponse(BaseModelWithConfigDict):

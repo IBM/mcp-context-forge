@@ -26,7 +26,6 @@ import json  # NOTE: httpx uses stdlib json, not orjson, so response.json() rais
 import logging
 import os
 import re
-import ssl
 import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -123,7 +122,7 @@ from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slugify
 from mcpgateway.utils.display_name import generate_display_name
 from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
-from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers
+from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers, GatewayAccessTarget
 from mcpgateway.utils.header_filtering import filter_sensitive_headers, is_sensitive_tool_header_name, is_tool_credential_header_name
 from mcpgateway.utils.identity_propagation import build_identity_headers, build_identity_meta, IdentitySigningError
 from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
@@ -135,10 +134,11 @@ from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cac
 from mcpgateway.utils.portable_credentials import without_file_credentials
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import validate_safely
+from mcpgateway.utils.security_cookies import without_gateway_auth_cookies
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, has_query_signature, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
-from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
+from mcpgateway.utils.ssl_context_cache import build_client_ssl_context, get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.streamable_http_compat import UpstreamSessionInfo
 from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt
@@ -392,6 +392,84 @@ def _log_tool_pre_invoke_result(tool_name: str, original_args: Any, original_hea
             logger.debug("tool_pre_invoke diagnostic logging failed", exc_info=False)
         except Exception:  # noqa: BLE001  # nosec B110
             pass
+
+
+def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type: Optional[str]) -> bool:
+    """Return True when a change to a gateway-bound tool must pass the gateway bind check again.
+
+    Args:
+        tool: Stored tool.
+        url: New URL, or None when unchanged.
+        auth: New auth, or None when unchanged.
+        integration_type: New integration type, or None when unchanged.
+
+    Returns:
+        True when the change sets the auth, changes the URL, or changes the integration type.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> stored = SimpleNamespace(url="https://a.example/x", integration_type="REST")
+        >>> _gateway_bind_check_needed(stored, "https://a.example/x", None, "REST")
+        False
+        >>> _gateway_bind_check_needed(stored, "https://b.example/x", None, None)
+        True
+        >>> _gateway_bind_check_needed(stored, None, None, "MCP")
+        True
+    """
+    return (url is not None and str(url) != tool.url) or auth is not None or (integration_type is not None and integration_type != tool.integration_type)
+
+
+def _gateway_credential_at_stake(gateway_auth_type: Optional[str], gateway_oauth_config: Optional[Dict[str, Any]], inherits_gateway_sigv4: bool, identity_propagation: Any) -> bool:
+    """Return True when a REST tool would receive a gateway credential at its own URL.
+
+    The three credentials are the token-exchange retry, the inherited SigV4 signature,
+    and identity claims with the gateway as audience.
+
+    Args:
+        gateway_auth_type: Gateway auth type.
+        gateway_oauth_config: Gateway OAuth config.
+        inherits_gateway_sigv4: The tool signs with the gateway SigV4 credential.
+        identity_propagation: Gateway identity propagation config. Without one, the global setting applies.
+
+    Returns:
+        True when at least one gateway credential applies to the call.
+
+    Examples:
+        >>> _gateway_credential_at_stake("bearer", None, False, {"enabled": False})
+        False
+        >>> _gateway_credential_at_stake("oauth", {"grant_type": "token-exchange"}, False, None)
+        True
+        >>> _gateway_credential_at_stake("oauth", {"grant_type": "client_credentials"}, False, {"enabled": False})
+        False
+        >>> _gateway_credential_at_stake(None, None, True, None)
+        True
+        >>> _gateway_credential_at_stake(None, None, False, {"enabled": True})
+        True
+    """
+    token_exchange = gateway_auth_type == "oauth" and isinstance(gateway_oauth_config, dict) and gateway_oauth_config.get("grant_type") == "token-exchange"
+    identity_enabled = (identity_propagation or {}).get("enabled", settings.identity_propagation_enabled)
+    return token_exchange or inherits_gateway_sigv4 or bool(identity_enabled)
+
+
+_withheld_credential_logged: set[Tuple[str, str]] = set()
+
+
+def _log_gateway_credential_withheld(tool_id: str, gateway_id: str) -> None:
+    """Log once per process that a REST tool gets no gateway credential.
+
+    Args:
+        tool_id: Tool id.
+        gateway_id: Gateway id.
+    """
+    # ponytail: unbounded per-process set, bounded in practice by the number of tools.
+    if (tool_id, gateway_id) in _withheld_credential_logged:
+        return
+    _withheld_credential_logged.add((tool_id, gateway_id))
+    logger.info(
+        "Gateway credential withheld from REST tool %s: its owner may not use gateway %s",
+        SecurityValidator.sanitize_log_message(tool_id),
+        SecurityValidator.sanitize_log_message(gateway_id),
+    )
 
 
 def _identity_signing_failure(audience: Any, exc: IdentitySigningError) -> "ToolInvocationError":
@@ -1562,7 +1640,9 @@ class ToolService(BaseService):
                 "slug": gateway.slug,
                 "transport": gateway.transport,
                 "capabilities": gateway.capabilities or {},
+                # Older workers read this list from Redis and lack the inherited credential filter.
                 "passthrough_headers": gateway.passthrough_headers or [],
+                "inherits_passthrough_headers": gateway.passthrough_headers is None,
                 "auth_type": gateway.auth_type,
                 "ca_certificate": getattr(gateway, "ca_certificate", None),
                 "ca_certificate_sig": getattr(gateway, "ca_certificate_sig", None),
@@ -2457,44 +2537,89 @@ class ToolService(BaseService):
         policy = db.execute(select(DbGateway.tool_validation_policy).where(DbGateway.id == gateway_id)).scalar_one_or_none()
         return policy if isinstance(policy, str) else None
 
-    async def _require_inherited_gateway_access(
+    async def _require_gateway_bind_access(
         self,
         db: Session,
         gateway_id: Optional[str],
         requester_email: Optional[str],
         token_teams: Optional[List[str]] = None,
+        require_sigv4: bool = False,
     ) -> None:
-        """Reject a tool that would inherit the SigV4 credential of a gateway the requester cannot use.
+        """Reject a tool binding to a gateway whose credentials the requester cannot use.
 
-        The gateway credential signs requests to any URL the tool names. Visibility of the
-        gateway is not enough: the requester must also own the gateway, hold the team owner
-        role for it, or be a platform admin. The token narrowing of the requester applies as well.
-        An unknown gateway and a hidden gateway return the same error.
+        Security: a tool bound to a gateway uses the gateway credentials. A REST tool also sends
+        them to its own URL. Visibility of the gateway is not enough: the requester must own the
+        gateway, be an owner of the team of a team-visibility gateway, or be a platform admin.
+        The token narrowing of the requester applies as well. The rule covers every integration
+        type. An unknown gateway and a hidden gateway return the same error.
 
         Args:
             db: Database session.
-            gateway_id: Gateway the tool belongs to. Without one, the tool inherits nothing and the check passes.
+            gateway_id: Gateway the tool binds to. Without one, the check passes.
             requester_email: Identity that creates or changes the tool. Without one, the check fails closed.
             token_teams: Token team scope of the requester. None means admin bypass, [] means public-only.
+            require_sigv4: The tool inherits the SigV4 credential of the gateway, so the gateway must use SigV4.
 
         Raises:
-            ToolError: If the gateway does not use SigV4.
+            ToolError: If ``require_sigv4`` is set and the gateway does not use SigV4.
             PermissionError: If the requester is unknown, cannot access the gateway, or does not own it.
         """
         if not gateway_id:
             return
         if not requester_email:
-            raise PermissionError("A requester identity is required to use the SigV4 credential of a gateway")
+            raise PermissionError("A requester identity is required to bind a tool to a gateway")
         gateway = db.get(DbGateway, gateway_id)
         if gateway is None or not await check_gateway_access(db, gateway, requester_email, token_teams):
-            raise PermissionError("No access to the gateway whose SigV4 credential the tool would use")
-        if gateway.auth_type != "sigv4":
+            raise PermissionError("No access to the gateway the tool would bind to")
+        if require_sigv4 and gateway.auth_type != "sigv4":
             raise ToolError("The gateway does not use SigV4 authentication")
         # First-Party
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
         if not await PermissionService(db).check_resource_ownership(requester_email, gateway):
-            raise PermissionError("Only the owner of the gateway can use its SigV4 credential")
+            raise PermissionError("Only the owner of the gateway can bind tools to it")
+
+    async def _owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
+        """Decide whether the owner of a tool may use the credentials of its gateway.
+
+        Security: gateway credentials follow ownership, not ``gateway_id``. A tool that a non-owner
+        bound to the gateway, before the bind check existed, gets no gateway credential.
+
+        Args:
+            db: Database session.
+            owner_email: Stored owner of the tool. A tool without an owner fails closed.
+            gateway: Gateway, or a snapshot of its ``owner_email``, ``team_id`` and ``visibility``.
+
+        Returns:
+            True when the tool owner passes the gateway bind check.
+        """
+        if not owner_email:
+            return False
+        if not await check_gateway_access(db, gateway, owner_email, None):
+            return False
+        # First-Party
+        from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+        return await PermissionService(db).check_resource_ownership(owner_email, gateway)
+
+    @staticmethod
+    def _update_inherits_sigv4(tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> bool:
+        """Return True when the tool signs with the gateway SigV4 credential after the update.
+
+        Args:
+            tool: Stored tool, before the update.
+            tool_update: Requested changes.
+            clear_credentials: The update clears the stored credentials first.
+
+        Returns:
+            True when the updated tool has ``auth_type`` sigv4 and no ``sigv4_config`` of its own.
+        """
+        auth_type = None if clear_credentials else tool.auth_type
+        if tool_update.auth is not None and tool_update.auth.auth_type is not None:
+            auth_type = tool_update.auth.auth_type
+        update_sigv4_config = getattr(tool_update, "sigv4_config", None)
+        sigv4_config = update_sigv4_config if isinstance(update_sigv4_config, dict) else (None if clear_credentials else tool.sigv4_config)
+        return auth_type == "sigv4" and not sigv4_config
 
     async def register_tool(
         self,
@@ -2530,7 +2655,7 @@ class ToolService(BaseService):
             owner_email: Optional owner email for tool ownership.
             visibility: Tool visibility (private, team, public).
             user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
-            token_teams: Token team scope of the requester, used when the tool inherits a SigV4 gateway credential. None means admin bypass, [] means public-only.
+            token_teams: Token team scope of the requester, used for the gateway bind check. None means admin bypass, [] means public-only.
             a2a_agent: Persisted agent for a gateway-managed A2A tool.
             a2a_requester_email: Authenticated requester for agent visibility checks.
 
@@ -2551,6 +2676,7 @@ class ToolService(BaseService):
             >>> tool = MagicMock()
             >>> tool.name = 'test'
             >>> tool.extension_metadata = None
+            >>> tool.gateway_id = None
             >>> db.execute.return_value.scalar_one_or_none.return_value = None
             >>> mock_gateway = MagicMock()
             >>> mock_gateway.name = 'test_gateway'
@@ -2583,8 +2709,7 @@ class ToolService(BaseService):
                 auth_type = tool.auth.auth_type
                 auth_value = tool.auth.auth_value
             tool_sigv4_config = protect_sigv4_config_sync(tool.sigv4_config) if auth_type == "sigv4" and tool.sigv4_config else None
-            if auth_type == "sigv4" and not tool_sigv4_config:
-                await self._require_inherited_gateway_access(db, tool.gateway_id, owner_email or created_by, token_teams)
+            await self._require_gateway_bind_access(db, tool.gateway_id, owner_email or created_by, token_teams, require_sigv4=auth_type == "sigv4" and not tool_sigv4_config)
 
             if visibility is None:
                 visibility = tool.visibility or "public"
@@ -2875,7 +3000,7 @@ class ToolService(BaseService):
                 an existing tool only when this caller owns it. Without it, no existing
                 tool is modified.
             user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
-            token_teams: Token team scope of the requester, used when a tool inherits a SigV4 gateway credential. None means admin bypass, [] means public-only.
+            token_teams: Token team scope of the requester, used for the gateway bind check. None means admin bypass, [] means public-only.
 
         Returns:
             Dict with statistics:
@@ -2917,12 +3042,12 @@ class ToolService(BaseService):
         chunk_size = 500
 
         for chunk_start in range(0, len(tools), chunk_size):
-            chunk, denied_errors = await self._drop_unauthorized_sigv4_inheritance(db, tools[chunk_start : chunk_start + chunk_size], user_email or owner_email or created_by, token_teams)
+            chunk, denied_errors = await self._drop_unauthorized_gateway_binds(db, tools[chunk_start : chunk_start + chunk_size], user_email or owner_email or created_by, token_teams)
             stats["failed"] += len(denied_errors)
             stats["errors"].extend(denied_errors)
             if not chunk:
                 continue
-            existing_tools_map, unowned_names = await self._load_authorized_tool_conflicts(db, chunk, conflict_strategy, visibility, team_id, owner_email, created_by, user_email)
+            existing_tools_map, unowned_names = await self._load_authorized_tool_conflicts(db, chunk, conflict_strategy, visibility, team_id, owner_email, created_by, user_email, token_teams)
             chunk_stats = self._process_tool_chunk(
                 db,
                 chunk=chunk,
@@ -2971,7 +3096,7 @@ class ToolService(BaseService):
 
         return stats
 
-    async def _drop_unauthorized_sigv4_inheritance(
+    async def _drop_unauthorized_gateway_binds(
         self,
         db: Session,
         chunk: List[ToolCreate],
@@ -2980,12 +3105,14 @@ class ToolService(BaseService):
     ) -> tuple:
         """Split a bulk chunk into tools the requester may register and error messages for the rest.
 
-        A tool with ``auth_type`` sigv4, a ``gateway_id`` and no ``sigv4_config`` inherits the gateway credential.
+        A tool with a ``gateway_id`` needs the gateway bind check. A tool with ``auth_type`` sigv4,
+        a ``gateway_id`` and no ``sigv4_config`` inherits the gateway credential and also needs a SigV4 gateway.
+        Each gateway is checked once per chunk.
 
         Args:
             db: Database session.
             chunk: Tools to register.
-            requester_email: Identity of the requester. Without one, every inheriting tool is dropped.
+            requester_email: Identity of the requester. Without one, every tool with a gateway is dropped.
             token_teams: Token team scope of the requester.
 
         Returns:
@@ -2993,16 +3120,22 @@ class ToolService(BaseService):
         """
         allowed: List[ToolCreate] = []
         errors: List[str] = []
+        decisions: Dict[Tuple[str, bool], Optional[Exception]] = {}
         for tool in chunk:
-            inherits = tool.auth is not None and tool.auth.auth_type == "sigv4" and not tool.sigv4_config and bool(tool.gateway_id)
-            if not inherits:
+            if not tool.gateway_id:
                 allowed.append(tool)
                 continue
-            try:
-                await self._require_inherited_gateway_access(db, tool.gateway_id, requester_email, token_teams)
+            key = (tool.gateway_id, tool.auth is not None and tool.auth.auth_type == "sigv4" and not tool.sigv4_config)
+            if key not in decisions:
+                try:
+                    await self._require_gateway_bind_access(db, key[0], requester_email, token_teams, require_sigv4=key[1])
+                    decisions[key] = None
+                except (PermissionError, ToolError) as exc:
+                    decisions[key] = exc
+            if decisions[key] is None:
                 allowed.append(tool)
-            except (PermissionError, ToolError) as exc:
-                errors.append(f"Tool {tool.name!r}: {exc}")
+            else:
+                errors.append(f"Tool {tool.name!r}: {decisions[key]}")
         return allowed, errors
 
     @staticmethod
@@ -3036,6 +3169,7 @@ class ToolService(BaseService):
         owner_email: Optional[str],
         created_by: Optional[str],
         user_email: Optional[str],
+        token_teams: Optional[List[str]] = None,
     ) -> tuple:
         """Load the existing tools for a chunk once and decide which the caller may not modify.
 
@@ -3051,6 +3185,7 @@ class ToolService(BaseService):
             owner_email: Email of the tool owner.
             created_by: Email of the user creating the tools.
             user_email: Email of the authenticated caller. When empty, every existing tool is unowned.
+            token_teams: Token team scope of the caller, for the gateway bind check of existing tools.
 
         Returns:
             Tuple of the existing tools map keyed by name and the frozen set of names the caller must not modify.
@@ -3067,7 +3202,24 @@ class ToolService(BaseService):
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
         permission_service = PermissionService(db)
-        unowned = [name for name, tool in existing_tools_map.items() if not await permission_service.check_resource_ownership(user_email, tool)]
+        bind_allowed: Dict[str, bool] = {}
+        unowned = []
+        for name, tool in existing_tools_map.items():
+            if not await permission_service.check_resource_ownership(user_email, tool):
+                unowned.append(name)
+                continue
+            # A chunk can repeat a name, and every item with that name updates the same row.
+            if not tool.gateway_id or not any(_gateway_bind_check_needed(tool, incoming.url, incoming.auth, incoming.integration_type) for incoming in chunk if incoming.name == name):
+                continue
+            if tool.gateway_id not in bind_allowed:
+                try:
+                    await self._require_gateway_bind_access(db, tool.gateway_id, user_email, token_teams)
+                    bind_allowed[tool.gateway_id] = True
+                except PermissionError:
+                    bind_allowed[tool.gateway_id] = False
+            if not bind_allowed[tool.gateway_id]:
+                logger.info("Bulk update denied for tool %s: no bind access to gateway %s", SecurityValidator.sanitize_log_message(name), SecurityValidator.sanitize_log_message(str(tool.gateway_id)))
+                unowned.append(name)
         return existing_tools_map, frozenset(unowned)
 
     def _process_tool_chunk(
@@ -5640,6 +5792,9 @@ class ToolService(BaseService):
                 else:
                     await tool_lookup_cache.set(name, cache_payload, gateway_id=gateway_id)
 
+        if gateway_payload and gateway_payload.get("inherits_passthrough_headers") is True:
+            gateway_payload = {**gateway_payload, "passthrough_headers": None}
+
         if tool_payload.get("enabled") is False:
             raise ToolNotFoundError(f"Tool '{name}' exists but is inactive")
         if tool_payload.get("reachable") is False:
@@ -5980,10 +6135,26 @@ class ToolService(BaseService):
             if gateway_sigv4_auth is None:
                 raise ToolInvocationError("SigV4 gateway has no stored credentials")
 
+        inherits_gateway_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway_auth_type == "sigv4"
+        rest_gateway_credentials_allowed = has_gateway and (
+            tool_integration_type != "REST"
+            or not _gateway_credential_at_stake(gateway_auth_type, gateway_oauth_config, inherits_gateway_sigv4, gateway_identity_propagation)
+            or bool(tool_payload.get("owner_email") and tool_payload.get("owner_email") == gateway_payload.get("owner_email"))
+            or await self._owner_may_use_gateway_credential(
+                db,
+                tool_payload.get("owner_email"),
+                SimpleNamespace(owner_email=gateway_payload.get("owner_email"), team_id=gateway_payload.get("team_id"), visibility=gateway_payload.get("visibility")),
+            )
+        )
+        if has_gateway and not rest_gateway_credentials_allowed:
+            _log_gateway_credential_withheld(tool_id, gateway_id_str)
+
         # Only a REST tool with auth_type "sigv4" signs. It uses its own sigv4_config first, then the gateway sigv4_config.
         rest_sigv4_auth = None
         if tool_integration_type == "REST" and tool_auth_type == "sigv4":
-            rest_sigv4_config = tool_sigv4_config or (gateway_sigv4_config if has_gateway and gateway_auth_type == "sigv4" else None)
+            rest_sigv4_config = tool_sigv4_config or (gateway_sigv4_config if rest_gateway_credentials_allowed and gateway_auth_type == "sigv4" else None)
+            if inherits_gateway_sigv4 and not rest_gateway_credentials_allowed:
+                raise ToolInvocationError("SigV4 gateway credential withheld: the tool owner may not use the gateway")
             if not rest_sigv4_config:
                 logger.warning("SigV4 REST tool %s has no stored credentials", SecurityValidator.sanitize_log_message(tool_id))
                 raise ToolInvocationError("SigV4 tool has no stored credentials")
@@ -6233,7 +6404,13 @@ class ToolService(BaseService):
                     # Inject identity propagation headers for REST tools
                     if global_context and global_context.user_context:
                         try:
-                            headers.update(build_identity_headers(global_context.user_context, identity_propagation=gateway_identity_propagation, audience=gateway_id_str or tool_id))
+                            headers.update(
+                                build_identity_headers(
+                                    global_context.user_context,
+                                    identity_propagation=gateway_identity_propagation if rest_gateway_credentials_allowed else None,
+                                    audience=(gateway_id_str if rest_gateway_credentials_allowed else None) or tool_id,
+                                )
+                            )
                         except IdentitySigningError as signing_exc:
                             raise _identity_signing_failure(gateway_id_str or tool_id, signing_exc) from signing_exc
 
@@ -6450,7 +6627,7 @@ class ToolService(BaseService):
                                     response = await self._send_with_token_exchange_retry(
                                         _send,
                                         headers,
-                                        gateway_oauth_config if (has_gateway and gateway_grant_type == "token-exchange") else None,
+                                        gateway_oauth_config if (rest_gateway_credentials_allowed and gateway_grant_type == "token-exchange") else None,
                                         gateway_id_str,
                                         gateway_name,
                                         app_user_email,
@@ -6678,13 +6855,15 @@ class ToolService(BaseService):
 
                     # Use cached passthrough headers (no DB query needed)
                     if request_headers:
+                        if gateway_passthrough is None and not settings.enable_sensitive_header_passthrough:
+                            passthrough_allowed = [name for name in passthrough_allowed if not is_tool_credential_header_name(name)]
                         # B3: when the gateway uses token-exchange, the exchanged Authorization header
                         # must win over any inbound user JWT that the passthrough config would otherwise
                         # forward verbatim.
                         effective_passthrough_allowed = self._sanitize_passthrough_for_token_exchange(passthrough_allowed, gateway_grant_type)
                         effective_gateway_passthrough = self._sanitize_passthrough_for_token_exchange(gateway_passthrough, gateway_grant_type)
                         headers = compute_passthrough_headers_cached(
-                            request_headers,
+                            without_gateway_auth_cookies(request_headers),
                             headers,
                             effective_passthrough_allowed,
                             gateway_auth_type=gateway_auth_type,
@@ -6740,25 +6919,6 @@ class ToolService(BaseService):
                         except Exception as _dec_exc:
                             logger.debug("client_key decryption skipped, using as-is: %s", _dec_exc)
 
-                    def create_ssl_context(
-                        ca_certificate: str,
-                        client_cert: str | None = None,
-                        client_key: str | None = None,
-                    ) -> ssl.SSLContext:
-                        """Create an SSL context with the provided CA certificate and optional mTLS credentials.
-
-                        Uses caching to avoid repeated SSL context creation for the same certificate(s).
-
-                        Args:
-                            ca_certificate: CA certificate in PEM format
-                            client_cert: Optional client cert path or PEM for mTLS
-                            client_key: Optional client key path or PEM for mTLS
-
-                        Returns:
-                            ssl.SSLContext: Configured SSL context
-                        """
-                        return get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-
                     # Capture mTLS client cert/key values for passing to nested function
                     _client_cert_value = gateway_client_cert
                     _client_key_value = gateway_client_key
@@ -6802,17 +6962,13 @@ class ToolService(BaseService):
                         # First-Party
                         from mcpgateway.services.http_client_service import get_default_verify, get_httpx2_timeout  # pylint: disable=import-outside-toplevel
 
-                        # For plain HTTP gateway URLs, skip SSL context entirely to avoid unnecessary SSL setup.
-                        if gateway_url and gateway_url.lower().startswith("http://"):
-                            ctx = None
-                        elif valid and gateway_ca_cert:
-                            ctx = create_ssl_context(
-                                gateway_ca_cert,
-                                client_cert=client_cert_value,
-                                client_key=client_key_value,
-                            )
-                        else:
-                            ctx = None
+                        ctx = build_client_ssl_context(
+                            gateway_url,
+                            gateway_ca_cert,
+                            client_cert=client_cert_value,
+                            client_key=client_key_value,
+                            ca_signature_valid=valid,
+                        )
 
                         # Use effective_timeout for read operations if not explicitly overridden by caller
                         # This ensures the underlying client waits at least as long as the tool configuration requires
@@ -8113,7 +8269,7 @@ class ToolService(BaseService):
             modified_user_agent (Optional[str]): User agent of modification request.
             user_email (Optional[str]): Email of user performing update (for ownership check).
             user_id (Optional[str]): Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
-            token_teams (Optional[List[str]]): Token team scope of the requester, used when the tool inherits a SigV4 gateway credential. None means admin bypass, [] means public-only.
+            token_teams (Optional[List[str]]): Token team scope of the requester, used for the gateway bind check. None means admin bypass, [] means public-only.
             import_platform_admin: Verified unrestricted administrator for this import update.
             import_clear_credentials: Clear credentials tied to the previous origin.
             a2a_sync_agent: Agent that owns a trusted derived-tool sync.
@@ -8135,6 +8291,7 @@ class ToolService(BaseService):
             >>> service = ToolService()
             >>> db = MagicMock()
             >>> tool = MagicMock()
+            >>> tool.gateway_id = None
             >>> db.get.return_value = tool
             >>> db.commit = MagicMock()
             >>> db.refresh = MagicMock()
@@ -8168,6 +8325,11 @@ class ToolService(BaseService):
                     raise PermissionError("Only the owner can update this tool")
 
             tool_update = guard_a2a_tool_update(tool, tool_update, agent=a2a_sync_agent, clear_credentials=import_clear_credentials)
+            # The bind check commits through its team lookups, so it runs before any field changes.
+            if _gateway_bind_check_needed(tool, tool_update.url, tool_update.auth, tool_update.integration_type):
+                await self._require_gateway_bind_access(
+                    db, tool.gateway_id, user_email or modified_by, token_teams, require_sigv4=self._update_inherits_sigv4(tool, tool_update, import_clear_credentials)
+                )
 
             # Validate tool content for malicious patterns (CWE-20 fix - Issue #6)
             # Convert to string to handle both string and non-string inputs
@@ -8245,7 +8407,6 @@ class ToolService(BaseService):
                 tool.custom_name = tool_update.custom_name
             if tool_update.displayName is not None:
                 tool.display_name = tool_update.displayName
-            url_is_changing = tool_update.url is not None and str(tool_update.url) != tool.url
             if tool_update.url is not None:
                 tool.url = str(tool_update.url)
             if tool_update.description is not None:
@@ -8305,8 +8466,6 @@ class ToolService(BaseService):
                 raise PublicValidationError("auth_type 'sigv4' requires sigv4_config when the tool has no gateway")
             if tool.auth_type == "sigv4" and has_query_signature(tool.url):
                 raise PublicValidationError("A presigned URL cannot be combined with auth_type 'sigv4'")
-            if tool.auth_type == "sigv4" and not tool.sigv4_config and (tool_update.auth is not None or url_is_changing):
-                await self._require_inherited_gateway_access(db, tool.gateway_id, user_email or modified_by, token_teams)
 
             # Update tags if provided
             if tool_update.tags is not None:
@@ -8882,8 +9041,12 @@ class ToolService(BaseService):
         modified_from_ip: Optional[str] = None,
         modified_via: Optional[str] = None,
         modified_user_agent: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_email: Optional[str] = None,
     ) -> Optional[ToolRead]:
         """Update the tool associated with an A2A agent when the agent is updated.
+
+        An agent without a tool, or with a ``tool_id`` that points to no tool, gets a new tool.
 
         Args:
             db: Database session.
@@ -8892,21 +9055,28 @@ class ToolService(BaseService):
             modified_from_ip: IP address of modifier.
             modified_via: Modification method.
             modified_user_agent: User agent of modification request.
+            token_teams: Caller team scope, used when the tool is created.
+            user_email: Authenticated requester, used when the tool is created.
 
         Returns:
-            The updated tool, or None if no associated tool exists.
+            The updated or newly created tool. ``None`` when the linked tool does not reference this agent and is left unchanged.
         """
-        # Use the tool_id from the agent for efficient lookup
-        if not agent.tool_id:
-            logger.debug("No tool_id found for A2A agent %s, skipping tool update", agent.id)
-            return None
-
-        tool = db.get(DbTool, agent.tool_id)
+        tool = db.get(DbTool, agent.tool_id) if agent.tool_id else None
         if not tool:
-            logger.warning("Tool %s not found for A2A agent %s, resetting tool_id", agent.tool_id, agent.id)
-            agent.tool_id = None
-            db.commit()
-            return None
+            if agent.tool_id:
+                logger.warning("Tool %s not found for A2A agent %s, creating a new tool", agent.tool_id, agent.id)
+                agent.tool_id = None
+            tool = await self.create_tool_from_a2a_agent(
+                db,
+                agent,
+                created_by=modified_by,
+                created_from_ip=modified_from_ip,
+                created_via=modified_via,
+                created_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
+            return self.convert_tool_to_read(tool)
         if not a2a_tool_references_agent(tool, agent.id):
             logger.warning("Ignoring invalid tool binding for A2A agent %s", agent.id)
             return None

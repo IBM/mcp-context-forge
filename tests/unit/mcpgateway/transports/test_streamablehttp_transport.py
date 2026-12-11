@@ -5806,6 +5806,40 @@ async def test_complete_forwards_request_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_server_id, expected",
+    [
+        pytest.param("default_server_id", None, id="global-mcp-sentinel"),
+        pytest.param(None, None, id="no-server"),
+        pytest.param("server-1", "server-1", id="named-server"),
+    ],
+)
+async def test_complete_passes_only_a_real_server_id_to_the_service(monkeypatch, request_server_id, expected):
+    """The unscoped /mcp endpoint sends the "default_server_id" sentinel. Completion treats it as no server, so it stays gateway-wide."""
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    # Third-Party
+    import mcp_types as mcp_types
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(
+        "mcpgateway.transports.streamablehttp_transport._get_request_context_or_default",
+        AsyncMock(return_value=(request_server_id, {}, {"email": "viewer@example.com", "teams": [], "is_admin": False, "is_authenticated": True})),
+    )
+    with patch("mcpgateway.transports.streamablehttp_transport.completion_service") as mock_cs:
+        mock_cs.handle_completion = AsyncMock(return_value={"completion": {"values": [], "total": 0, "hasMore": False}})
+        argument = MagicMock()
+        argument.model_dump.return_value = {"name": "arg", "value": ""}
+
+        await tr.complete(mcp_types.PromptReference(type="ref/prompt", name="test"), argument)
+
+    assert mock_cs.handle_completion.await_args.kwargs["server_id"] == expected
+
+
+@pytest.mark.asyncio
 async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(monkeypatch):
     """Completion should use public-only scope when non-admin context has teams=None."""
     monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
@@ -5840,6 +5874,7 @@ async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(mo
         assert result.completion.values == ["public"]
         assert mock_cs.handle_completion.await_args.kwargs["user_email"] == "viewer@example.com"
         assert mock_cs.handle_completion.await_args.kwargs["token_teams"] == []
+        assert mock_cs.handle_completion.await_args.kwargs["server_id"] == "server-1"
 
 
 @pytest.mark.asyncio
@@ -22233,3 +22268,47 @@ async def test_listen_over_modern_wire_ignores_same_uri_from_another_gateway(mon
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event.uri == "file:///a"
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_rejects_jsonrpc_batch_array():
+    """A JSON-RPC batch POSTed to the streamable HTTP app is rejected with HTTP 400 and a JSON-RPC error envelope."""
+    # Third-Party
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # pylint: disable=import-outside-toplevel
+
+    manager = StreamableHTTPSessionManager(app=tr.mcp_app, event_store=None, json_response=True, stateless=True)
+    body = orjson.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/",
+        "raw_path": b"/mcp/",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream")],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+        "scheme": "http",
+        "http_version": "1.1",
+    }
+    sent: list[dict] = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(5)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async with manager.run():
+        await manager.handle_request(scope, receive, send)
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    payload = orjson.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+    assert start["status"] == 400
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["error"]["code"] in (-32600, -32602)

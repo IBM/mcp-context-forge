@@ -1202,6 +1202,7 @@ class TestRestIntegrationB2Wiring:
         svc = ToolService()
         svc._http_client = AsyncMock()
         svc.get_plugin_manager = AsyncMock()
+        svc._owner_may_use_gateway_credential = AsyncMock(return_value=True)
 
         # Cached exchanged token -> invalidate -> fresh token after re-exchange.
         svc._token_exchange_cache = MagicMock()

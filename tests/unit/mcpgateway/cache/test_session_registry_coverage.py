@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 # Third-Party
+from fastapi import HTTPException
 import pytest
 
 # First-Party
@@ -2132,6 +2133,23 @@ class TestHandleInitializeLogicEdgeCases:
 
         caps = await registry.get_client_capabilities("sess1")
         assert caps == {"elicitation": True}
+
+    @pytest.mark.asyncio
+    async def test_initialize_does_not_advertise_tasks_capability(self, registry):
+        """The gateway does not implement ``tasks/*``, so ``initialize`` must not advertise it."""
+        result = await registry.handle_initialize_logic({"protocol_version": settings.protocol_version})
+
+        assert "tasks" not in result.capabilities.model_dump(by_alias=True, exclude_none=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, {"protocol_version": ""}, {"capabilities": {}}])
+    async def test_initialize_without_protocol_version_is_rejected(self, registry, body):
+        """A missing protocol version returns HTTP 400 with the MCP error code header."""
+        with pytest.raises(HTTPException) as exc_info:
+            await registry.handle_initialize_logic(body)
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.headers == {"MCP-Error-Code": "-32002"}
 
     @pytest.mark.asyncio
     async def test_initialize_with_server_id_oauth(self, registry, monkeypatch):
