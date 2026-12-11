@@ -8,6 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 # Standard
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -171,3 +172,35 @@ def test_event_logging_omits_secret_callback_and_arguments() -> None:
     assert "private-callback" not in _mask_json_payload_for_logging(b"[" + payload + b"]")
     assert "whsec_sentinel" not in _mask_json_payload_for_logging(b'{"method":{},"secret":"whsec_sentinel"}')  # pragma: allowlist secret
     assert EventRequestParams.model_validate({"cursor": None, "ttlMs": None}).model_dump(exclude_unset=True) == {"cursor": None, "ttlMs": None}
+
+
+@pytest.mark.parametrize("method", ["initialize", "server/discover"])
+async def test_slow_optional_events_do_not_block_tool_discovery(event_scope: tuple[dict[str, Any], AsyncMock, AsyncMock], monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    """Cancel slow capability authorization while retaining the base catalog and event gates."""
+    provider = FixtureProvider()
+    cancelled = asyncio.Event()
+
+    async def slow_authorize(_context: EventRequestContext, _method: str) -> bool:
+        try:
+            await asyncio.Event().wait()
+            return True
+        finally:
+            cancelled.set()
+
+    original_authorize = provider.authorize
+    monkeypatch.setattr(provider, "authorize", slow_authorize)
+    base = {"capabilities": {"tools": {}}, "protocolVersion": "2025-11-25"}
+    current_context = transport._v2_request_ctx.get()
+    with event_provider("server-a", provider):
+        result = await asyncio.wait_for(transport._event_capabilities(SimpleNamespace(method=method), AsyncMock(return_value=base)), timeout=3)
+        assert result is base
+        assert cancelled.is_set()
+        assert transport._v2_request_ctx.get() is current_context
+        monkeypatch.setattr(provider, "authorize", original_authorize)
+        monkeypatch.setattr(transport, "_list_catalog_page", AsyncMock(return_value={"tools": [types.Tool(name="retained_tool", inputSchema={"type": "object"})]}))
+        async with Client(transport.mcp_app, mode="2026-07-28", cache=None) as client:
+            assert [tool.name for tool in (await client.list_tools()).tools] == ["retained_tool"]
+            assert (await send(client, "events/list", {}))["events"]
+            provider.denied = True
+            with pytest.raises(MCPError):
+                await send(client, "events/list", {})
