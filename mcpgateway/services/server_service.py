@@ -13,16 +13,17 @@ It also publishes event notifications for server changes.
 # Standard
 import asyncio
 import binascii
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Sequence, Union
+from functools import cache as memoize_once
+from typing import Any, AsyncGenerator, cast, Dict, List, NamedTuple, Optional, Sequence, Union
 from uuid import uuid4
 
 # Third-Party
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import and_, delete, desc
+from sqlalchemy import and_, delete, desc, or_, select, union, update
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import or_, select, union, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import joinedload, selectinload, Session
 
@@ -30,17 +31,14 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import Base
+from mcpgateway.db import Base, get_for_update, server_a2a_association, server_prompt_association, server_resource_association, server_tool_association, ServerMetric, ServerMetricsHourly, SessionLocal
 from mcpgateway.db import EmailTeam as DbEmailTeam
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
-from mcpgateway.db import server_a2a_association, server_prompt_association, server_resource_association, server_tool_association
 from mcpgateway.db import ServerInterface as DbServerInterface
-from mcpgateway.db import ServerMetric, ServerMetricsHourly, SessionLocal
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import interface_identity, ServerCreate, ServerInterfaceInput, ServerMetrics, ServerRead, ServerUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
@@ -187,6 +185,10 @@ class ServerError(Exception):
     """Base class for server-related errors."""
 
 
+class ServerAssociationVisibilityError(ServerError):
+    """Raised when a requested association cannot be attached."""
+
+
 class ServerNotFoundError(ServerError):
     """Raised when a requested server is not found."""
 
@@ -302,6 +304,175 @@ def _require_visible_a2a_agents(db: Session, agent_ids: Optional[Sequence[str]],
     unavailable = requested - visible
     if unavailable:
         raise ServerError(f"A2A Agents with ids {sorted(unavailable)} do not exist.")
+
+
+def _requested_association_ids(raw_ids: Optional[Sequence[str]], attached: Sequence[Any] = ()) -> set[str]:
+    """Return association IDs the caller must be allowed to attach.
+
+    Args:
+        raw_ids: IDs already normalized by the request schema.
+        attached: Items already on the server. Their IDs need no new check.
+
+    Returns:
+        Requested IDs that are not already attached.
+    """
+    already_attached = {item.id for item in attached}
+    return {id_ for id_ in raw_ids or () if id_} - already_attached
+
+
+async def _tool_visible_to(db: Session, tool: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a tool, using the shared tool visibility rule.
+
+    Args:
+        db: Database session.
+        tool: Tool ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the tool.
+    """
+    # First-Party
+    from mcpgateway.services.tool_service import tool_visible_to  # pylint: disable=import-outside-toplevel
+
+    payload = {
+        "visibility": tool.visibility,
+        "team_id": getattr(tool, "team_id", None),
+        "owner_email": getattr(tool, "owner_email", None),
+    }
+    return await tool_visible_to(db, payload, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _resource_visible_to(db: Session, resource: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a resource, using the shared resource visibility rule.
+
+    Args:
+        db: Database session.
+        resource: Resource ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the resource.
+    """
+    # First-Party
+    from mcpgateway.services.resource_service import resource_visible_to  # pylint: disable=import-outside-toplevel
+
+    return await resource_visible_to(db, resource, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _prompt_visible_to(db: Session, prompt: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a prompt, using the shared prompt visibility rule.
+
+    Args:
+        db: Database session.
+        prompt: Prompt ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the prompt.
+    """
+    # First-Party
+    from mcpgateway.services.prompt_service import prompt_visible_to  # pylint: disable=import-outside-toplevel
+
+    return await prompt_visible_to(db, prompt, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _require_visible_items(
+    db: Session,
+    raw_ids: Optional[Sequence[str]],
+    *,
+    model: type[DbTool] | type[DbResource] | type[DbPrompt],
+    label: str,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    attached: Sequence[Any] = (),
+    is_visible: Callable[[Session, Any, Optional[str], Optional[List[str]], Callable[[], Collection[str]]], Awaitable[bool]],
+    resolve_team_ids: Callable[[], Collection[str]],
+) -> None:
+    """Reject association IDs that the caller cannot see.
+
+    A missing item and an invisible item raise the same error, so the error does not reveal
+    whether an ID exists. Items already attached to the server stay allowed.
+
+    Args:
+        db: Database session.
+        raw_ids: IDs the request attaches to the server.
+        model: ORM model for the association type.
+        label: Human-readable type name used in the error.
+        user_email: Email of the caller, for owner matching.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+        attached: Items already attached to the server. They need no new check.
+        is_visible: Async callable that applies the type's read-side visibility rule.
+        resolve_team_ids: Caller-local membership lookup.
+
+    Raises:
+        ServerAssociationVisibilityError: If any requested item is missing or not visible to the caller.
+    """
+    requested = _requested_association_ids(raw_ids, attached)
+    if not requested:
+        return
+    if not user_email and token_teams is None:
+        raise ServerAssociationVisibilityError(f"{label}s with ids {sorted(requested)} do not exist.")
+    items = cast(Sequence[DbTool | DbResource | DbPrompt], db.execute(select(model).where(model.id.in_(requested))).scalars().all())
+    visible = {item.id for item in items if getattr(item, "visibility", None) in ("public", "team", "private") and await is_visible(db, item, user_email, token_teams, resolve_team_ids)}
+    unavailable = requested - visible
+    if unavailable:
+        raise ServerAssociationVisibilityError(f"{label}s with ids {sorted(unavailable)} do not exist.")
+
+
+_SERVER_ITEM_VISIBILITY = {
+    DbTool: _tool_visible_to,
+    DbResource: _resource_visible_to,
+    DbPrompt: _prompt_visible_to,
+}
+
+
+async def _require_visible_server_entities(
+    db: Session,
+    request: ServerCreate | ServerUpdate,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    current: DbServer | None = None,
+) -> None:
+    """Check new tool, resource and prompt attachments using the read-side visibility rules."""
+
+    @memoize_once
+    def resolve_team_ids() -> Collection[str]:
+        """Return the caller's active team IDs once per association check.
+
+        Only resolved on demand for unscoped non-admin callers. Do not reuse
+        the dashboard helper here: it may commit the surrounding server write.
+        """
+        return frozenset(
+            db.scalars(
+                select(DbEmailTeamMember.team_id)
+                .join(DbEmailTeam, DbEmailTeam.id == DbEmailTeamMember.team_id)
+                .where(DbEmailTeamMember.user_email == user_email, DbEmailTeamMember.is_active.is_(True), DbEmailTeam.is_active.is_(True))
+            ).all()
+        )
+
+    for association in SERVER_ASSOCIATION_TYPES:
+        # A2A retains its dedicated validation and update behavior.
+        if association.model not in _SERVER_ITEM_VISIBILITY:
+            continue
+        model = cast(type[DbTool] | type[DbResource] | type[DbPrompt], association.model)
+        await _require_visible_items(
+            db,
+            getattr(request, association.input_field, None),
+            model=model,
+            label=association.label,
+            user_email=user_email,
+            token_teams=token_teams,
+            attached=getattr(current, association.rel_attr) if current is not None else (),
+            is_visible=_SERVER_ITEM_VISIBILITY[model],
+            resolve_team_ids=resolve_team_ids,
+        )
 
 
 def _associate_server_entities(db: Session, db_server: DbServer, server_in: ServerCreate) -> None:
@@ -680,7 +851,8 @@ class ServerService(BaseService):
         1. Checks if a server with the same name already exists.
         2. Creates a new server record.
         3. For each ID provided in associated_tools, associated_resources, and associated_prompts,
-            verifies that the corresponding item exists. If an item does not exist, an error is raised.
+            verifies that the corresponding item exists and is visible to the caller. A missing or
+            invisible ID raises the same not-found error.
         4. Associates the verified items to the new server.
         5. Commits the transaction, refreshes the ORM instance, and forces the loading of relationship data.
         6. Constructs a response dictionary that includes lists of associated item IDs.
@@ -698,7 +870,7 @@ class ServerService(BaseService):
             owner_email (Optional[str]): Email of the user who owns this server.
             visibility (str): Server visibility level (private, team, public).
             oauth_authorized: Whether the route authorizes explicit OAuth configuration.
-            token_teams: Teams of the caller token. Limits which A2A agents the caller can attach.
+            token_teams: Teams of the caller token. Limits which tools, resources, prompts and A2A agents the caller can attach.
 
         Returns:
             ServerRead: The newly created server, with associated item IDs.
@@ -706,7 +878,8 @@ class ServerService(BaseService):
         Raises:
             IntegrityError: If a database integrity error occurs.
             ServerNameConflictError: If a server name conflict occurs (public or team visibility).
-            ServerError: If any associated tool, resource, or prompt does not exist, or if any other registration error occurs.
+            ServerAssociationVisibilityError: If any associated tool, resource, or prompt is missing or not visible to the caller.
+            ServerError: If any other registration error occurs.
 
         Examples:
             >>> from mcpgateway.services.server_service import ServerService
@@ -781,7 +954,8 @@ class ServerService(BaseService):
             logger.info("Adding server to DB session: %s", db_server.name)
             db.add(db_server)
 
-            _require_visible_a2a_agents(db, server_in.associated_a2a_agents, owner_email, token_teams)
+            await _require_visible_server_entities(db, server_in, owner_email, token_teams)
+            _require_visible_a2a_agents(db, server_in.associated_a2a_agents, owner_email or created_by, token_teams)
             _associate_server_entities(db, db_server, server_in)
             _apply_server_interfaces(db_server, getattr(server_in, "interfaces", None))
 
@@ -887,6 +1061,9 @@ class ServerService(BaseService):
                 user_email=created_by,
             )
             raise se
+        except ServerAssociationVisibilityError as ex:
+            db.rollback()
+            raise ServerAssociationVisibilityError(f"Failed to register server: {ex}") from ex
         except Exception as ex:
             db.rollback()
 
@@ -1418,7 +1595,7 @@ class ServerService(BaseService):
             modified_via: Source of modification (api, ui, etc.).
             modified_user_agent: User agent of the client making the modification.
             oauth_authorized: Whether the route authorizes explicit OAuth configuration.
-            token_teams: Teams of the caller token. Limits which A2A agents the caller can attach.
+            token_teams: Teams of the caller token. Limits which tools, resources, prompts and A2A agents the caller can attach.
             import_platform_admin: Verified unrestricted administrator for this import update.
 
         Returns:
@@ -1428,6 +1605,7 @@ class ServerService(BaseService):
             ServerNotFoundError: If the server is not found.
             PermissionError: If user doesn't own the server.
             ServerNameConflictError: If a new name conflicts with an existing server.
+            ServerAssociationVisibilityError: If a newly attached tool, resource, or prompt is missing or not visible to the caller.
             ServerError: For other update errors.
             IntegrityError: If a database integrity error occurs.
             ValueError: If visibility or team constraints are violated.
@@ -1543,6 +1721,7 @@ class ServerService(BaseService):
             if server_update.team_id is not None:
                 server.team_id = server_update.team_id
 
+            await _require_visible_server_entities(db, server_update, user_email, token_teams, current=server)
             associated_agent_ids = getattr(server_update, "associated_a2a_agents", None)
             _require_visible_a2a_agents(db, associated_agent_ids, user_email, token_teams, attached=server.a2a_agents)
             if associated_agent_ids is not None:
@@ -1722,6 +1901,9 @@ class ServerService(BaseService):
                 user_email=user_email,
             )
             raise snce
+        except ServerAssociationVisibilityError as ex:
+            db.rollback()
+            raise ServerAssociationVisibilityError(f"Failed to update server: {ex}") from ex
         except Exception as e:
             db.rollback()
 

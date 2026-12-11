@@ -28,7 +28,7 @@ import os
 import re
 import time
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, Collection, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import uuid
 
@@ -64,23 +64,20 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import Gateway as PydanticGateway
-from mcpgateway.common.models import TextContent
+from mcpgateway.common.models import TextContent, ToolAnnotations, ToolResult
 from mcpgateway.common.models import Tool as PydanticTool
-from mcpgateway.common.models import ToolAnnotations, ToolResult
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import fresh_db_session
+from mcpgateway.db import fresh_db_session, get_for_update, Permissions, server_tool_association, ToolMetric, ToolMetricsHourly
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update, Permissions, server_tool_association
 from mcpgateway.db import Tool as DbTool
-from mcpgateway.db import ToolMetric, ToolMetricsHourly
 from mcpgateway.observability import create_child_span, create_span, inject_trace_context_headers, set_span_attribute, set_span_error, set_span_ok, upstream_request_context
 from mcpgateway.plugins.control_telemetry import ControlTelemetryAccumulator, record_control_telemetry
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
 from mcpgateway.schemas import (
-    mask_sigv4_config,
     AuthenticationValues,
+    mask_sigv4_config,
     RESPONSE_FILTER_VARIABLE,
     ToolCreate,
     ToolMetrics,
@@ -119,6 +116,7 @@ from mcpgateway.services.tool_validation_policy import admit_stored_tool, admit_
 from mcpgateway.services.upstream_session_registry import downstream_session_id_from_request_context, get_upstream_session_registry, RegistryNotInitializedError, TransportType
 from mcpgateway.transports.context import UserContext
 from mcpgateway.utils.admin_check import a2a_tool_references_agent, agent_visible_to, is_admin_bypass_granted, is_user_admin
+from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
 from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slugify
 from mcpgateway.utils.display_name import generate_display_name
@@ -126,7 +124,6 @@ from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_e
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers, GatewayAccessTarget
 from mcpgateway.utils.header_filtering import filter_sensitive_headers, is_sensitive_tool_header_name, is_tool_credential_header_name
 from mcpgateway.utils.identity_propagation import build_identity_headers, build_identity_meta, IdentitySigningError
-from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
@@ -1480,6 +1477,86 @@ async def _call_upstream_tool(
         )
 
 
+async def tool_visible_to(
+    db: Session,
+    tool_payload: Dict[str, Any],
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    resolve_team_ids: Callable[[], Collection[str]] | None = None,
+) -> bool:
+    """Check if user has access to a tool based on visibility rules.
+
+    Implements the same access control logic as list_tools() for consistency.
+
+    Access Rules:
+    - Public tools: Accessible by all authenticated users
+    - Team tools: Accessible by team members (team_id in user's teams)
+    - Private tools: Accessible only by owner (owner_email matches)
+
+    Args:
+        db: Database session for team membership lookup if needed.
+        tool_payload: Tool data dict with visibility, team_id, owner_email.
+        user_email: Email of the requesting user (None = unauthenticated).
+        token_teams: List of team IDs from token.
+            - None = unrestricted admin access
+            - [] = public-only token
+            - [...] = team-scoped token
+
+        resolve_team_ids: Optional caller-local lookup that does not commit the write transaction.
+
+    Returns:
+        True if access is allowed, False otherwise.
+    """
+    visibility = tool_payload.get("visibility", "public")
+    tool_team_id = tool_payload.get("team_id")
+    tool_owner_email = tool_payload.get("owner_email")
+
+    # Public tools are accessible by everyone
+    if visibility == "public":
+        return True
+
+    # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
+    # Anonymous bypass sees public + team only; a DB-resolved admin session
+    # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
+    if token_teams is None and user_email is None:
+        return visibility != "private"
+    if token_teams is None and user_email and is_user_admin(db, user_email):
+        return visibility != "private" or tool_owner_email == user_email
+
+    # No user context (but not admin) = deny access to non-public tools
+    if not user_email:
+        return False
+
+    # Public-only tokens (empty teams array) can ONLY access public tools
+    is_public_only_token = token_teams is not None and len(token_teams) == 0
+    if is_public_only_token:
+        return False  # Already checked public above
+
+    # Owner can access their own private tools
+    if visibility == "private" and tool_owner_email and tool_owner_email == user_email:
+        return True
+
+    # Team tools: check team membership (matches list_tools behavior)
+    if tool_team_id:
+        # Use token_teams if provided, otherwise look up from DB
+        team_ids: Collection[str]
+        if token_teams is not None:
+            team_ids = token_teams
+        elif resolve_team_ids is not None:
+            team_ids = resolve_team_ids()
+        else:
+            team_service = TeamManagementService(db)
+            user_teams = await team_service.get_user_teams(user_email)
+            team_ids = [team.id for team in user_teams]
+
+        # Team/public visibility allows access if user is in the team
+        if visibility in ["team", "public"] and tool_team_id in team_ids:
+            return True
+
+    return False
+
+
 class ToolService(BaseService):
     """Service for managing and invoking tools.
 
@@ -1699,71 +1776,8 @@ class ToolService(BaseService):
         user_email: Optional[str],
         token_teams: Optional[List[str]],
     ) -> bool:
-        """Check if user has access to a tool based on visibility rules.
-
-        Implements the same access control logic as list_tools() for consistency.
-
-        Access Rules:
-        - Public tools: Accessible by all authenticated users
-        - Team tools: Accessible by team members (team_id in user's teams)
-        - Private tools: Accessible only by owner (owner_email matches)
-
-        Args:
-            db: Database session for team membership lookup if needed.
-            tool_payload: Tool data dict with visibility, team_id, owner_email.
-            user_email: Email of the requesting user (None = unauthenticated).
-            token_teams: List of team IDs from token.
-                - None = unrestricted admin access
-                - [] = public-only token
-                - [...] = team-scoped token
-
-        Returns:
-            True if access is allowed, False otherwise.
-        """
-        visibility = tool_payload.get("visibility", "public")
-        tool_team_id = tool_payload.get("team_id")
-        tool_owner_email = tool_payload.get("owner_email")
-
-        # Public tools are accessible by everyone
-        if visibility == "public":
-            return True
-
-        # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
-        # Anonymous bypass sees public + team only; a DB-resolved admin session
-        # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
-        if token_teams is None and user_email is None:
-            return visibility != "private"
-        if token_teams is None and user_email and is_user_admin(db, user_email):
-            return visibility != "private" or tool_owner_email == user_email
-
-        # No user context (but not admin) = deny access to non-public tools
-        if not user_email:
-            return False
-
-        # Public-only tokens (empty teams array) can ONLY access public tools
-        is_public_only_token = token_teams is not None and len(token_teams) == 0
-        if is_public_only_token:
-            return False  # Already checked public above
-
-        # Owner can access their own private tools
-        if visibility == "private" and tool_owner_email and tool_owner_email == user_email:
-            return True
-
-        # Team tools: check team membership (matches list_tools behavior)
-        if tool_team_id:
-            # Use token_teams if provided, otherwise look up from DB
-            if token_teams is not None:
-                team_ids = token_teams
-            else:
-                team_service = TeamManagementService(db)
-                user_teams = await team_service.get_user_teams(user_email)
-                team_ids = [team.id for team in user_teams]
-
-            # Team/public visibility allows access if user is in the team
-            if visibility in ["team", "public"] and tool_team_id in team_ids:
-                return True
-
-        return False
+        """Apply the shared tool read-side visibility rule."""
+        return await tool_visible_to(db, tool_payload, user_email, token_teams)
 
     async def _cached_tool_is_usable(
         self,
@@ -5270,7 +5284,7 @@ class ToolService(BaseService):
             return None
         try:
             # First-Party
-            from mcpgateway.services.token_storage_service import TokenStorageService, build_token_user_context  # pylint: disable=import-outside-toplevel
+            from mcpgateway.services.token_storage_service import build_token_user_context, TokenStorageService  # pylint: disable=import-outside-toplevel
 
             with fresh_db_session() as token_db:
                 token_storage_context = build_token_user_context(token_db, app_user_email, token_teams, jwt_teams_claim)
@@ -6790,7 +6804,7 @@ class ToolService(BaseService):
 
                                 with fresh_db_session() as token_db:
                                     # First-Party
-                                    from mcpgateway.services.token_storage_service import TokenStorageService, build_token_user_context  # pylint: disable=import-outside-toplevel
+                                    from mcpgateway.services.token_storage_service import build_token_user_context, TokenStorageService  # pylint: disable=import-outside-toplevel
 
                                     # build_token_user_context uses token_teams as-is (JWT sole authority)
                                     # and only queries DB for the non-scoped is_admin flag.

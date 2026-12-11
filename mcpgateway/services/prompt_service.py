@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from string import Formatter
 import time
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
+from typing import Any, AsyncGenerator, Callable, Collection, Dict, List, Optional, Set, Union
 import uuid
 
 # Third-Party
@@ -43,19 +43,17 @@ from mcpgateway.common.models import Message, PromptResult, Role, TextContent
 from mcpgateway.common.validators import validate_meta_data as _validate_meta_data
 from mcpgateway.common.validators import without_progress_token
 from mcpgateway.config import settings
-from mcpgateway.db import EmailTeam
+from mcpgateway.db import EmailTeam, get_for_update, PromptMetric, PromptMetricsHourly, server_prompt_association
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
-from mcpgateway.db import PromptMetric, PromptMetricsHourly, server_prompt_association
 from mcpgateway.observability import create_span, set_span_attribute, set_span_error
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
 from mcpgateway.schemas import PromptCreate, PromptMetrics, PromptRead, PromptUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
-from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.content_security import ContentPatternError, ContentSizeError, get_content_security_service, TemplateValidationError
+from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.event_service import EventService
 from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
@@ -68,17 +66,17 @@ from mcpgateway.services.upstream_session_registry import downstream_session_id_
 from mcpgateway.services.upstream_session_registry import get_upstream_session_registry, RegistryNotInitializedError, TransportType
 from mcpgateway.utils.admin_check import is_admin_bypass_granted, is_user_admin
 from mcpgateway.utils.create_slug import slugify
+from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.services_auth import decode_auth
-from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, SigV4ConfigError, sigv4_client_factory
+from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, sigv4_client_factory, SigV4ConfigError
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.trace_context import format_trace_team_scope
 from mcpgateway.utils.trace_redaction import is_input_capture_enabled, is_output_capture_enabled, serialize_trace_payload
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message
-from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
@@ -448,6 +446,81 @@ def _validate_prompt_team_assignment(db: Session, user_email: Optional[str], tar
     )
     if not membership:
         raise PublicValidationError("User membership in team not sufficient for this update.")
+
+
+async def prompt_visible_to(
+    db: Session,
+    prompt: DbPrompt,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    resolve_team_ids: Callable[[], Collection[str]] | None = None,
+) -> bool:
+    """Check if user has access to a prompt based on visibility rules.
+
+    Implements the same access control logic as list_prompts() for consistency.
+
+    Args:
+        db: Database session for team membership lookup if needed.
+        prompt: Prompt ORM object with visibility, team_id, owner_email.
+        user_email: Email of the requesting user (None = unauthenticated).
+        token_teams: List of team IDs from token.
+            - None = unrestricted admin access
+            - [] = public-only token
+            - [...] = team-scoped token
+
+        resolve_team_ids: Optional caller-local lookup that does not commit the write transaction.
+
+    Returns:
+        True if access is allowed, False otherwise.
+    """
+    visibility = getattr(prompt, "visibility", "public")
+    prompt_team_id = getattr(prompt, "team_id", None)
+    prompt_owner_email = getattr(prompt, "owner_email", None)
+
+    # Public prompts are accessible by everyone
+    if visibility == "public":
+        return True
+
+    # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
+    # Anonymous bypass sees public + team only; a DB-resolved admin session
+    # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
+    if token_teams is None and user_email is None:
+        return visibility != "private"
+    if token_teams is None and user_email and is_user_admin(db, user_email):
+        return visibility != "private" or prompt_owner_email == user_email
+
+    # No user context (but not admin) = deny access to non-public prompts
+    if not user_email:
+        return False
+
+    # Public-only tokens (empty teams array) can ONLY access public prompts
+    is_public_only_token = token_teams is not None and len(token_teams) == 0
+    if is_public_only_token:
+        return False  # Already checked public above
+
+    # Owner can access their own private prompts
+    if visibility == "private" and prompt_owner_email and prompt_owner_email == user_email:
+        return True
+
+    # Team prompts: check team membership (matches list_prompts behavior)
+    if prompt_team_id:
+        # Use token_teams if provided, otherwise look up from DB
+        team_ids: Collection[str]
+        if token_teams is not None:
+            team_ids = token_teams
+        elif resolve_team_ids is not None:
+            team_ids = resolve_team_ids()
+        else:
+            team_service = TeamManagementService(db)
+            user_teams = await team_service.get_user_teams(user_email)
+            team_ids = [team.id for team in user_teams]
+
+        # Team/public visibility allows access if user is in the team
+        if visibility in ["team", "public"] and prompt_team_id in team_ids:
+            return True
+
+    return False
 
 
 class PromptService(BaseService):
@@ -1977,66 +2050,8 @@ class PromptService(BaseService):
         user_email: Optional[str],
         token_teams: Optional[List[str]],
     ) -> bool:
-        """Check if user has access to a prompt based on visibility rules.
-
-        Implements the same access control logic as list_prompts() for consistency.
-
-        Args:
-            db: Database session for team membership lookup if needed.
-            prompt: Prompt ORM object with visibility, team_id, owner_email.
-            user_email: Email of the requesting user (None = unauthenticated).
-            token_teams: List of team IDs from token.
-                - None = unrestricted admin access
-                - [] = public-only token
-                - [...] = team-scoped token
-
-        Returns:
-            True if access is allowed, False otherwise.
-        """
-        visibility = getattr(prompt, "visibility", "public")
-        prompt_team_id = getattr(prompt, "team_id", None)
-        prompt_owner_email = getattr(prompt, "owner_email", None)
-
-        # Public prompts are accessible by everyone
-        if visibility == "public":
-            return True
-
-        # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
-        # Anonymous bypass sees public + team only; a DB-resolved admin session
-        # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
-        if token_teams is None and user_email is None:
-            return visibility != "private"
-        if token_teams is None and user_email and is_user_admin(db, user_email):
-            return visibility != "private" or prompt_owner_email == user_email
-
-        # No user context (but not admin) = deny access to non-public prompts
-        if not user_email:
-            return False
-
-        # Public-only tokens (empty teams array) can ONLY access public prompts
-        is_public_only_token = token_teams is not None and len(token_teams) == 0
-        if is_public_only_token:
-            return False  # Already checked public above
-
-        # Owner can access their own private prompts
-        if visibility == "private" and prompt_owner_email and prompt_owner_email == user_email:
-            return True
-
-        # Team prompts: check team membership (matches list_prompts behavior)
-        if prompt_team_id:
-            # Use token_teams if provided, otherwise look up from DB
-            if token_teams is not None:
-                team_ids = token_teams
-            else:
-                team_service = TeamManagementService(db)
-                user_teams = await team_service.get_user_teams(user_email)
-                team_ids = [team.id for team in user_teams]
-
-            # Team/public visibility allows access if user is in the team
-            if visibility in ["team", "public"] and prompt_team_id in team_ids:
-                return True
-
-        return False
+        """Apply the shared prompt read-side visibility rule."""
+        return await prompt_visible_to(db, prompt, user_email, token_teams)
 
     def _find_prompt_by_name_or_id(
         self,
