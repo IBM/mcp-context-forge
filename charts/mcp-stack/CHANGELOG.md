@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Changed
 
 - Route nginx A2A requests directly to the Python gateway. Remove the retired Rust sidecar upstream on port 8788.
+- Roll the gateway pods on `helm upgrade` when `mcpContextForge.config` or `mcpContextForge.secret` changes. The pod template now carries `checksum/config` and `checksum/secret` annotations.
 
 #### **🔐 Production-Hardened Default Values** ([#3550](https://github.com/IBM/mcp-context-forge/pull/3550))
 
