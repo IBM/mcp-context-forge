@@ -1070,9 +1070,19 @@ async def test_forward_to_owner_invalid_session_id_returns_none():
     assert result is None
 
 
+def _forward_error(result: dict) -> dict:
+    """Decode the JSON-RPC error body of a terminal HTTP-forward failure response."""
+    # Third-Party
+    import orjson
+
+    assert result is not None
+    assert result["headers"] == {"content-type": "application/json"}
+    return orjson.loads(result["body"])
+
+
 @pytest.mark.asyncio
-async def test_forward_to_owner_returns_none_when_redis_unavailable():
-    """No Redis → local fallback (None)."""
+async def test_forward_to_owner_returns_retry_safe_error_when_redis_unavailable():
+    """No Redis → terminal 503 that echoes the request id and is safe to retry (nothing was published)."""
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
 
@@ -1083,8 +1093,13 @@ async def test_forward_to_owner_returns_none_when_redis_unavailable():
     ):
         mock_settings.mcpgateway_session_affinity_enabled = True
         mock_settings.mcpgateway_pool_rpc_forward_timeout = 5.0
-        result = await affinity.forward_to_owner("w-1", "sess-1", "POST", "/mcp", {}, b"", auth_context="ctx")
-    assert result is None
+        result = await affinity.forward_to_owner("w-1", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":"req-9","method":"tools/call"}', auth_context="ctx")
+    assert result["status"] == 503
+    payload = _forward_error(result)
+    assert payload["id"] == "req-9"
+    assert payload["error"]["code"] == -32603
+    assert payload["error"]["data"] == {"reason": "redis_unavailable", "retry_safe": True}
+    assert affinity._forwarded_request_failures == 1  # pylint: disable=protected-access
 
 
 @pytest.mark.asyncio
@@ -1246,8 +1261,8 @@ async def test_public_only_forward_signs_and_consumer_accepts():
 
 
 @pytest.mark.asyncio
-async def test_forward_to_owner_times_out_and_returns_none_with_metric_bump():
-    """No message arrives → asyncio.timeout fires → metric incremented, None returned."""
+async def test_forward_to_owner_times_out_with_correlated_not_retry_safe_error():
+    """No reply after publish → metric incremented, terminal 504 with the request id, not retry-safe."""
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
 
@@ -1260,9 +1275,14 @@ async def test_forward_to_owner_times_out_and_returns_none_with_metric_bump():
     ):
         mock_settings.mcpgateway_session_affinity_enabled = True
         mock_settings.mcpgateway_pool_rpc_forward_timeout = 0.05  # short timeout
-        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b"", auth_context="ctx")
+        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":42,"method":"tools/call"}', auth_context="ctx")
 
-    assert result is None
+    assert result["status"] == 504
+    payload = _forward_error(result)
+    assert payload["id"] == 42
+    assert payload["error"]["data"] == {"reason": "owner_timeout", "retry_safe": False}
+    assert "Session not found" not in payload["error"]["message"]
+    assert len(fake.published) == 1  # the owner may have received the request
     assert affinity._forwarded_request_timeouts == 1  # pylint: disable=protected-access
     assert fake.last_pubsub.closed is True, "PubSub was not closed"
 
@@ -2424,8 +2444,8 @@ async def test_session_locks_garbage_collected_when_unreferenced():
 
 
 @pytest.mark.asyncio
-async def test_forward_to_owner_logs_warning_and_returns_none_on_unexpected_error():
-    """An unexpected Redis exception during HTTP forwarding increments failures and returns None."""
+async def test_forward_to_owner_returns_retry_safe_error_on_error_before_publish():
+    """A Redis exception before publish increments failures and returns a retry-safe 502."""
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
 
@@ -2440,9 +2460,91 @@ async def test_forward_to_owner_logs_warning_and_returns_none_on_unexpected_erro
     ):
         mock_settings.mcpgateway_session_affinity_enabled = True
         mock_settings.mcpgateway_pool_rpc_forward_timeout = 1.0
-        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b"", auth_context="ctx")
-    assert result is None
+        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":3,"method":"tools/list"}', auth_context="ctx")
+    assert result["status"] == 502
+    payload = _forward_error(result)
+    assert payload["id"] == 3
+    assert payload["error"]["data"] == {"reason": "forward_error", "retry_safe": True}
     assert affinity._forwarded_request_failures == 1  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_forward_to_owner_returns_retry_safe_504_on_timeout_before_publish():
+    """A timeout before anything was published is a 504, but safe to retry: the owner never saw the request."""
+    # Standard
+    import asyncio
+
+    # First-Party
+    from mcpgateway.services.session_affinity import SessionAffinity
+
+    affinity = SessionAffinity()
+
+    async def _times_out():
+        raise asyncio.TimeoutError()
+
+    with (
+        patch("mcpgateway.services.session_affinity.settings") as mock_settings,
+        patch("mcpgateway.utils.redis_client.get_redis_client", side_effect=_times_out),
+    ):
+        mock_settings.mcpgateway_session_affinity_enabled = True
+        mock_settings.mcpgateway_pool_rpc_forward_timeout = 1.0
+        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":5,"method":"tools/call"}', auth_context="ctx")
+    assert result["status"] == 504
+    payload = _forward_error(result)
+    assert payload["id"] == 5
+    assert payload["error"]["data"] == {"reason": "forward_error", "retry_safe": True}
+    assert affinity._forwarded_request_timeouts == 1  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_id"),
+    [
+        (b"", None),
+        (b"not json", None),
+        (b'[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]', None),
+        (b'{"jsonrpc":"2.0","id":true,"method":"tools/list"}', None),
+        (b'{"jsonrpc":"2.0","id":{"nested":1},"method":"tools/list"}', None),
+        (b'{"jsonrpc":"2.0","method":"notifications/initialized"}', None),
+        (b'{"jsonrpc":"2.0","id":"abc","method":"tools/list"}', "abc"),
+        (b'{"jsonrpc":"2.0","id":0,"method":"tools/list"}', 0),
+    ],
+)
+def test_http_forward_failure_response_only_echoes_valid_jsonrpc_ids(body, expected_id):
+    """Only a string or number id from a single JSON-RPC object is echoed; anything else becomes null."""
+    # First-Party
+    from mcpgateway.services.session_affinity import http_forward_failure_response
+
+    result = http_forward_failure_response(body, 502, "forward_error", True, "failed")
+    assert result["status"] == 502
+    payload = _forward_error(result)
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["id"] == expected_id
+    assert payload["error"] == {"code": -32603, "message": "failed", "data": {"reason": "forward_error", "retry_safe": True}}
+
+
+@pytest.mark.asyncio
+async def test_forward_to_owner_returns_not_retry_safe_error_when_publish_raises():
+    """A publish that raises may still have reached the owner, so the 502 is not retry-safe."""
+    # First-Party
+    from mcpgateway.services.session_affinity import SessionAffinity
+
+    affinity = SessionAffinity()
+    fake = _FakeRedisWithPubSub(response_payload=None)
+    fake.publish = AsyncMock(side_effect=RuntimeError("connection reset during publish"))
+
+    with (
+        patch("mcpgateway.services.session_affinity.settings") as mock_settings,
+        patch("mcpgateway.utils.redis_client.get_redis_client", AsyncMock(return_value=fake)),
+    ):
+        mock_settings.mcpgateway_session_affinity_enabled = True
+        mock_settings.mcpgateway_pool_rpc_forward_timeout = 1.0
+        result = await affinity.forward_to_owner("other-worker", "sess-1", "POST", "/mcp", {}, b'{"jsonrpc":"2.0","id":"x","method":"tools/call"}', auth_context="ctx")
+    assert result["status"] == 502
+    payload = _forward_error(result)
+    assert payload["id"] == "x"
+    assert payload["error"]["data"] == {"reason": "forward_error", "retry_safe": False}
+    assert affinity._forwarded_request_failures == 1  # pylint: disable=protected-access
+    assert fake.last_pubsub.closed is True, "PubSub was not closed"
 
 
 # ---------------------------------------------------------------------------
