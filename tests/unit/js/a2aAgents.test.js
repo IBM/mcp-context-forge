@@ -560,6 +560,35 @@ describe("viewA2AAgent - extended", () => {
     expect(text).not.toContain("Offline");
   });
 
+  test("shows not checked status when the reachable property is omitted", async () => {
+    window.ROOT_PATH = "";
+    document.body.innerHTML = `
+      <div id="agent-details"></div>
+      <div id="agent-modal" class="hidden"></div>
+    `;
+
+    fetchWithTimeout.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          name: "Omitted Agent",
+          slug: "omitted",
+          endpointUrl: "http://localhost",
+          agentType: "A2A",
+          protocolVersion: "1.0",
+          enabled: true,
+          tags: [],
+          capabilities: {},
+          config: {},
+        }),
+    });
+
+    await viewA2AAgent("agent-omitted");
+    const text = document.getElementById("agent-details").textContent;
+    expect(text).toContain("Not checked");
+    expect(text).not.toContain("Offline");
+  });
+
   test("handles object tags with label property", async () => {
     window.ROOT_PATH = "";
     document.body.innerHTML = `

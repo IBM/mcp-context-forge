@@ -25,8 +25,8 @@ ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
 
 
 def _create_agents_table(conn: sa.engine.Connection) -> None:
-    """Create the pre-migration a2a_agents table with a NOT NULL reachable column and one row."""
-    conn.execute(sa.text("CREATE TABLE a2a_agents (id VARCHAR(36) PRIMARY KEY, reachable BOOLEAN NOT NULL)"))
+    """Create the pre-migration a2a_agents table with a NOT NULL reachable column that defaults to 1, and one row."""
+    conn.execute(sa.text("CREATE TABLE a2a_agents (id VARCHAR(36) PRIMARY KEY, reachable BOOLEAN NOT NULL DEFAULT 1)"))
     conn.execute(sa.text("INSERT INTO a2a_agents (id, reachable) VALUES ('a1', 1)"))
 
 
@@ -62,6 +62,27 @@ def test_upgrade_adds_last_seen_and_clears_reachable_and_is_idempotent():
         assert conn.execute(sa.text("SELECT reachable FROM a2a_agents WHERE id = 'a1'")).scalar() is None
 
 
+def test_upgrade_finishes_a_partly_applied_migration():
+    """A rerun after last_seen exists still relaxes reachable and clears the values that have no observation time."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        _create_agents_table(conn)
+        conn.execute(sa.text("ALTER TABLE a2a_agents ADD COLUMN last_seen DATETIME"))
+        _run(conn, "upgrade")
+        assert _columns(conn)["reachable"]["nullable"] is True
+        assert conn.execute(sa.text("SELECT reachable FROM a2a_agents WHERE id = 'a1'")).scalar() is None
+        conn.execute(sa.text("INSERT INTO a2a_agents (id, reachable) VALUES ('a2', NULL)"))
+
+
+def test_upgrade_keeps_an_observation_that_has_a_time():
+    """A row with last_seen came from an observation, so a rerun keeps its value."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        _create_agents_table(conn)
+        _run(conn, "upgrade")
+        conn.execute(sa.text("UPDATE a2a_agents SET reachable = 0, last_seen = '2026-01-01 00:00:00' WHERE id = 'a1'"))
+        _run(conn, "upgrade")
+        assert conn.execute(sa.text("SELECT reachable FROM a2a_agents WHERE id = 'a1'")).scalar() == 0
+
+
 def test_downgrade_restores_the_not_null_constraint():
     """The downgrade fills null values, drops last_seen, and makes reachable NOT NULL again."""
     with sa.create_engine("sqlite://").begin() as conn:
@@ -71,6 +92,7 @@ def test_downgrade_restores_the_not_null_constraint():
         columns = _columns(conn)
         assert "last_seen" not in columns
         assert columns["reachable"]["nullable"] is False
+        assert "1" in str(columns["reachable"]["default"])
         assert conn.execute(sa.text("SELECT reachable FROM a2a_agents WHERE id = 'a1'")).scalar() == 1
         with pytest.raises(sa.exc.IntegrityError):
             conn.execute(sa.text("INSERT INTO a2a_agents (id, reachable) VALUES ('a2', NULL)"))

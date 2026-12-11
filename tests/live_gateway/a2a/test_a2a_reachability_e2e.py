@@ -50,6 +50,7 @@ def stub_agent():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
+    server.server_close()
 
 
 @pytest.fixture
@@ -128,7 +129,9 @@ def test_mcp_tool_call_records_reachability(gateway, stub_agent, closed_port_url
     assert _call_tool(gateway, answering["toolId"]).status_code == 200
     _call_tool(gateway, refusing["toolId"])
 
-    assert _observation(gateway, answering["id"])[0] is True
+    answered, answered_at = _observation(gateway, answering["id"])
+    assert answered is True
+    assert answered_at
     reachable, last_seen = _observation(gateway, refusing["id"])
     assert reachable is False
     assert last_seen

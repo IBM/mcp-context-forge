@@ -1036,6 +1036,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -1423,6 +1424,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -2152,7 +2154,7 @@ class TestSetAgentStateEdgeCases:
 
     async def test_set_state_with_reachable(self, service, mock_db):
         """Setting reachable flag together with activation."""
-        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, tool_id=None)
+        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, last_seen=None, tool_id=None)
         mock_db.execute.return_value.scalar_one_or_none.return_value = agent
         mock_db.commit = MagicMock()
         mock_db.refresh = MagicMock()
@@ -2161,6 +2163,21 @@ class TestSetAgentStateEdgeCases:
         await service.set_agent_state(mock_db, "a1", activate=True, reachable=True)
         assert agent.enabled is True
         assert agent.reachable is True
+        assert agent.last_seen is not None
+
+    @pytest.mark.parametrize(("activate", "reachable", "expected_reachable", "has_last_seen"), [(True, False, False, True), (False, True, None, False)])
+    async def test_set_state_explicit_reachable_follows_activation(self, service, mock_db, activate, reachable, expected_reachable, has_last_seen):
+        """An explicit reachable value is recorded with last_seen on activation. Deactivation ignores it and clears both fields."""
+        agent = SimpleNamespace(id="a1", enabled=not activate, name="ag", reachable=True, last_seen=datetime(2026, 1, 1, tzinfo=timezone.utc), tool_id=None)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, "a1", activate=activate, reachable=reachable)
+
+        assert agent.reachable is expected_reachable
+        assert (agent.last_seen is not None) is has_last_seen
 
 
 class TestDeleteAgentEdgeCases:
@@ -3279,22 +3296,24 @@ class TestInvokeAgentEdgeCases:
         mock_ts_db.commit.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("response", "transport_error", "expected_reachable"),
+        ("response", "transport_error", "expected_reachable", "raises"),
         [
-            (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True),
-            (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True),
-            (MagicMock(status_code=500, text="server error"), None, True),
-            (None, httpx.ConnectError("refused"), False),
-            (None, httpx.ReadTimeout("slow"), False),
-            (None, ValueError("Out of range float values are not JSON compliant"), None),
-            (None, httpx.LocalProtocolError("Illegal header value"), None),
+            (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True, None),
+            (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True, None),
+            (MagicMock(status_code=500, text="server error"), None, True, A2AAgentError),
+            (None, httpx.ConnectError("refused"), False, A2AAgentError),
+            (None, httpx.ReadTimeout("slow"), False, A2AAgentError),
+            (None, ValueError("Out of range float values are not JSON compliant"), None, A2AAgentError),
+            (None, httpx.LocalProtocolError("Illegal header value"), None, A2AAgentError),
+            (None, httpx.RemoteProtocolError("Server disconnected"), None, A2AAgentError),
+            (None, httpx.ReadError("connection reset"), None, A2AAgentError),
         ],
-        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error", "local-protocol-error"],
+        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error", "local-protocol-error", "remote-protocol-error", "read-error"],
     )
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")
-    async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, service, mock_db, monkeypatch):
+    async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, raises, service, mock_db, monkeypatch):
         """An answer of any kind marks the agent reachable. A transport failure marks it unreachable. A local failure records nothing."""
         mock_client = AsyncMock()
         if transport_error is not None:
@@ -3328,10 +3347,11 @@ class TestInvokeAgentEdgeCases:
         mock_fresh_db.return_value.__exit__.return_value = None
         mock_metrics_fn.return_value = MagicMock()
 
-        try:
+        if raises:
+            with pytest.raises(raises):
+                await service.invoke_agent(mock_db, "ag", {})
+        else:
             await service.invoke_agent(mock_db, "ag", {})
-        except A2AAgentError:
-            pass
 
         assert agent.reachable is expected_reachable
         assert (agent.last_seen is not None) is (expected_reachable is not None)

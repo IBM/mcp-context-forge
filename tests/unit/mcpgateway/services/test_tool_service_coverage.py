@@ -3075,11 +3075,12 @@ class TestCallA2AAgent:
             (httpx.ConnectError("refused"), False),
             (asyncio.TimeoutError(), False),
             (ValueError("Out of range float values are not JSON compliant"), None),
+            (httpx.RemoteProtocolError("Server disconnected"), None),
         ],
-        ids=["success", "http-500", "connect-failure", "timeout", "local-error"],
+        ids=["success", "http-500", "connect-failure", "timeout", "local-error", "remote-protocol-error"],
     )
     async def test_call_a2a_agent_records_reachability(self, tool_service, post_effect, expected):
-        """A tool call records an observation, and a local failure records none."""
+        """A tool call records an observation, and a local failure records none (the writer receives None)."""
         mock_client = AsyncMock()
         if isinstance(post_effect, Exception):
             mock_client.post.side_effect = post_effect
@@ -3091,15 +3092,16 @@ class TestCallA2AAgent:
             patch("mcpgateway.services.tool_service.record_a2a_reachability") as record,
         ):
             get_client.return_value.__aenter__.return_value = mock_client
-            try:
+            if isinstance(post_effect, Exception):
+                with pytest.raises(type(post_effect)):
+                    await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
+            elif post_effect.status_code != 200:
+                with pytest.raises(Exception, match="HTTP 500"):
+                    await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
+            else:
                 await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
-            except Exception:
-                pass
 
-        if expected is None:
-            record.assert_not_called()
-        else:
-            record.assert_called_once_with("agent-1", expected)
+        record.assert_called_once_with("agent-1", expected)
 
     @pytest.mark.asyncio
     async def test_call_a2a_jsonrpc_agent_with_query(self, tool_service):
@@ -9107,10 +9109,7 @@ class TestInvokeToolA2A:
             else:
                 await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
 
-        if expected_reachable is None:
-            record.assert_not_called()
-        else:
-            record.assert_called_once_with("agent-uuid-1", expected_reachable)
+        record.assert_called_once_with("agent-uuid-1", expected_reachable)
 
     @pytest.mark.asyncio
     async def test_a2a_agent_not_found(self, tool_service):

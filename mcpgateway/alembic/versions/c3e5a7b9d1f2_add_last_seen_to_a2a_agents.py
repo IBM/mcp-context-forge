@@ -27,20 +27,29 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """Add the nullable last_seen column and null every stored reachable value."""
+    """Add last_seen, make reachable nullable, and clear every reachable value that has no observation time.
+
+    Each change runs only when the schema lacks it, so a rerun after a partial failure finishes the work.
+    The final UPDATE clears only rows with no last_seen. The gateway sets both fields together, so a row
+    with last_seen came from an observation and keeps its value.
+    """
     inspector = sa.inspect(op.get_bind())
     if "a2a_agents" not in inspector.get_table_names():
         return
-    if "last_seen" in [column["name"] for column in inspector.get_columns("a2a_agents")]:
-        return
-    with op.batch_alter_table("a2a_agents") as batch_op:
-        batch_op.add_column(sa.Column("last_seen", sa.DateTime(timezone=True), nullable=True))
-        batch_op.alter_column("reachable", existing_type=sa.Boolean(), nullable=True, server_default=None)
-    op.execute(sa.text("UPDATE a2a_agents SET reachable = NULL"))
+    columns = {column["name"]: column for column in inspector.get_columns("a2a_agents")}
+    needs_last_seen = "last_seen" not in columns
+    needs_nullable = not columns["reachable"]["nullable"]
+    if needs_last_seen or needs_nullable:
+        with op.batch_alter_table("a2a_agents") as batch_op:
+            if needs_last_seen:
+                batch_op.add_column(sa.Column("last_seen", sa.DateTime(timezone=True), nullable=True))
+            if needs_nullable:
+                batch_op.alter_column("reachable", existing_type=sa.Boolean(), nullable=True, server_default=None)
+    op.execute(sa.text("UPDATE a2a_agents SET reachable = NULL WHERE reachable IS NOT NULL AND last_seen IS NULL"))
 
 
 def downgrade() -> None:
-    """Drop last_seen and restore the NOT NULL constraint on reachable."""
+    """Drop last_seen and restore the NOT NULL constraint and the default of reachable."""
     inspector = sa.inspect(op.get_bind())
     if "a2a_agents" not in inspector.get_table_names():
         return
@@ -48,5 +57,5 @@ def downgrade() -> None:
         return
     op.execute(sa.text("UPDATE a2a_agents SET reachable = :value WHERE reachable IS NULL").bindparams(value=True))
     with op.batch_alter_table("a2a_agents") as batch_op:
-        batch_op.alter_column("reachable", existing_type=sa.Boolean(), nullable=False)
+        batch_op.alter_column("reachable", existing_type=sa.Boolean(), nullable=False, server_default="1")
         batch_op.drop_column("last_seen")

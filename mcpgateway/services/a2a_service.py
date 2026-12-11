@@ -75,7 +75,7 @@ from mcpgateway.services.a2a_protocol import (
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
 )
-from mcpgateway.services.a2a_reachability import apply_observation, is_transport_failure
+from mcpgateway.services.a2a_reachability import apply_observation, observation_for
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
@@ -3107,7 +3107,7 @@ class A2AAgentService(BaseService):
             db: Database session.
             agent_id: Agent ID.
             activate: True to activate, False to deactivate.
-            reachable: Optional reachability status.
+            reachable: Reachability to record on activation, with ``last_seen`` set to now. Ignored on deactivation, which clears ``reachable`` and ``last_seen``.
             user_email: Optional[str] The email of the user to check if the user has permission to modify.
             token_teams: Teams from the caller's token. None means no token narrowing.
 
@@ -3147,9 +3147,8 @@ class A2AAgentService(BaseService):
                 if not activate:
                     agent.reachable = None
                     agent.last_seen = None
-                elif reachable is not None:
-                    agent.reachable = reachable
-                    agent.last_seen = datetime.now(timezone.utc)
+                else:
+                    apply_observation(agent, reachable)
 
                 db.commit()
                 db.refresh(agent)
@@ -3726,6 +3725,7 @@ class A2AAgentService(BaseService):
         success = False
         error_message = None
         reachable_observation: Optional[bool] = None
+        observed_at: Optional[datetime] = None
         response = None
 
         # ═══════════════════════════════════════════════════════════════════════════
@@ -3939,10 +3939,11 @@ class A2AAgentService(BaseService):
                     async with get_isolated_http_client(follow_redirects=False) as client:
                         http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
                 except Exception as post_error:
-                    if is_transport_failure(post_error):
-                        reachable_observation = False
+                    reachable_observation = observation_for(post_error)
+                    observed_at = datetime.now(timezone.utc)
                     raise
-                reachable_observation = True
+                reachable_observation = observation_for()
+                observed_at = datetime.now(timezone.utc)
                 status_code = http_response.status_code
                 response_json = http_response.json() if status_code == 200 else None
                 response_text = http_response.text
@@ -4109,8 +4110,7 @@ class A2AAgentService(BaseService):
                         db_agent = get_for_update(ts_db, DbA2AAgent, agent_id)
                         if db_agent and getattr(db_agent, "enabled", False):
                             db_agent.last_interaction = end_time
-                            if reachable_observation is not None:
-                                apply_observation(db_agent, reachable_observation, end_time)
+                            apply_observation(db_agent, reachable_observation, observed_at)
                             ts_db.commit()
                 except Exception as ts_error:
                     logger.warning("Failed to update last_interaction for '%s': %s", agent_name, ts_error)

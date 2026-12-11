@@ -7399,7 +7399,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Database ID
     - Slug
     - Creation/update timestamps
-    - Enabled/reachable status
+    - Enabled status, last observed reachability and the time of that observation (``last_seen``)
     - Metrics
     - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
