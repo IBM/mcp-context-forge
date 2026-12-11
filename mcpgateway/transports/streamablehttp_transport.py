@@ -4298,6 +4298,7 @@ async def _event_capabilities(ctx: Any, call_next: Any) -> Any:
 
     Returns:
         The original result with authorized Events capability when applicable.
+        Slow optional event-owner discovery must not block the base catalog.
     """
     result = await call_next(ctx)
     if ctx.method not in {"initialize", "server/discover"} or not isinstance(result, dict):
@@ -4305,7 +4306,8 @@ async def _event_capabilities(ctx: Any, call_next: Any) -> Any:
     token = _v2_request_ctx.set(ctx)
     try:
         try:
-            await _authorized_event_provider("events/list")
+            async with asyncio.timeout(2):
+                await _authorized_event_provider("events/list")
         except Exception:  # noqa: BLE001 - Discovery must fail closed without provider details.
             return result
         capabilities = result.get("capabilities")
