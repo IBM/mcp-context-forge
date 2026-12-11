@@ -61,6 +61,7 @@ Plugins can implement hooks at these lifecycle points:
 | `tool_post_invoke` | After tool execution | `ToolPostInvokePayload` | Result filtering, audit logging |
 | `resource_pre_fetch` | Before resource retrieval | `ResourcePreFetchPayload` | Protocol/domain validation |
 | `resource_post_fetch` | After resource retrieval | `ResourcePostFetchPayload` | Content scanning, size limits |
+| `catalog_list_post` | After an MCP list result is built | `CatalogListPayload` | Per-user list filtering, schema narrowing |
 | `agent_pre_invoke` | Before agent invocation | `AgentPreInvokePayload` | Message filtering, access control |
 | `agent_post_invoke` | After agent response | `AgentPostInvokePayload` | Response filtering, audit logging |
 

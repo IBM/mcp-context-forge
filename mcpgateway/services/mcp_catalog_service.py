@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from mcpgateway.config import settings
 from mcpgateway.db import Gateway, Prompt, Resource, server_prompt_association, server_resource_association, server_tool_association, Tool
 from mcpgateway.observability import create_span, set_span_attribute
+from mcpgateway.plugins.catalog_hooks import apply_catalog_list_hook
 from mcpgateway.services.prompt_service import PromptService
 from mcpgateway.services.resource_service import ResourceService
 from mcpgateway.services.tool_service import ToolService
@@ -275,6 +276,8 @@ async def list_catalog_page(
                 if not await check_gateway_access(db, gateway, user_email, token_teams):
                     raise JSONRPCError(-32003, "Access denied to direct-proxy gateway")
                 result: dict[str, Any] = await _proxy_page(gateway, method, cursor, scope, headers, meta, model_items=model_items)
+                kept = await apply_catalog_list_hook(method, list(enumerate(result[result_key])), server_id=server_id, user_email=user_email)
+                result[result_key] = [item for _, item in kept]
                 set_span_attribute(span, "mcp.catalog.count", len(result[result_key]))
                 set_span_attribute(span, "mcp.catalog.has_more", "nextCursor" in result)
                 return result
@@ -301,13 +304,13 @@ async def list_catalog_page(
             rows: Sequence[Tool | Resource | Prompt] = db.execute(batch_query.order_by(model.id.asc()).limit(size + 1)).scalars().all()
             if not rows:
                 break
+            batch: list[tuple[str, Any]] = []
             for row in rows:
                 after = row.id
                 item = _serialize(method, row, model_items=model_items)
                 if item is not None:
-                    items.append((row.id, item))
-                if len(items) > size:
-                    break
+                    batch.append((row.id, item))
+            items.extend(await apply_catalog_list_hook(method, batch, server_id=server_id, user_email=user_email))
             if len(rows) < size + 1:
                 break
         result = {result_key: [item for _, item in items[:size]]}

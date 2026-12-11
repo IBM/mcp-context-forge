@@ -136,6 +136,7 @@ from mcpgateway.plugins import (
     start_plugin_invalidation_listener,
     stop_plugin_invalidation_listener,
 )
+from mcpgateway.plugins.catalog_hooks import apply_catalog_list_hook
 from mcpgateway.plugins.violation_codes import PLUGIN_VIOLATION_CODE_MAPPING, PluginViolationCode, VALID_HTTP_STATUS_CODES
 from mcpgateway.routers.openapi_schema_router import router as openapi_schema_router
 from mcpgateway.routers.server_well_known import router as server_well_known_router
@@ -9808,6 +9809,8 @@ async def _handle_tools_list_rpc(
         if next_cursor:
             result["nextCursor"] = next_cursor
 
+    kept = await apply_catalog_list_hook("tools/list", list(enumerate(result["tools"])), server_id=server_id, user_email=user_email)
+    result["tools"] = [tool for _, tool in kept]
     return result
 
 

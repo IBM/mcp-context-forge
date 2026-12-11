@@ -51,6 +51,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Added
+
+- **`catalog_list_post` plugin hook** ([#7916](https://github.com/IBM/mcp-context-forge/issues/7916)) - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
