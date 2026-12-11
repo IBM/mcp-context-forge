@@ -1184,7 +1184,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # For health checks, we determine the leader instance.
         self.redis_url = settings.redis_url if settings.cache_type == "redis" else None
-        self._instance_id = str(uuid.uuid4())  # Unique ID for this process and DB lifecycle claims
+        self._instance_pid = os.getpid()
+        self._instance_id = str(uuid.uuid4())
 
         # Initialize optional Redis client holder (set in initialize())
         self._redis_client: Optional[Any] = None
@@ -1196,9 +1197,6 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             self._leader_heartbeat_interval = settings.redis_leader_heartbeat_interval
             self._leader_heartbeat_task: Optional[asyncio.Task] = None
             self._follower_election_task: Optional[asyncio.Task] = None
-
-            # Log instance mapping for debugging
-            logger.info("Instance started: instance_id=%s, port=%s, pid=%s", self._instance_id, settings.port, os.getpid())
 
         # Always initialize file lock as fallback (used if Redis connection fails at runtime)
         if settings.cache_type != "none":
@@ -2222,7 +2220,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         Raises:
             ConnectionError: When redis ping fails
         """
-        logger.info("Initializing gateway service")
+        # Gunicorn can preload the service before workers fork.
+        pid = os.getpid()
+        if self._instance_pid != pid:
+            self._instance_id = str(uuid.uuid4())
+            self._instance_pid = pid
+        logger.info("Initializing gateway service: instance_id=%s, port=%s, pid=%s", self._instance_id, settings.port, pid)
 
         # Initialize event service with shared Redis client
         await self._event_service.initialize()
@@ -7113,7 +7116,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         *,
         require_leader: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> None:
-        """Run health checks on the current leader schedule."""
+        """Run health checks on the current leader schedule.
+
+        Return when ``require_leader`` reports that this instance is not the leader.
+        """
         next_health_check_at = time.monotonic()
 
         while True:
@@ -7143,6 +7149,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         """Run health checks periodically,
         Uses Redis or FileLock - for multiple workers.
         Uses simple health check for single worker mode.
+
+        In Redis mode, the method returns when this instance loses the leader
+        lease. The leader heartbeat then starts follower election, and
+        ``_run_follower_election()`` starts a new health-check task when this
+        instance wins the lease again.
 
         NOTE: This method intentionally does NOT take a db parameter.
         Health checks use fresh_db_session() only when DB access is needed,
@@ -7176,12 +7187,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         return current_leader == self._instance_id
 
                     await self._run_gateway_maintenance_cycle(user_email, require_leader=require_redis_leader)
+                    logger.info("Lost Redis leadership, stopping health checks")
+                    return
 
-                elif settings.cache_type == "none":
+                if settings.cache_type == "none":
                     try:
                         await self._run_gateway_maintenance_cycle(user_email)
                     except Exception as e:
                         logger.error("Health check run failed: %s", str(e))
+                        await asyncio.sleep(self._health_check_interval)
 
                 else:
                     # FileLock-based leader fallback
