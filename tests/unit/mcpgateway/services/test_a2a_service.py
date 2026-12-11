@@ -4168,8 +4168,41 @@ class TestA2ATaskWireAndUpsert:
         assert created.owner_email == "creator@test.com"
 
         mock_query.first.return_value = created
-        service.upsert_task(mock_db, "agent-1", "task-1", "completed", owner_email="manager@test.com")
+        service.upsert_task(mock_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", caller_manages=True)
+        assert created.state == "completed"
         assert created.owner_email == "creator@test.com"
+
+    def test_upsert_task_skips_an_update_from_a_non_owner(self, service, mock_db):
+        """A caller who neither owns the task nor manages the agent cannot overwrite the row."""
+        existing = SimpleNamespace(task_id="task-1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, owner_email="creator@test.com", completed_at=None)
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = existing
+        mock_db.query.return_value = mock_query
+
+        service.upsert_task(mock_db, "agent-1", "task-1", "failed", latest_message={"x": 1}, payload={"history": []}, owner_email="other@test.com")
+
+        assert existing.state == "working"
+        assert existing.latest_message is None
+        assert existing.payload is None
+        assert existing.owner_email == "creator@test.com"
+        mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("existing_owner", "caller", "manages", "expected"),
+        [
+            (None, "caller@test.com", True, False),
+            ("caller@test.com", "caller@test.com", True, False),
+            ("creator@test.com", "manager@test.com", True, True),
+            ("creator@test.com", "other@test.com", False, False),
+        ],
+    )
+    async def test_caller_manages_task_owner(self, service, mock_db, existing_owner, caller, manages, expected):
+        """Only a manager who is not the task owner needs the manage check to update the row."""
+        mock_db.query.return_value.filter.return_value.scalar.return_value = existing_owner
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=manages)):
+            assert await service._caller_manages_task_owner(mock_db, "agent-1", "task-1", caller, None) is expected
 
     def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
         mock_query = MagicMock()

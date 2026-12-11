@@ -3969,11 +3969,13 @@ class A2AAgentService(BaseService):
                             elif isinstance(task_data.get("state"), str):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
+                                caller_manages = await self._caller_manages_task_owner(db, agent_id, str(resp_task_id), user_email, token_teams)
                                 self.upsert_task(
                                     db,
                                     agent_id,
                                     str(resp_task_id),
                                     resp_state,
+                                    caller_manages=caller_manages,
                                     context_id=task_data.get("contextId"),
                                     latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
                                     owner_email=user_email,
@@ -4862,6 +4864,16 @@ class A2AAgentService(BaseService):
                 wire["artifacts"] = task.payload["artifacts"]
         return wire
 
+    async def _caller_manages_task_owner(self, db: Session, agent_id: str, task_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
+        """Return True when the caller may update a task row that another caller created.
+
+        A caller who created the task, or a task without an owner, needs no manage check.
+        """
+        existing_owner = db.query(A2ATask.owner_email).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).scalar()
+        if existing_owner is None or existing_owner == user_email:
+            return False
+        return await self.check_agent_manage_access(db, agent_id, user_email, token_teams)
+
     def upsert_task(
         self,
         db: Session,
@@ -4874,10 +4886,13 @@ class A2AAgentService(BaseService):
         payload: Optional[Dict[str, Any]] = None,
         last_error: Optional[str] = None,
         owner_email: Optional[str] = None,
+        caller_manages: bool = False,
     ) -> Dict[str, Any]:
         """Create or update a task row and return the wire-format dict.
 
         ``owner_email`` is the caller whose call creates the row. A later update never changes the owner.
+        An update from a caller who is not the task owner and does not manage the agent
+        (``caller_manages`` is false) leaves the row unchanged.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
@@ -4886,6 +4901,9 @@ class A2AAgentService(BaseService):
         if task is None:
             task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
             db.add(task)
+        elif task.owner_email is not None and task.owner_email != owner_email and not caller_manages:
+            logger.warning("A2A task update skipped: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
+            return self._task_to_wire(task)
         task.state = state
         if context_id is not None:
             task.context_id = context_id
