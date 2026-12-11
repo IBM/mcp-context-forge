@@ -16,6 +16,9 @@ Covers build_request_extensions() in isolation (no HTTP request or PluginManager
       constructing the CPEX Extensions object is swallowed and None is returned,
       so this helper can never break the request path it's called from.
 
+Covers accepted_extension_headers() with real cpex managers (mode selection, writer order,
+fail-closed rejections) and merge_extension_headers().
+
 Covers record_plugin_metrics() in isolation (ObservabilityService/SessionLocal mocked):
     - No-op (no DB/service touched) when trace_id or result_metadata is falsy.
     - S4: only scalar values + list[str] (joined) survive; other types are dropped;
@@ -31,11 +34,23 @@ Covers record_plugin_metrics() in isolation (ObservabilityService/SessionLocal m
 
 # Standard
 import logging
+from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
+# Third-Party
+from cpex.framework import PluginError, PluginMode, ResourceHookType, ResourcePreFetchPayload
+from cpex.framework.extensions import Extensions, HttpExtension
+from cpex.framework.extensions.security import SecurityExtension
+from cpex.framework.models import GlobalContext, PluginConfig
+import pytest
+
 # First-Party
-from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
+from mcpgateway.plugins.utils import accepted_extension_headers, build_request_extensions, merge_extension_headers, record_plugin_metrics
 from mcpgateway.services.observability_service import current_span_id, current_trace_id
+
+# Local
+from tests.unit.mcpgateway.plugins.fixtures.plugins.extension_headers import CALLER_HEADERS, pre_fetch_plugin, start_manager
 
 
 class TestBuildRequestExtensions:
@@ -859,3 +874,123 @@ class TestRecordPluginMetricsIssue5554FieldAllowlist:
         assert attrs_by_plugin["url_reputation"] == {"reputation_categories": "malware", "total_checked": 4}
         assert attrs_by_plugin["rate_limiter"] == {"backend": "redis", "allowed": 1, "throttled": 0}
         assert attrs_by_plugin["retry_with_backoff"] == {"retry_count": 2, "retry_delay_ms": 250}
+
+
+async def _chain_headers(*plugins: PluginConfig, extensions: Optional[Extensions] = None) -> dict[str, str]:
+    """Run resource_pre_fetch on a real cpex manager and return the accepted extension headers."""
+    manager = await start_manager(*plugins)
+    try:
+        result, _ = await manager.invoke_hook(ResourceHookType.RESOURCE_PRE_FETCH, ResourcePreFetchPayload(uri="test://item", metadata={}), GlobalContext(request_id="req-1"), extensions=extensions)
+        return accepted_extension_headers(manager, result, extensions)
+    finally:
+        await manager.shutdown()
+
+
+WRITE_HEADERS = ("write_headers",)
+
+
+class TestAcceptedExtensionHeaders:
+    """Tests for accepted_extension_headers() against real cpex 0.1.4 hook chains."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["sequential", "transform"])
+    async def test_writer_mode_with_write_headers_is_accepted(self, mode):
+        """SEQUENTIAL and TRANSFORM writers with write_headers set headers."""
+        assert await _chain_headers(pre_fetch_plugin(mode=mode, capabilities=WRITE_HEADERS)) == CALLER_HEADERS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["audit", "concurrent"])
+    async def test_non_writer_mode_is_ignored(self, mode):
+        """AUDIT and CONCURRENT outputs do not reach the result, so no headers apply and nothing fails."""
+        assert await _chain_headers(pre_fetch_plugin(mode=mode, capabilities=WRITE_HEADERS)) == {}
+
+    @pytest.mark.asyncio
+    async def test_no_plugin_changes_extensions(self):
+        """A chain without extension writers returns no headers."""
+        assert await _chain_headers(pre_fetch_plugin(refuse=False, hooks=["resource_post_fetch"])) == {}
+
+    @pytest.mark.asyncio
+    async def test_writer_without_write_headers_is_rejected(self, caplog):
+        """A writer without write_headers fails closed; only the log names the plugin."""
+        with pytest.raises(PluginError) as exc_info:
+            await _chain_headers(pre_fetch_plugin("no-cap"))
+        assert exc_info.value.error.message == "A plugin error occurred."
+        assert exc_info.value.error.plugin_name == ""
+        assert not exc_info.value.error.code
+        assert not exc_info.value.error.details
+        assert "no-cap" in caplog.text and "EXTENSION_HEADERS_NO_CAPABILITY" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_writer_without_write_headers_after_capable_writer_is_rejected(self):
+        """The last writer decides: a later writer without write_headers fails closed."""
+        with pytest.raises(PluginError):
+            await _chain_headers(
+                pre_fetch_plugin("capable", capabilities=WRITE_HEADERS, priority=10),
+                pre_fetch_plugin("no-cap", priority=20, headers={"Authorization": "Bearer other"}),
+            )
+
+    @pytest.mark.asyncio
+    async def test_capable_writer_after_writer_without_write_headers_is_accepted(self):
+        """A later writer with write_headers replaces the earlier output and its headers apply."""
+        headers = await _chain_headers(
+            pre_fetch_plugin("no-cap", priority=10, headers={"Authorization": "Bearer other"}),
+            pre_fetch_plugin("capable", capabilities=WRITE_HEADERS, priority=20),
+        )
+        assert headers == CALLER_HEADERS
+
+    @pytest.mark.asyncio
+    async def test_later_writer_that_removes_headers_is_rejected(self, caplog):
+        """A later writer that returns no http after a write_headers writer fails closed."""
+        with pytest.raises(PluginError):
+            await _chain_headers(
+                pre_fetch_plugin("capable", capabilities=WRITE_HEADERS, priority=10),
+                pre_fetch_plugin("passthrough", priority=20, passthrough=True),
+            )
+        assert "EXTENSION_HEADERS_LOST" in caplog.text and "capable" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_writer_without_write_headers_and_without_http_is_accepted(self):
+        """A writer without write_headers that changes no http slot sets no headers and does not fail."""
+        assert await _chain_headers(pre_fetch_plugin("no-cap", passthrough=True)) == {}
+
+    def test_writer_missing_from_config_has_no_capabilities(self):
+        """A writer name absent from the manager config counts as having no capabilities."""
+        manager = SimpleNamespace(config=SimpleNamespace(plugins=[SimpleNamespace(name="other", capabilities=frozenset(WRITE_HEADERS))]))
+        record = SimpleNamespace(plugin_name="unknown", mode=PluginMode.SEQUENTIAL, extensions_modified=True)
+        result = SimpleNamespace(modified_extensions=Extensions(http=HttpExtension(headers=CALLER_HEADERS)), executions=[record])
+        with pytest.raises(PluginError):
+            accepted_extension_headers(manager, result, None)
+
+    def test_tier_violation_is_rejected(self, caplog):
+        """A writer that removes monotonic security labels fails closed."""
+        manager = SimpleNamespace(config=SimpleNamespace(plugins=[SimpleNamespace(name="labels", capabilities=frozenset({"write_headers", "append_labels"}))]))
+        record = SimpleNamespace(plugin_name="labels", mode=PluginMode.SEQUENTIAL, extensions_modified=True)
+        original = Extensions(security=SecurityExtension(labels=frozenset({"PII"})))
+        modified = Extensions(http=HttpExtension(headers=CALLER_HEADERS), security=SecurityExtension(labels=frozenset()))
+        with pytest.raises(PluginError):
+            accepted_extension_headers(manager, SimpleNamespace(modified_extensions=modified, executions=[record]), original)
+        assert "EXTENSION_TIER_VIOLATION" in caplog.text
+
+
+class TestMergeExtensionHeaders:
+    """Tests for merge_extension_headers()."""
+
+    @pytest.mark.parametrize("extension_headers", [None, {}])
+    def test_no_extension_headers_returns_headers_unchanged(self, extension_headers):
+        """Without extension headers the same object comes back, None included."""
+        headers = {"Authorization": "Bearer stored"}
+        assert merge_extension_headers(headers, extension_headers) is headers
+        assert merge_extension_headers(None, extension_headers) is None
+
+    def test_extension_header_replaces_any_letter_case(self):
+        """A plugin header replaces the gateway header with the same name in another letter case."""
+        merged = merge_extension_headers({"Authorization": "Bearer stored", "X-Other": "1"}, {"AUTHORIZATION": "Bearer caller"})
+        assert merged == {"X-Other": "1", "AUTHORIZATION": "Bearer caller"}
+
+    def test_none_headers_take_extension_headers(self):
+        """Extension headers apply when the gateway built no headers."""
+        assert merge_extension_headers(None, CALLER_HEADERS) == CALLER_HEADERS
+
+    def test_case_duplicate_extension_headers_keep_the_last(self):
+        """Two plugin names that differ only in letter case send one header, the last."""
+        assert merge_extension_headers({}, {"X-A": "1", "x-a": "2"}) == {"x-a": "2"}

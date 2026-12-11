@@ -8192,6 +8192,73 @@ class TestInvokeResourceCoverageEdges:
         assert captured_headers.get("Authorization") == "Bearer tok"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_type", "auth_value", "oauth_config", "extension_headers", "expected"),
+        [
+            ("bearer", {"Authorization": "Bearer stored"}, None, None, {"Authorization": "Bearer stored"}),
+            ("bearer", {"Authorization": "Bearer stored"}, None, {"authorization": "Bearer caller", "X-Caller": "1"}, {"authorization": "Bearer caller", "X-Caller": "1"}),
+            ("oauth", {}, {"grant_type": "client_credentials"}, {"Authorization": "Bearer caller"}, {"Authorization": "Bearer caller"}),
+        ],
+        ids=["no-extension-headers", "replaces-stored-header-any-case", "replaces-oauth-token"],
+    )
+    async def test_invoke_resource_extension_headers_replace_gateway_headers(self, auth_type, auth_value, oauth_config, extension_headers, expected):
+        """Headers from a resource_pre_fetch plugin replace gateway headers with the same name."""
+        # First-Party
+        from mcpgateway.services.resource_service import ResourceService
+
+        svc = ResourceService()
+        svc.oauth_manager.get_access_token = AsyncMock(return_value="tok")
+        db = MagicMock()
+        resource = MagicMock(id="res-1", name="R", gateway_id="gw-1")
+        gateway = MagicMock(
+            id="gw-1",
+            name="GW",
+            url="http://gw.test",
+            transport="sse",
+            ca_certificate=None,
+            ca_certificate_sig=None,
+            auth_type=auth_type,
+            auth_value=auth_value,
+            oauth_config=oauth_config,
+            auth_query_params=None,
+        )
+        cs_session = AsyncMock()
+        cs_session.read_resource.return_value = MagicMock(contents=[MagicMock(text="ok", blob=None)])
+        cs_session.session = cs_session
+        captured_headers: dict[str, object] = {}
+
+        def _capture_headers(*_a, **kw):
+            captured_headers.update(kw.get("headers") or {})
+            return mock_sse.return_value
+
+        with (
+            patch(
+                "mcpgateway.services.resource_service.settings",
+                MagicMock(
+                    enable_ed25519_signing=False,
+                    platform_admin_email="admin@test.com",
+                    httpx_max_connections=10,
+                    httpx_max_keepalive_connections=5,
+                    httpx_keepalive_expiry=30,
+                    mcp_session_pool_enabled=False,
+                    health_check_timeout=1,
+                ),
+            ),
+            patch("mcpgateway.services.resource_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.resource_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False)))),
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=MagicMock()),
+            patch("mcpgateway.services.resource_service.mcp_proxy_client") as mock_sse,
+        ):
+            mock_trace.get = MagicMock(return_value=None)
+            mock_sse.side_effect = _capture_headers
+            mock_sse.return_value.__aenter__ = AsyncMock(return_value=cs_session)
+            mock_sse.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            out = await svc.invoke_resource(db, "res-1", "http://ignored", resource_obj=resource, gateway_obj=gateway, extension_headers=extension_headers)
+        assert out == "ok"
+        assert captured_headers == expected
+
+    @pytest.mark.asyncio
     async def test_invoke_resource_oauth_client_credentials_error_with_span_none_skips_span_attributes(self):
         """Cover span-falsy arc in client_credentials exception branch (1729->1742)."""
         # First-Party

@@ -876,7 +876,7 @@ clean:
 
 .PHONY: smoketest test-e2e test-mcp-cli test-mcp-protocol-e2e test-mcp-rbac test-mcp-plugin-parity \
 	test-mcp-session-isolation-load test-e2e-sso test-oauth-status-live \
-	test-private-key-jwt-live test-sigv4-live test-dns-pinning-live \
+	test-private-key-jwt-live test-resource-prompt-headers-live test-sigv4-live test-dns-pinning-live \
 	test-live-gateway test test-verbose test-profile coverage test-docs pytest-examples \
 	test-curl htmlcov doctest doctest-verbose doctest-coverage doctest-check test-db-perf \
 	test-db-perf-verbose dev-query-log query-log-tail query-log-analyze query-log-clear \
@@ -974,6 +974,14 @@ test-private-key-jwt-live: uv  ## Black-box test for RFC 7523 private_key_jwt to
 	@LIVE_GATEWAY_REQUIRED=1 $(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_private_key_jwt_e2e.py -v -s --tb=short \
 		|| { echo "❌ private_key_jwt live tests failed!"; exit 1; }
 	@echo "✅ private_key_jwt live tests passed!"
+
+test-resource-prompt-headers-live: uv  ## Black-box test for upstream headers from resource and prompt pre-fetch plugins against a running gateway
+	@echo "🧪 Running resource and prompt extension header live tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
+	@echo "   Requires: gateway with PLUGINS_ENABLED=true and PLUGINS_CONFIG_FILE=tests/live_gateway/fixtures/extension_headers_config.yaml"
+	@echo "   LIVE_GATEWAY_REQUIRED=1: an unreachable gateway fails here instead of skipping."
+	@LIVE_GATEWAY_REQUIRED=1 $(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_resource_prompt_extension_headers.py -v -s --tb=short \
+		|| { echo "❌ Resource and prompt extension header live tests failed!"; exit 1; }
+	@echo "✅ Resource and prompt extension header live tests passed!"
 
 test-sigv4-live: uv  ## Black-box test for AWS SigV4 (auth_type=sigv4) gateways and REST tools against a running gateway
 	@echo "🧪 Running SigV4 live tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
