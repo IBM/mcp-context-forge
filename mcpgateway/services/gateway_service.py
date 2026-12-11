@@ -2622,6 +2622,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             client_key=await self._encrypt_client_key(getattr(gateway, "client_key", None)),
             gateway_mode=preparation.gateway_mode,
             refresh_interval_seconds=getattr(gateway, "refresh_interval_seconds", None),
+            identity_propagation=getattr(gateway, "identity_propagation", None),
             status="pending",
             status_message=_IMPORT_CREDENTIALS_REQUIRED if import_requires_credentials else "Gateway registration accepted and pending initialization",
             registration_attempts=0,
@@ -3091,6 +3092,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 # Gateway mode configuration
                 gateway_mode=preparation.gateway_mode,
                 refresh_interval_seconds=getattr(gateway, "refresh_interval_seconds", None),
+                # Per-gateway identity propagation override
+                identity_propagation=getattr(gateway, "identity_propagation", None),
             )
 
             # Add to DB and commit immediately so tools/resources/prompts are visible
@@ -4152,6 +4155,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     gateway.tags = gateway_update.tags
                 if "refresh_interval_seconds" in getattr(gateway_update, "model_fields_set", ()):
                     gateway.refresh_interval_seconds = gateway_update.refresh_interval_seconds
+                if "identity_propagation" in getattr(gateway_update, "model_fields_set", ()):
+                    gateway.identity_propagation = gateway_update.identity_propagation
                 if gateway_update.visibility is not None:
                     old_visibility = gateway.visibility
                     # Validate visibility transitions
