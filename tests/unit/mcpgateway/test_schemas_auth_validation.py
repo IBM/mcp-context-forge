@@ -1224,6 +1224,8 @@ class TestA2AOauthDiscoveryConfig:
             auth_type="oauth",
             oauth_config={
                 "grant_type": "client_credentials",
+                "client_id": "c",
+                "client_secret": "s",  # pragma: allowlist secret
                 "discovery": {
                     "grant_type": "client_credentials",
                     "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration",
@@ -1239,7 +1241,13 @@ class TestA2AOauthDiscoveryConfig:
             name="agent",
             endpoint_url="https://agent.example.com/rpc",
             auth_type="oauth",
-            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}},
+            oauth_config={
+                "grant_type": "client_credentials",
+                "token_url": "https://idp.example.com/token",
+                "client_id": "c",
+                "client_secret": "s",  # pragma: allowlist secret
+                "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""},
+            },
         )
         assert created.oauth_config["discovery"]["openIdConnectUrl"] == ""
         updated = A2AAgentUpdate(

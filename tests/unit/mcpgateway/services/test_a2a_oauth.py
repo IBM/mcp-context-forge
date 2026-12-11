@@ -389,6 +389,42 @@ class TestA2AOAuthConfigSchema:
             build({**CONFIG, "token_url": "http://10.0.0.5/token"})
 
 
+class TestA2AOAuthCredentialsRequiredOnCreate:
+    """Create requires client credentials; an update may omit them and keep the stored ones."""
+
+    @pytest.mark.parametrize("missing", ["client_id", "client_secret"])
+    @pytest.mark.parametrize("blank", [None, "", "   "], ids=["absent", "empty", "blank"])
+    def test_missing_or_blank_credential_is_rejected(self, missing, blank):
+        config = {key: value for key, value in CONFIG.items() if key != missing}
+        if blank is not None:
+            config[missing] = blank
+        with pytest.raises(ValidationError, match=f"oauth_config.{missing} is required"):
+            _create(config)
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "token_endpoint_auth_method": "none"},
+            {"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "client_id": "c", "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"},  # pragma: allowlist secret
+        ],
+        ids=["none-no-credentials", "private_key_jwt-client_id-only"],
+    )
+    def test_methods_that_send_no_secret_do_not_require_one(self, config):
+        assert _create(config).oauth_config == config
+
+    def test_private_key_jwt_still_requires_client_id(self):
+        with pytest.raises(ValidationError, match="oauth_config.client_id is required"):
+            _create({"grant_type": "client_credentials", "token_url": CONFIG["token_url"], "private_key": "pem", "token_endpoint_auth_method": "private_key_jwt"})  # pragma: allowlist secret
+
+    @pytest.mark.parametrize("auth_type, auth", [("bearer", {"auth_token": "t"}), ("basic", {"auth_username": "u", "auth_password": "p"}), ("none", {})])  # pragma: allowlist secret
+    def test_non_oauth_auth_type_ignores_partial_oauth_config(self, auth_type, auth):
+        agent = A2AAgentCreate(name="agent", endpoint_url=ENDPOINT, auth_type=auth_type, oauth_config={"grant_type": "client_credentials"}, **auth)
+        assert agent.oauth_config == {"grant_type": "client_credentials"}
+
+    def test_update_may_omit_credentials(self):
+        assert A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "token_url": CONFIG["token_url"]}).oauth_config["token_url"] == CONFIG["token_url"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_tls", [False, True])
 @pytest.mark.parametrize("form_type", [list, tuple])
