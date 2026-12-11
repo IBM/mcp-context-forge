@@ -10,7 +10,7 @@ Unit tests for ForwardedHostMiddleware.
 import pytest
 
 # First-Party
-from mcpgateway.middleware.forwarded_host import ForwardedHostMiddleware
+from mcpgateway.middleware.forwarded_host import ForwardedHostMiddleware, ForwardedOriginMiddleware
 
 
 def _make_scope(
@@ -365,3 +365,71 @@ class TestForwardedHostMiddleware:
         await mw(scope, None, None)
 
         assert scope["server"] == original_server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer,allowlist,trusted",
+    [
+        ("192.0.2.5", "192.0.2.0/24", True),
+        ("192.0.3.5", "192.0.2.0/24", False),
+        ("2001:db8::1", "2001:db8::/32", True),
+        ("2001:db9::1", "2001:db8::/32", False),
+        (None, "192.0.2.0/24", False),
+        ("not-an-ip", "192.0.2.0/24", False),
+        ("192.0.2.5", "", False),
+        (None, "*", True),
+        (None, " * ", True),
+    ],
+)
+async def test_origin_peer_policy(peer, allowlist, trusted):
+    scope = _make_scope()
+    scope["client"] = (peer, 1234) if peer else None
+    _add_header(scope, "x-forwarded-host", "gateway.example:8443")
+    _add_header(scope, "x-forwarded-proto", "https")
+    await ForwardedOriginMiddleware(_capture_app, allowlist)(scope, None, None)
+    assert scope["scheme"] == ("https" if trusted else "http")
+    assert scope["server"] == (("gateway.example", 8443) if trusted else ("internal-gw", 4444))
+    for header in (b"x-forwarded-host", b"x-forwarded-proto"):
+        assert (header in dict(scope["headers"])) is trusted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values,expected",
+    [([], "http"), (["https"], "https"), ([" https "], "https"), (["http"], "http"), (["wss"], "http"), (["HtTpS"], "http"), (["https,http"], "http"), (["https", "http"], "http")],
+)
+async def test_origin_protocol_policy(values, expected):
+    scope = _make_scope()
+    scope["client"] = ("192.0.2.5", 1234)
+    for value in values:
+        _add_header(scope, "x-forwarded-proto", value)
+    await ForwardedOriginMiddleware(_capture_app, "192.0.2.0/24")(scope, None, None)
+    assert scope["scheme"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["https", "wss"])
+async def test_origin_preserves_websocket_protocol(protocol):
+    """Keep Uvicorn's scheme normalization for a WebSocket scope."""
+    scope = _make_scope(scope_type="websocket", scheme="ws")
+    scope["client"] = ("192.0.2.5", 1234)
+    _add_header(scope, "x-forwarded-host", "gateway.example")
+    _add_header(scope, "x-forwarded-proto", protocol)
+
+    await ForwardedOriginMiddleware(_capture_app, "192.0.2.5")(scope, None, None)
+
+    assert scope["scheme"] == "wss"
+    assert scope["server"] == ("gateway.example", 443)
+
+
+@pytest.mark.asyncio
+async def test_origin_uses_direct_peer_before_resolving_client():
+    scope = _make_scope()
+    scope["client"] = ("192.0.2.5", 1234)
+    _add_header(scope, "x-forwarded-for", "198.51.100.5")
+    _add_header(scope, "x-forwarded-host", "gateway.example")
+    _add_header(scope, "x-forwarded-proto", "https")
+    await ForwardedOriginMiddleware(_capture_app, "192.0.2.0/24")(scope, None, None)
+    assert scope["client"][0] == "198.51.100.5"
+    assert scope["server"] == ("gateway.example", 443)

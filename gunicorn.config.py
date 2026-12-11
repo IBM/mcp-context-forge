@@ -24,11 +24,23 @@ import platform
 if platform.system() == "Darwin":
     os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
 
+# Third-Party
+from uvicorn.workers import UvicornWorker
+
 # First-Party
 # Import Pydantic Settings singleton
 from mcpgateway.config import settings
 
 # import multiprocessing
+
+
+class GatewayUvicornWorker(UvicornWorker):
+    """Leave proxy normalization to the gateway."""
+
+    CONFIG_KWARGS = {**UvicornWorker.CONFIG_KWARGS, "proxy_headers": False}
+
+
+worker_class = GatewayUvicornWorker
 
 # Bind to exactly what .env (or defaults) says
 bind = f"{settings.host}:{settings.port}"

@@ -97,6 +97,19 @@
   {{- end }}
   - Migration      : {{ if .Values.migration.enabled }}✅ Enabled{{ else }}❌ Disabled{{ end }}
   - Dev Mode       : {{ if eq (.Values.mcpContextForge.config.DEV_MODE | default "false") "true" }}⚠️ ENABLED{{ else }}✅ Production{{ end }}
+{{- $httpsNginx := or .Values.tls.enabled (and .Values.nginxProxy.enabled (or .Values.nginxProxy.tls.enabled .Values.route.enabled)) }}
+{{- $ipv4Loopback := "127(\\.[0-9]{1,3}){3}(/([89]|[12][0-9]|3[012]))?" }}
+{{- $ipv6Loopback := "(::|(0{1,4}:){1,6}:)(0{1,4}:)*0{0,3}1(/128)?|(0{1,4}:){7}0{0,3}1(/128)?" }}
+{{- $loopback := printf "(%s|%s)" $ipv4Loopback $ipv6Loopback }}
+{{- $forwardedAllowIPs := index .Values.mcpContextForge.config "FORWARDED_ALLOW_IPS" }}
+{{- if eq $forwardedAllowIPs nil }}
+  {{- $forwardedAllowIPs = "127.0.0.1,::1" }}
+{{- end }}
+{{- $loopbackPeers := regexMatch (printf "^\\s*%s(\\s*,\\s*%s)*\\s*$" $loopback $loopback) $forwardedAllowIPs }}
+{{- if and $httpsNginx $loopbackPeers }}
+  - ⚠️ HTTPS OAuth discovery through bundled nginx requires its direct peers in mcpContextForge.config.FORWARDED_ALLOW_IPS.
+    If an edge Route sends HTTP to nginx, use a re-encrypt Route or configure nginx to trust only identified ingress peers.
+{{- end }}
 
 ═══════════════════════════════════════════════════════════════════════════════
 

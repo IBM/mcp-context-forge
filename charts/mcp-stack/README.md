@@ -25,6 +25,21 @@ A full-stack Helm chart for IBM's **Model Context Protocol (MCP) Gateway
 
 Kubernetes: `>=1.21.0-0`
 
+## Forwarded origin and TLS
+
+Bundled nginx sends its incoming scheme as `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`.
+The standard chart Ingress routes directly to the gateway Service. Add the ingress controller's direct peers to
+`mcpContextForge.config.FORWARDED_ALLOW_IPS` only if the controller replaces client-supplied origin headers.
+
+If a custom ingress or load balancer terminates TLS and sends HTTP to bundled nginx, OAuth discovery uses HTTP.
+To preserve HTTPS discovery, configure one of these paths:
+
+- Connect to nginx over HTTPS. On OpenShift, use `route.tls.termination=reencrypt` and `nginxProxy.tls.enabled=true`.
+  Allowlist the direct nginx peers. See the [OpenShift re-encrypt guide](../../docs/docs/deployment/openshift-pgo.md#required-proxy-allowlist-for-https-discovery).
+- Keep the HTTP hop and use a custom nginx configuration. Accept origin headers only from identified ingress peers.
+  Require those peers to replace incoming values and send one lowercase `http` or `https` value. See the
+  [trusted upstream proxy guidance](../../docs/docs/deployment/compose.md#external-tls-termination).
+
 ## SSRF and In-Cluster Tool Registration
 
 By default, the chart uses strict SSRF settings:
@@ -218,7 +233,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.APP_NAME | string | `"ContextForge"` |  |
 | mcpContextForge.config.HOST | string | `"0.0.0.0"` |  |
 | mcpContextForge.config.PORT | string | `"4444"` |  |
-| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Proxies allowed to set X-Forwarded-For/Proto. Set to the ingress or proxy CIDR to keep client IPs. |
+| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Direct proxies allowed to set `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`. |
 | mcpContextForge.config.APP_ROOT_PATH | string | `""` |  |
 | mcpContextForge.config.CLIENT_MODE | string | `"false"` |  |
 | mcpContextForge.config.TEMPLATES_DIR | string | `"/app/mcpgateway/templates"` |  |

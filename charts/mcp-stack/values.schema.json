@@ -1040,7 +1040,7 @@
             },
             "FORWARDED_ALLOW_IPS": {
               "type": "string",
-              "description": "Comma-separated proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto"
+              "description": "Comma-separated direct proxy IPs/CIDRs allowed to set X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host. HTTP requests accept one protocol value of http or https."
             },
             "PROMPT_CACHE_SIZE": {
               "type": "string",
