@@ -305,10 +305,12 @@ from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.passthrough_headers import set_global_passthrough_headers
 from mcpgateway.utils.paths import replace_api_path_alias, resolve_root_path
 from mcpgateway.utils.primary_worker import is_primary_worker
+from mcpgateway.utils.prompt_renderer import render_failure_details, shutdown_prompt_pool, start_prompt_pool
 from mcpgateway.utils.redis_client import close_redis_client, get_redis_client, is_redis_available
 from mcpgateway.utils.redis_isready import wait_for_redis_ready
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import shutdown_validation_pool, start_validation_pool
+from mcpgateway.utils.sandbox_pool import SandboxError
 from mcpgateway.utils.token_scoping import validate_server_access
 from mcpgateway.utils.trace_context import set_trace_context_from_teams, set_trace_session_id
 from mcpgateway.utils.trace_redaction import safe_log_user
@@ -1472,6 +1474,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A pool that fails to start aborts the boot; a missing sandbox is unsafe.
     start_validation_pool()
     start_cel_pool()
+    start_prompt_pool()
 
     # Wait for the database to be ready, then run bootstrap (alembic + seed).
     # This used to run at module-import time, which made every test that
@@ -2053,6 +2056,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         # Shut down the sandboxed CEL worker pool
         shutdown_cel_pool()
+        shutdown_prompt_pool()
 
         logger.info("Shutdown complete")
 
@@ -8050,6 +8054,10 @@ async def get_prompt(
         logger.debug(f"Prompt execution successful for '{prompt_id}'")
     except Exception as ex:
         logger.error(f"Could not retrieve prompt {prompt_id}: {ex}")
+        if isinstance(ex, SandboxError):
+            status_code, message = render_failure_details(ex)
+            headers = {"Retry-After": "1"} if status_code == 503 else None
+            return ORJSONResponse(content={"message": message}, status_code=status_code, headers=headers)
         if isinstance(ex, PluginViolationError):
             # Return the actual plugin violation message
             return ORJSONResponse(content={"message": ex.message, "details": str(ex.violation) if hasattr(ex, "violation") else None}, status_code=422)
@@ -10087,6 +10095,12 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
                 )
                 if hasattr(result, "model_dump"):
                     result = result.model_dump(by_alias=True, exclude_none=True)
+            except SandboxError as e:
+                status_code, message = render_failure_details(e)
+                data = {"http_status": status_code, "retryable": True}
+                if status_code == 503:
+                    data["retry_after"] = 1
+                raise JSONRPCError(-32000, message, data) from e
             except PromptNotFoundError as e:
                 # Prompt not found in the gateway
                 logger.error("Prompt not found: %s", name)

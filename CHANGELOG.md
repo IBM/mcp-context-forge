@@ -27,6 +27,11 @@
 
 ### Changed
 
+- Local prompt rendering requires Linux worker isolation by default. Native development can explicitly enable
+  `PROMPT_RENDER_ALLOW_INPROCESS_DEV` with `ENVIRONMENT=development`. Production and staging reject this flag.
+  `MAX_PROMPT_SIZE` now bounds rendered UTF-8 output. `PROMPT_CACHE_SIZE` applies per rendering process.
+  Existing positive cache, output, and timeout values retain their ranges. See [configuration](docs/docs/manage/configuration.md#prompts).
+
 - **MCP gateway header inheritance on upgrade** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)).
   With `ENABLE_HEADER_PASSTHROUGH=true`, existing gateways with an unset allowlist start forwarding eligible global headers on tool calls.
   Set `passthrough_headers: []` on a gateway to keep blocking ordinary forwarding.

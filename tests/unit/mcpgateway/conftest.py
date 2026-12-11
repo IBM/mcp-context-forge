@@ -104,8 +104,10 @@ def _reset_plugin_framework_redis_provider():
 _SANDBOX_POOL_HOOKS = (
     "start_validation_pool",
     "start_cel_pool",
+    "start_prompt_pool",
     "shutdown_validation_pool",
     "shutdown_cel_pool",
+    "shutdown_prompt_pool",
 )
 
 
