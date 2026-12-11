@@ -341,10 +341,14 @@ class TestOwnershipDenyPaths:
         stranger = _as("stranger@example.com", []).get(BASE, headers=HEADERS)
         assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": ""}
 
-    def test_creator_manages_webhooks_only_on_their_own_task(self):
-        """A caller may register a webhook on a task they created and not on another caller's task."""
+    def test_creator_cannot_reach_webhooks_on_their_own_task(self, real_db):
+        """Push config rows store no creator, so a caller who only created the task cannot create, list, read or delete configs."""
         c = _as(OTHER, [])
-        assert c.post(f"{BASE}/t3/pushNotificationConfigs", json={"webhook_url": "https://example.com/mine"}, headers=HEADERS).status_code == 201
+        url = f"{BASE}/t3/pushNotificationConfigs"
+        assert c.post(url, json={"webhook_url": "https://example.com/mine"}, headers=HEADERS).status_code == 404
+        assert c.get(url, headers=HEADERS).status_code == 404
+        assert c.get(f"{url}/cfg-1", headers=HEADERS).status_code == 404
+        assert c.delete(f"{url}/cfg-1", headers=HEADERS).status_code == 404
         assert c.post(f"{BASE}/t4/pushNotificationConfigs", json={"webhook_url": "https://example.com/theirs"}, headers=HEADERS).status_code == 404
 
     def test_caller_who_cannot_see_the_agent_gets_404_for_their_own_task(self):

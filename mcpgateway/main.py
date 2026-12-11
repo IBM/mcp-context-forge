@@ -6079,10 +6079,13 @@ async def cancel_a2a_task(
     return task
 
 
-async def _require_visible_a2a_task(service: A2AAgentService, db: Session, request: Request, user: Any, agent_id: str, task_id: str) -> None:
-    """Raise 404 unless the caller can read the task: the caller manages the agent or created the task."""
-    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
-    if await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email) is None:
+async def _require_managed_a2a_task(service: A2AAgentService, db: Session, request: Request, user: Any, agent_id: str, task_id: str) -> None:
+    """Raise 404 unless the caller manages the agent and the task exists.
+
+    Push config rows store no creator, so only a manager of the agent reaches them.
+    """
+    user_email, token_teams = await _require_manageable_a2a_agent(service, db, request, user, agent_id)
+    if await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams) is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
 
@@ -6114,7 +6117,7 @@ async def create_a2a_push_config(
         The stored config. ``auth_token`` is never returned.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     if service.has_push_config(db, agent_id, task_id, body.webhook_url):
         response.status_code = status.HTTP_200_OK
     config = service.create_push_config(db, {**body.model_dump(), "a2a_agent_id": agent_id, "task_id": task_id})
@@ -6144,7 +6147,7 @@ async def list_a2a_push_configs(
         Dict with ``configs``.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     return {"configs": service.list_push_configs(db, agent_id=agent_id, task_id=task_id)}
 
 
@@ -6175,7 +6178,7 @@ async def get_a2a_push_config(
         HTTPException: 404 if the config does not exist or is not visible.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     config = service.find_push_config(db, agent_id, task_id, config_id)
     if config is None:
         raise HTTPException(status_code=404, detail=f"Push config '{config_id}' not found")
@@ -6209,7 +6212,7 @@ async def delete_a2a_push_config(
         HTTPException: 404 if the config does not exist or is not visible.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     if not service.delete_push_config(db, config_id, agent_id=agent_id, task_id=task_id):
         raise HTTPException(status_code=404, detail=f"Push config '{config_id}' not found")
     _audit_a2a_task_action(request, user, "delete_a2a_push_config", agent_id, task_id, {"config_id": config_id})
