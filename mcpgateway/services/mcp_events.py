@@ -51,7 +51,15 @@ class EventRequestContext:
 
 
 class EventProvider(Protocol):
-    """A virtual server's trusted application event owner."""
+    """A virtual server's trusted application event owner.
+
+    An owner may additionally expose ``authorized_catalog(context, params)`` to
+    complete a read-only catalog request with fresh original-caller authorization
+    and withdrawal checks before returning definitions. This avoids treating the
+    same owner catalog read as preflight, operation and postflight. Gateway scope,
+    RBAC, visibility and caller/provider continuity still run before and after.
+    Owners without this entrypoint retain the separate authorization calls.
+    """
 
     async def authorize(self, context: EventRequestContext, method: str) -> bool:
         """Check current event-owner rights without creating a subscription.

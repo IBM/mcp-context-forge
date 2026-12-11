@@ -4249,14 +4249,14 @@ async def _send_listen_teardown(ctx: Any) -> None:
             logger.debug("Listen teardown notification for %r not sent: %s", ctx.request_id, exc)
 
 
-async def _authorized_event_provider(method: str) -> tuple[Any, EventRequestContext]:
-    """Resolve one registered provider under both gateway authorization layers.
+async def _scoped_event_provider(method: str) -> tuple[Any, EventRequestContext]:
+    """Resolve event support under current gateway scope, RBAC and visibility.
 
     Args:
         method: Exact Events method requiring authorization.
 
     Returns:
-        The authorized provider and current request context.
+        The registered provider and current gateway request context.
 
     Raises:
         MCPError: If the feature, provider, or current caller is unavailable.
@@ -4284,21 +4284,37 @@ async def _authorized_event_provider(method: str) -> tuple[Any, EventRequestCont
         if not server.enabled:
             raise MCPError(code=-32601, message="Method not found")
     context = EventRequestContext(server_id=server_id, user=dict(user), headers=dict(headers))
+    return provider, context
+
+
+async def _authorized_event_provider(method: str) -> tuple[Any, EventRequestContext]:
+    """Resolve a provider and require its current original-caller authorization.
+
+    Args:
+        method: Exact Events method requiring authorization.
+
+    Returns:
+        The authorized provider and current request context.
+
+    Raises:
+        MCPError: If gateway or event-owner authorization denies the request.
+    """
+    provider, context = await _scoped_event_provider(method)
     if not await provider.authorize(context, method):
         raise MCPError(code=-32001, message="Access denied")
     return provider, context
 
 
 async def _event_capabilities(ctx: Any, call_next: Any) -> Any:
-    """Advertise Events only after current scoped provider authorization.
+    """Advertise registered Events support under current gateway authorization.
 
     Args:
         ctx: Native SDK request context.
         call_next: Next native middleware handler.
 
     Returns:
-        The original result with authorized Events capability when applicable.
-        Slow optional event-owner discovery must not block the base catalog.
+        The original result with scoped Events support when applicable. Event
+        definitions and operations retain fresh owner authorization in dispatch.
     """
     result = await call_next(ctx)
     if ctx.method not in {"initialize", "server/discover"} or not isinstance(result, dict):
@@ -4307,7 +4323,7 @@ async def _event_capabilities(ctx: Any, call_next: Any) -> Any:
     try:
         try:
             async with asyncio.timeout(2):
-                await _authorized_event_provider("events/list")
+                await _scoped_event_provider("events/list")
         except Exception:  # noqa: BLE001 - Discovery must fail closed without provider details.
             return result
         capabilities = result.get("capabilities")
@@ -4333,12 +4349,20 @@ async def _adapt_event_request(ctx: Any, params: EventRequestParams) -> dict[str
     """
     token = _v2_request_ctx.set(ctx)
     try:
-        provider, context = await _authorized_event_provider(ctx.method)
-        result = await provider.request(context, ctx.method, params.model_dump(by_alias=True, exclude_unset=True))
+        provider, context = await _scoped_event_provider(ctx.method)
+        catalog = getattr(provider, "authorized_catalog", None) if ctx.method == "events/list" else None
+        if callable(catalog):
+            # This trusted owner entrypoint completes fresh authorization around
+            # its own catalog read. Do not fetch the same catalog as a preflight.
+            result = await catalog(context, params.model_dump(by_alias=True, exclude_unset=True))
+        else:
+            if not await provider.authorize(context, ctx.method):
+                raise MCPError(code=-32001, message="Access denied")
+            result = await provider.request(context, ctx.method, params.model_dump(by_alias=True, exclude_unset=True))
         if get_event_provider(context.server_id) is not provider:
             raise MCPError(code=-32001, message="Access denied")
         # Fresh rights after provider I/O; the owner also guards its commit.
-        current_provider, current_context = await _authorized_event_provider(ctx.method)
+        current_provider, current_context = await (_scoped_event_provider(ctx.method) if callable(catalog) else _authorized_event_provider(ctx.method))
         if current_provider is not provider or current_context.user.get("user_id") != context.user.get("user_id"):
             raise MCPError(code=-32001, message="Access denied")
         if not isinstance(result, dict):

@@ -84,7 +84,7 @@ async def send(client: Client, method: str, params: dict[str, Any]) -> dict[str,
     return result.root
 
 
-async def test_events_use_native_dispatch_and_preserve_original_context(event_scope: tuple[dict[str, Any], AsyncMock, AsyncMock]) -> None:
+async def test_events_use_native_dispatch_and_preserve_original_context(event_scope: tuple[dict[str, Any], AsyncMock, AsyncMock], monkeypatch: pytest.MonkeyPatch) -> None:
     """Discovery and lifecycle use real methods and retain explicit nulls."""
     provider = FixtureProvider()
     with event_provider("server-a", provider):
@@ -112,6 +112,38 @@ async def test_events_use_native_dispatch_and_preserve_original_context(event_sc
             assert "synthetic-original" not in repr(context)
             unsubscribed = await send(client, "events/unsubscribe", {"name": params["name"], "arguments": params["arguments"], "delivery": {"mode": "webhook", "url": params["delivery"]["url"]}})
             assert set(unsubscribed) <= {"resultType", "_meta"}
+
+            # An explicit owner-authorized catalog still traverses the native
+            # dispatcher and current gateway gates. Never reuse an earlier result.
+            async def authorized_catalog(context: EventRequestContext, params: dict[str, Any]) -> dict[str, Any]:
+                if provider.denied:
+                    raise MCPError(-32001, "Access denied")
+                return await provider.request(context, "events/list", params)
+
+            owner_catalog = AsyncMock(side_effect=authorized_catalog)
+            monkeypatch.setattr(provider, "authorized_catalog", owner_catalog, raising=False)
+            original_authorize = provider.authorize
+            separate_authorize = AsyncMock(side_effect=AssertionError("Catalog owner admission is already complete"))
+            monkeypatch.setattr(provider, "authorize", separate_authorize)
+            assert (await send(client, "events/list", {}))["events"][0]["name"] == "example.changed"
+            assert owner_catalog.await_count == 1
+            separate_authorize.assert_not_awaited()
+            provider.denied = True
+            with pytest.raises(MCPError):
+                await send(client, "events/list", {})
+            provider.denied = False
+
+            async def gateway_revoked(context: EventRequestContext, params: dict[str, Any]) -> dict[str, Any]:
+                result = await authorized_catalog(context, params)
+                event_scope[1].return_value = False
+                return result
+
+            owner_catalog.side_effect = gateway_revoked
+            with pytest.raises(MCPError):
+                await send(client, "events/list", {})
+            event_scope[1].return_value = True
+            monkeypatch.setattr(provider, "authorize", original_authorize)
+            monkeypatch.delattr(provider, "authorized_catalog")
         await transport._adapt_event_request(SimpleNamespace(method="events/subscribe"), EventRequestParams.model_validate({"name": "example.changed", "cursor": None, "ttlMs": None}))
         assert provider.calls[-1][2] == {"name": "example.changed", "cursor": None, "ttlMs": None}
     assert get_event_provider("server-a") is None
@@ -139,10 +171,13 @@ async def test_events_deny_without_invoking_owner(event_scope: tuple[dict[str, A
         provider.denied = True
     with event_provider("server-a", provider):
         async with Client(transport.mcp_app, mode="2026-07-28", cache=None) as client:
-            assert "events" not in (await client.session.send_discover("2026-07-28"))["capabilities"]
+            capabilities = (await client.session.send_discover("2026-07-28"))["capabilities"]
+            assert ("events" in capabilities) == (denial == "provider")
             with pytest.raises(MCPError) as error:
                 await send(client, "events/subscribe", {"name": "example.changed"})
             assert error.value.code in {-32601, -32001, -32603}
+            with pytest.raises(MCPError):
+                await send(client, "events/list", {})
     assert provider.calls == []
 
 
@@ -176,25 +211,19 @@ def test_event_logging_omits_secret_callback_and_arguments() -> None:
 
 @pytest.mark.parametrize("method", ["initialize", "server/discover"])
 async def test_slow_optional_events_do_not_block_tool_discovery(event_scope: tuple[dict[str, Any], AsyncMock, AsyncMock], monkeypatch: pytest.MonkeyPatch, method: str) -> None:
-    """Cancel slow capability authorization while retaining the base catalog and event gates."""
+    """Advertise support without owner I/O; catalog and lifecycle remain protected."""
     provider = FixtureProvider()
-    cancelled = asyncio.Event()
-
-    async def slow_authorize(_context: EventRequestContext, _method: str) -> bool:
-        try:
-            await asyncio.Event().wait()
-            return True
-        finally:
-            cancelled.set()
 
     original_authorize = provider.authorize
-    monkeypatch.setattr(provider, "authorize", slow_authorize)
+    blocked_authorize = AsyncMock(side_effect=AssertionError("Discovery must not call the event owner"))
+    monkeypatch.setattr(provider, "authorize", blocked_authorize)
     base = {"capabilities": {"tools": {}}, "protocolVersion": "2025-11-25"}
     current_context = transport._v2_request_ctx.get()
     with event_provider("server-a", provider):
         result = await asyncio.wait_for(transport._event_capabilities(SimpleNamespace(method=method), AsyncMock(return_value=base)), timeout=3)
-        assert result is base
-        assert cancelled.is_set()
+        assert result["capabilities"] == {"tools": {}, "events": {}}
+        assert base == {"capabilities": {"tools": {}}, "protocolVersion": "2025-11-25"}
+        blocked_authorize.assert_not_awaited()
         assert transport._v2_request_ctx.get() is current_context
         monkeypatch.setattr(provider, "authorize", original_authorize)
         monkeypatch.setattr(transport, "_list_catalog_page", AsyncMock(return_value={"tools": [types.Tool(name="retained_tool", inputSchema={"type": "object"})]}))
