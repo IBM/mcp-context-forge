@@ -693,6 +693,22 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 
 ## Lifecycle Management
 
+### Reachability
+
+An agent record reports `reachable` and `lastSeen` (`last_seen` in the database). The gateway sets them from the calls it makes. It does not probe agents on a schedule.
+
+| Value | Meaning |
+|-------|---------|
+| `reachable: null`, `lastSeen: null` | The gateway made no observation. The Admin UI shows "Not checked". |
+| `reachable: true` | The agent answered the last observed call. Any HTTP response counts, including a non-200 and a JSON-RPC error. |
+| `reachable: false` | The last observed call failed to connect or timed out. |
+
+- An invocation through the A2A API or an MCP tool call records an observation. Agent Card fetches, refreshes, and extended-card calls do not.
+- A request that the outbound URL policy blocks, one that fails before the gateway sends it, and one that fails after the agent began to answer record nothing.
+- An older observation never replaces a newer one.
+- The MCP tool call path skips the write when the stored state already matches and is under 30 seconds old. It waits at most 250 ms for the row lock, so a tool call never stalls on an agent record that an edit holds.
+- Deactivating an agent clears both fields. Activating it does not set them, so the agent reports no observation until the next call.
+
 ### Agent-Tool State Cascade
 
 When an A2A agent is registered, a corresponding MCP tool is automatically created (with `integration_type: "A2A"`). The agent and its tool share a linked lifecycle:

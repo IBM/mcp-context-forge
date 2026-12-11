@@ -76,6 +76,7 @@ from mcpgateway.services.a2a_protocol import (
     resolve_a2a_headers,
     task_state_severity,
 )
+from mcpgateway.services.a2a_reachability import apply_observation, observation_for
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
@@ -3112,7 +3113,7 @@ class A2AAgentService(BaseService):
             db: Database session.
             agent_id: Agent ID.
             activate: True to activate, False to deactivate.
-            reachable: Optional reachability status.
+            reachable: Reachability to record on activation, with ``last_seen`` set to now. Ignored on deactivation, which clears ``reachable`` and ``last_seen``.
             user_email: Optional[str] The email of the user to check if the user has permission to modify.
             token_teams: Teams from the caller's token. None means no token narrowing.
 
@@ -3149,8 +3150,11 @@ class A2AAgentService(BaseService):
                         raise PermissionError("Only the owner can activate the Agent" if activate else "Only the owner can deactivate the Agent")
 
                 agent.enabled = activate
-                if reachable is not None:
-                    agent.reachable = reachable
+                if not activate:
+                    agent.reachable = None
+                    agent.last_seen = None
+                else:
+                    apply_observation(agent, reachable)
 
                 db.commit()
                 db.refresh(agent)
@@ -3726,6 +3730,8 @@ class A2AAgentService(BaseService):
         start_time = datetime.now(timezone.utc)
         success = False
         error_message = None
+        reachable_observation: Optional[bool] = None
+        observed_at: Optional[datetime] = None
         response = None
 
         # ═══════════════════════════════════════════════════════════════════════════
@@ -3935,8 +3941,15 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError(error_message) from validation_error
 
                 # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-                async with get_isolated_http_client(follow_redirects=False) as client:
-                    http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                try:
+                    async with get_isolated_http_client(follow_redirects=False) as client:
+                        http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                except Exception as post_error:
+                    reachable_observation = observation_for(post_error)
+                    observed_at = datetime.now(timezone.utc)
+                    raise
+                reachable_observation = observation_for()
+                observed_at = datetime.now(timezone.utc)
                 status_code = http_response.status_code
                 response_json = http_response.json() if status_code == 200 else None
                 response_text = http_response.text
@@ -4103,6 +4116,7 @@ class A2AAgentService(BaseService):
                         db_agent = get_for_update(ts_db, DbA2AAgent, agent_id)
                         if db_agent and getattr(db_agent, "enabled", False):
                             db_agent.last_interaction = end_time
+                            apply_observation(db_agent, reachable_observation, observed_at)
                             ts_db.commit()
                 except Exception as ts_error:
                     logger.warning("Failed to update last_interaction for '%s': %s", agent_name, ts_error)

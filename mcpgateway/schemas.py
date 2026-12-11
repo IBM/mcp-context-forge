@@ -7400,7 +7400,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Database ID
     - Slug
     - Creation/update timestamps
-    - Enabled/reachable status
+    - Enabled status, last observed reachability and the time of that observation (``last_seen``)
     - Metrics
     - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
@@ -7435,7 +7435,8 @@ class A2AAgentRead(BaseModelWithConfigDict):
     )
     config: Dict[str, Any]
     enabled: bool
-    reachable: bool
+    reachable: Optional[bool] = Field(default=None, description="Last observed reachability. None means the gateway has made no observation.")
+    last_seen: Optional[datetime] = Field(default=None, description="When the gateway last observed the agent's reachability")
     drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
     unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
