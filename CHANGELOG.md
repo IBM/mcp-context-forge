@@ -21,6 +21,8 @@
   `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
 - **`completion/complete` honors the caller's virtual server** - The method searched every prompt and resource the caller could see, not only those attached to the caller's virtual server. On `/servers/{id}/mcp`, and on `/rpc` with a `server_id` (named in the request or set by a server-scoped token), completion now covers only the prompts and resources attached to that server. A prompt or resource template outside the server returns `Prompt not found` or `Resource template not found`, and the gateway sends no completion request to its upstream. The resource URI list contains only resources attached to the server. A client that relied on completing items of another server now receives these errors. Global `/mcp` and `POST /protocol/completion/complete` stay gateway-wide.
 
+- **Extra OAuth authorization parameters** ([#4044](https://github.com/IBM/mcp-context-forge/issues/4044)) - `oauth_config.extra_auth_params` adds provider-specific parameters to the authorization URL, for example `{"access_type": "offline", "prompt": "consent"}` so that Google issues a refresh token. The API rejects names that the gateway sets or that change the authorization flow, such as `state`, `redirect_uri` and `code_challenge`, with `422`. The authorization URL builder checks the stored value again.
+
 ### Changed
 
 - **MCP gateway header inheritance on upgrade** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)).
