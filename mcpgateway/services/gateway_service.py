@@ -7407,9 +7407,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
         try:
             # Catalog writers can lock tools first. Cancel the transfer if they hold a tool lock.
-            tools = db.execute(
-                select(DbTool).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id).with_for_update(of=DbTool, nowait=True).execution_options(populate_existing=True)
-            ).scalars().all()
+            tools = (
+                db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id).with_for_update(of=DbTool, nowait=True).execution_options(populate_existing=True)).scalars().all()
+            )
         except OperationalError as exc:
             if (getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)) != "55P03":
                 raise
