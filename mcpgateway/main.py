@@ -61,7 +61,7 @@ from jsonpath_ng.ext import parse
 from jsonpath_ng.jsonpath import JSONPath
 import orjson
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import or_, select, text
+from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1318,36 +1318,21 @@ _WITHHELD_CREDENTIAL_SAMPLE_SIZE = 20
 
 
 async def _warn_tools_without_gateway_credentials() -> None:
-    """Log REST tools that get no gateway credential because their owner fails the gateway bind check.
-
-    Each candidate gets the same decision as at invocation time: the gateway must have a credential
-    at stake, and ``ToolService._owner_may_use_gateway_credential`` must deny the tool owner.
-    """
-    # First-Party
-    from mcpgateway.services.tool_service import _gateway_credential_at_stake  # pylint: disable=import-outside-toplevel
-
-    query = (
-        select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
-        .join(DbGateway, DbGateway.id == DbTool.gateway_id)
-        .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
-    )
+    """Log REST tools whose owners cannot use gateway credentials."""
     try:
         with SessionLocal() as db:
-            tool_ids = []
-            for tool_id, owner_email, tool_auth_type, tool_sigv4_config, gateway in db.execute(query).all():
-                inherits_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway.auth_type == "sigv4"
-                if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
-                    continue
-                if not await tool_service._owner_may_use_gateway_credential(db, owner_email, gateway):  # pylint: disable=protected-access
-                    tool_ids.append(tool_id)
-    except SQLAlchemyError:
-        logger.warning("Gateway credential check skipped: database unavailable")
+            tool_ids = await tool_service.find_tools_without_gateway_credential(db)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Gateway credential check skipped: diagnostic failed (%s)", type(exc).__name__)
         return
     if tool_ids:
+        sample = ", ".join(tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE])
+        if len(tool_ids) > _WITHHELD_CREDENTIAL_SAMPLE_SIZE:
+            sample += f" ... and {len(tool_ids) - _WITHHELD_CREDENTIAL_SAMPLE_SIZE} more"
         logger.warning(
             "%d REST tool(s) get no gateway credential because their owner may not use the gateway. The gateway owner can create them again. Tool ids: %s",
             len(tool_ids),
-            ", ".join(str(tool_id) for tool_id in tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE]),
+            sample,
         )
 
 

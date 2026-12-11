@@ -2172,8 +2172,8 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_extra_fields(self, tool_service, mock_tool, test_db):
         """Test updating extra fields in an existing tool."""
+        # An unbound tool isolates the extra fields from gateway bind authorization.
         mock_tool.gateway_id = None
-        # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
         test_db.commit = Mock()  # SQLAlchemy commit is synchronous
@@ -2182,7 +2182,6 @@ class TestToolService:
         # Create update request
         tool_update = ToolUpdate(integration_type="REST", request_type="POST", headers={"key": "value"}, input_schema={"key2": "value2"}, annotations={"key3": "value3"}, jsonpath_filter="response.test")
 
-        # The service wraps the exception in ToolError
         result = await tool_service.update_tool(test_db, "999", tool_update)
 
         assert result.integration_type == "REST"

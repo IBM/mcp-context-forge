@@ -10,6 +10,7 @@ the real signing auth runs against the exact bytes httpx sends.
 """
 
 # Standard
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -94,11 +95,13 @@ def test_db():
 def service(monkeypatch):
     """ToolService with the real URL validator; only DNS is faked (to a public IP)."""
     monkeypatch.setattr("mcpgateway.services.tool_service.settings.ssrf_protection_enabled", True)
+    monkeypatch.setattr("mcpgateway.services.tool_service._credential_denials", OrderedDict())
+    monkeypatch.setattr("mcpgateway.services.tool_service._withheld_credential_logged", OrderedDict())
     monkeypatch.setattr("mcpgateway.common.validators.socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))])
     svc = ToolService()
     svc._http_client = AsyncMock()
     svc.get_plugin_manager = AsyncMock()
-    svc._owner_may_use_gateway_credential = AsyncMock(return_value=True)
+    svc.owner_may_use_gateway_credential = AsyncMock(return_value=True)
     return svc
 
 
@@ -463,12 +466,12 @@ async def test_non_owner_tool_does_not_inherit_gateway_sigv4(invoke, upstream, s
     """A REST tool whose owner fails the gateway bind check gets no gateway signature and a specific error."""
     mock_tool.owner_email = "binder@example.com"
     mock_gateway.owner_email = "owner@example.com"
-    service._owner_may_use_gateway_credential = AsyncMock(return_value=False)
+    service.owner_may_use_gateway_credential = AsyncMock(return_value=False)
 
     with pytest.raises(ToolInvocationError, match="SigV4 gateway credential withheld"):
         await invoke({"id": "1", "note": "x"}, tool_sigv4=None, gateway_sigv4=stored_config(), has_gateway=True)
 
-    service._owner_may_use_gateway_credential.assert_awaited_once()
+    service.owner_may_use_gateway_credential.assert_awaited_once()
     assert upstream.requests == []
 
 
@@ -477,9 +480,9 @@ async def test_non_owner_tool_with_own_sigv4_still_signs(invoke, upstream, servi
     """A tool with its own sigv4_config needs no gateway credential, so the owner check does not run."""
     mock_tool.owner_email = "binder@example.com"
     mock_gateway.owner_email = "owner@example.com"
-    service._owner_may_use_gateway_credential = AsyncMock(return_value=False)
+    service.owner_may_use_gateway_credential = AsyncMock(return_value=False)
 
     await invoke({"id": "1", "note": "x"}, tool_sigv4=stored_config(access_key_id="AKIATOOLEXAMPLE0000"), gateway_sigv4=stored_config(), has_gateway=True)  # pragma: allowlist secret
 
-    service._owner_may_use_gateway_credential.assert_not_awaited()
+    service.owner_may_use_gateway_credential.assert_not_awaited()
     assert "Credential=AKIATOOLEXAMPLE0000/" in upstream.requests[0].headers["authorization"]

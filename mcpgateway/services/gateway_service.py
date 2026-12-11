@@ -72,7 +72,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult
 from pydantic import ValidationError
 from sqlalchemy import and_, case, delete, desc, or_, select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, selectinload, Session
 
 try:
@@ -466,6 +466,8 @@ def _resolve_tool_title(tool) -> Optional[str]:
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
 _TOOL_LOOKUP_CACHE = None
+_TRANSFER_TOOL_SAMPLE_SIZE = 20
+_TRANSFER_CHANGED_MESSAGE = "The gateway changed during the transfer. Try again."
 
 
 def _get_registry_cache():
@@ -7358,6 +7360,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
     ) -> GatewayRead:
         """Transfer gateway ownership to another user.
 
+        Direct callers must roll back or close the session after an error.
+        The HTTP database dependency handles this cleanup for route callers.
+
         Args:
             db: Database session
             gateway_id: Gateway to transfer
@@ -7394,16 +7399,28 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # Security: a REST tool moves only when its owner could use the gateway credentials before the
         # transfer. A REST tool that another user bound keeps its owner, so it cannot gain the credentials
         # of the new owner. Only REST tools receive gateway credentials at their own URL, so other tools
-        # always move. The ownership lookups commit and release the row lock, so the lock is taken again
-        # and the gateway must be unchanged before the validation and the writes.
+        # always move. Permission lookups can release the gateway lock. Check the original gateway
+        # and tool snapshots under fresh locks before any writes.
         previous_gateway = SimpleNamespace(owner_email=previous_owner, team_id=previous_team, visibility=gateway.visibility)
-        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
-        rest_tools = [tool for tool in tools if tool.integration_type == "REST"]
-        owners_allowed = {owner: await self.tool_service._owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in {tool.owner_email for tool in rest_tools}}  # pylint: disable=protected-access
-        tools_kept = [tool.id for tool in rest_tools if not owners_allowed[tool.owner_email]]
-        db.refresh(gateway, with_for_update=True)
-        if (gateway.owner_email, gateway.team_id, gateway.visibility) != (previous_owner, previous_team, previous_gateway.visibility):
-            raise PublicValidationError("The gateway changed during the transfer. Try again.")
+        tool_snapshot = db.execute(select(DbTool.id, DbTool.owner_email, DbTool.integration_type).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id)).all()
+        owners = {owner for _, owner, integration_type in tool_snapshot if integration_type == "REST"}
+        owners_allowed = {owner: await self.tool_service.owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in owners}
+        gateway = db.execute(select(DbGateway).where(DbGateway.id == gateway_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+        if gateway is None or (gateway.owner_email, gateway.team_id, gateway.visibility) != (previous_owner, previous_team, previous_gateway.visibility):
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        try:
+            # Catalog writers can lock tools first. Cancel the transfer if they hold a tool lock.
+            tools = (
+                db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id).with_for_update(of=DbTool, nowait=True).execution_options(populate_existing=True)).scalars().all()
+            )
+        except OperationalError as exc:
+            if (getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)) != "55P03":
+                raise
+            db.rollback()
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE) from exc
+        if [(tool.id, tool.owner_email, tool.integration_type) for tool in tools] != [tuple(row) for row in tool_snapshot]:
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        tools_kept = {tool.id for tool in tools if tool.integration_type == "REST" and not owners_allowed[tool.owner_email]}
 
         # For team-visibility gateways, validate team membership
         effective_team_id = target_team_id or gateway.team_id
@@ -7485,7 +7502,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 "new_owner": target_owner_email,
                 "previous_team": previous_team,
                 "new_team": target_team_id or gateway.team_id,
-                "tools_kept": tools_kept,
+                "tools_kept": sorted(tools_kept)[:_TRANSFER_TOOL_SAMPLE_SIZE],
+                "tools_kept_count": len(tools_kept),
             },
         )
 
