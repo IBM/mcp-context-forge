@@ -7496,6 +7496,16 @@ class ToolService(BaseService):
                     # errors in permissive mode, or the header is mistakenly in passthrough_allowed.
                     headers = {hk: hv for hk, hv in headers.items() if hk.lower() != "x-vault-tokens"}
 
+                    if settings.identity_propagation_enabled:
+                        _id_prefix = settings.identity_propagation_headers_prefix.lower() + "-"
+                        headers = {hk: hv for hk, hv in headers.items() if not hk.lower().startswith(_id_prefix)}
+                    if global_context and global_context.user_context:
+                        _audience = a2a_agent_id_value or tool_id
+                        try:
+                            headers.update(build_identity_headers(global_context.user_context, audience=_audience))
+                        except IdentitySigningError as signing_exc:
+                            raise _identity_signing_failure(_audience, signing_exc) from signing_exc
+
                     a2a_oauth_headers = await resolve_a2a_agent_oauth_headers(a2a_agent_id_value, a2a_agent_name, a2a_agent_endpoint_url, a2a_agent_auth_type, a2a_agent_oauth_config)
 
                     prepared = prepare_a2a_invocation(
