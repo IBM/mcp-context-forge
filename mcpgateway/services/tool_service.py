@@ -7662,6 +7662,9 @@ class ToolService(BaseService):
                                 except Exception:
                                     tool_result = ToolResult(content=[TextContent(type="text", text=str(modified_result))])
 
+                    # Recompute success after the post-invoke hook may have changed is_error.
+                    success = not tool_result.is_error
+
                     # Retry: if the plugin requested a delayed retry and we haven't hit the gateway ceiling.
                     # retry_attempt is 0-based (0 = original call).  The condition allows retry_attempt
                     # values 0..max_tool_retries-1, meaning up to max_tool_retries *retry* attempts on
