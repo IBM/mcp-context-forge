@@ -10,6 +10,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from mcpgateway.db import Tool as DbTool
+from mcpgateway.schemas import ToolCreate, ToolUpdate
 from mcpgateway.services.tool_service import ToolService, ToolInvocationError
 
 
@@ -145,3 +146,85 @@ class TestToolDeprecation:
         assert "tool" in payload
         assert "deprecated" in payload["tool"]
         assert payload["tool"]["deprecated"] is False
+
+
+def _stored_tool(name: str, deprecated: bool) -> DbTool:
+    return DbTool(
+        original_name=name,
+        custom_name=name,
+        custom_name_slug=name.replace("_", "-"),
+        url="https://example.com/tool",
+        integration_type="REST",
+        request_type="GET",
+        headers={},
+        input_schema={},
+        deprecated=deprecated,
+        owner_email="user@example.com",
+        visibility="public",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), (None, False)])
+async def test_register_tool_persists_deprecated(tool_service, test_db, value, expected):
+    tool_service._notify_tool_added = AsyncMock()
+    tool = ToolCreate(name=f"deprecated-create-{value}", url="https://example.com/tool", integration_type="REST", request_type="GET", deprecated=value)
+
+    with patch("mcpgateway.services.tool_service.audit_trail"), patch("mcpgateway.services.tool_service.structured_logger"):
+        await tool_service.register_tool(test_db, tool, created_by="user@example.com")
+
+    stored = test_db.query(DbTool).filter_by(original_name=tool.name).one()
+    assert stored.deprecated is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), (None, False)])
+async def test_register_tools_bulk_persists_deprecated(tool_service, test_db, value, expected):
+    tool = ToolCreate(name=f"deprecated-bulk-create-{value}", url="https://example.com/tool", integration_type="REST", request_type="GET", deprecated=value)
+
+    with patch("mcpgateway.services.tool_service.audit_trail"), patch("mcpgateway.services.tool_service.structured_logger"):
+        stats = await tool_service.register_tools_bulk(test_db, [tool], created_by="user@example.com")
+
+    assert stats["created"] == 1
+    stored = test_db.query(DbTool).filter_by(original_name=tool.name).one()
+    assert stored.deprecated is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial", "value", "expected"), [(False, True, True), (True, False, False), (True, None, True), (False, None, False), (True, "omitted", True)])
+async def test_update_tool_persists_deprecated(tool_service, test_db, initial, value, expected):
+    stored = _stored_tool(f"deprecated-update-{initial}-{value}", initial)
+    test_db.add(stored)
+    test_db.commit()
+    tool_service._notify_tool_updated = AsyncMock()
+    kwargs = {} if value == "omitted" else {"deprecated": value}
+
+    with patch("mcpgateway.services.tool_service.audit_trail"), patch("mcpgateway.services.tool_service.structured_logger"):
+        await tool_service.update_tool(test_db, stored.id, ToolUpdate(**kwargs))
+
+    test_db.refresh(stored)
+    assert stored.deprecated is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [(False, False), (None, True), ("omitted", True)])
+async def test_bulk_update_preserves_or_clears_deprecated(tool_service, test_db, value, expected):
+    stored = _stored_tool(f"deprecated-bulk-update-{value}".replace("_", "-").lower(), True)
+    test_db.add(stored)
+    test_db.commit()
+    kwargs = {} if value == "omitted" else {"deprecated": value}
+    tool = ToolCreate(name=stored.original_name, url=stored.url, integration_type="REST", request_type="GET", **kwargs)
+
+    with patch("mcpgateway.services.tool_service.audit_trail"), patch("mcpgateway.services.tool_service.structured_logger"):
+        stats = await tool_service.register_tools_bulk(
+            test_db,
+            [tool],
+            created_by="user@example.com",
+            owner_email="user@example.com",
+            user_email="user@example.com",
+            conflict_strategy="update",
+        )
+
+    assert stats["updated"] == 1
+    test_db.refresh(stored)
+    assert stored.deprecated is expected
