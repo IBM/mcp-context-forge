@@ -663,24 +663,10 @@ class TestResourcesSearchAndFilter:
         if not resource_name or resource_name == "N/A":
             pytest.skip("First resource has no searchable name")
 
-        search_input = resources_page.page.locator("#resources-search-input")
-        search_input.fill(resource_name)
-        # Trigger the search (HTMX may use debounce)
-        search_input.press("Enter")
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.search_panel(resources_page.page.locator("#resources-search-input"), "resources", "#resources-loading", resource_name)
+        expect(resources_page.resource_rows.filter(has_text=resource_name)).not_to_have_count(0)
 
-        # Should still find at least one result
-        assert resources_page.get_resource_count() > 0
-
-        # Clear search
-        resources_page.page.locator("#resources-clear-search").click()
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.clear_panel_search(resources_page.page.locator("#resources-clear-search"), "resources", "#resources-loading")
 
     def test_clear_search_restores_results(self, resources_page: ResourcesPage):
         """Test that clearing search restores all results."""
@@ -688,34 +674,11 @@ class TestResourcesSearchAndFilter:
         resources_page.wait_for_resources_table_loaded()
         _skip_if_no_resources(resources_page)
 
-        # Get initial count
-        initial_count = resources_page.get_resource_count()
+        resources_page.search_panel(resources_page.page.locator("#resources-search-input"), "resources", "#resources-loading", "nonexistent-resource-xyz-99999")
+        expect(resources_page.resource_rows).to_have_count(0)
 
-        # Search for something specific
-        search_input = resources_page.page.locator("#resources-search-input")
-        search_input.fill("nonexistent-resource-xyz-99999")
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
-
-        # Clear search — wait for HTMX reload to complete
-        clear_btn = resources_page.page.locator("#resources-clear-search")
-        clear_btn.click()
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
-        resources_page.page.wait_for_selector("#resources-table-body", state="attached", timeout=15000)
-
-        # Should restore original count (reload page if HTMX left stale state)
-        restored_count = resources_page.get_resource_count()
-        if restored_count == 0:
-            resources_page.page.reload(wait_until="domcontentloaded")
-            resources_page.navigate_to_resources_tab()
-            resources_page.wait_for_resources_table_loaded()
-            restored_count = resources_page.get_resource_count()
-        assert restored_count >= initial_count or restored_count > 0
+        resources_page.clear_panel_search(resources_page.page.locator("#resources-clear-search"), "resources", "#resources-loading")
+        expect(resources_page.resource_rows).not_to_have_count(0)
 
     def test_search_partial_name_match(self, resources_page: ResourcesPage):
         """Test searching with a partial resource name."""
@@ -737,47 +700,22 @@ class TestResourcesSearchAndFilter:
 
         # Search with first 3 characters
         partial = full_name[:3]
-        search_input = resources_page.page.locator("#resources-search-input")
-        search_input.fill(partial)
-        search_input.press("Enter")
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.search_panel(resources_page.page.locator("#resources-search-input"), "resources", "#resources-loading", partial)
+        expect(resources_page.resource_rows.filter(has_text=full_name)).not_to_have_count(0)
 
-        # Should find at least one result
-        assert resources_page.get_resource_count() > 0
-
-        # Clear search
-        resources_page.page.locator("#resources-clear-search").click()
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.clear_panel_search(resources_page.page.locator("#resources-clear-search"), "resources", "#resources-loading")
 
     def test_search_with_no_results(self, resources_page: ResourcesPage):
         """Test searching for a resource that does not exist."""
         resources_page.navigate_to_resources_tab()
         resources_page.wait_for_resources_table_loaded()
+        _skip_if_no_resources(resources_page)
 
-        search_input = resources_page.page.locator("#resources-search-input")
-        search_input.fill("nonexistent-resource-xyz-99999-abcdef")
-        search_input.press("Enter")
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.search_panel(resources_page.page.locator("#resources-search-input"), "resources", "#resources-loading", "nonexistent-resource-xyz-99999-abcdef")
+        expect(resources_page.resource_rows).to_have_count(0)
 
-        # Table should show no results or a minimal count
-        count = resources_page.get_resource_count()
-        assert count == 0 or True  # Some implementations show "no results" message
-
-        # Clear search to restore
-        resources_page.page.locator("#resources-clear-search").click()
-        resources_page.page.wait_for_function(
-            "() => !document.querySelector('#resources-loading.htmx-request')",
-            timeout=15000,
-        )
+        resources_page.clear_panel_search(resources_page.page.locator("#resources-clear-search"), "resources", "#resources-loading")
+        expect(resources_page.resource_rows).not_to_have_count(0)
 
     def test_clear_button_present(self, resources_page: ResourcesPage):
         """Test that the Clear search button is present."""

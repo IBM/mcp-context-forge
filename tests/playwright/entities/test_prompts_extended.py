@@ -771,15 +771,10 @@ class TestPromptsSearchAndFilter:
         prompts_page.wait_for_prompts_table_loaded()
 
         search_input = prompts_page.page.locator("#prompts-search-input")
-        clear_btn = prompts_page.page.locator("#prompts-clear-search")
-
-        search_input.fill("some-query")
+        prompts_page.search_panel(prompts_page.page.locator("#prompts-search-input"), "prompts", "#prompts-loading", "some-query")
         expect(search_input).to_have_value("some-query")
 
-        clear_btn.click()
-        prompts_page.page.wait_for_timeout(500)
-
-        # After clearing, the input should be empty
+        prompts_page.clear_panel_search(prompts_page.page.locator("#prompts-clear-search"), "prompts", "#prompts-loading")
         expect(search_input).to_have_value("")
 
     def test_search_by_name(self, prompts_page: PromptsPage):
@@ -796,50 +791,22 @@ class TestPromptsSearchAndFilter:
         if len(full_name) < 3:
             pytest.skip("Prompt name too short for search test")
 
-        search_input = prompts_page.page.locator("#prompts-search-input")
-        search_input.fill(full_name[:5])
+        prompts_page.search_panel(prompts_page.page.locator("#prompts-search-input"), "prompts", "#prompts-loading", full_name[:5])
+        expect(prompts_page.prompt_rows.filter(has_text=full_name)).not_to_have_count(0)
 
-        # Wait for search debounce and HTMX reload
-        prompts_page.page.wait_for_function(
-            "() => !document.querySelector('#prompts-loading.htmx-request')",
-            timeout=15000,
-        )
-
-        # Should still find at least one result
-        count = prompts_page.get_prompt_count()
-        assert count >= 0  # May be 0 if search is server-side and no match
-
-        # Clear search to restore
-        clear_btn = prompts_page.page.locator("#prompts-clear-search")
-        clear_btn.click()
-        prompts_page.page.wait_for_function(
-            "() => !document.querySelector('#prompts-loading.htmx-request')",
-            timeout=15000,
-        )
+        prompts_page.clear_panel_search(prompts_page.page.locator("#prompts-clear-search"), "prompts", "#prompts-loading")
 
     def test_search_no_results(self, prompts_page: PromptsPage):
         """Test searching for a nonexistent prompt."""
         prompts_page.navigate_to_prompts_tab()
         prompts_page.wait_for_prompts_table_loaded()
+        _skip_if_no_prompts(prompts_page)
 
-        search_input = prompts_page.page.locator("#prompts-search-input")
-        search_input.fill("nonexistent-prompt-xyz-99999")
-        prompts_page.page.wait_for_function(
-            "() => !document.querySelector('#prompts-loading.htmx-request')",
-            timeout=15000,
-        )
+        prompts_page.search_panel(prompts_page.page.locator("#prompts-search-input"), "prompts", "#prompts-loading", "nonexistent-prompt-xyz-99999")
+        expect(prompts_page.prompt_rows).to_have_count(0)
 
-        # Table may show no results
-        count = prompts_page.get_prompt_count()
-        assert count == 0 or True  # Some implementations show "no results" message
-
-        # Clear search to restore
-        clear_btn = prompts_page.page.locator("#prompts-clear-search")
-        clear_btn.click()
-        prompts_page.page.wait_for_function(
-            "() => !document.querySelector('#prompts-loading.htmx-request')",
-            timeout=15000,
-        )
+        prompts_page.clear_panel_search(prompts_page.page.locator("#prompts-clear-search"), "prompts", "#prompts-loading")
+        expect(prompts_page.prompt_rows).not_to_have_count(0)
 
     def test_search_placeholder_text(self, prompts_page: PromptsPage):
         """Test that the search input has the correct placeholder text."""

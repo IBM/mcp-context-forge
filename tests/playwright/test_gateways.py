@@ -69,13 +69,8 @@ class TestGatewaysPage:
         expect(gateways_page.search_input).to_be_visible()
         expect(gateways_page.clear_search_btn).to_be_visible()
 
-        # Test search (if gateways exist)
-        initial_count = gateways_page.get_gateway_count()
-        if initial_count > 0:
-            gateways_page.search_gateways("nonexistent-gateway-xyz")
-            # search_gateways already dispatches events and waits 500ms internally
-            search_count = gateways_page.get_gateway_count()
-            assert search_count <= initial_count
+        gateways_page.search_gateways("nonexistent-gateway-xyz")
+        expect(gateways_page.gateway_items).to_have_count(0)
 
     def test_show_inactive_toggle(self, gateways_page: GatewaysPage):
         """Test show inactive gateways toggle."""
@@ -844,34 +839,22 @@ class TestGatewaySearch:
         first_row = gateways_page.get_gateway_row(0)
         gateway_name = first_row.locator("td").nth(3).text_content().strip()
 
-        # Search for it (search_gateways dispatches events and waits internally)
         gateways_page.search_gateways(gateway_name)
-
-        # Should still be visible
-        assert gateways_page.gateway_exists(gateway_name)
+        expect(gateways_page.get_gateway_row_by_name(gateway_name)).not_to_have_count(0)
 
     def test_clear_search(self, gateways_page: GatewaysPage):
         """Test clearing gateway search."""
         gateways_page.navigate_to_gateways_tab()
         gateways_page.wait_for_gateways_table_loaded()
 
-        initial_count = gateways_page.get_gateway_count()
-
-        # Skip test if no gateways exist
-        if initial_count == 0:
+        if gateways_page.get_gateway_count() == 0:
             pytest.skip("No gateways available for search test")
 
-        # Perform a search that returns no results (search_gateways waits internally)
         gateways_page.search_gateways("test-search-query")
+        expect(gateways_page.gateway_items).to_have_count(0)
 
-        # Clear search — waits for the HTMX GET response via expect_response
         gateways_page.clear_search()
-
-        # Rows should be restored. The exact count can differ from initial_count
-        # when the recovery-reload changes per_page, so verify > 0 rather than
-        # == initial_count.
-        final_count = gateways_page.get_gateway_count()
-        assert final_count > 0, f"Expected gateways to reappear after clear, got {final_count}"
+        expect(gateways_page.gateway_items).not_to_have_count(0)
 
 
 @pytest.mark.ui

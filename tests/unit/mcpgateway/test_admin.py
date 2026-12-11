@@ -13815,6 +13815,32 @@ async def test_admin_tools_partial_html_propagates_search_and_tags_to_pagination
 
 
 @pytest.mark.asyncio
+async def test_tool_search_matches_displayed_computed_name(monkeypatch, mock_request, mock_db):
+    """Search the computed ``tools.name`` column that the Name column renders, in all three tool search endpoints."""
+    pagination = make_pagination_meta()
+    paginate_mock = AsyncMock(return_value={"data": [], "pagination": pagination, "links": None})
+    monkeypatch.setattr("mcpgateway.admin.paginate_query", paginate_mock)
+    setup_team_service(monkeypatch, [])
+    mock_db.execute.return_value.all.return_value = []
+    mock_request.headers = {}
+    user = {"email": "user@example.com", "db": mock_db, "is_admin": True}
+
+    def searches_computed_name(statement) -> bool:
+        return "lower(tools.name)" in str(statement.whereclause)
+
+    await admin_tools_partial_html(mock_request, page=1, per_page=10, q="a2a-echo", include_inactive=False, render=None, gateway_id=None, team_id=None, db=mock_db, user=user)
+    assert searches_computed_name(paginate_mock.call_args.kwargs["query"])
+
+    mock_db.execute.reset_mock()
+    await admin_get_all_tool_ids(q="a2a-echo", include_inactive=False, gateway_id=None, team_id=None, db=mock_db, user=user)
+    assert any(searches_computed_name(call.args[0]) for call in mock_db.execute.call_args_list)
+
+    mock_db.execute.reset_mock()
+    await admin_search_tools(q="a2a-echo", include_inactive=False, limit=5, gateway_id=None, team_id=None, db=mock_db, user=user)
+    assert any(searches_computed_name(call.args[0]) for call in mock_db.execute.call_args_list)
+
+
+@pytest.mark.asyncio
 async def test_admin_tools_partial_html_gateway_filters_and_access_conditions(monkeypatch, mock_request, mock_db):
     """Cover gateway filter branches, All Teams view access conditions, and include_inactive query param."""
     pagination = make_pagination_meta()

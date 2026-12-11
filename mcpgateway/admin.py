@@ -9602,6 +9602,7 @@ async def admin_tools_partial_html(
             or_(
                 _like_contains(func.lower(DbTool.id), search_query),
                 _like_contains(func.lower(DbTool.original_name), search_query),
+                _like_contains(func.lower(DbTool.name), search_query),
                 _like_contains(func.lower(coalesce(DbTool.display_name, "")), search_query),
                 _like_contains(func.lower(coalesce(DbTool.custom_name, "")), search_query),
                 _like_contains(func.lower(coalesce(DbTool.description, "")), search_query),
@@ -9899,6 +9900,7 @@ async def admin_get_all_tool_ids(
             search_conditions = [
                 _like_contains(func.lower(DbTool.id), search_query),
                 _like_contains(func.lower(DbTool.original_name), search_query),
+                _like_contains(func.lower(DbTool.name), search_query),
                 _like_contains(func.lower(coalesce(DbTool.display_name, "")), search_query),
                 _like_contains(func.lower(coalesce(DbTool.custom_name, "")), search_query),
                 _like_contains(func.lower(coalesce(DbTool.description, "")), search_query),
@@ -10056,6 +10058,7 @@ async def admin_search_tools(
         search_conditions = [
             _like_contains(func.lower(DbTool.id), search_query),
             _like_contains(func.lower(DbTool.original_name), search_query),
+            _like_contains(func.lower(DbTool.name), search_query),
             _like_contains(func.lower(coalesce(DbTool.display_name, "")), search_query),
             _like_contains(func.lower(coalesce(DbTool.custom_name, "")), search_query),
             _like_contains(func.lower(coalesce(DbTool.description, "")), search_query),

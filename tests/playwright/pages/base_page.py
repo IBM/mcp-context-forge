@@ -8,6 +8,7 @@ Base page object for common functionality.
 
 # Third-Party
 from playwright.sync_api import expect, Locator, Page
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 # Local
 from .components import SidebarComponent
@@ -83,6 +84,37 @@ class BasePage:
     def fill_locator(self, locator: Locator, value: str) -> None:
         """Fill a locator input field."""
         locator.fill(value)
+
+    def search_panel(self, search_input: Locator, partial_path: str, indicator: str, query: str) -> None:
+        """Type a query into a panel search box and wait until the server-side results are swapped in.
+
+        Args:
+            search_input: The panel search input.
+            partial_path: Partial route under ``/admin/``, for example ``gateways``.
+            indicator: CSS selector of the panel HTMX loading indicator.
+            query: Search text.
+        """
+        pattern = f"**/admin/{partial_path}/partial?*q=*"
+        try:
+            with self.page.expect_response(pattern, timeout=5000):
+                search_input.fill(query)
+        except PlaywrightTimeoutError:
+            # The admin UI re-clones search inputs after a tab switch, which can drop the first input event.
+            with self.page.expect_response(pattern):
+                search_input.dispatch_event("input")
+        expect(self.page.locator(f"{indicator}.htmx-request")).to_have_count(0)
+
+    def clear_panel_search(self, clear_btn: Locator, partial_path: str, indicator: str) -> None:
+        """Click a panel Clear button and wait until the unfiltered results are swapped in.
+
+        Args:
+            clear_btn: The panel Clear button.
+            partial_path: Partial route under ``/admin/``, for example ``gateways``.
+            indicator: CSS selector of the panel HTMX loading indicator.
+        """
+        with self.page.expect_response(f"**/admin/{partial_path}/partial?*"):
+            clear_btn.click()
+        expect(self.page.locator(f"{indicator}.htmx-request")).to_have_count(0)
 
     def get_text(self, selector: str) -> str:
         """Get text content of element."""

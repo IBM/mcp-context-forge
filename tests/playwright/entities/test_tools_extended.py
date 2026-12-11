@@ -16,7 +16,6 @@ import uuid
 
 # Third-Party
 from playwright.sync_api import Error as PlaywrightError, expect
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 import pytest
 
 # Local
@@ -906,26 +905,8 @@ class TestToolsSearchAndFilter:
         if len(tool_name) < 3:
             pytest.skip("Tool name too short for search test")
 
-        search_input = tools_page.page.locator("#tools-search-input")
-        search_input.fill(tool_name)
-
-        # Wait for the HTMX debounce and reload
-        try:
-            tools_page.page.wait_for_selector("#tools-loading.htmx-request", timeout=5000)
-        except PlaywrightTimeoutError:
-            # Force a search reload via JS
-            tools_page.page.evaluate(
-                "(q) => { const el = document.getElementById('tools-search-input'); if (el) { el.value = q; } if (window.loadSearchablePanel) { window.loadSearchablePanel('tools'); } }",
-                tool_name,
-            )
-
-        tools_page.page.wait_for_function(
-            "() => !document.querySelector('#tools-loading.htmx-request')",
-            timeout=15000,
-        )
-
-        # Re-attach to the table body after HTMX swap
-        tools_page.page.wait_for_selector("#tools-table-body", state="attached", timeout=15000)
+        tools_page.search_panel(tools_page.page.locator("#tools-search-input"), "tools", "#tools-loading", tool_name)
+        expect(tools_page.tool_rows.filter(has_text=tool_name)).not_to_have_count(0)
 
     def test_clear_search_button(self, tools_page: ToolsPage):
         """Test that the Clear button is visible and clears the search input."""
@@ -950,37 +931,20 @@ class TestToolsSearchAndFilter:
 
         # Search with first 3 characters
         partial = full_name[:3]
-        search_input = tools_page.page.locator("#tools-search-input")
-        search_input.fill(partial)
-
-        # Wait for debounced HTMX request to complete
-        tools_page.page.wait_for_function(
-            "() => !document.querySelector('#tools-loading.htmx-request')",
-            timeout=15000,
-        )
+        tools_page.search_panel(tools_page.page.locator("#tools-search-input"), "tools", "#tools-loading", partial)
+        expect(tools_page.tool_rows.filter(has_text=full_name)).not_to_have_count(0)
 
     def test_search_with_no_results(self, tools_page: ToolsPage):
         """Test searching for a tool that does not exist."""
         tools_page.navigate_to_tools_tab()
         tools_page.wait_for_tools_table_loaded()
+        _skip_if_no_tools(tools_page)
 
-        nonexistent = "nonexistent-tool-xyz-99999"
-        search_input = tools_page.page.locator("#tools-search-input")
-        search_input.fill(nonexistent)
+        tools_page.search_panel(tools_page.page.locator("#tools-search-input"), "tools", "#tools-loading", "nonexistent-tool-xyz-99999")
+        expect(tools_page.tool_rows).to_have_count(0)
 
-        # Wait for debounced HTMX request to complete
-        tools_page.page.wait_for_function(
-            "() => !document.querySelector('#tools-loading.htmx-request')",
-            timeout=15000,
-        )
-
-        # Clear search to restore the full list
-        clear_btn = tools_page.page.locator("#tools-clear-search")
-        clear_btn.click()
-        tools_page.page.wait_for_function(
-            "() => !document.querySelector('#tools-loading.htmx-request')",
-            timeout=15000,
-        )
+        tools_page.clear_panel_search(tools_page.page.locator("#tools-clear-search"), "tools", "#tools-loading")
+        expect(tools_page.tool_rows).not_to_have_count(0)
 
 
 # ---------------------------------------------------------------------------

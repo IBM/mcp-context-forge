@@ -212,30 +212,19 @@ class TestHTMXInteractions:
 
     def test_search_functionality_realtime(self, servers_page: ServersPage):
         """Test real-time search filtering on servers."""
-        # Navigate to servers/catalog tab
         servers_page.navigate_to_servers_tab()
 
-        # Get initial server count
-        initial_rows = servers_page.server_items.count()
-        if initial_rows == 0:
+        # Scope to the live table: a hidden legacy table in admin.html reuses the server-item test id.
+        rows = servers_page.page.locator('#servers-table-body [data-testid="server-item"]')
+        if rows.count() == 0:
             pytest.skip("No servers available to validate search filtering.")
 
-        # Type a search term that likely won't match
-        servers_page.search_servers("xyznonexistentserver123")
+        with servers_page.page.expect_response("**/admin/servers/partial?*q=xyznonexistentserver123*"):
+            servers_page.search_input.fill("xyznonexistentserver123")
+        expect(rows).to_have_count(0)
 
-        # Check if the table has been filtered
-        filtered_visible = servers_page.server_items.locator(":visible").count()
-        assert filtered_visible < initial_rows
-
-        # Clear search
-        servers_page.clear_search()
-
-        # Verify rows are restored — the HTMX partial reload may apply pagination
-        # so the count won't necessarily equal initial_rows (which reflected the full
-        # page load).  Assert that clearing the search shows more items than the
-        # zero-result filtered state.
-        restored_rows = servers_page.server_items.count()
-        assert restored_rows > filtered_visible, f"Clearing search should restore items (got {restored_rows}), " f"but still showing filtered count ({filtered_visible})"
+        servers_page.clear_search_btn.click()
+        expect(rows).not_to_have_count(0)
 
     def test_form_validation_feedback(self, tools_page: ToolsPage):
         """Test form validation and error feedback."""
