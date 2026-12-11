@@ -5210,6 +5210,21 @@ class A2AAgentService(BaseService):
         rows = query.order_by(desc(A2ATask.updated_at), desc(A2ATask.id)).limit(limit).all()
         return [(self._task_to_wire(t, include_details=False), t.updated_at, t.id) for t in rows]
 
+    def count_tasks_by_state(self, db: Session, agent_id: str) -> Dict[str, int]:
+        """Count one agent's tasks per stored state across all pages.
+
+        The caller must have authorized access to ``agent_id`` before calling.
+
+        Args:
+            db: Database session.
+            agent_id: Agent whose tasks are counted.
+
+        Returns:
+            Map from stored task state to task count. A state without tasks has no key.
+        """
+        rows = db.query(A2ATask.state, func.count(A2ATask.id)).filter(A2ATask.a2a_agent_id == agent_id).group_by(A2ATask.state).all()
+        return {state: count for state, count in rows}
+
     async def check_agent_manage_access(
         self,
         db: Session,
