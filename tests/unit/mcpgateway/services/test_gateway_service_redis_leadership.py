@@ -9,6 +9,7 @@ Unit tests for Redis leadership election and heartbeat in GatewayService.
 # Standard
 import asyncio
 from collections import Counter
+from copy import copy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
@@ -273,11 +274,38 @@ class TestInitializeFollowerElection:
     """Tests for follower election task creation in initialize()."""
 
     @pytest.mark.asyncio
+    async def test_preloaded_workers_do_not_renew_each_others_lease(self, monkeypatch):
+        """Sibling workers elect with distinct IDs. The old leader stops renewing when its sibling holds the lease."""
+        redis = AsyncMock()
+        redis.set.return_value = True
+        monkeypatch.setattr(settings, "cache_type", "redis")
+        monkeypatch.setattr(settings, "redis_url", "redis://localhost:6379")
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_redis_client", AsyncMock(return_value=redis))
+        preloaded = GatewayService()
+        preloaded._event_service = AsyncMock()
+        old_leader, sibling = copy(preloaded), copy(preloaded)
+
+        with patch.object(GatewayService, "_run_health_checks", new_callable=AsyncMock), patch.object(GatewayService, "_run_leader_heartbeat", new_callable=AsyncMock):
+            for pid, worker in enumerate((old_leader, sibling), start=1):
+                with patch("os.getpid", return_value=pid):
+                    await worker.initialize()
+                await asyncio.gather(worker._health_check_task, worker._leader_heartbeat_task)
+
+        old_id, sibling_id = (call.args[1] for call in redis.set.await_args_list)
+        assert old_id != sibling_id
+        redis.get = _leader_reads(sibling_id)
+        with patch("asyncio.sleep", new_callable=AsyncMock), patch.object(old_leader, "_start_follower_election") as start_election:
+            await old_leader._run_leader_heartbeat()
+
+        start_election.assert_called_once_with()
+        redis.expire.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_initialize_starts_follower_when_not_leader(self):
         """initialize() creates a follower election task when leadership is not acquired."""
         service = GatewayService()
         service._leader_key = "test:leader"  # pylint: disable=protected-access
-        service._instance_id = "test-instance"  # pylint: disable=protected-access
+        owner_id = service._instance_id  # pylint: disable=protected-access
         service._leader_ttl = 10  # pylint: disable=protected-access
         service._leader_heartbeat_interval = 5  # pylint: disable=protected-access
         service._follower_election_task = None  # pylint: disable=protected-access
@@ -292,6 +320,7 @@ class TestInitializeFollowerElection:
                 with patch("mcpgateway.services.gateway_service.get_redis_client", return_value=redis_mock):
                     await service.initialize()
 
+        redis_mock.set.assert_awaited_once_with("test:leader", owner_id, ex=10, nx=True)
         assert service._follower_election_task is not None  # pylint: disable=protected-access
 
         # Clean up
