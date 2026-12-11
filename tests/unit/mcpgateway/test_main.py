@@ -7398,6 +7398,22 @@ async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("primary_worker", [True, False])
+async def test_lifespan_checks_gateway_credentials_on_primary_worker(monkeypatch, primary_worker):
+    """Run the gateway credential check in the primary worker."""
+    # First-Party
+    import mcpgateway.main as main_mod
+
+    _stub_lifespan_dependencies(monkeypatch, main_mod)
+    diagnostic = AsyncMock()
+    monkeypatch.setattr(main_mod, "_warn_tools_without_gateway_credentials", diagnostic)
+    monkeypatch.setattr(main_mod, "is_primary_worker", lambda: primary_worker)
+
+    async with main_mod.lifespan(main_mod.app):
+        assert diagnostic.await_count == int(primary_worker)
+
+
+@pytest.mark.asyncio
 async def test_lifespan_aborts_boot_when_a_sandbox_pool_fails_to_start(monkeypatch):
     """A pool that fails to start aborts the boot before bootstrap and before later pools start."""
     # First-Party

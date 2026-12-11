@@ -78,12 +78,13 @@ class _DualStackThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def _make_recording_handler() -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
+def _make_recording_handler(responses: dict[str, tuple[int, bytes]] | None = None) -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
     """Return a handler class that records every POST and a list holding the records."""
     recorded: list[_RecordedRequest] = []
+    response_by_path = responses or {}
 
     class _Handler(BaseHTTPRequestHandler):
-        """Answer any POST with a valid server/discover result."""
+        """Answer each POST with its configured response or a discovery result."""
 
         def do_POST(self):  # noqa: N802
             """Record the request and return a discover result."""
@@ -91,11 +92,12 @@ def _make_recording_handler() -> tuple[type[BaseHTTPRequestHandler], list[_Recor
             if content_length:
                 self.rfile.read(content_length)
             recorded.append((self.command, self.path, dict(self.headers)))
-            self.send_response(200)
+            status, body = response_by_path.get(self.path, (200, _DISCOVER_SUCCESS_BODY))
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(_DISCOVER_SUCCESS_BODY)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(_DISCOVER_SUCCESS_BODY)
+            self.wfile.write(body)
 
         def log_message(self, format, *args):  # noqa: A002
             """Suppress per-request log lines."""
@@ -204,9 +206,9 @@ def isolated_gateway(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator
 
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
-def _isolated_upstream() -> Iterator[tuple[str, list[_RecordedRequest]]]:
+def _isolated_upstream(responses: dict[str, tuple[int, bytes]] | None = None) -> Iterator[tuple[str, list[_RecordedRequest]]]:
     """Start a recording upstream and yield its base URL and request list."""
-    handler_cls, recorded = _make_recording_handler()
+    handler_cls, recorded = _make_recording_handler(responses)
     upstream = _DualStackThreadingHTTPServer(("::", 0), handler_cls)
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()

@@ -541,14 +541,29 @@ RFC 8693 §2.2.1 requires the AS to return a `token_type` field. `OAuthManager.t
 
 ### REST Tools Bound to a Gateway
 
-A REST tool with a `gateway_id` sends its request to its own `url` and receives the gateway credentials there. The rule covers every gateway auth type. For example, on a `401` from a token-exchange gateway, the gateway exchanges the caller's token and retries the tool URL with the exchanged `Bearer` token. Because the tool URL receives the gateway credential, binding a tool to a gateway is restricted:
+A REST tool with a `gateway_id` sends requests to its own URL. An eligible REST tool can use the gateway's token-exchange retry, inherit its SigV4 signature, or send identity claims for the gateway.
 
-- Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator (except on the private gateway of another user) can create a tool with that `gateway_id`. The same applies to a change of the `url`, `auth`, or `integration_type` of such a tool. Other callers get `403`, including callers who can see the gateway. Bulk registration reports the tool as failed.
-- At invocation, a REST tool whose owner fails that check gets no gateway credential: no token-exchange retry, no inherited SigV4 signature, and identity claims bound to the tool instead of the gateway. The gateway logs `Gateway credential withheld from REST tool` once per tool.
-- Transferring gateway ownership moves only the REST tools whose owner passed the check before the transfer. The other REST tools keep their owner, and the audit entry lists them in `tools_kept`. Tools of other integration types always move.
-- At startup, the primary worker logs a warning that lists the REST tools whose owner fails the check, when their gateway has a credential at stake.
+The service checks gateway bind access for every integration type on creation and on changes to URL, auth, or integration type. Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator with access can bind the tool. A private gateway remains restricted to its owner. Public create schemas reject manual MCP creation and require trusted context for A2A creation. An unauthorized update to a discovered MCP tool returns HTTP 403 when it changes any of these fields. Bulk create reports the denial in `errors`. Bulk update also logs the denial.
 
-MCP tools discovered from the gateway always call the gateway URL and are not affected.
+The credential check at invocation applies only to REST tools. If the owner cannot use the gateway, the REST tool gets no token-exchange retry or inherited SigV4 signature. The global identity settings apply, with the tool ID as the audience when propagation is enabled. The worker logs `Gateway credential withheld from REST tool` and limits repeats with a bounded cache. After eviction it can log the same pair again. Discovered MCP tools call the gateway URL with the gateway's credentials.
+
+See the [gateway ownership transfer rules](../manage/catalog.md#transferring-gateway-ownership) for how transfer handles these tools.
+
+#### Startup credential check
+
+At startup, the primary worker logs the full affected count and up to 20 tool IDs. It adds `... and N more` when more IDs exist. Use this query to list candidate tools:
+
+```sql
+SELECT t.id, t.name, t.owner_email, g.owner_email AS gateway_owner, g.team_id, g.visibility
+FROM tools AS t
+JOIN gateways AS g ON g.id = t.gateway_id
+WHERE t.integration_type = 'REST'
+  AND (t.owner_email IS NULL OR g.owner_email IS NULL OR t.owner_email <> g.owner_email)
+ORDER BY t.id;
+```
+
+For each candidate, check whether token exchange, inherited SigV4, or identity propagation applies. Then check whether the tool owner can use the gateway under the bind rules. The warning lists candidates only when a credential is at stake and the owner fails that check.
+
 
 ### Caching
 
