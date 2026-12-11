@@ -8386,15 +8386,18 @@ class ToolService(BaseService):
             if name_is_changing:
                 # Always derive ownership fields from the DB record — never trust client-provided team_id/owner_email
                 tool_visibility_ref = tool.visibility if tool_update.visibility is None else tool_update.visibility.lower()
+                # The before_update listener derives `name` from `custom_name`, so a new name can only be
+                # stored by way of a new custom_name. Without an explicit custom_name the rename therefore
+                # applies to both, as update_prompt does. Gating this on `name == custom_name` left every tool
+                # whose stored name is not already its custom_name (an underscore in the name, or a gateway
+                # prefix) unrenamable: the request returned 200 and the listener put the old name back (#7770).
                 if tool_update.custom_name is not None:
                     custom_name_ref = tool_update.custom_name
-                elif tool.name == tool.custom_name:
-                    custom_name_ref = tool_update.name  # custom_name will track the rename
                 else:
-                    custom_name_ref = tool.custom_name  # custom_name stays unchanged
+                    custom_name_ref = tool_update.name
                 if not gateway_collision_check:
                     self._check_tool_name_conflict(db, custom_name_ref, tool_visibility_ref, tool.id, team_id=tool.team_id, owner_email=tool.owner_email)
-                if tool_update.custom_name is None and tool.name == tool.custom_name:
+                if tool_update.custom_name is None:
                     tool.custom_name = tool_update.name
                 tool.name = tool_update.name
 
