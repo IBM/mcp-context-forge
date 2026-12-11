@@ -481,6 +481,8 @@ def test_tool_update_more_branches(caplog):
     assert ToolUpdate.validate_request_type("SSE", SimpleNamespace(data={"integration_type": "MCP"})) == "SSE"
     with pytest.raises(ValueError):
         ToolUpdate.validate_request_type("POST", SimpleNamespace(data={"integration_type": "UNKNOWN"}))
+    assert ToolUpdate.validate_request_type("PUT", SimpleNamespace(data={"integration_type": None})) == "PUT"
+    assert ToolUpdate.validate_request_type("PUT", SimpleNamespace(data={})) == "PUT"
 
     bearer = ToolUpdate.assemble_auth({"auth_type": "bearer", "auth_token": "tok"})
     assert decode_auth(bearer["auth"]["auth_value"])["Authorization"] == "Bearer tok"

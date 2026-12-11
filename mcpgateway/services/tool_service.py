@@ -90,6 +90,7 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
     TopPerformer,
+    validate_request_type_for_integration,
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import prepare_a2a_invocation, prepare_pinned_a2a_invocation
@@ -8330,6 +8331,12 @@ class ToolService(BaseService):
                 await self._require_gateway_bind_access(
                     db, tool.gateway_id, user_email or modified_by, token_teams, require_sigv4=self._update_inherits_sigv4(tool, tool_update, import_clear_credentials)
                 )
+
+            if isinstance(tool_update.request_type, str):
+                try:
+                    validate_request_type_for_integration(tool_update.request_type, tool_update.integration_type or tool.integration_type)
+                except ValueError as exc:
+                    raise ToolValidationError(str(exc)) from exc
 
             # Validate tool content for malicious patterns (CWE-20 fix - Issue #6)
             # Convert to string to handle both string and non-string inputs

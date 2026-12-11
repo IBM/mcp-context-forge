@@ -1908,6 +1908,33 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
         return self
 
 
+def validate_request_type_for_integration(request_type: str, integration_type: Optional[str]) -> str:
+    """Validate a request type against the integration type that stores it.
+
+    Args:
+        request_type: HTTP method or MCP transport to validate.
+        integration_type: Integration type that decides the allowed request types.
+
+    Returns:
+        str: The request type when the integration type allows it.
+
+    Raises:
+        ValueError: When the integration type is unknown or disallows the request type.
+    """
+    if integration_type == "REST":
+        allowed = ["GET", "POST", "PUT", "DELETE", "PATCH"]
+    elif integration_type == "MCP":
+        allowed = ["SSE", "STDIO", "STREAMABLEHTTP"]
+    elif integration_type == "A2A":
+        allowed = ["POST"]
+    else:
+        raise ValueError(f"Unknown integration type: {integration_type}")
+
+    if request_type not in allowed:
+        raise ValueError(f"Request type '{request_type}' not allowed for {integration_type} integration")
+    return request_type
+
+
 class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     """Schema for updating an existing tool.
 
@@ -2147,7 +2174,10 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     @field_validator("request_type")
     @classmethod
     def validate_request_type(cls, v: str, info: ValidationInfo) -> str:
-        """Validate request type based on integration type
+        """Validate request type against the integration type sent with the update.
+
+        An omitted integration type leaves the check to ``ToolService.update_tool``,
+        which validates the request type against the stored integration type.
 
         Args:
             v (str): Value to validate
@@ -2160,20 +2190,11 @@ class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
             ValueError: When value is unsafe
         """
 
-        integration_type = info.data.get("integration_type", "REST")
+        integration_type = info.data.get("integration_type")
+        if integration_type is None:
+            return v
 
-        if integration_type == "REST":
-            allowed = ["GET", "POST", "PUT", "DELETE", "PATCH"]
-        elif integration_type == "MCP":
-            allowed = ["SSE", "STDIO", "STREAMABLEHTTP"]
-        elif integration_type == "A2A":
-            allowed = ["POST"]  # A2A agents typically use POST
-        else:
-            raise ValueError(f"Unknown integration type: {integration_type}")
-
-        if v not in allowed:
-            raise ValueError(f"Request type '{v}' not allowed for {integration_type} integration")
-        return v
+        return validate_request_type_for_integration(v, integration_type)
 
     @model_validator(mode="before")
     @classmethod
