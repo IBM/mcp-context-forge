@@ -7263,6 +7263,27 @@ class TestRpcHandling:
             result = await handle_rpc(request, db=mock_db, user={"email": "user@example.com"})
             assert result["result"]["tools"][0]["id"] == "tool-1"
 
+    @pytest.mark.parametrize("token_teams", [None, [], ["team-a"]], ids=["admin", "public", "team"])
+    @pytest.mark.parametrize("cursor,next_cursor", [(None, "next-page"), ("next-page", None)], ids=["first-page", "last-page"])
+    async def test_handle_rpc_list_gateways_forwards_cursor_and_scope(self, token_teams, cursor, next_cursor):
+        """Gateway pages retain the cursor and the caller's visibility scope."""
+        payload = {"jsonrpc": "2.0", "id": "gateway-page", "method": "list_gateways", "params": {"cursor": cursor} if cursor else {}}
+        request = self._make_request(payload)
+        request.state = SimpleNamespace(_jwt_verified_payload=("test-token", {"teams": token_teams, "is_admin": token_teams is None}))
+        gateway = MagicMock()
+        gateway.model_dump.return_value = {"id": "gateway-1"}
+        mock_db = MagicMock()
+
+        with patch("mcpgateway.main.gateway_service.list_gateways", new=AsyncMock(return_value=([gateway], next_cursor))) as list_gateways:
+            result = await handle_rpc(request, db=mock_db, user={"email": "user@example.com"})
+
+        list_gateways.assert_awaited_once_with(mock_db, include_inactive=False, cursor=cursor, user_email="user@example.com", token_teams=token_teams)
+        assert result["result"]["gateways"] == [{"id": "gateway-1"}]
+        if next_cursor is None:
+            assert "nextCursor" not in result["result"]
+        else:
+            assert result["result"]["nextCursor"] == next_cursor
+
     async def test_handle_rpc_list_gateways_admin_bypass_and_next_cursor(self):
         """Cover list_gateways scoping branches and nextCursor injection."""
         payload = {"jsonrpc": "2.0", "id": "gw-1", "method": "list_gateways", "params": {}}
