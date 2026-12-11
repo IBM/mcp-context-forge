@@ -960,6 +960,11 @@ test-primary-worker-multiinstance:  ## Multi-instance primary-worker E2E: scales
 	@bash tests/live_gateway/run_primary_worker_multiinstance.sh \
 		|| { echo "❌ Multi-instance primary-worker e2e failed!"; exit 1; }
 
+test-gateway-leader-handoff:  ## Gateway leader hand-off E2E: moves the Redis leader key away from 2 compose replicas and back, asserts bounded leader-key polling
+	@echo "🧪 Running gateway leader hand-off e2e (2 gateway replicas + redis; needs Docker + 'make docker')..."
+	@bash tests/live_gateway/run_gateway_leader_handoff.sh \
+		|| { echo "❌ Gateway leader hand-off e2e failed!"; exit 1; }
+
 test-oauth-status-live: uv  ## Black-box test for GET /oauth/status[/{id}] against a running gateway + its Postgres
 	@echo "🧪 Running OAuth status endpoint live tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
 	@echo "   Requires: docker-compose stack (postgres exposed on localhost:5433, the default)"
