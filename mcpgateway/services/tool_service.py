@@ -2820,6 +2820,7 @@ class ToolService(BaseService):
                 allowlist=tool.allowlist if tool.integration_type == "REST" else None,
                 plugin_chain_pre=tool.plugin_chain_pre if tool.integration_type == "REST" else None,
                 plugin_chain_post=tool.plugin_chain_post if tool.integration_type == "REST" else None,
+                deprecated=bool(tool.deprecated),
             )
             db.add(db_tool)
             if persisted_agent is not None:
@@ -3512,6 +3513,9 @@ class ToolService(BaseService):
                     existing_tool.auth_value = auth_value
                     existing_tool.sigv4_config = protect_sigv4_config_sync(tool.sigv4_config, existing_tool.sigv4_config) if auth_type == "sigv4" else None
                     existing_tool.tags = tool.tags or []
+                    # The schema defaults to False, so an omitted flag must not clear the stored one.
+                    if "deprecated" in tool.model_fields_set and tool.deprecated is not None:
+                        existing_tool.deprecated = tool.deprecated
                     existing_tool.modified_by = created_by
                     existing_tool.modified_from_ip = created_from_ip
                     existing_tool.modified_via = created_via
@@ -3648,6 +3652,7 @@ class ToolService(BaseService):
             team_id=tool_team_id,
             owner_email=tool_owner_email,
             visibility=tool_visibility,
+            deprecated=bool(tool.deprecated),
             base_url=tool.base_url if tool.integration_type == "REST" else None,
             path_template=tool.path_template if tool.integration_type == "REST" else None,
             query_mapping=tool.query_mapping if tool.integration_type == "REST" else None,
@@ -8447,6 +8452,9 @@ class ToolService(BaseService):
                 tool.jsonpath_filter = tool_update.jsonpath_filter
             if tool_update.visibility is not None:
                 tool.visibility = tool_update.visibility
+            update_deprecated = getattr(tool_update, "deprecated", None)
+            if update_deprecated is not None:
+                tool.deprecated = update_deprecated
 
             if tool_update.auth is not None:
                 if tool_update.auth.auth_type is not None:
