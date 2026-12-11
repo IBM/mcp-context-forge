@@ -7414,6 +7414,24 @@ async def test_lifespan_checks_gateway_credentials_on_primary_worker(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_lifespan_continues_after_gateway_credential_diagnostic_failure(monkeypatch, caplog):
+    """Keep serving if the gateway credential check raises an error."""
+    # First-Party
+    import mcpgateway.main as main_mod
+
+    _stub_lifespan_dependencies(monkeypatch, main_mod)
+    monkeypatch.setattr(main_mod, "is_primary_worker", lambda: True)
+    diagnostic = AsyncMock(side_effect=RuntimeError("test-only diagnostic details"))
+    monkeypatch.setattr(main_mod.tool_service, "find_tools_without_gateway_credential", diagnostic)
+    monkeypatch.setattr(main_mod, "SessionLocal", MagicMock())
+
+    async with main_mod.lifespan(main_mod.app):
+        diagnostic.assert_awaited_once()
+        assert "Gateway credential check skipped: diagnostic failed (RuntimeError)" in caplog.text
+        assert "test-only diagnostic details" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_lifespan_aborts_boot_when_a_sandbox_pool_fails_to_start(monkeypatch):
     """A pool that fails to start aborts the boot before bootstrap and before later pools start."""
     # First-Party

@@ -31,8 +31,8 @@ import uuid
 from unittest.mock import Mock
 
 # Third-Party
-from fastapi import HTTPException
-from httpx import AsyncClient
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, text
@@ -40,7 +40,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 # First-Party
-from mcpgateway.db import EmailTeam, EmailTeamMember, EmailUser, Gateway, get_db, Tool
+from mcpgateway.db import AuditTrail, EmailTeam, EmailTeamMember, EmailUser, Gateway, get_db, Tool
 from mcpgateway.schemas import GatewayOwnershipTransferRequest
 from mcpgateway.services.gateway_service import GatewayService
 from mcpgateway.services.email_auth_service import EmailAuthService
@@ -177,6 +177,49 @@ def transfer_rows(test_engine):
         alternate = Gateway(name=f"Alternate {suffix}", slug=f"alternate-{suffix}", url="https://other.example.test/", capabilities={}, owner_email=owner)
         db.add_all([gateway, alternate])
     return factory, gateway.id, alternate.id, owner, target, member
+
+
+@pytest.mark.asyncio
+@SKIP_IF_NOT_POSTGRES
+async def test_gateway_transfer_http_rejects_locked_tool(transfer_rows, monkeypatch):
+    """Return HTTP 400 and release the gateway lock while a tool writer holds its lock."""
+    from mcpgateway import admin
+    import mcpgateway.db as db_module
+    from mcpgateway.services import audit_trail_service
+    from tests.utils.rbac_mocks import create_mock_user_context
+
+    factory, gateway_id, _, owner, target, member = transfer_rows
+    with factory.begin() as db:
+        db.execute(select(EmailUser).where(EmailUser.email == owner)).scalar_one().is_admin = True
+        tool = _new_transfer_tool(gateway_id, member)
+        db.add(tool)
+    tool_id = tool.id
+
+    request_factory = sessionmaker(bind=factory.kw["bind"], expire_on_commit=False)
+
+    @event.listens_for(request_factory, "after_begin")
+    def limit_blocking_query(_session, _transaction, connection):
+        connection.execute(text("SET LOCAL statement_timeout = '2s'"))
+
+    monkeypatch.setattr(db_module, "SessionLocal", request_factory)
+    monkeypatch.setattr(audit_trail_service, "SessionLocal", factory)
+    monkeypatch.setattr(admin.settings, "audit_trail_enabled", True)
+    app = FastAPI()
+    app.include_router(admin.admin_router)
+    app.dependency_overrides[admin.get_current_user_with_permissions] = lambda: create_mock_user_context(email=owner)
+
+    with factory.begin() as writer:
+        writer.execute(select(Tool).where(Tool.id == tool_id).with_for_update()).scalar_one()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/admin/gateways/{gateway_id}/transfer-ownership", json={"target_owner_email": target})
+        assert response.status_code == 400
+        assert response.json() == {"detail": "The gateway changed during the transfer. Try again."}
+
+        with factory.begin() as observer:
+            gateway = observer.execute(select(Gateway).where(Gateway.id == gateway_id).with_for_update(nowait=True)).scalar_one()
+            assert gateway.owner_email == owner
+            assert observer.get(Tool, tool_id).owner_email == member
+            assert observer.scalar(select(AuditTrail.id).where(AuditTrail.action == "gateway.transfer_ownership", AuditTrail.resource_id == gateway_id)) is None
 
 
 @pytest.mark.asyncio

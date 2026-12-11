@@ -396,24 +396,28 @@ def test_bulk_register_memoizes_gateway_and_sigv4_requirement(env, monkeypatch, 
     assert [call.kwargs["require_sigv4"] for call in check.await_args_list] == ([False, True] if mixed else [False])
 
 
-@pytest.mark.parametrize("platform_admin", [False, True])
-def test_bulk_update_url_change_allowed_for_gateway_owner_or_platform_admin(env, platform_admin):
-    tool = env.legacy_bind(A if platform_admin else P, gateway="G3")
-    if not platform_admin:
-        with env.factory() as db:
-            db.get(db_mod.Gateway, env.gateways["G3"]).owner_email = A
-            db.get(db_mod.Tool, tool["id"]).owner_email = A
-            db.commit()
-    caller = P if platform_admin else A
+@pytest.mark.parametrize(
+    ("caller", "gateway", "allowed"),
+    [(A, "G3", True), (P, "G3", True), (P, "G2", False)],
+    ids=["gateway-owner", "platform-admin-public-gateway", "platform-admin-private-gateway"],
+)
+def test_bulk_url_update_honors_gateway_ownership_and_visibility(env, caller, gateway, allowed):
+    tool = env.legacy_bind(A, gateway=gateway)
+    with env.factory() as db:
+        db.get(db_mod.Gateway, env.gateways[gateway]).owner_email = A
+        db.commit()
     new_url = "http://93.184.215.16/other"
     incoming = ToolCreate(**(env.tool_body(None) | {"name": env.tool_name(tool["id"]), "url": new_url}))
     with env.factory() as db:
         stats = asyncio.run(ToolService().register_tools_bulk(
             db, [incoming], created_by=caller, owner_email=caller, visibility="public", conflict_strategy="update", user_email=caller,
         ))
-    assert stats["updated"] == 1 and stats["failed"] == 0
+    assert (stats["updated"], stats["failed"]) == (int(allowed), int(not allowed))
+    if not allowed:
+        assert len(stats["errors"]) == 1
+        assert tool["name"] in stats["errors"][0]
     with env.factory() as db:
-        assert db.get(db_mod.Tool, tool["id"]).url == new_url
+        assert db.get(db_mod.Tool, tool["id"]).url == (new_url if allowed else TOOL_URL)
 
 
 def test_bulk_update_memoizes_denial_for_two_tools(env, monkeypatch):
@@ -582,14 +586,19 @@ def test_owner_bound_tool_still_gets_exchanged_token(env):
 
 @pytest.mark.parametrize("caller", [A, MAL])
 @pytest.mark.parametrize("gateway", ["G", "G3"])
-def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller, gateway, caplog):
+def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller, gateway, caplog, monkeypatch):
+    import mcpgateway.main as main_mod
+
     tool = env.legacy_bind(MAL, gateway=gateway)
+    check = AsyncMock(wraps=main_mod.tool_service.owner_may_use_gateway_credential)
+    monkeypatch.setattr(main_mod.tool_service, "owner_may_use_gateway_credential", check)
     with caplog.at_level(logging.INFO, logger="mcpgateway.services.tool_service"):
         for _ in range(2):  # the second call runs from the cached tool lookup
             c = env.call(caller, tool["name"])
             assert c.status_code == 200, f"{c.status_code} {c.text[:200]}"
             assert env.sent, f"stub never reached: {c.status_code} {c.text[:200]}"
             assert not env.exchanged_sends() and not env.exchanges, env.exchanged_sends()
+    check.assert_awaited_once()
     assert sum("Gateway credential withheld from REST tool" in r.getMessage() for r in caplog.records) == 1
 
 

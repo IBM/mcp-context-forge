@@ -10,6 +10,7 @@ the real signing auth runs against the exact bytes httpx sends.
 """
 
 # Standard
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -94,6 +95,8 @@ def test_db():
 def service(monkeypatch):
     """ToolService with the real URL validator; only DNS is faked (to a public IP)."""
     monkeypatch.setattr("mcpgateway.services.tool_service.settings.ssrf_protection_enabled", True)
+    monkeypatch.setattr("mcpgateway.services.tool_service._credential_denials", OrderedDict())
+    monkeypatch.setattr("mcpgateway.services.tool_service._withheld_credential_logged", OrderedDict())
     monkeypatch.setattr("mcpgateway.common.validators.socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))])
     svc = ToolService()
     svc._http_client = AsyncMock()

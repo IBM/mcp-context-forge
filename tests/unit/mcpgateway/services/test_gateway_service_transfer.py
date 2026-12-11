@@ -254,9 +254,10 @@ async def test_transfer_decides_once_per_tool_owner(service, mock_db):
 
 
 @pytest.mark.asyncio
-async def test_transfer_caps_kept_tool_audit_sample(service, mock_db):
+@pytest.mark.parametrize("count", [20, 21])
+async def test_transfer_caps_kept_tool_audit_sample(service, mock_db, count):
     gateway = MagicMock(id="gw-1", visibility="public", owner_email="old@example.com", team_id=None)
-    tools = [MagicMock(id=f"tool-{i:02}", owner_email="binder@example.com", integration_type="REST") for i in reversed(range(21))]
+    tools = [MagicMock(id=f"tool-{i:02}", owner_email="binder@example.com", integration_type="REST") for i in reversed(range(count))]
     mock_db.execute.side_effect = _transfer_results(gateway, tools, _scalars_result([]), _scalars_result([]))
     owner_check = AsyncMock(return_value=False)
 
@@ -270,15 +271,16 @@ async def test_transfer_caps_kept_tool_audit_sample(service, mock_db):
 
     owner_check.assert_awaited_once()
     details = audit.return_value.log_action.call_args.kwargs["details"]
-    assert details["tools_kept_count"] == 21
+    assert details["tools_kept_count"] == count
     assert details["tools_kept"] == [f"tool-{i:02}" for i in range(20)]
 
 
 @pytest.mark.asyncio
-async def test_transfer_rejects_locked_tool(service, mock_db):
+@pytest.mark.parametrize(("sqlstate", "pgcode"), [("55P03", None), (None, "55P03")])
+async def test_transfer_rejects_locked_tool(service, mock_db, sqlstate, pgcode):
     """Release the gateway lock when a linked tool already has a writer."""
     gateway = MagicMock(id="gw-1", visibility="public", owner_email="old@example.com", team_id=None)
-    conflict = OperationalError(None, None, MagicMock(sqlstate="55P03"))
+    conflict = OperationalError(None, None, MagicMock(sqlstate=sqlstate, pgcode=pgcode))
     mock_db.execute.side_effect = [*_transfer_results(gateway)[:3], conflict]
 
     with (
@@ -289,6 +291,47 @@ async def test_transfer_rejects_locked_tool(service, mock_db):
         await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
 
     mock_db.rollback.assert_called_once()
+    mock_db.commit.assert_not_called()
+    audit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_transfer_propagates_unrelated_tool_query_error(service, mock_db):
+    gateway = MagicMock(id="gw-1", visibility="public", owner_email="old@example.com", team_id=None)
+    failure = OperationalError(None, None, MagicMock(sqlstate="57014"))
+    mock_db.execute.side_effect = [*_transfer_results(gateway)[:3], failure]
+
+    with (
+        patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
+        patch("mcpgateway.services.gateway_service.get_audit_trail_service") as audit,
+        pytest.raises(OperationalError) as error,
+    ):
+        await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
+
+    assert error.value is failure
+    mock_db.rollback.assert_not_called()
+    mock_db.commit.assert_not_called()
+    audit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_transfer_rejects_changed_tool_snapshot_before_writes(service, mock_db):
+    gateway = MagicMock(id="gw-1", visibility="public", owner_email="old@example.com", team_id=None)
+    original = MagicMock(id="tool-1", owner_email="old@example.com", integration_type="REST")
+    locked = MagicMock(id=original.id, owner_email="different@example.com", integration_type="REST")
+    mock_db.execute.side_effect = [*_transfer_results(gateway, [original])[:3], _scalars_result([locked])]
+
+    with (
+        patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
+        patch("mcpgateway.services.gateway_service.get_audit_trail_service") as audit,
+        patch.object(service.tool_service, "owner_may_use_gateway_credential", AsyncMock(return_value=True)),
+        pytest.raises(PublicValidationError, match="The gateway changed during the transfer"),
+    ):
+        await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
+
+    assert gateway.owner_email == original.owner_email == "old@example.com"
+    assert locked.owner_email == "different@example.com"
+    mock_db.rollback.assert_not_called()
     mock_db.commit.assert_not_called()
     audit.assert_not_called()
 

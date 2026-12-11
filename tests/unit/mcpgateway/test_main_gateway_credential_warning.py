@@ -66,6 +66,7 @@ def _seed(factory, *, passing_only=False):
         for visibility, owner, listed in (
             ("team", OWNER, False),
             ("public", ADMIN, False),
+            ("team", ADMIN, False),
             ("team", TEAM_OWNER, False),
             ("team", MEMBER, True),
             ("team", None, True),
@@ -109,7 +110,8 @@ def test_no_warning_without_affected_tools(factory, caplog):
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
         asyncio.run(main_mod._warn_tools_without_gateway_credentials())  # pylint: disable=protected-access
 
-    assert not [r.getMessage() for r in caplog.records if "gateway credential" in r.getMessage()]
+    warnings = [record.getMessage() for record in caplog.records if record.name == main_mod.logger.name and record.levelno >= logging.WARNING]
+    assert not any("get no gateway credential" in message or "Gateway credential check skipped" in message for message in warnings), warnings
 
 
 def test_database_error_is_logged_and_ignored(monkeypatch, caplog):
@@ -118,7 +120,7 @@ def test_database_error_is_logged_and_ignored(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
         asyncio.run(main_mod._warn_tools_without_gateway_credentials())  # pylint: disable=protected-access
 
-    assert any("Gateway credential check skipped" in r.getMessage() for r in caplog.records)
+    assert "Gateway credential check skipped: diagnostic failed (SQLAlchemyError)" in caplog.text
 
 
 @pytest.mark.parametrize("auth_type, oauth_config, tool_auth_type", [
@@ -177,5 +179,31 @@ def test_diagnostic_error_is_logged_without_error_contents(factory, monkeypatch,
     with caplog.at_level(logging.WARNING, logger=main_mod.logger.name):
         asyncio.run(main_mod._warn_tools_without_gateway_credentials())
 
-    assert "Gateway credential check skipped" in caplog.text
+    assert "Gateway credential check skipped: diagnostic failed (RuntimeError)" in caplog.text
     assert "test-only credential value" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_startup_credential_scan_memoizes_each_owner_and_gateway_pair(factory, monkeypatch):
+    service = main_mod.tool_service
+    gateway_ids = ("gateway-allowed", "gateway-denied")
+    denied_ids = ["tool-denied-1", "tool-denied-2", "tool-denied-3"]
+    with factory.begin() as db:
+        for gateway_id in gateway_ids:
+            db.add(db_mod.Gateway(id=gateway_id, name=gateway_id, slug=gateway_id, url="https://gw.example/mcp", capabilities={}, visibility="public", owner_email=OWNER))
+        db.flush()
+        for gateway_id, tool_ids in zip(gateway_ids, (["tool-allowed-1", "tool-allowed-2"], denied_ids)):
+            db.add_all(
+                db_mod.Tool(id=tool_id, original_name=tool_id, url="https://tool.example/x", integration_type="REST", request_type="POST", input_schema={}, gateway_id=gateway_id, owner_email=MEMBER)
+                for tool_id in reversed(tool_ids)
+            )
+
+    async def evaluate(_db, _owner, gateway):
+        return gateway.id == gateway_ids[0]
+
+    check = AsyncMock(side_effect=evaluate)
+    monkeypatch.setattr(service, "owner_may_use_gateway_credential", check)
+    with factory() as db:
+        assert await service.find_tools_without_gateway_credential(db) == denied_ids
+    assert [(call.args[1], call.args[2].id) for call in check.await_args_list] == [(MEMBER, gateway_id) for gateway_id in gateway_ids]

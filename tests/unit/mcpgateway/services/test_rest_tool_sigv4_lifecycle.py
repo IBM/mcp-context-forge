@@ -246,16 +246,19 @@ class TestRegisterTool:
 
 
 @pytest.mark.parametrize(
-    ("clear_credentials", "stored_auth_type", "new_auth_type", "new_config", "expected"),
+    ("clear_credentials", "stored_auth_type", "stored_config", "new_auth_type", "new_config", "expected"),
     [
-        (True, "sigv4", None, None, False),
-        (False, None, "sigv4", None, True),
-        (False, "sigv4", None, CONFIG, False),
-        (False, "sigv4", "bearer", None, False),
+        (True, "sigv4", None, None, None, False),
+        (False, None, None, "sigv4", None, True),
+        (False, "sigv4", None, None, CONFIG, False),
+        (False, "sigv4", None, "bearer", None, False),
+        (False, "sigv4", CONFIG, None, None, False),
+        (False, "sigv4", None, None, None, True),
+        (True, "sigv4", CONFIG, "sigv4", {**CONFIG, "region": "us-west-2"}, False),
     ],
 )
-def test_update_inherits_sigv4(clear_credentials, stored_auth_type, new_auth_type, new_config, expected):
-    tool = SimpleNamespace(auth_type=stored_auth_type, sigv4_config=None)
+def test_update_inherits_sigv4(clear_credentials, stored_auth_type, stored_config, new_auth_type, new_config, expected):
+    tool = SimpleNamespace(auth_type=stored_auth_type, sigv4_config=stored_config)
     update = _update(auth=SimpleNamespace(auth_type=new_auth_type) if new_auth_type else None, sigv4_config=new_config)
     assert ToolService._update_inherits_sigv4(tool, update, clear_credentials) is expected
 

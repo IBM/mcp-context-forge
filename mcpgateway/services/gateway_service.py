@@ -7360,6 +7360,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
     ) -> GatewayRead:
         """Transfer gateway ownership to another user.
 
+        Direct callers must roll back or close the session after an error.
+        The HTTP database dependency handles this cleanup for route callers.
+
         Args:
             db: Database session
             gateway_id: Gateway to transfer

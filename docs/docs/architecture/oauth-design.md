@@ -547,6 +547,8 @@ The service checks gateway bind access for every integration type on creation an
 
 The credential check at invocation applies only to REST tools. If the owner cannot use the gateway, the REST tool gets no token-exchange retry or inherited SigV4 signature. The global identity settings apply, with the tool ID as the audience when propagation is enabled. The worker logs `Gateway credential withheld from REST tool` and limits repeats with a bounded cache. After eviction it can log the same pair again. Discovered MCP tools call the gateway URL with the gateway's credentials.
 
+Each worker caches a denial for up to five seconds per tool and gateway. A cached denial can remain in effect after a role or team membership grant until the entry expires. The worker evaluates allow decisions live.
+
 See the [gateway ownership transfer rules](../manage/catalog.md#transferring-gateway-ownership) for how transfer handles these tools.
 
 #### Startup credential check

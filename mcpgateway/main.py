@@ -1322,8 +1322,8 @@ async def _warn_tools_without_gateway_credentials() -> None:
     try:
         with SessionLocal() as db:
             tool_ids = await tool_service.find_tools_without_gateway_credential(db)
-    except Exception:  # pylint: disable=broad-exception-caught
-        logger.warning("Gateway credential check skipped: diagnostic failed")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Gateway credential check skipped: diagnostic failed (%s)", type(exc).__name__)
         return
     if tool_ids:
         sample = ", ".join(tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE])
