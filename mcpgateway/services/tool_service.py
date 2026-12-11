@@ -6592,8 +6592,13 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
+                            # A DELETE with no arguments left for the body sends no body and no Content-Type: some APIs reject any content on DELETE.
+                            if method != "DELETE" or payload:
+                                request_options["json"] = payload
+                            else:
+                                request_options["headers"] = {k: v for k, v in call_headers.items() if k.lower() != "content-type"}
                             return await asyncio.wait_for(
-                                rest_http_client.request(method, final_url, json=payload, **request_options),
+                                rest_http_client.request(method, final_url, **request_options),
                                 timeout=effective_timeout,
                             )
 
