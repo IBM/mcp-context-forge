@@ -52,6 +52,7 @@ def service():
         svc.cancel_task = AsyncMock(return_value=_wire("t1", "canceled"))
         svc.check_agent_manage_access = AsyncMock(return_value=True)
         svc.list_tasks_page = MagicMock(return_value=[])
+        svc.count_tasks_by_state = MagicMock(return_value={})
         svc.has_push_config = MagicMock(return_value=False)
         svc.find_push_config = MagicMock(return_value=CONFIG)
         svc.list_push_configs = MagicMock(return_value=[CONFIG])
@@ -123,8 +124,19 @@ class TestTasks:
         ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
         service.list_tasks_page.return_value = [(_wire("t0"), ts, "r0")]
         body = client.get(BASE, params={"pageSize": 2, "pageToken": _encode_a2a_page_token(ts, "r9")}, headers=HEADERS).json()
-        assert body == {"tasks": [_wire("t0")], "nextPageToken": ""}
+        assert body == {"tasks": [_wire("t0")], "nextPageToken": "", "stateCounts": {}}
         assert service.list_tasks_page.call_args.kwargs["after"] == (ts, "r9")
+
+    def test_list_returns_state_counts_for_every_page_and_filter(self, service, client):
+        """stateCounts comes from the aggregate, not from the page, and ignores the state filter."""
+        service.count_tasks_by_state.return_value = {"input-required": 3, "completed": 41}
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        service.list_tasks_page.return_value = [(_wire("t0"), ts, "r0")]
+        for params in ({"pageSize": 1}, {"pageSize": 1, "state": "completed"}, {"pageToken": _encode_a2a_page_token(ts, "r9")}):
+            body = client.get(BASE, params=params, headers=HEADERS).json()
+            assert body["stateCounts"] == {"input-required": 3, "completed": 41}
+            assert service.count_tasks_by_state.call_args.args[1] == "agent-1"
+            assert "state" not in service.count_tasks_by_state.call_args.kwargs
 
     def test_list_bad_state_422(self, service, client):
         """An unknown state filter is rejected."""

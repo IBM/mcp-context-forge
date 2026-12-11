@@ -663,6 +663,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 - Tasks have no owner of their own. Access follows the agent: the agent owner, a team owner for team agents, or a platform admin. Other callers receive `404`.
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
+- The list response includes `stateCounts`: the number of the agent's tasks in each state across all pages. The counts ignore `pageSize`, `pageToken` and the `state` filter. Keys are the stored state values, so a task saved as `TASK_STATE_INPUT_REQUIRED` appears under that key. A state without tasks has no key.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
 - The cancel route changes the task state in the gateway only. It does not signal the remote agent. A task in a terminal state is returned unchanged.
 - Creating a push notification config returns `201`. Posting the same `webhook_url` again updates the config and returns `200`. Responses never include `auth_token`.

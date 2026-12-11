@@ -215,6 +215,23 @@ def test_list_paginates_without_history(task_gateway):
     assert sorted(seen) == sorted(SEEDED_TASK_IDS)
 
 
+def test_list_returns_state_counts_on_every_page(task_gateway):
+    """stateCounts matches a direct row count and does not change with the page or the state filter."""
+    admin, _other, agent_id = task_gateway
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        direct = dict(conn.execute("SELECT state, COUNT(*) FROM a2a_tasks WHERE a2a_agent_id = ? GROUP BY state", (agent_id,)).fetchall())
+    assert sum(direct.values()) == len(SEEDED_TASK_IDS)
+
+    first = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"pageSize": 2})
+    assert first.status_code == 200, first.text
+    assert first.json()["stateCounts"] == direct
+    second = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"pageSize": 2, "pageToken": first.json()["nextPageToken"]})
+    assert second.json()["stateCounts"] == direct
+    filtered = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"state": "input-required"})
+    assert filtered.json()["stateCounts"] == direct
+    assert len(filtered.json()["tasks"]) == direct["input-required"]
+
+
 def test_bad_page_token_is_400(task_gateway):
     """A malformed pageToken returns 400, not 500."""
     admin, _other, agent_id = task_gateway

@@ -11,6 +11,7 @@
 
 ### Added
 
+- **A2A task list returns per-state counts** ([#7905](https://github.com/IBM/mcp-context-forge/issues/7905)) - `GET /v1/a2a/{agent_id}/tasks` includes `stateCounts`, the number of the agent's tasks in each stored state across all pages. The counts ignore `pageSize`, `pageToken` and the `state` filter. Clients no longer count tasks on the loaded pages only.
 - **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
 
 ### Security
