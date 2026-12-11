@@ -141,6 +141,10 @@ Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tigh
 | [#7777](https://github.com/IBM/mcp-context-forge/pull/7777) | Update dependencies and resolve an npm security advisory. |
 | [#5935](https://github.com/IBM/mcp-context-forge/pull/5935) | Remove the outdated `tests/compliance` suite. |
 
+### Fixed
+
+- **A2A observability traces only invocation routes** ([#6527](https://github.com/IBM/mcp-context-forge/issues/6527)) - Default `observability_include_paths` no longer matches A2A management reads and writes. `GET /a2a`, `GET /a2a/{id}`, and the A2A create/update/delete/toggle routes are not recorded as executions. `POST /a2a/invoke`, `POST /a2a/{name}/invoke`, and `POST /a2a/{name}/jsonrpc` (and the `/v1` equivalents) remain traced. The A2A test, task message, task cancel, push-notification config, and card routes are intentionally left untraced by default, because #6527 limits the default list to those invocation routes. Set `OBSERVABILITY_INCLUDE_PATHS` to trace them.
+
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 
 ### Overview

@@ -343,7 +343,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.OBSERVABILITY_ENABLED | string | `"false"` |  |
 | mcpContextForge.config.OBSERVABILITY_EVENTS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_EXCLUDE_PATHS | string | `"[\"/health\", \"/healthz\", \"/ready\", \"/metrics\", \"/static/.*\"]"` |  |
-| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a(?:/|$)\"]"` |  |
+| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a/invoke/?$\", \"^/a2a/[^/]+/invoke/?$\", \"^/a2a/[^/]+/jsonrpc/?$\", \"^/v1/a2a/invoke/?$\", \"^/v1/a2a/[^/]+/invoke/?$\", \"^/v1/a2a/[^/]+/jsonrpc/?$\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_MAX_TRACES | string | `"100000"` |  |
 | mcpContextForge.config.OBSERVABILITY_METRICS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_SAMPLE_RATE | string | `"1.0"` |  |
@@ -604,7 +604,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.OBSERVABILITY_TRACE_RETENTION_DAYS | string | `"7"` |  |
 | mcpContextForge.config.OBSERVABILITY_MAX_TRACES | string | `"100000"` |  |
 | mcpContextForge.config.OBSERVABILITY_SAMPLE_RATE | string | `"1.0"` |  |
-| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a(?:/|$)\"]"` |  |
+| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a/invoke/?$\", \"^/a2a/[^/]+/invoke/?$\", \"^/a2a/[^/]+/jsonrpc/?$\", \"^/v1/a2a/invoke/?$\", \"^/v1/a2a/[^/]+/invoke/?$\", \"^/v1/a2a/[^/]+/jsonrpc/?$\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_EXCLUDE_PATHS | string | `"[\"/health\", \"/healthz\", \"/ready\", \"/metrics\", \"/static/.*\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_METRICS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_EVENTS_ENABLED | string | `"true"` |  |
