@@ -7,6 +7,7 @@ Regression tests for outbound DNS pinning on SSRF-sensitive paths.
 """
 
 # Standard
+import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import pathlib
@@ -1189,7 +1190,8 @@ async def test_tool_invoke_mcp_refuses_a_rebound_address(fake_resolver, monkeypa
 
 
 # First-Party
-from mcpgateway.services.upstream_session_registry import _default_session_factory, _wrap_httpx_client_factory, SessionCreateRequest, TransportType
+from mcpgateway.services.upstream_session_registry import _default_session_factory, SessionCreateRequest, TransportType
+from mcpgateway.utils.ssrf_pinning import wrap_httpx_client_factory as _wrap_httpx_client_factory
 
 
 def _session_request(url: str, httpx_client_factory=None):
@@ -1324,7 +1326,7 @@ async def test_wrap_returns_the_caller_client_unchanged_when_unpinned():
     caller_client = httpx2.AsyncClient()
     caller_transport = caller_client._transport
 
-    client = _wrap_httpx_client_factory(unpinned, lambda *_args: caller_client)(headers={}, timeout=None, auth=None)
+    client = _wrap_httpx_client_factory(unpinned, lambda **_kwargs: caller_client)(headers={}, timeout=None, auth=None)
     try:
         assert client is caller_client
         assert client._transport is caller_transport
@@ -1338,7 +1340,7 @@ async def test_wrap_returns_the_caller_client_unchanged_when_its_transport_has_n
     in_process_transport = httpx2.MockTransport(lambda _r: httpx2.Response(200))
     caller_client = httpx2.AsyncClient(transport=in_process_transport)
 
-    client = _wrap_httpx_client_factory(pinned, lambda *_args: caller_client)(headers={}, timeout=None, auth=None)
+    client = _wrap_httpx_client_factory(pinned, lambda **_kwargs: caller_client)(headers={}, timeout=None, auth=None)
     try:
         assert client is caller_client
         assert client._transport is in_process_transport
@@ -1781,3 +1783,119 @@ async def test_connect_async_dispatches_methods_without_verb_helpers():
 
     assert response.status_code == 200
     client.request.assert_awaited_once_with("OPTIONS", target.validated_url, headers={})
+
+
+# First-Party
+from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+async def test_mcp_proxy_client_refuses_a_rebound_address(fake_resolver, monkeypatch, transport):
+    """The prompt, resource, listener and relay fallbacks reach this client with no pinning of their own."""
+    fake_resolver(["169.254.169.254"])
+
+    def _refuse_to_dial(*_args, **_kwargs):
+        raise AssertionError("must not dial a blocked address")
+
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", _refuse_to_dial)
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", _refuse_to_dial)
+
+    with pytest.raises(RuntimeError, match="blocked by URL policy"):
+        async with mcp_proxy_client("https://rebind.example/mcp", transport=transport):
+            pass
+
+
+async def test_mcp_proxy_client_sse_pins_the_validated_address(fake_resolver, monkeypatch):
+    """The SSE client dials only the address that passed validation."""
+    fake_resolver(["93.184.216.34"])
+    captured = {}
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", _capture_client_factory(captured))
+
+    with pytest.raises(RuntimeError, match="stop after"):
+        async with mcp_proxy_client("https://example.com/sse", transport="sse"):
+            pass
+
+    client = captured["factory"](headers={}, timeout=None, auth=None)
+    try:
+        assert isinstance(client._transport, SniPinningTransport)
+        assert client._transport._pinned_hosts == ("93.184.216.34",)
+    finally:
+        await client.aclose()
+
+
+async def test_mcp_proxy_client_streamable_http_pins_the_validated_address(fake_resolver, monkeypatch):
+    """The streamable-http client dials only the address that passed validation."""
+    fake_resolver(["93.184.216.34"])
+    captured = {}
+
+    def _capture_http_client(*_args, **kwargs):
+        captured["client"] = kwargs["http_client"]
+        raise RuntimeError("stop after the client is built")
+
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", _capture_http_client)
+
+    with pytest.raises(RuntimeError, match="stop after"):
+        async with mcp_proxy_client("https://example.com/mcp"):
+            pass
+
+    assert isinstance(captured["client"]._transport, SniPinningTransport)
+    assert captured["client"]._transport._pinned_hosts == ("93.184.216.34",)
+
+
+async def test_mcp_proxy_client_pins_a_caller_factory_and_keeps_its_tls_context(fake_resolver, monkeypatch):
+    """Pinning a caller's factory swaps the transport and keeps the caller's TLS context."""
+    fake_resolver(["93.184.216.34"])
+    marker_ctx = ssl.create_default_context()
+    captured = {}
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", _capture_client_factory(captured))
+
+    with pytest.raises(RuntimeError, match="stop after"):
+        async with mcp_proxy_client("https://example.com/sse", transport="sse", httpx_client_factory=lambda headers=None, timeout=None, auth=None: httpx2.AsyncClient(verify=marker_ctx)):
+            pass
+
+    client = captured["factory"](headers={}, timeout=None, auth=None)
+    try:
+        assert isinstance(client._transport, SniPinningTransport)
+        assert client._transport._pool._ssl_context is marker_ctx
+    finally:
+        await client.aclose()
+
+
+async def test_listener_and_relay_refuse_a_rebound_address(fake_resolver, monkeypatch):
+    """The listener and relay streams never dial a hostname that now resolves to a blocked address."""
+    # First-Party
+    from mcpgateway.services.modern_listener_service import _GatewaySnapshot, ModernListenerService
+    from mcpgateway.services.resource_subscription_relay import ResourceSubscriptionRelay, UpstreamResourceTarget
+
+    fake_resolver(["169.254.169.254"])
+    dial = Mock()
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", dial)
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", dial)
+    # The reconnect backoff is only reached after the connection attempt failed; cancel there.
+    monkeypatch.setattr(ModernListenerService, "_backoff_with_jitter", staticmethod(Mock(side_effect=asyncio.CancelledError)))
+
+    with pytest.raises(asyncio.CancelledError):
+        await ResourceSubscriptionRelay()._relay_forever(UpstreamResourceTarget(gateway_id="gw-1", url="https://rebind.example/mcp", uri="test://note"))
+    with pytest.raises(asyncio.CancelledError):
+        await ModernListenerService(MagicMock())._listen_forever(_GatewaySnapshot(id="gw-1", name="gw", url="https://rebind.example/mcp"))
+
+    dial.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+async def test_prompt_fallback_refuses_a_rebound_address(fake_resolver, monkeypatch, transport):
+    """A prompt fetched with no downstream session reaches the gateway through mcp_proxy_client()."""
+    # First-Party
+    from mcpgateway.services.prompt_service import PromptError, PromptService
+
+    fake_resolver(["169.254.169.254"])
+    dial = Mock()
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", dial)
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", dial)
+    gateway = MagicMock(id="gw-1", url="https://rebind.example/mcp", transport=transport, auth_type=None, auth_query_params=None)
+    prompt = SimpleNamespace(gateway_id="gw-1", gateway=gateway, original_name="p", name="p", description="d")
+
+    with pytest.raises(PromptError, match="blocked by URL policy"):
+        await PromptService()._fetch_gateway_prompt_result(prompt, None)
+
+    dial.assert_not_called()

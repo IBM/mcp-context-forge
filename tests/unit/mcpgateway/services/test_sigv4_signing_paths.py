@@ -164,6 +164,7 @@ class TestCompletionSigning:
 
         signer = await _signer_of(captured["httpx_client_factory"])
         assert signer.signer.credentials.secret_access_key == SECRET
+        assert captured["pinned_target"] is pinned
         pinned.client_kwargs.assert_called()
 
     @pytest.mark.asyncio
@@ -260,11 +261,12 @@ class TestToolDirectProxySigning:
 
         return _session
 
-    async def _invoke(self, gateway, proxy_client):
+    async def _invoke(self, gateway, proxy_client, pinned=None):
+        pinned = pinned or MagicMock(client_kwargs=MagicMock(return_value={}))
         with (
             patch("mcpgateway.services.tool_service.fresh_db_session", self._fresh_session(gateway)),
             patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
-            patch("mcpgateway.services.tool_service.resolve_pinned_target", AsyncMock(return_value=MagicMock(client_kwargs=MagicMock(return_value={})))),
+            patch("mcpgateway.services.tool_service.resolve_pinned_target", AsyncMock(return_value=pinned)),
             patch("mcpgateway.services.tool_service.mcp_proxy_client", proxy_client),
             patch("mcpgateway.services.tool_service.settings") as mock_settings,
         ):
@@ -279,10 +281,12 @@ class TestToolDirectProxySigning:
         session = SimpleNamespace(session=AsyncMock())
         session.session.call_tool = AsyncMock(return_value=MagicMock())
 
-        await self._invoke(_sigv4_gateway(), _capturing_proxy_client(captured, session))
+        pinned = MagicMock(client_kwargs=MagicMock(return_value={}))
+        await self._invoke(_sigv4_gateway(), _capturing_proxy_client(captured, session), pinned)
 
         signer = await _signer_of(captured["httpx_client_factory"])
         assert signer.signer.credentials.secret_access_key == SECRET
+        assert captured["pinned_target"] is pinned
 
     @pytest.mark.asyncio
     async def test_direct_proxy_fails_closed_without_credentials(self):
