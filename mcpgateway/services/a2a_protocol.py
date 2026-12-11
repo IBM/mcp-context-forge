@@ -3,7 +3,7 @@
 Copyright contributors to the MCP-CONTEXT-FORGE project
 SPDX-License-Identifier: Apache-2.0
 
-Helpers for preparing outbound A2A requests across protocol versions.
+Helpers for preparing outbound A2A requests and reading A2A responses across protocol versions.
 """
 
 # Future
@@ -84,6 +84,36 @@ def is_terminal_task_state(state: Any) -> bool:
     """Return True when ``state`` is a terminal A2A task state in the 0.3 or 1.0 spelling."""
     normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("-", "_")
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
+
+
+def jsonrpc_error_message(response: Any) -> Optional[str]:
+    """Describe a JSON-RPC error carried in an A2A response.
+
+    A2A runs JSON-RPC over HTTP, so an agent can reject a call while the
+    transport still answers 200. Returns None for a response without an error.
+
+    Args:
+        response: The decoded A2A response body.
+
+    Returns:
+        A human-readable error message, or None when the response is not a
+        JSON-RPC error.
+    """
+    if not isinstance(response, dict):
+        return None
+    if response.get("jsonrpc") != "2.0":
+        return None
+    error = response.get("error")
+    if not error:
+        return None
+    detail = None
+    if isinstance(error, dict):
+        detail = error.get("message")
+        if not detail and "code" in error:
+            detail = f"code {error['code']}"
+    elif isinstance(error, str):
+        detail = error
+    return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
 
 
 @dataclass(frozen=True)
