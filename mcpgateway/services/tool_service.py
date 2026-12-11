@@ -92,7 +92,7 @@ from mcpgateway.schemas import (
     TopPerformer,
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import _jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
+from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.content_security import ContentSecurityService
@@ -7581,10 +7581,10 @@ class ToolService(BaseService):
                                 content = [TextContent(type="text", text=response_data if isinstance(response_data, str) else orjson.dumps(response_data).decode())]
                             else:
                                 content = [TextContent(type="text", text=response_text)]
-                            jsonrpc_error = _jsonrpc_error_message(response_data)
+                            jsonrpc_error = jsonrpc_error_message(response_data)
                             is_error = jsonrpc_error is not None
-                            if jsonrpc_error is not None:
-                                error_message = jsonrpc_error
+                            if is_error:
+                                error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
                             tool_result = ToolResult(content=content, is_error=is_error)
                             success = not is_error
                         else:

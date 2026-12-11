@@ -3,7 +3,7 @@
 Copyright contributors to the MCP-CONTEXT-FORGE project
 SPDX-License-Identifier: Apache-2.0
 
-Helpers for preparing outbound A2A requests across protocol versions.
+Helpers for preparing outbound A2A requests and reading A2A responses across protocol versions.
 """
 
 # Future
@@ -86,7 +86,7 @@ def is_terminal_task_state(state: Any) -> bool:
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
 
 
-def _jsonrpc_error_message(response: Any) -> Optional[str]:
+def jsonrpc_error_message(response: Any) -> Optional[str]:
     """Describe a JSON-RPC error carried in an A2A response.
 
     A2A runs JSON-RPC over HTTP, so an agent can reject a call while the

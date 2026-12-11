@@ -66,11 +66,11 @@ from mcpgateway.services.a2a_card_import import apply_extended_result, changed_c
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
-    _jsonrpc_error_message,
     dump_agent_skills,
     get_agent_skills,
     is_terminal_task_state,
     is_v1_a2a_protocol,
+    jsonrpc_error_message,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
@@ -3939,7 +3939,7 @@ class A2AAgentService(BaseService):
 
                 if status_code == 200:
                     response = response_json if response_json is not None else {"response": response_text}
-                    jsonrpc_error = _jsonrpc_error_message(response)
+                    jsonrpc_error = jsonrpc_error_message(response)
                     if jsonrpc_error is not None:
                         success = False
                         error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]

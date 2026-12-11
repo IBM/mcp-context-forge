@@ -1052,36 +1052,6 @@ class TestA2AAgentService:
         # last_interaction updated via fresh_db_session
         mock_ts_db.commit.assert_called()
 
-    @pytest.mark.parametrize(
-        "response,expected",
-        [
-            ({"jsonrpc": "2.0", "error": {"message": "boom"}}, "A2A agent returned a JSON-RPC error: boom"),
-            ({"jsonrpc": "2.0", "error": "flat error"}, "A2A agent returned a JSON-RPC error: flat error"),
-            ({"jsonrpc": "2.0", "error": {"code": -1}}, "A2A agent returned a JSON-RPC error: code -1"),
-            ({"jsonrpc": "2.0", "error": {"foo": 1}}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": [1]}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": 42}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "1.0", "error": {"message": "x"}}, None),
-            ([{"jsonrpc": "2.0", "error": {"message": "x"}}], None),
-            ({"jsonrpc": "2.0", "error": {}}, None),
-            ({"jsonrpc": "2.0", "error": False}, None),
-            ({"jsonrpc": "2.0", "error": ""}, None),
-            ({"jsonrpc": "2.0", "error": 0}, None),
-            ({"jsonrpc": "2.0", "error": None}, None),
-            ({"jsonrpc": "2.0", "result": "ok"}, None),
-            ({"error": {"message": "boom"}}, None),
-            ({"error": False, "result": "ok"}, None),
-            ("not-an-object", None),
-        ],
-    )
-    def test_jsonrpc_error_message_shapes(self, response, expected):
-        """Only a valid JSON-RPC 2.0 error member produces a message."""
-        # First-Party
-        from mcpgateway.services.a2a_protocol import _jsonrpc_error_message
-
-        message = _jsonrpc_error_message(response)
-        assert message == expected
-
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")

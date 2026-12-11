@@ -8162,8 +8162,11 @@ class TestInvokeToolA2A:
         assert post_kwargs["headers"] == {"Host": "agent.example.com"}
         assert post_kwargs["extensions"] == {"sni_hostname": "agent.example.com"}
 
-    async def _invoke_a2a_tool_via_invoke_tool(self, tool_service, response_json):
-        """Helper: invoke an A2A tool through invoke_tool with a given HTTP 200 JSON response."""
+    async def _invoke_a2a_tool_via_invoke_tool(self, tool_service, response_json, *, status_code=200, response_text="", metrics_buffer=None):
+        """Helper: invoke an A2A tool through invoke_tool with a given HTTP status and JSON body.
+
+        Pass a MagicMock as ``metrics_buffer`` to capture the recorded tool metric.
+        """
         tp = _make_tool_payload(
             integration_type="A2A",
             request_type="POST",
@@ -8174,8 +8177,9 @@ class TestInvokeToolA2A:
         db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=a2a_agent)))
 
         mock_http_response = MagicMock()
-        mock_http_response.status_code = 200
+        mock_http_response.status_code = status_code
         mock_http_response.json = MagicMock(return_value=response_json)
+        mock_http_response.text = response_text
 
         async def fake_post(url, json=None, headers=None):
             return mock_http_response
@@ -8186,14 +8190,13 @@ class TestInvokeToolA2A:
             patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
             patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
             patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
-            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as mock_mbuf,
+            patch("mcpgateway.services.tool_service.metrics_buffer", metrics_buffer if metrics_buffer is not None else MagicMock()),
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
             mock_trace.get = MagicMock(return_value=None)
             mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
             mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
-            mock_mbuf.return_value = MagicMock()
 
             tool_service._http_client = AsyncMock()
             tool_service._http_client.post = fake_post
@@ -8229,50 +8232,57 @@ class TestInvokeToolA2A:
         assert "False" not in result.content[0].text
 
     @pytest.mark.asyncio
+    async def test_a2a_invoke_tool_success_records_success_metric(self, tool_service):
+        """invoke_tool A2A path: an HTTP 200 without a JSON-RPC error records a successful metric."""
+        metrics_buffer = MagicMock()
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, {"jsonrpc": "2.0", "id": "1", "result": "ok"}, metrics_buffer=metrics_buffer)
+
+        assert result.is_error is False
+        metrics_buffer.record_tool_metric.assert_called_once()
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is True
+        assert kwargs["error_message"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [400, 500])
+    async def test_a2a_invoke_tool_http_error_records_failure_metric(self, tool_service, status_code):
+        """invoke_tool A2A path: a non-200 response records a failed metric with the status code."""
+        metrics_buffer = MagicMock()
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, {}, status_code=status_code, response_text="agent down", metrics_buffer=metrics_buffer)
+
+        assert result.is_error is True
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is False
+        assert f"HTTP {status_code}" in kwargs["error_message"]
+
+    @pytest.mark.asyncio
     async def test_a2a_invoke_tool_jsonrpc_error_marks_failure(self, tool_service):
         """invoke_tool A2A path: an HTTP 200 with a JSON-RPC error records a failed metric."""
-        tp = _make_tool_payload(
-            integration_type="A2A",
-            request_type="POST",
-            annotations={"a2a_agent_id": "agent-uuid-1"},
-        )
-        db = MagicMock()
-        a2a_agent = _make_a2a_agent()
-        db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=a2a_agent)))
-
-        mock_http_response = MagicMock()
-        mock_http_response.status_code = 200
-        mock_http_response.json = MagicMock(return_value={"jsonrpc": "2.0", "id": "1", "error": {"code": -32601, "message": "Method not found"}})
-        mock_http_response.text = '{"jsonrpc": "2.0", "id": "1", "error": {"code": -32601, "message": "Method not found"}}'
-
-        async def fake_post(url, json=None, headers=None):
-            return mock_http_response
-
         metrics_buffer = MagicMock()
-        with (
-            _setup_cache_for_invoke(tp),
-            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
-            patch("mcpgateway.services.tool_service.metrics_buffer", metrics_buffer),
-            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
-            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
-            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
-            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
-        ):
-            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
-            mock_trace.get = MagicMock(return_value=None)
-            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
-            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
-
-            tool_service._http_client = AsyncMock()
-            tool_service._http_client.post = fake_post
-
-            result = await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
+        body = {"jsonrpc": "2.0", "id": "1", "error": {"code": -32601, "message": "Method not found"}}
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, body, response_text=json.dumps(body), metrics_buffer=metrics_buffer)
 
         assert result.is_error is True
         assert "Method not found" in result.content[0].text
         metrics_buffer.record_tool_metric.assert_called_once()
-        assert metrics_buffer.record_tool_metric.call_args.kwargs["success"] is False
-        assert "Method not found" in metrics_buffer.record_tool_metric.call_args.kwargs["error_message"]
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is False
+        assert "Method not found" in kwargs["error_message"]
+
+    @pytest.mark.asyncio
+    async def test_a2a_invoke_tool_jsonrpc_error_is_sanitized_and_truncated(self, tool_service):
+        """invoke_tool A2A path: a JSON-RPC error message is redacted and truncated before it is recorded."""
+        # First-Party
+        from mcpgateway.config import settings
+
+        long_tail = "x" * (settings.rest_response_text_max_length + 200)
+        body = {"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": f"Failed contacting https://api.example.com/endpoint?api_key=supersecret123&data={long_tail}"}}  # pragma: allowlist secret
+        metrics_buffer = MagicMock()
+        await self._invoke_a2a_tool_via_invoke_tool(tool_service, body, response_text=json.dumps(body), metrics_buffer=metrics_buffer)
+
+        recorded = metrics_buffer.record_tool_metric.call_args.kwargs["error_message"]
+        assert len(recorded) <= settings.rest_response_text_max_length
+        assert "supersecret123" not in recorded
 
     @pytest.mark.asyncio
     async def test_a2a_jsonrpc_success_no_query(self, tool_service):
