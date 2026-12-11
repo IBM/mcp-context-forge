@@ -66,13 +66,16 @@ from mcpgateway.services.a2a_card_import import apply_extended_result, changed_c
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
+    answer_texts,
     dump_agent_skills,
     get_agent_skills,
+    is_auth_required_state,
     is_terminal_task_state,
     is_v1_a2a_protocol,
     jsonrpc_error_message,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
+    remove_answer_texts,
     resolve_a2a_headers,
     task_state_severity,
 )
@@ -3517,6 +3520,8 @@ class A2AAgentService(BaseService):
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
+        answer_to_auth_required: bool = False,
+        answer_texts_sent: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Invoke an A2A agent by name or ID (UUID/UAID).
 
@@ -3539,9 +3544,13 @@ class A2AAgentService(BaseService):
             bearer_token: Bearer token to forward for RBAC enforcement in cross-gateway calls.
             content_type: Content-Type of the inbound request (for plugin context).
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
+            answer_to_auth_required: True when the call answers an ``auth-required`` task. The gateway then saves only the
+                new task state, and keeps the message of the call out of trace attributes.
+            answer_texts_sent: Texts the user sent in a reply to a task. The gateway removes exact copies of them from the
+                task data it saves and from the output trace attribute.
 
         Returns:
-            Agent response.
+            Agent response. The caller receives the reply as the agent sent it. Only the saved copy changes.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
@@ -3868,7 +3877,10 @@ class A2AAgentService(BaseService):
             "a2a.interaction_type": interaction_type,
         }
         if is_input_capture_enabled("a2a.invoke"):
-            span_attributes["langfuse.observation.input"] = serialize_trace_payload(parameters or {})
+            traced_parameters = parameters or {}
+            if answer_to_auth_required and isinstance(traced_parameters.get("message"), dict):
+                traced_parameters = {**traced_parameters, "message": {**traced_parameters["message"], "parts": self._summarize_message_parts(traced_parameters["message"])}}
+            span_attributes["langfuse.observation.input"] = serialize_trace_payload(traced_parameters)
 
         # Stamp the outbound hop counter when the target is a known CF
         # peer — a locally-registered agent whose `endpoint_url` points
@@ -3952,7 +3964,7 @@ class A2AAgentService(BaseService):
                     else:
                         success = True
                     if span and is_output_capture_enabled("a2a.invoke"):
-                        set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(response))
+                        set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(remove_answer_texts(response, answer_texts_sent or [])))
 
                     # Persist task state so GetTask/ListTasks/CancelTask have data.
                     # The response may contain a task object (with id/status) or a
@@ -3969,15 +3981,19 @@ class A2AAgentService(BaseService):
                             elif isinstance(task_data.get("state"), str):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
-                                self.upsert_task(
-                                    db,
-                                    agent_id,
-                                    str(resp_task_id),
-                                    resp_state,
-                                    context_id=task_data.get("contextId"),
-                                    latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
-                                    payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
-                                )
+                                if answer_to_auth_required:
+                                    self.upsert_task(db, agent_id, str(resp_task_id), resp_state)
+                                else:
+                                    task_data = remove_answer_texts(task_data, answer_texts_sent or [])
+                                    self.upsert_task(
+                                        db,
+                                        agent_id,
+                                        str(resp_task_id),
+                                        resp_state,
+                                        context_id=task_data.get("contextId"),
+                                        latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
+                                        payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
+                                    )
                             else:
                                 logger.info(
                                     "A2A response for agent '%s' lacks extractable task_id or state; task not persisted. Keys: %s",
@@ -4986,6 +5002,10 @@ class A2AAgentService(BaseService):
         continuation. The event keeps the message ID and the kind and size of each part, never the
         content, because a reply to an ``auth-required`` task can carry credentials.
 
+        The agent reply returns to the caller unchanged. The gateway saves a different copy. For a reply to an
+        ``auth-required`` task, it saves only the new state, with no message, history or artifacts. For any other
+        task, it removes exact copies of the text the user sent before it saves the reply.
+
         Two concurrent follow-ups to one task can both pass the state check, and
         ``_record_task_event`` can then assign the same sequence number to both events.
 
@@ -5032,6 +5052,8 @@ class A2AAgentService(BaseService):
             bearer_token=bearer_token,
             content_type=content_type,
             request_headers=request_headers,
+            answer_to_auth_required=is_auth_required_state(previous_state),
+            answer_texts_sent=answer_texts(follow_up),
         )
 
         try:

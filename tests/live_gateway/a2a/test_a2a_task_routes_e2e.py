@@ -47,7 +47,7 @@ def _free_port():
 
 
 class _StubAgent(BaseHTTPRequestHandler):
-    """Answer every JSON-RPC POST with a completed task that echoes the follow-up's task ID."""
+    """Answer every JSON-RPC POST with a completed task that echoes the follow-up's task ID and text."""
 
     received = []
 
@@ -56,7 +56,14 @@ class _StubAgent(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         _StubAgent.received.append(body)
         message = body.get("params", {}).get("message", {})
-        result = {"id": message.get("taskId"), "contextId": message.get("contextId"), "status": {"state": "completed"}}
+        text = next((part["text"] for part in message.get("parts", []) if "text" in part), "")
+        result = {
+            "id": message.get("taskId"),
+            "contextId": message.get("contextId"),
+            "status": {"state": "completed", "message": {"role": "agent", "parts": [{"text": f"Received {text}"}, {"text": "Agent note: kept"}]}},
+            "artifacts": [{"artifactId": "a1", "parts": [{"text": text}]}],
+            "history": [{"role": "agent", "parts": [{"text": f"Stored {text}"}]}],
+        }
         payload = json.dumps({"jsonrpc": "2.0", "id": body.get("id"), "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -181,7 +188,7 @@ def task_gateway(tmp_path_factory, stub_agent):
                         "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-wait', ?, 'task-wait', 'input-required', NULL, ?, ?)",
                         (agent_id, stamp, stamp),
                     )
-                    for row_id, task_id, state in (("stub-row-0", "ask-1", "input-required"), ("stub-row-1", "ask-2", "input-required"), ("stub-row-2", "ask-3", "input-required"), ("stub-row-3", "done-1", "completed")):
+                    for row_id, task_id, state in (("stub-row-0", "ask-1", "input-required"), ("stub-row-1", "ask-2", "input-required"), ("stub-row-2", "ask-3", "input-required"), ("stub-row-3", "done-1", "completed"), ("stub-row-4", "auth-1", "auth-required"), ("stub-row-5", "ask-4", "input-required")):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
@@ -320,6 +327,41 @@ def test_owner_continues_an_input_required_task(task_gateway):
     assert event["previous_state"] == "input-required" and event["state"] == "completed"
     assert event["parts"] == [{"kind": "text", "length": 22}]
     assert "hunter2" not in json.dumps(event)
+
+
+def _saved_task(db_path, task_id):
+    """Return the saved text columns of a task row."""
+    with sqlite3.connect(db_path) as conn:
+        return conn.execute("SELECT state, latest_message, payload, last_error FROM a2a_tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+
+def test_auth_required_answer_is_not_saved(task_gateway):
+    """The agent repeats the answer in its reply. The caller sees it, and the gateway saves only the new state."""
+    admin = task_gateway[0]
+    stub_agent_id = task_gateway.stub_agent_id
+    answer = "FAKE-TOKEN-not-a-real-secret-0000"  # pragma: allowlist secret
+    response = admin.post(_messages_url(stub_agent_id, "auth-1"), json={"text": answer})
+    assert response.status_code == 200, response.text
+    assert answer in response.text, "the caller receives the full reply"
+
+    state, latest_message, payload, last_error = _saved_task(task_gateway.db_path, "auth-1")
+    assert state == "completed"
+    assert (latest_message, payload, last_error) == (None, None, None)
+    assert answer not in admin.get(f"/v1/a2a/{stub_agent_id}/tasks/auth-1").text
+    assert answer not in admin.get(f"/v1/a2a/{stub_agent_id}/tasks").text
+
+
+def test_input_required_reply_is_saved_without_a_copy_of_the_answer(task_gateway):
+    """A reply to an input-required task saves in full, except exact copies of the answer."""
+    admin = task_gateway[0]
+    stub_agent_id = task_gateway.stub_agent_id
+    answer = "FAKE-ANSWER-not-a-real-secret-0001"  # pragma: allowlist secret
+    assert admin.post(_messages_url(stub_agent_id, "ask-4"), json={"text": answer}).status_code == 200
+
+    _, latest_message, payload, _ = _saved_task(task_gateway.db_path, "ask-4")
+    assert answer not in f"{latest_message}{payload}"
+    assert "Agent note: kept" in latest_message
+    assert "Stored [redacted]" in payload
 
 
 def test_terminal_task_returns_409(task_gateway):

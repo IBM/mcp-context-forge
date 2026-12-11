@@ -681,6 +681,12 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 - The gateway sets `taskId` and `contextId` from the stored task, sets `role` to the user role, and generates `messageId`. It converts the message for 0.3 and 1.0 agents.
 - `message` accepts only `parts`, `metadata`, `extensions`, `referenceTaskIds`, and the identity fields `messageId`, `role`, `taskId`, `contextId` and `kind`. A message holds at most 50 parts. A text part and `text` hold at most 65536 characters.
 - The `task_continued` event stores the message ID and the kind and length of each part. It never stores the content.
+- The agent reply returns to the caller unchanged. The gateway saves a different copy of the task.
+  - A reply to an `auth-required` task saves only the new state. The gateway keeps no status message, history or artifacts for it.
+  - A reply to any other task saves in full, except exact copies of the text you sent. A string equal to your text becomes `[redacted]`. A longer string that contains your text of eight or more characters has that text replaced.
+  - A shorter answer inside a longer string stays, so a word such as `yes` does not change other text.
+- When `OTEL_CAPTURE_INPUT_SPANS` includes `a2a.invoke`, a reply to an `auth-required` task records only the kind and length of each message part. The output attribute omits copies of your text.
+- Tasks saved before this change keep the data they have. Delete such a task to remove it.
 - Two follow-ups sent at the same moment can both pass the state check.
 
 | Status | Cause |
