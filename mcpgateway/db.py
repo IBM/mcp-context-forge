@@ -5200,7 +5200,10 @@ class A2AAgent(Base):
 
 
 class A2ATask(Base):
-    """Persists task state snapshots from A2A agent interactions."""
+    """Persists task state snapshots from A2A agent interactions.
+
+    ``owner_email`` is the caller whose call created the task. Rows from before the column have no owner.
+    """
 
     __tablename__ = "a2a_tasks"
 
@@ -5208,6 +5211,7 @@ class A2ATask(Base):
     a2a_agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("a2a_agents.id", ondelete="CASCADE"), nullable=False, index=True)
     task_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     context_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    owner_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     state: Mapped[str] = mapped_column(String(50), nullable=False, default="submitted", index=True)
     payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     latest_message: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)

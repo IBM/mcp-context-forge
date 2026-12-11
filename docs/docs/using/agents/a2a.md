@@ -660,7 +660,10 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 | POST, GET | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs` | `a2a.update`, `a2a.read` |
 | GET, DELETE | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}` | `a2a.read`, `a2a.update` |
 
-- Tasks have no owner of their own. Access follows the agent: the agent owner, a team owner for team agents, or a platform admin. Other callers receive `404`.
+- Each task records the caller whose call created it. The agent owner, a team owner for team agents, and a platform admin read every task on the agent. Any other caller who can see the agent reads, cancels, and sends follow-up messages to only the tasks they created, and the list route returns only those tasks. A caller who cannot see the agent, or who asks for another caller's task, receives `404`. A task stored before ContextForge recorded the creator has no creator, so only the agent owner, a team owner, and a platform admin read or update it.
+- The push notification config routes stay limited to the agent owner, a team owner for team agents, and a platform admin. Config rows store no creator, so a caller who only created the task receives `404` on them.
+- When an agent reply names a task that another caller created, and the caller does not manage the agent, the call fails with an agent error. The stored task does not change.
+- Task isolation applies to the `/v1/a2a/{agent_id}/tasks` routes. A caller with `a2a.invoke` who can see the agent can also send raw JSON-RPC `tasks/get`, `tasks/cancel` or `message/send` calls with any `taskId` through `/a2a/invoke` or `/a2a/{agent_name}/invoke`. The remote agent decides whose task it is. ContextForge does not store another caller's task changes from such a call, but the remote task can change.
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
@@ -670,7 +673,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 
 ### Follow-up Messages
 
-`POST /v1/a2a/{agent_id}/tasks/{task_id}/messages` sends a follow-up message to an existing task, for example the answer to an `input-required` or `auth-required` task. The caller must own the agent, as on the cancel route.
+`POST /v1/a2a/{agent_id}/tasks/{task_id}/messages` sends a follow-up message to an existing task, for example the answer to an `input-required` or `auth-required` task. The caller must manage the agent or have created the task, as on the cancel route.
 
 ```json
 {"text": "Yes, proceed."}
@@ -687,7 +690,7 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 |--------|-------|
 | 200 | The agent response, unchanged. The stored task takes the state from the response. |
 | 400 | `taskId` or `contextId` differs from the stored task, `role` is not the user role, or the agent call fails |
-| 404 | The agent or task does not exist, or the caller does not own the agent |
+| 404 | The agent or task does not exist, the caller cannot see the agent, or the caller neither manages the agent nor created the task |
 | 409 | The task is in a terminal state |
 | 422 | The body is invalid, has unsupported `message` fields, or exceeds the size limits |
 

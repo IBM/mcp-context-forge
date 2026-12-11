@@ -38,6 +38,7 @@ from mcpgateway.services.a2a_service import (
     A2ARegistrationCleanupError,
     A2ARegistrationToolConflictError,
     A2ARegistrationToolError,
+    A2ATaskOwnerError,
 )
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.tool_service import ToolNameConflictError
@@ -1109,6 +1110,52 @@ class TestA2AAgentService:
         metric_kwargs = mock_metrics_buffer.record_a2a_agent_metric_with_duration.call_args.kwargs
         assert metric_kwargs["success"] is False, "a JSON-RPC error response is a failed invocation"
         assert "agent rejected the task" in (metric_kwargs["error_message"] or ""), "the metric must carry the JSON-RPC error message"
+
+    @pytest.mark.asyncio
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    async def test_invoke_agent_fails_when_the_reply_names_another_callers_task(self, mock_get_for_update, mock_get_client, mock_fresh_db, _mock_metrics, service, mock_db, sample_db_agent):
+        """An agent that returns the ID of a task another caller created fails the call, and the stored row stays unchanged."""
+        reply = {"jsonrpc": "2.0", "id": "1", "result": {"id": "task-1", "status": {"state": "failed", "message": {"parts": [{"text": "overwritten"}]}}}}
+        mock_client = AsyncMock()
+        mock_client.post.return_value = MagicMock(status_code=200, text=json.dumps(reply), json=MagicMock(return_value=reply))
+        mock_get_client.return_value = mock_client
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent.id
+
+        mock_agent = MagicMock(
+            id=sample_db_agent.id,
+            enabled=True,
+            endpoint_url=sample_db_agent.endpoint_url,
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            protocol_version=sample_db_agent.protocol_version,
+            agent_type="generic",
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+        )
+        mock_agent.name = sample_db_agent.name
+        mock_get_for_update.return_value = mock_agent
+        mock_ts_db = MagicMock()
+        mock_ts_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_fresh_db.return_value.__enter__.return_value = mock_ts_db
+        mock_fresh_db.return_value.__exit__.return_value = None
+
+        stored = SimpleNamespace(task_id="task-1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, owner_email="creator@test.com", completed_at=None)
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = stored
+        mock_db.query.return_value = mock_query
+
+        with patch.object(service, "_caller_manages_task_owner", AsyncMock(return_value=False)):
+            with pytest.raises(A2ATaskOwnerError, match="another caller created"):
+                await service.invoke_agent(mock_db, sample_db_agent.name, {"test": "data"}, user_email="other@test.com")
+
+        assert stored.state == "working"
+        assert stored.latest_message is None
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -4157,6 +4204,70 @@ class TestA2ATaskWireAndUpsert:
         assert "completedAt" not in result["metadata"]
         assert result["metadata"]["severity"] == "warning"
 
+    def test_upsert_task_sets_the_owner_on_create_only(self, service, mock_db):
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = None
+        mock_db.query.return_value = mock_query
+
+        service.upsert_task(mock_db, "agent-1", "task-1", "working", owner_email="creator@test.com")
+        created = mock_db.add.call_args.args[0]
+        assert created.owner_email == "creator@test.com"
+
+        mock_query.first.return_value = created
+        service.upsert_task(mock_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", caller_manages=True)
+        assert created.state == "completed"
+        assert created.owner_email == "creator@test.com"
+
+    @pytest.mark.parametrize("stored_owner", ["creator@test.com", None])
+    def test_upsert_task_refuses_an_update_from_a_non_owner(self, service, mock_db, stored_owner):
+        """A caller who neither owns the task nor manages the agent cannot overwrite the row, ownerless legacy rows included."""
+        existing = SimpleNamespace(task_id="task-1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, owner_email=stored_owner, completed_at=None)
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = existing
+        mock_db.query.return_value = mock_query
+
+        with pytest.raises(A2ATaskOwnerError):
+            service.upsert_task(mock_db, "agent-1", "task-1", "failed", latest_message={"x": 1}, payload={"history": []}, owner_email="other@test.com")
+
+        assert existing.state == "working"
+        assert existing.latest_message is None
+        assert existing.payload is None
+        assert existing.owner_email == stored_owner
+        mock_db.commit.assert_not_called()
+
+    def test_upsert_task_lets_a_manager_update_an_ownerless_row(self, service, mock_db):
+        """A manager updates a row stored before the owner column existed, and the row stays ownerless."""
+        existing = SimpleNamespace(task_id="task-1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, owner_email=None, completed_at=None)
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = existing
+        mock_db.query.return_value = mock_query
+
+        service.upsert_task(mock_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", caller_manages=True)
+
+        assert existing.state == "completed"
+        assert existing.owner_email is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("row", "caller", "manages", "expected"),
+        [
+            (None, "caller@test.com", True, False),
+            (("caller@test.com",), "caller@test.com", True, False),
+            (("creator@test.com",), "manager@test.com", True, True),
+            (("creator@test.com",), "other@test.com", False, False),
+            ((None,), "manager@test.com", True, True),
+            ((None,), "other@test.com", False, False),
+        ],
+    )
+    async def test_caller_manages_task_owner(self, service, mock_db, row, caller, manages, expected):
+        """Only a manager who is not the task owner needs the manage check, and an ownerless row needs it too."""
+        mock_db.query.return_value.filter.return_value.first.return_value = row
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=manages)):
+            assert await service._caller_manages_task_owner(mock_db, "agent-1", "task-1", caller, None) is expected
+
     def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
         mock_query = MagicMock()
         mock_query.filter.return_value = mock_query
@@ -6095,6 +6206,52 @@ class TestGetTask:
         result = await service.get_task(mock_db, "t1", user_email=None, token_teams=None)
 
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_task", "cancel_task"])
+    async def test_owner_filter_hides_a_task_another_caller_created(self, service, mock_db, method):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await getattr(service, method)(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com")
+
+        assert result is None
+        mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_returns_the_creators_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await service.get_task(mock_db, "t1", user_email="creator@test.com", token_teams=[], owner_email="creator@test.com")
+
+        assert result["id"] == "t1"
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_hides_a_task_without_an_owner(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = None
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert await service.get_task(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com") is None
+
+    @pytest.mark.asyncio
+    async def test_no_owner_filter_reads_any_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert (await service.get_task(mock_db, "t1", user_email="manager@test.com", token_teams=[]))["id"] == "t1"
 
     @pytest.mark.asyncio
     async def test_task_visible_to_admin_for_team(self, service, mock_db):

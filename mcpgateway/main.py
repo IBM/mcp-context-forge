@@ -5913,6 +5913,28 @@ async def _require_manageable_a2a_agent(service: A2AAgentService, db: Session, r
     return user_email, token_teams
 
 
+async def _resolve_a2a_task_scope(service: A2AAgentService, db: Session, request: Request, user: Any, agent_id: str) -> Tuple[Optional[str], Optional[List[str]], Optional[str]]:
+    """Return how far the caller reads the tasks of an agent, or raise 404 when the caller cannot see the agent.
+
+    A caller who manages the agent reads every task. Any other caller who can see the agent
+    reads only the tasks they created.
+
+    Returns:
+        The ``(user_email, token_teams, owner_email)`` triple. ``owner_email`` is ``None`` for a caller who
+        manages the agent, and the caller's own email otherwise. Pass it to the service as the owner filter.
+
+    Raises:
+        HTTPException: 404 if the agent does not exist or the caller cannot see it.
+    """
+    user_email, token_teams = get_scoped_resource_access_context(request, user)
+    if await service.check_agent_manage_access(db, agent_id, user_email, token_teams):
+        return user_email, token_teams, None
+    if user_email and await service.check_agent_visible(db, agent_id, user_email, token_teams):
+        return user_email, token_teams, user_email
+    logger.warning("A2A task access denied: user=%s agent=%s path=%s", user_email, agent_id, request.url.path)
+    raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+
+
 def _audit_a2a_task_action(request: Request, user: Any, action: str, agent_id: str, task_id: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Record an audit entry for a mutating A2A task route."""
     user_email, _ = get_request_identity(request, user)
@@ -6008,9 +6030,9 @@ async def list_a2a_tasks(
         Dict with ``tasks`` and ``nextPageToken`` (empty string on the last page).
     """
     service = _require_a2a_service()
-    await _require_manageable_a2a_agent(service, db, request, user, agent_id)
+    _, _, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
     cursor = _decode_a2a_page_token(page_token)
-    rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor)
+    rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor, owner_email=owner_email)
     page = rows[:page_size]
     next_token = _encode_a2a_page_token(page[-1][1], page[-1][2]) if len(rows) > page_size else ""
     return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
@@ -6041,8 +6063,8 @@ async def get_a2a_task(
         HTTPException: 404 if the task does not exist or is not visible.
     """
     service = _require_a2a_service()
-    user_email, token_teams = await _require_manageable_a2a_agent(service, db, request, user, agent_id)
-    task = await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams)
+    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
+    task = await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     return task
@@ -6076,16 +6098,19 @@ async def cancel_a2a_task(
         HTTPException: 404 if the task does not exist or is not visible.
     """
     service = _require_a2a_service()
-    user_email, token_teams = await _require_manageable_a2a_agent(service, db, request, user, agent_id)
-    task = await service.cancel_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams)
+    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
+    task = await service.cancel_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     _audit_a2a_task_action(request, user, "cancel_a2a_task", agent_id, task_id, {"state": task["status"]["state"]})
     return task
 
 
-async def _require_visible_a2a_task(service: A2AAgentService, db: Session, request: Request, user: Any, agent_id: str, task_id: str) -> None:
-    """Raise 404 unless the caller can manage the agent and see the task."""
+async def _require_managed_a2a_task(service: A2AAgentService, db: Session, request: Request, user: Any, agent_id: str, task_id: str) -> None:
+    """Raise 404 unless the caller manages the agent and the task exists.
+
+    Push config rows store no creator, so only a manager of the agent reaches them.
+    """
     user_email, token_teams = await _require_manageable_a2a_agent(service, db, request, user, agent_id)
     if await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams) is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
@@ -6119,7 +6144,7 @@ async def create_a2a_push_config(
         The stored config. ``auth_token`` is never returned.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     if service.has_push_config(db, agent_id, task_id, body.webhook_url):
         response.status_code = status.HTTP_200_OK
     config = service.create_push_config(db, {**body.model_dump(), "a2a_agent_id": agent_id, "task_id": task_id})
@@ -6149,7 +6174,7 @@ async def list_a2a_push_configs(
         Dict with ``configs``.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     return {"configs": service.list_push_configs(db, agent_id=agent_id, task_id=task_id)}
 
 
@@ -6180,7 +6205,7 @@ async def get_a2a_push_config(
         HTTPException: 404 if the config does not exist or is not visible.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     config = service.find_push_config(db, agent_id, task_id, config_id)
     if config is None:
         raise HTTPException(status_code=404, detail=f"Push config '{config_id}' not found")
@@ -6214,7 +6239,7 @@ async def delete_a2a_push_config(
         HTTPException: 404 if the config does not exist or is not visible.
     """
     service = _require_a2a_service()
-    await _require_visible_a2a_task(service, db, request, user, agent_id, task_id)
+    await _require_managed_a2a_task(service, db, request, user, agent_id, task_id)
     if not service.delete_push_config(db, config_id, agent_id=agent_id, task_id=task_id):
         raise HTTPException(status_code=404, detail=f"Push config '{config_id}' not found")
     _audit_a2a_task_action(request, user, "delete_a2a_push_config", agent_id, task_id, {"config_id": config_id})
@@ -6241,19 +6266,19 @@ async def send_a2a_task_message(
         db: Database session.
         user: Authenticated user.
 
-    Tasks have no owner of their own, so the caller must own the agent, like on the cancel route.
+    The caller must manage the agent or have created the task, like on the cancel route.
 
     Returns:
         The agent response, unchanged.
 
     Raises:
-        HTTPException: 404 if the caller does not own the agent or the task does not exist or is not visible,
+        HTTPException: 404 if the caller cannot see the agent, or the task does not exist or the caller did not create it and does not manage the agent,
             409 if the task is in a terminal state, 400 if the message names a different task or the agent fails.
     """
     service = _require_a2a_service()
-    await _require_manageable_a2a_agent(service, db, request, user, agent_id)
+    _, _, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
     try:
-        response = await service.continue_task(db, agent_id, task_id, body.to_message(), **_extract_a2a_request_context(request, user))
+        response = await service.continue_task(db, agent_id, task_id, body.to_message(), owner_email=owner_email, **_extract_a2a_request_context(request, user))
     except A2AAgentNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except A2ATaskStateError as e:

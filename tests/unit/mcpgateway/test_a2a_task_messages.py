@@ -26,6 +26,7 @@ def service():
     """Patch the module-level A2A service."""
     with patch("mcpgateway.main.a2a_service") as svc:
         svc.check_agent_manage_access = AsyncMock(return_value=True)
+        svc.check_agent_visible = AsyncMock(return_value=True)
         yield svc
 
 
@@ -62,12 +63,25 @@ class TestTaskMessages:
         client.post(self.URL, json={"message": message}, headers=HEADERS)
         assert continue_task.call_args.args[3] == message
 
-    def test_non_owner_gets_404_and_service_is_not_called(self, service, continue_task, client):
-        """A caller who cannot manage the agent is denied before any task lookup or agent call."""
+    def test_caller_who_cannot_see_the_agent_gets_404_and_service_is_not_called(self, service, continue_task, client):
+        """A caller who cannot see the agent is denied before any task lookup or agent call."""
         service.check_agent_manage_access.return_value = False
+        service.check_agent_visible.return_value = False
         resp = client.post(self.URL, json={"text": "x"}, headers=HEADERS)
         assert resp.status_code == 404
         continue_task.assert_not_called()
+
+    def test_invoker_who_does_not_manage_the_agent_is_limited_to_their_own_tasks(self, service, continue_task, client):
+        """A caller who sees the agent but does not manage it continues only a task they created."""
+        service.check_agent_manage_access.return_value = False
+        resp = client.post(self.URL, json={"text": "x"}, headers=HEADERS)
+        assert resp.status_code == 200
+        assert continue_task.call_args.kwargs["owner_email"] == "a@example.com"
+
+    def test_manager_continues_any_task(self, continue_task, client):
+        """A caller who manages the agent is not limited to tasks they created."""
+        client.post(self.URL, json={"text": "x"}, headers=HEADERS)
+        assert continue_task.call_args.kwargs["owner_email"] is None
 
     def test_success_writes_an_audit_entry_with_ids_only(self, client):
         """A follow-up is audited by agent and task ID, never by message content."""

@@ -51,6 +51,7 @@ def service():
         svc.get_task = AsyncMock(return_value=_wire("t1"))
         svc.cancel_task = AsyncMock(return_value=_wire("t1", "canceled"))
         svc.check_agent_manage_access = AsyncMock(return_value=True)
+        svc.check_agent_visible = AsyncMock(return_value=True)
         svc.list_tasks_page = MagicMock(return_value=[])
         svc.has_push_config = MagicMock(return_value=False)
         svc.find_push_config = MagicMock(return_value=CONFIG)
@@ -130,9 +131,10 @@ class TestTasks:
         """An unknown state filter is rejected."""
         assert client.get(BASE, params={"state": "bogus"}, headers=HEADERS).status_code == 422
 
-    def test_agent_not_manageable_404(self, service, client):
-        """List, get and cancel return 404 when the caller cannot manage the agent."""
+    def test_agent_not_visible_404(self, service, client):
+        """List, get and cancel return 404 when the caller cannot see the agent."""
         service.check_agent_manage_access.return_value = False
+        service.check_agent_visible.return_value = False
         assert client.get(BASE, headers=HEADERS).status_code == 404
         assert client.get(f"{BASE}/t1", headers=HEADERS).status_code == 404
         assert client.post(f"{BASE}/t1/cancel", headers=HEADERS).status_code == 404
@@ -224,9 +226,10 @@ class TestPushConfigs:
         assert client.delete(f"{self.URL}/cfg-1", headers=HEADERS).status_code == 404
         service.delete_push_config.assert_not_called()
 
-    def test_writes_blocked_for_non_owner(self, service, client):
-        """Config create and delete return 404 when the caller does not manage the agent."""
+    def test_writes_blocked_for_a_task_the_caller_did_not_create(self, service, client):
+        """Config create and delete return 404 when the caller neither manages the agent nor created the task."""
         service.check_agent_manage_access.return_value = False
+        service.get_task.return_value = None
         assert client.post(self.URL, json={"webhook_url": "https://example.com/hook"}, headers=HEADERS).status_code == 404
         assert client.delete(f"{self.URL}/cfg-1", headers=HEADERS).status_code == 404
         service.create_push_config.assert_not_called()
@@ -254,6 +257,7 @@ class TestTokenScopeMapping:
 
 OWNER = "owner@example.com"
 OTHER = "other@example.com"
+THIRD = "third@example.com"
 
 
 @pytest.fixture
@@ -267,6 +271,10 @@ def real_db():
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     for i in range(5):
         db.add(A2ATask(id=f"row-{i}", a2a_agent_id="agent-1", task_id=f"t{i}", state="working", payload={"history": ["secret"]}, updated_at=base))
+    db.query(A2ATask).filter(A2ATask.task_id == "t3").one().owner_email = OTHER
+    db.query(A2ATask).filter(A2ATask.task_id == "t4").one().owner_email = THIRD
+    db.add(A2AAgent(id="agent-2", name="p", slug="p", endpoint_url="https://private.example.com", owner_email=OWNER, visibility="private"))
+    db.add(A2ATask(id="row-p0", a2a_agent_id="agent-2", task_id="p0", state="working", owner_email=OTHER, updated_at=base))
     db.add(A2APushNotificationConfig(id="cfg-1", a2a_agent_id="agent-1", task_id="t0", webhook_url="https://example.com/hook"))
     db.commit()
 
@@ -311,12 +319,50 @@ class TestOwnershipDenyPaths:
         assert c.get(f"{BASE}/t1", headers=HEADERS).json()["history"] == ["secret"]
 
     @pytest.mark.parametrize("teams", [[], ["team-1"]])
-    def test_non_owner_cannot_read_or_cancel(self, teams):
-        """A caller who sees the public agent but does not own it gets 404, including with a public-only token."""
+    def test_non_owner_cannot_read_or_cancel_a_task_they_did_not_create(self, teams):
+        """A caller who sees the public agent but does not own it gets 404 for a task another caller created, including with a public-only token."""
         c = _as(OTHER, teams)
-        assert c.get(BASE, headers=HEADERS).status_code == 404
         assert c.get(f"{BASE}/t0", headers=HEADERS).status_code == 404
+        assert c.get(f"{BASE}/t4", headers=HEADERS).status_code == 404
         assert c.post(f"{BASE}/t0/cancel", headers=HEADERS).status_code == 404
+        assert c.post(f"{BASE}/t4/cancel", headers=HEADERS).status_code == 404
+
+    @pytest.mark.parametrize("teams", [[], ["team-1"]])
+    def test_creator_reads_and_cancels_their_own_task(self, teams):
+        """A caller who sees the agent but does not own it reads and cancels the task their call created."""
+        c = _as(OTHER, teams)
+        assert c.get(f"{BASE}/t3", headers=HEADERS).status_code == 200
+        assert c.post(f"{BASE}/t3/cancel", headers=HEADERS).json()["status"]["state"] == "canceled"
+
+    def test_list_returns_only_the_callers_own_tasks(self):
+        """The list route returns the tasks the caller created, and a caller with none gets an empty list."""
+        assert [t["id"] for t in _as(OTHER, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t3"]
+        assert [t["id"] for t in _as(THIRD, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t4"]
+        stranger = _as("stranger@example.com", []).get(BASE, headers=HEADERS)
+        assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": ""}
+
+    def test_creator_cannot_reach_webhooks_on_their_own_task(self, real_db):
+        """Push config rows store no creator, so a caller who only created the task cannot create, list, read or delete configs."""
+        c = _as(OTHER, [])
+        url = f"{BASE}/t3/pushNotificationConfigs"
+        assert c.post(url, json={"webhook_url": "https://example.com/mine"}, headers=HEADERS).status_code == 404
+        assert c.get(url, headers=HEADERS).status_code == 404
+        assert c.get(f"{url}/cfg-1", headers=HEADERS).status_code == 404
+        assert c.delete(f"{url}/cfg-1", headers=HEADERS).status_code == 404
+        assert c.post(f"{BASE}/t4/pushNotificationConfigs", json={"webhook_url": "https://example.com/theirs"}, headers=HEADERS).status_code == 404
+
+    def test_caller_who_cannot_see_the_agent_gets_404_for_their_own_task(self):
+        """A task the caller created on a private agent they cannot see is not readable."""
+        c = _as(OTHER, [])
+        assert c.get("/v1/a2a/agent-2/tasks", headers=HEADERS).status_code == 404
+        assert c.get("/v1/a2a/agent-2/tasks/p0", headers=HEADERS).status_code == 404
+        assert c.post("/v1/a2a/agent-2/tasks/p0/cancel", headers=HEADERS).status_code == 404
+
+    def test_a_task_without_an_owner_is_readable_only_by_a_manager(self):
+        """A row from before the owner column stays readable by the agent owner and a platform admin."""
+        assert _as(OWNER, ["team-1"]).get(f"{BASE}/t0", headers=HEADERS).status_code == 200
+        assert _as("admin@example.com", None, is_admin=True).get(f"{BASE}/t0", headers=HEADERS).status_code == 200
+        assert _as(OTHER, []).get(f"{BASE}/t0", headers=HEADERS).status_code == 404
 
     def test_non_owner_cannot_write_configs(self, real_db):
         """A non-owner cannot create, overwrite, list, or delete webhook configs."""
