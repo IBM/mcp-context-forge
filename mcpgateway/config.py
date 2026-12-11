@@ -3128,9 +3128,13 @@ class Settings(  # pylint: disable=too-many-ancestors
     mcpgateway_affinity_session_lock_timeout: int = 30  # Max seconds to wait for a same-session forward lock before executing without ordering
 
     # Prompts
-    prompt_cache_size: int = 100
-    max_prompt_size: int = 100 * 1024  # 100KB
-    prompt_render_timeout: int = 10  # seconds
+    prompt_cache_size: int = Field(default=100, ge=1, le=256, description="Maximum compiled templates per prompt rendering worker")
+    max_prompt_size: int = Field(default=100 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum rendered prompt size in UTF-8 bytes")
+    prompt_render_timeout: float = Field(default=10, gt=0, le=60, description="Prompt compilation and rendering timeout in seconds, excluding worker startup")
+    prompt_render_workers: int = Field(default=1, ge=1, le=8, description="Isolated prompt rendering processes per gateway worker")
+    prompt_render_memory_mb: int = Field(default=128, ge=16, le=1024, description="Additional Linux worker address space in MiB above startup mappings")
+    prompt_render_max_intermediate_bytes: int = Field(default=1024 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum guarded intermediate prompt value in UTF-8 bytes")
+    prompt_render_max_argument_bytes: int = Field(default=256 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum aggregate prompt argument keys and values in UTF-8 bytes")
 
     # Health Checks
     # Interval in seconds between gateway health checks.

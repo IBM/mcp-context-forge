@@ -306,6 +306,7 @@ from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.passthrough_headers import set_global_passthrough_headers
 from mcpgateway.utils.paths import replace_api_path_alias, resolve_root_path
 from mcpgateway.utils.primary_worker import is_primary_worker
+from mcpgateway.utils.prompt_renderer import shutdown_prompt_pool
 from mcpgateway.utils.redis_client import close_redis_client, get_redis_client, is_redis_available
 from mcpgateway.utils.redis_isready import wait_for_redis_ready
 from mcpgateway.utils.retry_manager import ResilientHttpClient
@@ -2054,6 +2055,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         # Shut down the sandboxed CEL worker pool
         shutdown_cel_pool()
+        shutdown_prompt_pool()
 
         logger.info("Shutdown complete")
 

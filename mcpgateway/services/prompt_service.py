@@ -16,7 +16,6 @@ It handles:
 # Standard
 import binascii
 from datetime import datetime, timezone
-from functools import lru_cache
 from string import Formatter
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
@@ -24,8 +23,7 @@ import uuid
 
 # Third-Party
 from cpex.framework import GlobalContext, PluginContextTable, PromptHookType, PromptPosthookPayload, PromptPrehookPayload
-from jinja2 import meta, select_autoescape, Template
-from jinja2.exceptions import SecurityError as JinjaSecurityError
+from jinja2 import meta, select_autoescape
 from jinja2.sandbox import SandboxedEnvironment
 from mcp import ClientSession
 from mcp.shared.dispatcher import ProgressFnT
@@ -53,9 +51,9 @@ from mcpgateway.observability import create_span, set_span_attribute, set_span_e
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
 from mcpgateway.schemas import PromptCreate, PromptMetrics, PromptRead, PromptUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
-from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.content_security import ContentPatternError, ContentSizeError, get_content_security_service, TemplateValidationError
+from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.event_service import EventService
 from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
@@ -68,36 +66,33 @@ from mcpgateway.services.upstream_session_registry import downstream_session_id_
 from mcpgateway.services.upstream_session_registry import get_upstream_session_registry, RegistryNotInitializedError, TransportType
 from mcpgateway.utils.admin_check import is_admin_bypass_granted, is_user_admin
 from mcpgateway.utils.create_slug import slugify
+from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import unified_paginate
+from mcpgateway.utils.prompt_render_worker import PromptRenderLimitError
+from mcpgateway.utils.prompt_renderer import render_prompt, render_prompt_async
+from mcpgateway.utils.sandbox_pool import SandboxError
 from mcpgateway.utils.services_auth import decode_auth
-from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, SigV4ConfigError, sigv4_client_factory
+from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, sigv4_client_factory, SigV4ConfigError
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.trace_context import format_trace_team_scope
 from mcpgateway.utils.trace_redaction import is_input_capture_enabled, is_output_capture_enabled, serialize_trace_payload
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message
-from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
 
-# Module-level Jinja environment singleton for template caching
+# Syntax analysis never compiles or renders untrusted templates here.
 _JINJA_ENV: Optional[SandboxedEnvironment] = None
 
 
 def _get_jinja_env() -> SandboxedEnvironment:
-    """Get or create the module-level Jinja environment singleton.
+    """Get the shared environment for syntax and argument analysis.
 
-    Uses SandboxedEnvironment (not plain Environment) so rendered templates
-    cannot reach Python internals via __class__, __mro__, __subclasses__,
-    getattr chains, etc. Regex-based template blocklist validation in
-    content_security.validate_prompt_template() catches only literal
-    occurrences in the template source; SandboxedEnvironment is what
-    actually enforces the restriction at render time against hex escapes,
-    string concatenation, attr() filter chains, and other well-known SSTI
-    techniques. This is the primary defense; the regex list is advisory.
+    Compilation and rendering use a guarded environment inside the isolated
+    prompt worker. Keep this environment limited to parsing.
 
     Returns:
         Jinja2 SandboxedEnvironment with autoescape and trim settings.
@@ -110,19 +105,6 @@ def _get_jinja_env() -> SandboxedEnvironment:
             lstrip_blocks=True,
         )
     return _JINJA_ENV
-
-
-@lru_cache(maxsize=256)
-def _compile_jinja_template(template: str) -> Template:
-    """Cache compiled Jinja template by template string.
-
-    Args:
-        template: The template string to compile.
-
-    Returns:
-        Compiled Jinja Template object.
-    """
-    return _get_jinja_env().from_string(template)
 
 
 def _get_registry_cache():
@@ -1381,8 +1363,6 @@ class PromptService(BaseService):
                                 existing_prompt.title = getattr(prompt, "title", None)
                                 existing_prompt.description = prompt.description
                                 existing_prompt.template = prompt.template
-                                # Clear template cache to reduce memory growth
-                                _compile_jinja_template.cache_clear()
                                 existing_prompt.argument_schema = argument_schema
                                 existing_prompt.tags = prompt.tags or []
                                 if getattr(prompt, "custom_name", None) is not None:
@@ -2298,7 +2278,7 @@ class PromptService(BaseService):
                         raise PromptValidationError(f"Missing required arguments: {', '.join(missing)}")
                     try:
                         prompt.validate_arguments(arguments)
-                        rendered = self._render_template(prompt.template, arguments)
+                        rendered = await render_prompt_async(prompt.template, arguments)
                         messages = self._parse_messages(rendered)
                         result = PromptResult(messages=messages, description=prompt.description)
                     except Exception as e:
@@ -2574,8 +2554,6 @@ class PromptService(BaseService):
                 # No need for duplicate _validate_template call
 
                 prompt.template = prompt_update.template
-                # Clear template cache to reduce memory growth
-                _compile_jinja_template.cache_clear()
             if prompt_update.arguments is not None:
                 required_args = self._get_required_arguments(prompt.template)
                 argument_schema = {
@@ -3204,7 +3182,7 @@ class PromptService(BaseService):
         return variables.union(format_vars)
 
     def _render_template(self, template: str, arguments: Dict[str, str]) -> str:
-        """Render template with arguments using cached compiled templates.
+        """Render a template inside the allocation-limited prompt worker.
 
         Args:
             template: Template to render
@@ -3226,19 +3204,9 @@ class PromptService(BaseService):
             'No variables'
         """
         try:
-            jinja_template = _compile_jinja_template(template)
-            return jinja_template.render(**arguments)
-        except JinjaSecurityError as sec_err:
-            # SandboxedEnvironment caught an unsafe attribute / call access
-            # (e.g. {{ x.__class__.__subclasses__() }}). Do NOT fall through
-            # to str.format: its attribute-access syntax ({x.__class__}) would
-            # re-open the same hole we just blocked.
-            raise PromptError(f"Failed to render template: sandbox rejected unsafe operation ({sec_err})")
-        except Exception:
-            try:
-                return template.format(**arguments)
-            except Exception as e:
-                raise PromptError(f"Failed to render template: {unexpected_error_detail(e)}")
+            return render_prompt(template, arguments)
+        except (PromptRenderLimitError, SandboxError) as exc:
+            raise PromptError(f"Failed to render template: {exc}") from exc
 
     def _parse_messages(self, text: str) -> List[Message]:
         """Parse rendered text into messages.

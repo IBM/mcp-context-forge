@@ -33,7 +33,7 @@ from mcpgateway.db import Base, EmailUser
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import PromptMetric
 from mcpgateway.schemas import PromptArgument, PromptCreate, PromptMetrics, PromptRead, PromptUpdate
-from mcpgateway.services.prompt_service import PromptError, PromptNameConflictError, PromptNotFoundError, PromptService, PromptUpstreamError, PromptValidationError, _coerce_plugin_prompt_result
+from mcpgateway.services.prompt_service import _coerce_plugin_prompt_result, PromptError, PromptNameConflictError, PromptNotFoundError, PromptService, PromptUpstreamError, PromptValidationError
 
 # Local
 from tests.helpers.admin_mocks import install_admin_user
@@ -196,21 +196,29 @@ def _patch_promptread(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_jinja_singleton():
-    """Reset the module-level Jinja environment singleton before each test.
-
-    This is needed because PromptService now uses a shared singleton for
-    the Jinja environment (for caching), so tests that modify the environment
-    can affect subsequent tests.
-    """
+def reset_jinja_singleton(monkeypatch):
+    """Reset syntax analysis and the worker cache before each test."""
     # First-Party
     import mcpgateway.services.prompt_service as ps
+    import mcpgateway.utils.prompt_render_worker as worker
+    from mcpgateway.utils.prompt_renderer import _limits
 
+    def render(template, arguments):
+        output, error = worker.render_in_worker(template, arguments, _limits())
+        if error:
+            raise worker.PromptRenderLimitError(error)
+        return output
+
+    async def render_async(template, arguments):
+        return render(template, arguments)
+
+    monkeypatch.setattr(ps, "render_prompt", render)
+    monkeypatch.setattr(ps, "render_prompt_async", render_async)
     ps._JINJA_ENV = None
-    ps._compile_jinja_template.cache_clear()
+    worker._CACHE.clear()
     yield
     ps._JINJA_ENV = None
-    ps._compile_jinja_template.cache_clear()
+    worker._CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +241,7 @@ class TestPromptServiceInit:
     @pytest.mark.asyncio
     async def test_plugins_enabled_env_flag_false_disables_plugin_manager(self, monkeypatch):
         """Cover env-override parsing in PromptService._get_plugin_manager (PLUGINS_ENABLED)."""
+        # First-Party
         from mcpgateway.plugins import enable_plugins, reset_plugin_manager_factory
 
         monkeypatch.setenv("PLUGINS_ENABLED", "false")
@@ -1009,7 +1018,7 @@ class TestPromptService:
         # Standard
         from contextlib import contextmanager
 
-        # First-Party
+        # Third-Party
         from cpex.framework import GlobalContext, PromptHookType, PromptPosthookPayload, PromptPrehookPayload
 
         db_prompt = _build_db_prompt(template="Hello, {{ name }}!")
@@ -1070,9 +1079,10 @@ class TestPromptService:
         # Standard
         from contextlib import contextmanager
 
-        # First-Party
+        # Third-Party
         from cpex.framework import GlobalContext, PromptHookType, PromptPosthookPayload, PromptPrehookPayload
 
+        # First-Party
         from mcpgateway.services.observability_service import current_span_id, current_trace_id
 
         db_prompt = _build_db_prompt(template="Hello, {{ name }}!")
@@ -1138,9 +1148,10 @@ class TestPromptService:
         # Standard
         from contextlib import contextmanager
 
-        # First-Party
+        # Third-Party
         from cpex.framework.manager import PluginManager
 
+        # First-Party
         from mcpgateway.plugins.policy import HOOK_PAYLOAD_POLICIES
 
         db_prompt = _build_db_prompt(name="mcp-plugin-parity-db-direct", desc="DB-backed MCP parity prompt", template="DB direct prompt body")
@@ -1174,7 +1185,7 @@ class TestPromptService:
         # Standard
         from contextlib import contextmanager
 
-        # First-Party
+        # Third-Party
         from cpex.framework import PromptHookType, PromptPrehookPayload
 
         db_prompt = _build_db_prompt(template="Hello, {{ name }}!")
@@ -1743,10 +1754,10 @@ class TestPromptService:
         assert "code" in required
 
     def test_render_template_fallback_and_error(self, prompt_service):
-        # Patch _compile_jinja_template to return a template that fails on render
-        with patch("mcpgateway.services.prompt_service._compile_jinja_template") as mock_compile:
+        # Simulate a worker template that fails during rendering.
+        with patch("mcpgateway.utils.prompt_render_worker.GuardedEnvironment.from_string") as mock_compile:
             mock_template = MagicMock()
-            mock_template.render.side_effect = Exception("bad")
+            mock_template.generate.side_effect = Exception("bad")
             mock_compile.return_value = mock_template
 
             # Fallback to format
@@ -1913,7 +1924,8 @@ class TestJinjaTemplateCaching:
     def test_template_caching_works(self):
         """Verify template compilation is cached across renders."""
         # First-Party
-        from mcpgateway.services.prompt_service import _compile_jinja_template, PromptService
+        from mcpgateway.services.prompt_service import PromptService
+        from mcpgateway.utils.prompt_render_worker import _CACHE
 
         service = PromptService()
         template = "Hello {{ name }}"
@@ -1924,14 +1936,13 @@ class TestJinjaTemplateCaching:
         result2 = service._render_template(template, {"name": "Claude"})
         assert result2 == "Hello Claude"
 
-        info = _compile_jinja_template.cache_info()
-        assert info.hits == 1
-        assert info.misses == 1
+        assert len(_CACHE) == 1
 
     def test_different_templates_cached_separately(self):
         """Verify different templates get separate cache entries."""
         # First-Party
-        from mcpgateway.services.prompt_service import _compile_jinja_template, PromptService
+        from mcpgateway.services.prompt_service import PromptService
+        from mcpgateway.utils.prompt_render_worker import _CACHE
 
         service = PromptService()
 
@@ -1941,8 +1952,7 @@ class TestJinjaTemplateCaching:
         assert result1 == "Hello A"
         assert result2 == "Goodbye B"
 
-        info = _compile_jinja_template.cache_info()
-        assert info.misses == 2  # Two different templates
+        assert len(_CACHE) == 2
 
     def test_format_fallback_still_works(self):
         """Verify Python format() fallback works when Jinja render fails."""
@@ -1951,10 +1961,10 @@ class TestJinjaTemplateCaching:
 
         service = PromptService()
 
-        # Mock _compile_jinja_template to return a template that fails on render
-        with patch("mcpgateway.services.prompt_service._compile_jinja_template") as mock_compile:
+        # Simulate a worker template that fails during rendering.
+        with patch("mcpgateway.utils.prompt_render_worker.GuardedEnvironment.from_string") as mock_compile:
             mock_template = MagicMock()
-            mock_template.render.side_effect = Exception("Jinja render error")
+            mock_template.generate.side_effect = Exception("Jinja render error")
             mock_compile.return_value = mock_template
 
             # Should fall back to Python format()
@@ -3360,9 +3370,7 @@ class TestUpdatePromptNameConflict:
         conflicting.id = 99
         conflicting.visibility = "private"
 
-        with (
-            patch("mcpgateway.services.prompt_service.get_for_update") as mock_gfu,
-        ):
+        with (patch("mcpgateway.services.prompt_service.get_for_update") as mock_gfu,):
             mock_gfu.side_effect = [existing, conflicting]
 
             upd = PromptUpdate(name="new-name")
