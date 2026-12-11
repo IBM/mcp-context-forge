@@ -40,10 +40,8 @@ from mcpgateway.services.http_client_service import get_default_verify, get_http
 
 logger = logging.getLogger(__name__)
 
-HttpxClientFactory = Callable[
-    [Optional[dict[str, str]], Optional[httpx2.Timeout], Optional[httpx2.Auth]],
-    httpx2.AsyncClient,
-]
+# Called with the keyword arguments ``headers``, ``timeout`` and ``auth``.
+HttpxClientFactory = Callable[..., httpx2.AsyncClient]
 
 # httpx mounts HTTP_PROXY on http:// only and HTTPS_PROXY on https:// only. A variable for the
 # other scheme must not skip pinning, because httpx then connects directly and re-resolves DNS.
@@ -456,7 +454,7 @@ def wrap_httpx_client_factory(pinned_target: PinnedTarget, inner_factory: HttpxC
     caller's factory already configured on it.
 
     Args:
-        pinned_target: The target validated for the session's URL.
+        pinned_target: The target validated for the connection's URL.
         inner_factory: The caller's own httpx client factory.
 
     Returns:

@@ -130,7 +130,8 @@ class TestConnectorsSignEveryRequest:
             raise _Boom()
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.mcp_proxy_client", _fake_proxy_client)
-        monkeypatch.setattr("mcpgateway.services.gateway_service.resolve_pinned_target", AsyncMock(return_value=MagicMock(client_kwargs=lambda **kw: dict(kw))))
+        pinned = MagicMock(client_kwargs=lambda **kw: dict(kw))
+        monkeypatch.setattr("mcpgateway.services.gateway_service.resolve_pinned_target", AsyncMock(return_value=pinned))
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_default_verify", lambda: True)
         signer = SigV4Auth(MagicMock())
         service = GatewayService()
@@ -138,6 +139,7 @@ class TestConnectorsSignEveryRequest:
         with pytest.raises(Exception):  # noqa: B017 - connectors wrap the sentinel in a gateway error
             await getattr(service, method)("https://api.example.com/mcp", {}, signing_auth=signer)
 
+        assert captured["pinned_target"] is pinned
         client = captured["httpx_client_factory"](headers={"X-Test": "1"}, timeout=None, auth="caller-auth")  # pragma: allowlist secret
         try:
             assert client.auth is signer

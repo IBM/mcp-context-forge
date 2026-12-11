@@ -7874,7 +7874,8 @@ class TestInvokeResourceCoverageEdges:
         cs_session.read_resource.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_invoke_resource_fallback_refuses_a_rebound_address(self):
+    @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+    async def test_invoke_resource_fallback_refuses_a_rebound_address(self, transport):
         """The per-call fallback must not dial a gateway whose hostname now resolves to a blocked address."""
         # First-Party
         from mcpgateway.common.validators import SecurityValidator
@@ -7887,7 +7888,7 @@ class TestInvokeResourceCoverageEdges:
         gateway.id = "gw-1"
         gateway.name = "GW"
         gateway.url = "http://gw.test"
-        gateway.transport = "sse"
+        gateway.transport = transport
         gateway.ca_certificate = None
         gateway.ca_certificate_sig = None
         gateway.auth_type = None
@@ -7912,14 +7913,22 @@ class TestInvokeResourceCoverageEdges:
             patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=MagicMock()),
             patch.object(SecurityValidator, "_resolve_hostname_for_connection_pinning", AsyncMock(return_value=["169.254.169.254"])) as resolver,
             patch("mcpgateway.utils.mcp_proxy_client.sse_client") as dial,
+            patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client") as dial_http,
         ):
             mock_trace.get = MagicMock(return_value=None)
 
-            with pytest.raises(Exception, match="could not be resolved"):
+            with pytest.raises(Exception, match="could not be resolved") as exc_info:
                 await svc.invoke_resource(db, "res-1", "test://resource/1", resource_obj=resource, gateway_obj=gateway)
 
+        causes = []
+        cause = exc_info.value.__cause__
+        while cause is not None:
+            causes.append(str(cause))
+            cause = cause.__cause__ or cause.__context__
+        assert any("blocked by URL policy" in message for message in causes)
         resolver.assert_awaited()
         dial.assert_not_called()
+        dial_http.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_invoke_resource_oauth_authorization_code_without_user_identity_skips_token_lookup(self):

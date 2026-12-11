@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from typing import Any, AsyncGenerator, Callable, Literal, Optional, TYPE_CHECKING
+from urllib.parse import urlparse
 
 # Third-Party
 import httpx2
@@ -127,21 +128,27 @@ async def mcp_proxy_client(
         httpx_client_factory: Optional callable returning a configured
             ``httpx2.AsyncClient``.  Receives keyword args
             ``(headers, timeout, auth)`` matching the compat wrapper.
+            When ``pinned_target`` is ``None``, this function replaces the
+            returned client's transport with one pinned to the validated
+            addresses. When the caller passes ``pinned_target``, the factory
+            must already pin its client; it is used unchanged.
         transport: Upstream transport — ``"streamablehttp"`` (default) or
             ``"sse"`` for legacy SSE-only servers.
         mode: MCP connect mode passed to ``Client``.  ``None`` (default)
             resolves to ``settings.mcp_client_connect_mode``.
 
         session_info: Optional connection-local upstream session ID tracker.
-        pinned_target: Target the caller already validated for ``url``. ``None`` (default)
-            validates and pins ``url`` here.
+        pinned_target: Target the caller already validated for ``url``. Its hostname
+            must match ``url``. ``None`` (default) validates and pins ``url`` here.
 
     Yields:
         An ``mcp.Client`` instance with an established transport.
 
     Raises:
-        RuntimeError: If the URL is blocked by the outbound URL policy, or the
-            transport initialization fails.
+        RuntimeError: If the URL is blocked by the outbound URL policy, if the
+            caller's ``pinned_target`` was validated for another host, if the
+            pinning wrapper finds no TLS context on the factory's client, or if
+            the transport initialization fails.
     """
     session_info = session_info if session_info is not None else UpstreamSessionInfo()
     resolved_mode = settings.mcp_client_connect_mode if mode is None else mode
@@ -158,8 +165,10 @@ async def mcp_proxy_client(
             pinned_target = await resolve_pinned_target(url, "Upstream MCP URL")
         except ValueError as exc:
             raise RuntimeError("Outbound URL blocked by URL policy") from exc
-    if httpx_client_factory is not None:
-        httpx_client_factory = wrap_httpx_client_factory(pinned_target, httpx_client_factory)
+        if httpx_client_factory is not None:
+            httpx_client_factory = wrap_httpx_client_factory(pinned_target, httpx_client_factory)
+    elif urlparse(pinned_target.validated_url).hostname != urlparse(url).hostname:
+        raise RuntimeError("Outbound URL blocked by URL policy: pinned target was validated for a different host")
 
     if transport == "sse":
         # sse_client owns its httpx client lifecycle internally.

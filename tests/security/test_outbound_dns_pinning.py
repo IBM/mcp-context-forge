@@ -7,6 +7,7 @@ Regression tests for outbound DNS pinning on SSRF-sensitive paths.
 """
 
 # Standard
+import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import pathlib
@@ -1805,6 +1806,7 @@ async def test_mcp_proxy_client_refuses_a_rebound_address(fake_resolver, monkeyp
 
 
 async def test_mcp_proxy_client_sse_pins_the_validated_address(fake_resolver, monkeypatch):
+    """The SSE client dials only the address that passed validation."""
     fake_resolver(["93.184.216.34"])
     captured = {}
     monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", _capture_client_factory(captured))
@@ -1822,6 +1824,7 @@ async def test_mcp_proxy_client_sse_pins_the_validated_address(fake_resolver, mo
 
 
 async def test_mcp_proxy_client_streamable_http_pins_the_validated_address(fake_resolver, monkeypatch):
+    """The streamable-http client dials only the address that passed validation."""
     fake_resolver(["93.184.216.34"])
     captured = {}
 
@@ -1840,6 +1843,7 @@ async def test_mcp_proxy_client_streamable_http_pins_the_validated_address(fake_
 
 
 async def test_mcp_proxy_client_pins_a_caller_factory_and_keeps_its_tls_context(fake_resolver, monkeypatch):
+    """Pinning a caller's factory swaps the transport and keeps the caller's TLS context."""
     fake_resolver(["93.184.216.34"])
     marker_ctx = ssl.create_default_context()
     captured = {}
@@ -1855,6 +1859,27 @@ async def test_mcp_proxy_client_pins_a_caller_factory_and_keeps_its_tls_context(
         assert client._transport._pool._ssl_context is marker_ctx
     finally:
         await client.aclose()
+
+
+async def test_listener_and_relay_refuse_a_rebound_address(fake_resolver, monkeypatch):
+    """The listener and relay streams never dial a hostname that now resolves to a blocked address."""
+    # First-Party
+    from mcpgateway.services.modern_listener_service import _GatewaySnapshot, ModernListenerService
+    from mcpgateway.services.resource_subscription_relay import ResourceSubscriptionRelay, UpstreamResourceTarget
+
+    fake_resolver(["169.254.169.254"])
+    dial = Mock()
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.sse_client", dial)
+    monkeypatch.setattr("mcpgateway.utils.mcp_proxy_client.streamable_http_client", dial)
+    # The reconnect backoff is only reached after the connection attempt failed; cancel there.
+    monkeypatch.setattr(ModernListenerService, "_backoff_with_jitter", staticmethod(Mock(side_effect=asyncio.CancelledError)))
+
+    with pytest.raises(asyncio.CancelledError):
+        await ResourceSubscriptionRelay()._relay_forever(UpstreamResourceTarget(gateway_id="gw-1", url="https://rebind.example/mcp", uri="test://note"))
+    with pytest.raises(asyncio.CancelledError):
+        await ModernListenerService(MagicMock())._listen_forever(_GatewaySnapshot(id="gw-1", name="gw", url="https://rebind.example/mcp"))
+
+    dial.assert_not_called()
 
 
 @pytest.mark.parametrize("transport", ["streamable_http", "sse"])

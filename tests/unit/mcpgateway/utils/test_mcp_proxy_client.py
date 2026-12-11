@@ -24,6 +24,7 @@ import json
 import subprocess  # nosec B404
 import sys
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 # Third-Party
 import httpx2
@@ -527,24 +528,111 @@ def test_upstream_request_context_limits_sdk_baggage(monkeypatch, enabled, exter
 
 def test_module_imports_in_a_fresh_interpreter() -> None:
     """The module must not import ``mcpgateway.services`` at load time: that package imports this module back."""
-    subprocess.run([sys.executable, "-c", "import mcpgateway.utils.mcp_proxy_client"], check=True, capture_output=True)  # nosec B603
+    result = subprocess.run([sys.executable, "-c", "import mcpgateway.utils.mcp_proxy_client"], check=False, capture_output=True, text=True)  # nosec B603
+    assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.asyncio
-async def test_caller_pinned_target_skips_resolution() -> None:
-    """Given a target the caller already validated, no second DNS lookup runs."""
+def _pinned_target(url: str = _URL):
+    """Build a pinned target for ``url`` that dials a documentation address.
+
+    Args:
+        url: URL the target was validated for.
+
+    Returns:
+        PinnedTarget: A pinned target for the URL's hostname.
+    """
     # First-Party
     from mcpgateway.utils.ssrf_pinning import PinnedTarget
 
-    target = PinnedTarget(validated_url=_URL, hostname="", original_authority="", resolved_ips=())
+    parsed = urlparse(url)
+    return PinnedTarget(validated_url=url, hostname=parsed.hostname, original_authority=parsed.netloc, resolved_ips=("203.0.113.10",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["streamablehttp", "sse"])
+async def test_caller_pinned_target_skips_resolution_and_pins_client(transport) -> None:
+    """Given a target the caller already validated, no second DNS lookup runs and the client dials the pinned address."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import SniPinningTransport
+
+    target = _pinned_target()
 
     with (
         patch("mcpgateway.utils.ssrf_pinning.resolve_pinned_target") as resolve,
-        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()),
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()) as shc,
+        patch("mcpgateway.utils.mcp_proxy_client.sse_client", return_value=MagicMock()) as sse,
         patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
     ):
         with pytest.raises(RuntimeError, match="stop"):
-            async with mcp_proxy_client(_URL, pinned_target=target):
+            async with mcp_proxy_client(_URL, transport=transport, pinned_target=target):
                 pass
 
     resolve.assert_not_called()
+    if transport == "sse":
+        client = sse.call_args.kwargs["httpx_client_factory"]()
+    else:
+        client = shc.call_args.kwargs["http_client"]
+    assert isinstance(client._transport, SniPinningTransport)  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_caller_pinned_target_for_another_host_is_refused() -> None:
+    """Given a target validated for another host, the connection is refused before any client is built."""
+    with (
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client") as shc,
+        pytest.raises(RuntimeError, match="different host"),
+    ):
+        async with mcp_proxy_client(_URL, pinned_target=_pinned_target("http://other.example.com/mcp")):
+            pass
+
+    shc.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_caller_pinned_target_leaves_prepinned_factory_unwrapped() -> None:
+    """Given a target and a factory that already pins, the factory's own transport and limits survive."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import SniPinningTransport
+
+    target = _pinned_target()
+    own_limits = httpx2.Limits(max_connections=7)
+    own_transport = SniPinningTransport(sni_hostname=target.hostname, pinned_hosts=target.resolved_ips, verify=True, limits=own_limits)
+
+    def factory(headers=None, timeout=None, auth=None):
+        return httpx2.AsyncClient(headers=headers, transport=own_transport)
+
+    with (
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()) as shc,
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        async with mcp_proxy_client(_URL, httpx_client_factory=factory, pinned_target=target):
+            pass
+
+    assert shc.call_args.kwargs["http_client"]._transport is own_transport  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_default_factory_path_honors_skip_ssl_verify(monkeypatch) -> None:
+    """Given SKIP_SSL_VERIFY=true and no factory, the pinned client is built with verification off."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
+
+    monkeypatch.setattr(settings, "skip_ssl_verify", True)
+    real_client_kwargs = PinnedTarget.client_kwargs
+    seen = {}
+
+    def spy(self, *, verify, limits=None):
+        seen["verify"] = verify
+        return real_client_kwargs(self, verify=verify, limits=limits)
+
+    with (
+        patch.object(PinnedTarget, "client_kwargs", spy),
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()),
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        async with mcp_proxy_client(_URL, pinned_target=_pinned_target()):
+            pass
+
+    assert seen["verify"] is False

@@ -987,7 +987,7 @@ test-sigv4-live: uv  ## Black-box test for AWS SigV4 (auth_type=sigv4) gateways 
 test-dns-pinning-live: uv  ## Black-box regression for outbound DNS pinning — spins up an isolated gateway subprocess with SSRF on
 	@echo "🧪 Running DNS pinning live tests (self-contained; no Docker required)..."
 	@echo "   The tests boot their own ephemeral gateway subprocess with SSRF_PROTECTION_ENABLED=true."
-	@echo "   Each test verifies that 169.254.169.254 (metadata) is blocked and localhost upstreams succeed."
+	@echo "   The tests verify that 169.254.169.254 (metadata) is refused and that a hostname rebound to a blocked address is refused for prompt and resource reads."
 	@$(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_dns_pinning_live.py -v -s --tb=short \
 		|| { echo "❌ DNS pinning live tests failed!"; exit 1; }
 	@echo "✅ DNS pinning live tests passed!"
