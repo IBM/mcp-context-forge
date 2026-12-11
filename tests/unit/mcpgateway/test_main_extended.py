@@ -9377,7 +9377,7 @@ class TestRemainingCoverageGaps:
         monkeypatch.setattr(main_mod, "set_server_state", set_server_state)
         with pytest.warns(DeprecationWarning):
             assert await main_mod.toggle_server_status.__wrapped__("s1", request, True, db, user) == {"ok": True}
-        set_server_state.assert_awaited_once_with("s1", request, True, db, user)
+        set_server_state.assert_awaited_once_with(server_id="s1", request=request, activate=True, db=db, user=user)
 
         monkeypatch.setattr(main_mod, "set_tool_state", AsyncMock(return_value={"ok": True}))
         with pytest.warns(DeprecationWarning):

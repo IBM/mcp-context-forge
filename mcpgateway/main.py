@@ -4539,7 +4539,7 @@ async def toggle_server_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_server_state(server_id, request, activate, db, user)
+    return await set_server_state(server_id=server_id, request=request, activate=activate, db=db, user=user)
 
 
 @server_router.post("/{server_id}/test-handshake", response_model=GatewayHandshakeResponse)
@@ -5711,7 +5711,7 @@ async def toggle_a2a_agent_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_a2a_agent_state(agent_id, request=request, activate=activate, db=db, user=user)
+    return await set_a2a_agent_state(agent_id=agent_id, request=request, activate=activate, db=db, user=user)
 
 
 @a2a_router.delete("/{agent_id}", response_model=Dict[str, str])
@@ -7156,7 +7156,7 @@ async def toggle_tool_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_tool_state(tool_id, activate, db, user)
+    return await set_tool_state(tool_id=tool_id, activate=activate, db=db, user=user)
 
 
 #################
@@ -7277,7 +7277,7 @@ async def toggle_resource_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_resource_state(resource_id, activate, db, user)
+    return await set_resource_state(resource_id=resource_id, activate=activate, db=db, user=user)
 
 
 @resource_router.get("", response_model=Union[List[ResourceRead], CursorPaginatedResourcesResponse])
@@ -7832,7 +7832,7 @@ async def toggle_prompt_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_prompt_state(prompt_id, activate, db, user)
+    return await set_prompt_state(prompt_id=prompt_id, activate=activate, db=db, user=user)
 
 
 @prompt_router.get("", response_model=Union[List[PromptRead], CursorPaginatedPromptsResponse])
@@ -8328,7 +8328,7 @@ async def toggle_gateway_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_gateway_state(gateway_id, activate, db, user)
+    return await set_gateway_state(gateway_id=gateway_id, activate=activate, db=db, user=user)
 
 
 @gateway_router.get("", response_model=Union[List[GatewayRead], CursorPaginatedGatewaysResponse])
