@@ -1030,6 +1030,7 @@ class TestToolService:
 
         mock_scalar = Mock()
         mock_scalar.scalar_one_or_none.return_value = None
+        mock_scalar.scalars.return_value.all.return_value = []
         test_db.execute = Mock(return_value=mock_scalar)
 
         tool_read = MagicMock()
