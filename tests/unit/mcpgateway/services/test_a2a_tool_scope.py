@@ -214,3 +214,42 @@ async def test_update_relinks_the_own_tool_next_to_a_same_named_tool(service, en
 
     with Session(engine) as db:
         assert db.get(DbA2AAgent, agent_id).tool_id == own_tool_id
+
+
+def _rename_tool(db, tool_id, custom_name):
+    """Rename a tool the way ``update_tool`` does, which changes ``name`` but keeps ``original_name``."""
+    db.get(DbTool, tool_id).custom_name = custom_name
+    db.commit()
+
+
+@pytest.mark.parametrize(("team_id", "visibility"), [("team-a", "team"), (None, "private")], ids=["team", "private-no-team"])
+async def test_update_relinks_the_renamed_own_tool(service, engine, team_id, visibility):
+    """An agent that lost its tool link gets its own tool back after the tool was renamed, not a second tool."""
+    with Session(engine) as db:
+        agent_id = await _register(service, db, "Router", ALICE, team_id, visibility)
+        own_tool_id = db.get(DbA2AAgent, agent_id).tool_id
+        _rename_tool(db, own_tool_id, "my router")
+        assert db.get(DbTool, own_tool_id).name == "my-router"
+        db.get(DbA2AAgent, agent_id).tool_id = None
+        db.commit()
+
+        await service.update_agent(db, agent_id, A2AAgentUpdate(description="new"), modified_by=ALICE, user_email=ALICE, token_teams=[team_id] if team_id else None)
+
+    with Session(engine) as db:
+        assert db.get(DbA2AAgent, agent_id).tool_id == own_tool_id
+        assert [tool.id for tool in _a2a_tools(db)] == [own_tool_id]
+
+
+@pytest.mark.parametrize(("team_id", "visibility"), [("team-a", "team"), (None, "private")], ids=["team", "private-no-team"])
+async def test_renamed_plain_tool_does_not_block_the_agent(service, engine, team_id, visibility):
+    """A plain tool first named like the agent tool and then renamed no longer holds the name, so the agent gets its own tool."""
+    with Session(engine) as db:
+        plain_tool_id = await _register_plain_tool(db, "a2a_router", ALICE, team_id, visibility)
+        _rename_tool(db, plain_tool_id, "weather")
+        agent_id = await _register(service, db, "Router", ALICE, team_id, visibility)
+
+    with Session(engine) as db:
+        agent_tool_id = db.get(DbA2AAgent, agent_id).tool_id
+        assert agent_tool_id not in (None, plain_tool_id)
+        assert db.get(DbTool, agent_tool_id).name == "a2a-router"
+        assert db.get(DbTool, plain_tool_id).name == "weather"

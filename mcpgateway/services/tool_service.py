@@ -8931,6 +8931,8 @@ class ToolService(BaseService):
 
         A public agent conflicts with any public tool. A team agent conflicts with a team tool of the same team.
         The stored tool name is slugified, so ``a2a_router`` and ``a2a-router`` are the same name.
+        Only the agent's own visibility scope is checked, the same rule as ``register_tool`` and ``update_tool``:
+        a team or private agent does not conflict with a public tool of the same name.
 
         Args:
             db: Database session.
@@ -8994,15 +8996,19 @@ class ToolService(BaseService):
         stored_name = slugify(tool_name)
         # Agent names are unique per team and owner only. Look up the agent's own tool in that scope,
         # so an agent never binds to the tool, endpoint and credentials of another team or owner.
+        # original_name also finds the agent's tool after a rename of its custom_name, which changes DbTool.name.
         existing_query = select(DbTool).where(
-            DbTool.name == stored_name,  # pylint: disable=comparison-with-callable
+            or_(DbTool.name == stored_name, DbTool.original_name == tool_name),  # pylint: disable=comparison-with-callable
             DbTool.gateway_id.is_(None),
             DbTool.team_id == agent.team_id,
             DbTool.owner_email == agent.owner_email,
         )
         # The name is not unique in this scope when team_id is NULL, so several rows can match.
         scoped_tools = db.execute(existing_query).scalars().all()
-        existing_tool = next((tool for tool in scoped_tools if a2a_tool_references_agent(tool, agent.id)), None) or next(iter(scoped_tools), None)
+        own_tool = next((tool for tool in scoped_tools if a2a_tool_references_agent(tool, agent.id)), None)
+        # A renamed tool that is not this agent's only matches on original_name and no longer holds the name, so it is no conflict.
+        # Any conflicting row will do: only the generic error uses it.
+        existing_tool = own_tool or next((tool for tool in scoped_tools if tool.name == stored_name), None)
 
         if existing_tool:
             if (
