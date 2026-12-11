@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
+
 ### Security
 
 - **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).

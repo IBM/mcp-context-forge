@@ -40,8 +40,16 @@ Clients branch on `detail.error`. The check runs after authentication, so unauth
 Any authenticated user can discover the flag with `GET /auth/email/me`, which returns `features`:
 
 ```json
-{"email": "user@example.com", "features": {"a2a": false}}
+{
+  "email": "user@example.com",
+  "features": {
+    "a2a": false,
+    "query_param_auth": false
+  }
+}
 ```
+
+`features.query_param_auth` reports whether the deployment allows query parameter authentication (`INSECURE_ALLOW_QUERYPARAM_AUTH`); an allowed-host list can still reject a specific URL.
 
 The admin state, edit, and delete form routes still redirect to the A2A tab, which is hidden when A2A is off.
 
