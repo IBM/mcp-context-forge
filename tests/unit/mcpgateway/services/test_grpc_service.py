@@ -1528,18 +1528,16 @@ class TestUpdateServiceVisibilityPropagation:
         )
 
         db = MagicMock()
-        # No ``name`` change in the payload, so the name-conflict SELECT is skipped: only the
-        # initial lookup and the bulk DbTool update execute.
         db.execute.side_effect = [
             MagicMock(scalar_one_or_none=MagicMock(return_value=existing)),  # initial lookup
+            MagicMock(all=MagicMock(return_value=[])),
             MagicMock(rowcount=2),  # the bulk update DbTool
         ]
         update_payload = GrpcServiceUpdate(visibility="team", team_id="team-x", owner_email="new@example.com")
         await GrpcService().update_service(db, "svc-1", update_payload)
-        assert db.execute.call_count == 2
-        # The second call should be the bulk UPDATE on the tools table.
-        second_call_arg = db.execute.call_args_list[1].args[0]
-        rendered = str(second_call_arg).lower()
+        assert db.execute.call_count == 3
+        update_statement = db.execute.call_args_list[2].args[0]
+        rendered = str(update_statement).lower()
         assert "update" in rendered and "tools" in rendered
 
 

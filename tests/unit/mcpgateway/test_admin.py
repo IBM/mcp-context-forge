@@ -17570,6 +17570,32 @@ async def test_admin_create_grpc_service_maps_registration_result(monkeypatch, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_team, expected_status", [("team-a", 422), (None, 200)])
+async def test_admin_grpc_public_update_checks_stored_team(monkeypatch, mock_db, stored_team, expected_status):
+    """Apply the public visibility policy to the stored team within the caller's scope."""
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr(settings, "allow_public_visibility", False)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: (user["email"], ["team-a"]))
+    mgr = SimpleNamespace(get_service=AsyncMock(return_value=SimpleNamespace(team_id=stored_team)), update_service=AsyncMock(return_value={"id": "svc-1"}))
+    monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
+    request = MagicMock(spec=Request)
+    request.scope = {"root_path": ""}
+    user = {"email": "user@example.com", "db": mock_db}
+    update = GrpcServiceUpdate(visibility="public")
+    if expected_status == 422:
+        with pytest.raises(HTTPException) as excinfo:
+            await admin_update_grpc_service("svc-1", update, request, db=mock_db, user=user)
+        assert excinfo.value.status_code == 422
+        mgr.update_service.assert_not_awaited()
+    else:
+        response = await admin_update_grpc_service("svc-1", update, request, db=mock_db, user=user)
+        assert response.status_code == 200
+        mgr.update_service.assert_awaited_once()
+    mgr.get_service.assert_awaited_once_with(mock_db, "svc-1", user_email=user["email"], token_teams=["team-a"])
+
+
+@pytest.mark.asyncio
 async def test_admin_grpc_endpoints_enabled(monkeypatch, mock_db):
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)

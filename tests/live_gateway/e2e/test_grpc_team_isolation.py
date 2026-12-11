@@ -9,6 +9,7 @@ Black-box regression tests for gRPC management isolation and metadata masking.
 """
 
 # Standard
+from unittest.mock import patch
 import uuid
 
 # Third-Party
@@ -108,15 +109,16 @@ def test_disabled_grpc_rejects_management(isolated_gateway: _GatewayFixture) -> 
         _api(admin, method, path, expected=(404,), **kwargs)
 
 
-def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
-    """Keep tool execution available to a consumer without management permission."""
+@pytest.mark.parametrize("mutation", ["team", "private", "delete", "reflection"])
+def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixture, mutation: str) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Allow public tool execution and revoke cached access after management changes."""
     # Standard
     from concurrent.futures import ThreadPoolExecutor
 
     # Third-Party
     from google.protobuf import descriptor_pb2, descriptor_pool, empty_pb2
     import grpc
-    from grpc_reflection.v1alpha import reflection
+    from grpc_reflection.v1alpha import reflection, reflection_pb2_grpc
 
     # Local
     from tests.helpers.auth import make_auth_headers, make_test_jwt
@@ -139,12 +141,13 @@ def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixt
         upstream = grpc.server(executor)
         handler = grpc.unary_unary_rpc_method_handler(echo, request_deserializer=empty_message.FromString, response_serializer=empty_message.SerializeToString)
         upstream.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("isolation.Echo", {"Call": handler}),))
-        reflection.enable_server_reflection(("isolation.Echo", reflection.SERVICE_NAME), upstream)
+        reflection_service = reflection.ReflectionServicer(("isolation.Echo", reflection.SERVICE_NAME))
+        reflection_pb2_grpc.add_ServerReflectionServicer_to_server(reflection_service, upstream)
         port = upstream.add_insecure_port("127.0.0.1:0")
         upstream.start()
         try:
             with actor.client(session=True) as manager:
-                payload = _service(actor.team_id) | {"target": f"127.0.0.1:{port}", "reflection_enabled": True}
+                payload = _service(actor.team_id, visibility="public") | {"target": f"127.0.0.1:{port}", "reflection_enabled": True}
                 service = _api(manager, "POST", "/admin/grpc", json=payload)
                 assert service["method_count"] == 1
                 reflected = _api(manager, "POST", f"/admin/grpc/{service['id']}/reflect")
@@ -153,13 +156,38 @@ def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixt
                 tool = next(row for row in tools if row.get("grpcServiceId", row.get("grpc_service_id")) == service["id"])
             consumer = _Actor(isolated_gateway)
             consumer.grant(["tools.execute"], scope="global")
-            _api(actor.admin, "POST", f"/teams/{actor.team_id}/members", json={"email": consumer.email, "role": "member"})
-            token = make_test_jwt(consumer.email, teams=[actor.team_id], token_use="session", secret=actor.key, algorithm="HS256", include_email_claim=True)
+            token = make_test_jwt(consumer.email, teams=[consumer.team_id], token_use="session", secret=actor.key, algorithm="HS256", include_email_claim=True)
             with httpx.Client(base_url=actor.base_url, headers=make_auth_headers(token), timeout=30, trust_env=False) as client:
                 _api(client, "PUT", f"/admin/grpc/{service['id']}", json={}, expected=(403,))
                 called = _api(client, "POST", "/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool["name"], "arguments": {}}})
                 assert "error" not in called, called
                 assert not called["result"].get("isError"), called
+                before = len(received)
+                with actor.client(session=True) as manager:
+                    if mutation == "delete":
+                        _api(manager, "POST", f"/admin/grpc/{service['id']}/delete", expected=(204,))
+                    elif mutation == "reflection":
+                        with patch.object(reflection_service, "_service_names", (reflection.SERVICE_NAME,)):
+                            refreshed = _api(manager, "POST", f"/admin/grpc/{service['id']}/reflect")
+                        assert refreshed["method_count"] == 0
+                    else:
+                        _api(manager, "PUT", f"/admin/grpc/{service['id']}", json={"visibility": mutation})
+                denied = _api(client, "POST", "/rpc", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool["name"], "arguments": {}}})
+                assert "error" in denied or denied.get("result", {}).get("isError"), denied
+                assert len(received) == before
             assert received
         finally:
             upstream.stop(0).wait()
+
+
+@pytest.mark.parametrize("gateway_environment", [{"ALLOW_PUBLIC_VISIBILITY": "false"}], indirect=True)
+@pytest.mark.usefixtures("gateway_environment")
+def test_grpc_public_update_respects_stored_team(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Reject public visibility updates for team services when platform policy disables them."""
+    actor = _Actor(isolated_gateway)
+    actor.grant(["admin.grpc"], scope="team")
+    with actor.client(session=True) as manager:
+        service = _api(manager, "POST", "/admin/grpc", json=_service(actor.team_id))
+        _api(manager, "PUT", f"/admin/grpc/{service['id']}", json={"visibility": "public"}, expected=(422,))
+        unchanged = _api(manager, "GET", f"/admin/grpc/{service['id']}")
+        assert unchanged["visibility"] == "team"

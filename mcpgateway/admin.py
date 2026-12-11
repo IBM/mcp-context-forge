@@ -17839,9 +17839,11 @@ async def admin_update_grpc_service(
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
     with _handle_grpc_service_errors():
-        _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
         metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
         user_email, token_teams = get_scoped_resource_access_context(request, user)
+        if service.visibility == "public" and not settings.allow_public_visibility:
+            stored_service = await grpc_service_mgr.get_service(db, service_id, user_email=user_email, token_teams=token_teams)
+            _check_public_visibility_allowed(service.visibility, team_id=stored_service.team_id)
         result = await grpc_service_mgr.update_service(db, service_id, service, user_email, metadata, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
 

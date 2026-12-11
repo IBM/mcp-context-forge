@@ -66,11 +66,35 @@ _GRPC_MAX_TOTAL_DESCRIPTOR_BYTES = 8 * 1024 * 1024
 _GRPC_TOOL_NAME_MAX_LENGTH = 256
 
 
-async def _invalidate_tools_cache() -> None:
-    """Drop cached tool lists so every worker sees committed gRPC tool changes."""
+def _get_tool_cache_targets(db: Session, service_id: str) -> set[tuple[str, Optional[str]]]:
+    """Collect child tool names and virtual servers before their rows change.
+
+    Args:
+        db: Database session.
+        service_id: Parent gRPC service ID.
+
+    Returns:
+        Tool names paired with their virtual server IDs, or None for unattached tools.
+    """
+    query = select(DbTool.name, server_tool_association.c.server_id).where(DbTool.grpc_service_id == service_id)
+    query = query.outerjoin(server_tool_association, server_tool_association.c.tool_id == DbTool.id)
+    return {(row.name, row.server_id) for row in db.execute(query).all()}
+
+
+async def _invalidate_tools_cache(targets: set[tuple[str, Optional[str]]]) -> None:
+    """Invalidate cached lists and invocation payloads after committed gRPC tool changes.
+
+    Args:
+        targets: Child tool names and affected virtual server IDs.
+    """
     # First-Party
     from mcpgateway.cache.registry_cache import get_registry_cache  # pylint: disable=import-outside-toplevel
+    from mcpgateway.cache.tool_lookup_cache import tool_lookup_cache  # pylint: disable=import-outside-toplevel
 
+    for name in sorted({name for name, _server_id in targets}):
+        await tool_lookup_cache.invalidate(name)
+    for server_id in sorted({server_id for _name, server_id in targets if server_id}):
+        await tool_lookup_cache.invalidate_server(server_id)
     await get_registry_cache().invalidate_tools()
 
 
@@ -479,14 +503,16 @@ class GrpcService(BaseService):
         service.version += 1
 
         scoping_changed = {f: getattr(service, f) for f in scoping_fields if getattr(service, f) != previous_scoping[f]}
+        tool_cache_targets: set[tuple[str, Optional[str]]] = set()
         if scoping_changed:
+            tool_cache_targets = _get_tool_cache_targets(db, service.id)
             db.execute(update(DbTool).where(DbTool.grpc_service_id == service.id).values(**scoping_changed))
             logger.info("Propagated %s change(s) on gRPC service %s to child tools", sorted(scoping_changed), service.name)
 
         db.commit()
-        db.refresh(service)
         if scoping_changed:
-            await _invalidate_tools_cache()
+            await _invalidate_tools_cache(tool_cache_targets)
+        db.refresh(service)
 
         logger.info("Updated gRPC service: %s", service.name)
 
@@ -565,6 +591,7 @@ class GrpcService(BaseService):
         # Explicitly delete tool children before deleting the service
         # (mirrors gateway_service.delete_gateway pattern)
         tool_ids = [t.id for t in service.tools]
+        tool_cache_targets = _get_tool_cache_targets(db, service.id) if tool_ids else set()
         if tool_ids:
             for i in range(0, len(tool_ids), 500):
                 chunk = tool_ids[i : i + 500]
@@ -575,7 +602,7 @@ class GrpcService(BaseService):
         db.delete(service)
         db.commit()
         if tool_ids:
-            await _invalidate_tools_cache()
+            await _invalidate_tools_cache(tool_cache_targets)
 
         logger.info("Deleted gRPC service: %s (removed %d tools)", service.name, len(tool_ids))
 
@@ -798,7 +825,9 @@ class GrpcService(BaseService):
             service.reachable = True
 
             # Sync discovered methods as MCP tools
+            tool_cache_targets = _get_tool_cache_targets(db, service.id)
             self._sync_tools_from_reflection(db, service)
+            tool_cache_targets.update(_get_tool_cache_targets(db, service.id))
 
             db.commit()
 
@@ -811,7 +840,7 @@ class GrpcService(BaseService):
         finally:
             channel.close()
 
-        await _invalidate_tools_cache()
+        await _invalidate_tools_cache(tool_cache_targets)
 
     def _sync_tools_from_reflection(
         self,

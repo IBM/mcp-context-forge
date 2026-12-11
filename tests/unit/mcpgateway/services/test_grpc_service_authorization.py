@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 # First-Party
 from mcpgateway.db import Base, EmailTeam, EmailTeamMember, EmailUser
 from mcpgateway.db import GrpcService as DbGrpcService
-from mcpgateway.db import Role, UserRole
+from mcpgateway.db import Role, Server, Tool, UserRole
 from mcpgateway.schemas import GrpcServiceCreate, GrpcServiceUpdate
 from mcpgateway.services.grpc_service import GrpcService, GrpcServiceNotFoundError
 from mcpgateway.services.permission_service import PermissionService
@@ -458,3 +458,83 @@ async def test_registration_requires_verified_context(grpc_world, context):
     with pytest.raises(PermissionError):
         await service.register_service(db, body, user_email=user["email"], token_teams=["team-a"], user_context=context)
     assert db.execute(select(DbGrpcService).where(DbGrpcService.name == body.name)).scalar_one_or_none() is None
+
+
+@pytest.fixture
+async def cached_grpc_tool(grpc_world, monkeypatch):
+    """Cache a public child tool globally and under a virtual server alias."""
+    # First-Party
+    from mcpgateway.cache.tool_lookup_cache import ToolLookupCache
+
+    db, _service, user = grpc_world
+    row = db.get(DbGrpcService, _SERVICE_A)
+    row.visibility = "public"
+    tool = Tool(original_name="cache.Echo.Call", custom_name="cache.Echo.Call", input_schema={}, grpc_service_id=row.id, visibility="public", team_id=row.team_id, owner_email=user["email"])
+    server = Server(name="cache-server", tools=[tool])
+    db.add(server)
+    db.commit()
+    cache = ToolLookupCache()
+    cache._enabled = True
+    cache._l2_enabled = False
+    monkeypatch.setattr("mcpgateway.cache.tool_lookup_cache.tool_lookup_cache", cache)
+    payload = {"tool": {"id": tool.id, "visibility": "public"}}
+    await cache.set(tool.name, payload)
+    await cache.set("server-alias", payload, server_id=server.id)
+    await cache.set_negative(tool.name, "missing", "caller-scope")
+    return cache, tool.name, tool.id, server.id
+
+
+@pytest.mark.parametrize("operation", ["team", "private", "delete", "reflection"])
+async def test_grpc_mutation_invalidates_invocation_caches(grpc_world, cached_grpc_tool, operation):
+    """Remove global, aliased, and negative lookups after child tools change."""
+    db, service, user = grpc_world
+    cache, name, tool_id, server_id = cached_grpc_tool
+    kwargs = {"user_email": user["email"], "token_teams": ["team-a"], "user_context": user}
+    assert await cache.get(name) is not None
+    assert await cache.get("server-alias", server_id=server_id) is not None
+    if operation in ("team", "private"):
+        await service.update_service(db, _SERVICE_A, GrpcServiceUpdate(visibility=operation), **kwargs)
+        assert db.get(Tool, tool_id).visibility == operation
+    elif operation == "delete":
+        await service.delete_service(db, _SERVICE_A, **kwargs)
+    else:
+        pytest.importorskip("grpc")
+        pytest.importorskip("grpc_reflection")
+        with patch("mcpgateway.services.grpc_service.grpc.insecure_channel"), patch("mcpgateway.services.grpc_service.reflection_pb2_grpc.ServerReflectionStub") as stub:
+            stub.return_value.ServerReflectionInfo.return_value = iter([])
+            await service.reflect_service(db, _SERVICE_A, **kwargs)
+        assert db.get(Tool, tool_id) is None
+    assert await cache.get(name) is None
+    assert await cache.get("server-alias", server_id=server_id) is None
+    assert await cache.get_negative(name, "caller-scope") is None
+
+
+async def test_failed_grpc_commit_preserves_invocation_cache(grpc_world, cached_grpc_tool):
+    """Keep cached payloads when the visibility transaction fails."""
+    db, service, user = grpc_world
+    cache, name, _tool_id, server_id = cached_grpc_tool
+    with patch.object(db, "commit", side_effect=RuntimeError("commit failed")):
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await service.update_service(db, _SERVICE_A, GrpcServiceUpdate(visibility="private"), user_email=user["email"], token_teams=["team-a"], user_context=user)
+    db.rollback()
+    assert await cache.get(name) is not None
+    assert await cache.get("server-alias", server_id=server_id) is not None
+
+
+async def test_reflection_clears_negative_cache_for_new_tool(grpc_world, cached_grpc_tool):
+    """Allow newly reflected tools to replace previously cached missing results."""
+    pytest.importorskip("grpc")
+    pytest.importorskip("grpc_reflection")
+    db, service, user = grpc_world
+    cache, _name, _tool_id, _server_id = cached_grpc_tool
+    new_tool = Tool(original_name="new-call", custom_name="new-call", input_schema={}, grpc_service_id=_SERVICE_A, visibility="public")
+    await cache.set_negative("new-call", "missing", "caller-scope")
+    with (
+        patch("mcpgateway.services.grpc_service.grpc.insecure_channel"),
+        patch("mcpgateway.services.grpc_service.reflection_pb2_grpc.ServerReflectionStub") as stub,
+        patch.object(service, "_sync_tools_from_reflection", side_effect=lambda _db, _service: db.add(new_tool)),
+    ):
+        stub.return_value.ServerReflectionInfo.return_value = iter([])
+        await service.reflect_service(db, _SERVICE_A, user_email=user["email"], token_teams=["team-a"], user_context=user)
+    assert new_tool.name == "new-call"
+    assert await cache.get_negative("new-call", "caller-scope") is None
