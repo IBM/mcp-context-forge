@@ -21,7 +21,8 @@ import asyncio
 import base64
 import binascii
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
@@ -213,9 +214,9 @@ from mcpgateway.services.gateway_service import (
     GatewayToolNameConflictError,
     test_gateway_connectivity,
 )
-from mcpgateway.services.import_service import ConflictStrategy, ImportConflictError
+from mcpgateway.services.import_service import ConflictStrategy, import_service, ImportConflictError
 from mcpgateway.services.import_service import ImportError as ImportServiceError
-from mcpgateway.services.import_service import import_service, ImportValidationError, REKEY_SECRET_REMOVED
+from mcpgateway.services.import_service import ImportValidationError, REKEY_SECRET_REMOVED
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.observability_service import ensure_timezone_aware
 from mcpgateway.services.openapi_service import fetch_and_extract_schemas
@@ -234,6 +235,7 @@ from mcpgateway.services.token_catalog_service import TokenCatalogService
 from mcpgateway.services.tool_service import ToolError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolService, ToolValidationError
 from mcpgateway.utils.create_jwt_token import create_jwt_token, get_jwt_token
 from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationError, safe_error_detail, sanitize_validation_error_for_log, unexpected_error_detail
+from mcpgateway.utils.grpc_validation import GrpcServiceValidationError
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.metadata_capture import MetadataCapture
 from mcpgateway.utils.oauth_resource import parse_oauth_resource_form
@@ -4773,11 +4775,13 @@ async def admin_ui(
     grpc_services = []
     try:
         if "grpc-services" not in hidden_sections and GRPC_AVAILABLE and grpc_service_mgr and settings.mcpgateway_grpc_enabled:
-            grpc_services_raw = await grpc_service_mgr.list_services(
+            grpc_user_email, grpc_token_teams = get_scoped_resource_access_context(request, user)
+            grpc_services_raw, _ = await grpc_service_mgr.list_services(
                 db,
                 include_inactive=include_inactive,
-                user_email=user_email,
+                user_email=grpc_user_email,
                 team_id=selected_team_id,
+                token_teams=grpc_token_teams,
             )
             grpc_services = [service.model_dump(by_alias=True) for service in grpc_services_raw]
             grpc_services = _to_dict_and_filter(grpc_services) if isinstance(grpc_services, (list, tuple)) else grpc_services
@@ -17659,9 +17663,35 @@ async def admin_test_a2a_agent(
 # gRPC Service Management Endpoints
 
 
+@contextmanager
+def _handle_grpc_service_errors() -> Iterator[None]:
+    """Map gRPC service errors to safe, consistent HTTP responses.
+
+    Yields:
+        The protected route operation.
+
+    Raises:
+        HTTPException: The public status and detail for a service error.
+    """
+    try:
+        yield
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    except GrpcServiceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GrpcServiceNameConflictError as exc:
+        raise HTTPException(status_code=409, detail="gRPC service name is already in use") from exc
+    except GrpcServiceValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GrpcServiceError as exc:
+        LOGGER.error("gRPC service error: %s", exc)
+        raise HTTPException(status_code=500, detail="gRPC service error") from exc
+
+
 @admin_router.get("/grpc", response_model=PaginatedResponse)
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_list_grpc_services(
+    request: Request,
     page: int = Query(1, ge=1, description="Page number (1-indexed)"),
     per_page: int = Query(settings.pagination_default_page_size, ge=1, le=settings.pagination_max_page_size, description="Items per page"),
     include_inactive: bool = False,
@@ -17676,6 +17706,7 @@ async def admin_list_grpc_services(
     Uses offset-based (page/per_page) pagination.
 
     Args:
+        request: Incoming request context.
         page: Page number (1-indexed) for offset pagination
         per_page: Number of items per page
         include_inactive: Whether to include inactive services in the results
@@ -17695,17 +17726,19 @@ async def admin_list_grpc_services(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    user_email = get_user_email(user)
+    user_email, token_teams = get_scoped_resource_access_context(request, user)
 
     # Call grpc_service_mgr.list_services with page-based pagination
-    paginated_result = await grpc_service_mgr.list_services(
-        db=db,
-        include_inactive=include_inactive,
-        page=page,
-        per_page=per_page,
-        user_email=user_email,
-        team_id=team_id,
-    )
+    with _handle_grpc_service_errors():
+        paginated_result = await grpc_service_mgr.list_services(
+            db=db,
+            include_inactive=include_inactive,
+            page=page,
+            per_page=per_page,
+            user_email=user_email,
+            team_id=team_id,
+            token_teams=token_teams,
+        )
 
     # Return standardized paginated response
     return {
@@ -17716,7 +17749,7 @@ async def admin_list_grpc_services(
 
 
 @admin_router.post("/grpc")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_create_grpc_service(
     service: GrpcServiceCreate,
     request: Request,
@@ -17735,31 +17768,24 @@ async def admin_create_grpc_service(
         Created gRPC service
 
     Raises:
-        HTTPException: If gRPC support is disabled or creation fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 when disabled, 409 for a name conflict, or 500 for runtime failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
+    with _handle_grpc_service_errors():
         _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
         metadata = MetadataCapture.extract_creation_metadata(request, user)
-        user_email = get_user_email(user)
-        requested_team_id = getattr(service, "team_id", None)
-        if requested_team_id and await TeamManagementService(db).verify_team_for_user(user_email, requested_team_id) != requested_team_id:
-            raise HTTPException(status_code=403, detail="Access issue: the caller is not a member of the requested team.")
-        result = await grpc_service_mgr.register_service(db, service, user_email, metadata)
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.register_service(db, service, user_email, metadata, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result), status_code=201)
-    except GrpcServiceNameConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.get("/grpc/{service_id}", response_model=GrpcServiceRead)
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_get_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
 ):
@@ -17767,6 +17793,7 @@ async def admin_get_grpc_service(
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17779,15 +17806,13 @@ async def admin_get_grpc_service(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        user_email = get_user_email(user)
-        return await grpc_service_mgr.get_service(db, service_id, user_email)
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        return await grpc_service_mgr.get_service(db, service_id, user_email=user_email, token_teams=token_teams)
 
 
 @admin_router.put("/grpc/{service_id}")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_update_grpc_service(
     service_id: str,
     service: GrpcServiceUpdate,
@@ -17808,38 +17833,35 @@ async def admin_update_grpc_service(
         Updated gRPC service
 
     Raises:
-        HTTPException: If gRPC support is disabled or update fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 for a hidden service, 409 for a conflict, or 500 for runtime failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
+    with _handle_grpc_service_errors():
         metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
-        user_email = get_user_email(user)
-        result = await grpc_service_mgr.update_service(db, service_id, service, user_email, metadata)
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        if service.visibility == "public" and not settings.allow_public_visibility:
+            stored_service = await grpc_service_mgr.get_service(db, service_id, user_email=user_email, token_teams=token_teams)
+            _check_public_visibility_allowed(service.visibility, team_id=stored_service.team_id)
+        result = await grpc_service_mgr.update_service(db, service_id, service, user_email, metadata, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except GrpcServiceNameConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.post("/grpc/{service_id}/state")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_set_grpc_service_state(
     service_id: str,
+    request: Request,
     activate: Optional[bool] = Query(None, description="Set enabled state. If not provided, inverts current state."),
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Set a gRPC service's enabled state.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         activate: If provided, sets enabled to this value. If None, inverts current state (legacy behavior).
         db: Database session
         user: Authenticated user
@@ -17853,28 +17875,25 @@ async def admin_set_grpc_service_state(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        if activate is None:
-            # Legacy toggle behavior - invert current state
-            service = await grpc_service_mgr.get_service(db, service_id)
-            activate = not service.enabled
-        result = await grpc_service_mgr.set_service_state(db, service_id, activate)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.set_service_state(db, service_id, activate, user_email=user_email, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.post("/grpc/{service_id}/delete")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_delete_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Delete a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17887,24 +17906,25 @@ async def admin_delete_grpc_service(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        await grpc_service_mgr.delete_service(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        await grpc_service_mgr.delete_service(db, service_id, user_email=user_email, token_teams=token_teams, user_context=user)
         return Response(status_code=204)
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.post("/grpc/{service_id}/reflect")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_reflect_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Trigger re-reflection on a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17912,32 +17932,30 @@ async def admin_reflect_grpc_service(
         Updated gRPC service with reflection results
 
     Raises:
-        HTTPException: If gRPC support is disabled or reflection fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 for a hidden service, or 500 for reflection failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        result = await grpc_service_mgr.reflect_service(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.reflect_service(db, service_id, user_email=user_email, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.get("/grpc/{service_id}/methods")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_get_grpc_methods(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Get methods for a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17950,11 +17968,10 @@ async def admin_get_grpc_methods(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        methods = await grpc_service_mgr.get_service_methods(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        methods = await grpc_service_mgr.get_service_methods(db, service_id, user_email=user_email, token_teams=token_teams)
         return ORJSONResponse(content={"methods": methods})
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.get("/sections/resources")

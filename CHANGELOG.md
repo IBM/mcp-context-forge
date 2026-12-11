@@ -33,6 +33,13 @@
   If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
   During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
 
+### Changed
+
+- **gRPC management configuration** - Team-less registrations require a global or personal `admin.grpc` grant.
+  Metadata responses mask every value with `MASKED_AUTH_VALUE`. Ownership comes from the authenticated caller.
+  Configuration errors return 400. Runtime failures retain a generic 500. Conflicts return a generic 409.
+  See [gRPC management](docs/docs/using/grpc-services.md#team-management).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
