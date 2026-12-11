@@ -529,6 +529,22 @@ async def test_check_resource_ownership_no_team_admin_flag(svc):
     assert result is False
 
 
+@pytest.mark.asyncio
+async def test_check_resource_ownership_platform_admin_private_denied(svc):
+    """Platform admin cannot modify/delete another user's private resource."""
+    resource = SimpleNamespace(visibility="private", owner_email="owner@test.com", team_id="team-1")
+    with patch.object(svc, "_is_user_admin", return_value=True):
+        assert await svc.check_resource_ownership("admin@test.com", resource) is False
+
+
+@pytest.mark.asyncio
+async def test_check_resource_ownership_platform_admin_own_private_allowed(svc):
+    """Platform admin can access their own private resource."""
+    resource = SimpleNamespace(visibility="private", owner_email="admin@test.com", team_id="team-1")
+    with patch.object(svc, "_is_user_admin", return_value=True):
+        assert await svc.check_resource_ownership("admin@test.com", resource) is True
+
+
 # ---------- check_admin_permission ----------
 
 

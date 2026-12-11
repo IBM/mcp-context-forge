@@ -480,18 +480,30 @@ class PermissionService:
             >>> asyncio.iscoroutinefunction(service.check_resource_ownership)
             True
         """
-        # Check if user is platform admin (bypass ownership checks)
+        visibility = getattr(resource, "visibility", None)
+        owner_email = getattr(resource, "owner_email", None)
+
+        normalized_user = user_email.strip().lower() if isinstance(user_email, str) else ""
+        normalized_owner = owner_email.strip().lower() if isinstance(owner_email, str) else ""
+
+        # Private resources are accessible only to their owners,
+        # including when the requester is a platform admin.
+        if visibility == "private":
+            return bool(normalized_owner and normalized_user and normalized_owner == normalized_user)
+
+        # Platform admins bypass ownership checks for non-private resources.
         if await self._is_user_admin(user_email):
             return True
 
-        # Check direct ownership
-        if hasattr(resource, "owner_email") and resource.owner_email == user_email:
+        # Check direct ownership.
+        if normalized_owner and normalized_user and normalized_owner == normalized_user:
             return True
 
-        # Check team admin permission for team resources
-        if allow_team_admin and hasattr(resource, "visibility") and resource.visibility == "team":
-            if hasattr(resource, "team_id") and resource.team_id:
-                user_role = await self._get_user_team_role(user_email, resource.team_id)
+        # Check team admin permission for team resources.
+        if allow_team_admin and visibility == "team":
+            team_id = getattr(resource, "team_id", None)
+            if team_id:
+                user_role = await self._get_user_team_role(user_email, team_id)
                 if user_role == "owner":
                     return True
 
