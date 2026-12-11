@@ -86,21 +86,49 @@ class A2ATaskCleanupService:
         if not self.enabled:
             logger.info("A2A task cleanup disabled: both retention windows are 0")
             return
-        if self._task is None or self._task.done():
-            self._shutdown_event.clear()
-            self._task = asyncio.create_task(self._loop())
-            logger.info("A2A task cleanup started (task retention %sd, event retention %sd, every %sh)", self.task_retention_days, self.event_retention_days, self.interval_hours)
+        if self._runs_on_current_loop():
+            return
+        self._discard_task_of_another_loop()
+        self._shutdown_event = asyncio.Event()
+        self._task = asyncio.create_task(self._loop())
+        logger.info("A2A task cleanup started (task retention %sd, event retention %sd, every %sh)", self.task_retention_days, self.event_retention_days, self.interval_hours)
 
     async def shutdown(self) -> None:
         """Stop the background loop."""
-        self._shutdown_event.set()
-        if self._task:
-            self._task.cancel()
+        task = self._task
+        if task is not None and not self._runs_on_current_loop():
+            self._discard_task_of_another_loop()
+            task = None
+        self._task = None
+        if task is not None:
+            self._shutdown_event.set()
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
         logger.info("A2A task cleanup stopped")
+
+    def _runs_on_current_loop(self) -> bool:
+        """Return True when the background task is alive on the running event loop.
+
+        Returns:
+            Whether a started, unfinished task belongs to the running loop.
+        """
+        return self._task is not None and not self._task.done() and self._task.get_loop() is asyncio.get_running_loop()
+
+    def _discard_task_of_another_loop(self) -> None:
+        """Forget a task from a finished or closed event loop.
+
+        The service is a process-wide singleton. A new event loop, for example in a test or after a
+        lifespan restart, must not wait on a task that can never run again.
+        """
+        if self._task is not None and not self._task.done():
+            try:
+                self._task.cancel()
+            except RuntimeError:  # the task's loop is closed
+                pass
+        self._task = None
 
     async def _loop(self) -> None:
         """Run a cleanup pass at each interval, on the primary worker only."""

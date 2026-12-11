@@ -7,6 +7,7 @@ Tests for the A2A task and event retention service (issue #7797).
 """
 
 # Standard
+import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
@@ -266,9 +267,56 @@ async def test_start_and_shutdown_run_and_stop_the_loop(make_service):
     """An enabled service starts one background task and stops it."""
     service = make_service()
     await service.start()
-    assert service._task is not None and not service._task.done()  # pylint: disable=protected-access
+    task = service._task  # pylint: disable=protected-access
+    assert task is not None and not task.done()
     await service.shutdown()
-    assert service._task.done()  # pylint: disable=protected-access
+    assert task.done()
+    assert service._task is None  # pylint: disable=protected-access
+
+
+def _run_on_new_loop(coroutine):
+    """Run ``coroutine`` on a new event loop and close the loop without cancelling its tasks."""
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coroutine)
+    finally:
+        loop.close()
+
+
+def test_a_new_event_loop_replaces_a_task_left_by_a_closed_loop(make_service):
+    """The service is a singleton. A loop that closes with the task pending must not block the next loop."""
+    service = make_service()
+
+    async def start_and_leave():
+        await service.start()
+        await asyncio.sleep(0)
+
+    async def restart_and_stop():
+        stale = service._task  # pylint: disable=protected-access
+        await service.start()
+        fresh = service._task  # pylint: disable=protected-access
+        await asyncio.wait_for(service.shutdown(), timeout=5)
+        return stale, fresh
+
+    _run_on_new_loop(start_and_leave())
+    stale, fresh = _run_on_new_loop(restart_and_stop())
+
+    assert fresh is not stale
+    assert fresh.done()
+
+
+def test_shutdown_on_a_new_event_loop_ignores_a_task_left_by_a_closed_loop(make_service):
+    """A shutdown without a start on the new loop does not wait on, or raise for, the old loop's task."""
+    service = make_service()
+
+    async def start_and_leave():
+        await service.start()
+        await asyncio.sleep(0)
+
+    _run_on_new_loop(start_and_leave())
+    _run_on_new_loop(asyncio.wait_for(service.shutdown(), timeout=5))
+
+    assert service._task is None  # pylint: disable=protected-access
 
 
 def test_get_service_returns_a_singleton():
