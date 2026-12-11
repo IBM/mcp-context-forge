@@ -7929,6 +7929,58 @@ class A2ATaskRead(BaseModel):
     completed_at: Optional[datetime] = None
 
 
+A2ATaskSeverity = Literal["success", "info", "warning", "error"]
+
+
+class A2ATaskStatus(BaseModel):
+    """Status of an A2A task in the v1 wire format.
+
+    ``timestamp`` holds the time of the last state change.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    state: str
+    message: Optional[Dict[str, Any]] = None
+    timestamp: Optional[datetime] = None
+
+
+class A2ATaskResponseMetadata(BaseModel):
+    """Gateway metadata on an A2A task in the v1 wire format.
+
+    ``severity`` follows the app status vocabulary. ``completedAt`` is absent until the task reaches a terminal state.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    severity: A2ATaskSeverity
+    createdAt: Optional[datetime] = None
+    completedAt: Optional[datetime] = None
+
+
+class A2ATaskResponse(BaseModel):
+    """A2A task in the v1 wire format, as the task routes return it.
+
+    ``history`` and ``artifacts`` appear on a single task read and not on a list summary.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    contextId: Optional[str] = None
+    status: A2ATaskStatus
+    metadata: A2ATaskResponseMetadata
+    history: Optional[List[Any]] = None
+    artifacts: Optional[List[Any]] = None
+
+
+class A2ATaskListResponse(BaseModel):
+    """Page of A2A task summaries. An empty ``nextPageToken`` marks the last page."""
+
+    tasks: List[A2ATaskResponse]
+    nextPageToken: str = ""
+
+
 class A2ATaskUpdate(BaseModel):
     """Schema for updating A2A task state.
 
@@ -8062,6 +8114,18 @@ class A2APushNotificationConfigRead(BaseModel):
     enabled: bool
     created_at: datetime
     updated_at: datetime
+
+
+class A2APushNotificationConfigListResponse(BaseModel):
+    """List of push notification configs for a task."""
+
+    configs: List[A2APushNotificationConfigRead]
+
+
+class A2APushNotificationConfigDeleteResponse(BaseModel):
+    """Result of deleting a push notification config."""
+
+    deleted: bool
 
 
 class A2ATaskEventCreate(BaseModel):

@@ -4125,6 +4125,38 @@ class TestA2ATaskWireAndUpsert:
 
         assert result["status"]["message"]["parts"][0]["text"] == "boom"
 
+    def test_task_to_wire_emits_times_and_severity(self, service):
+        """The wire task carries the state time, the creation and completion times, and the severity."""
+        created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        updated = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        done = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="completed", latest_message=None, last_error=None, payload=None, created_at=created, updated_at=updated, completed_at=done)
+
+        result = service._task_to_wire(task)
+
+        assert result["status"]["timestamp"] == updated.isoformat()
+        assert result["metadata"] == {"severity": "success", "createdAt": created.isoformat(), "completedAt": done.isoformat()}
+
+    def test_task_to_wire_marks_naive_times_as_utc(self, service):
+        """A naive database datetime is emitted as UTC."""
+        naive = datetime(2026, 1, 1, 12, 0, 0)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, created_at=naive, updated_at=naive, completed_at=None)
+
+        result = service._task_to_wire(task)
+
+        assert result["status"]["timestamp"] == "2026-01-01T12:00:00+00:00"
+        assert result["metadata"]["createdAt"] == "2026-01-01T12:00:00+00:00"
+
+    def test_task_to_wire_omits_completed_at_for_non_terminal_task(self, service):
+        """A task that is not terminal has no completion time."""
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="input-required", latest_message=None, last_error=None, payload=None, created_at=now, updated_at=now, completed_at=None)
+
+        result = service._task_to_wire(task, include_details=False)
+
+        assert "completedAt" not in result["metadata"]
+        assert result["metadata"]["severity"] == "warning"
+
     def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
         mock_query = MagicMock()
         mock_query.filter.return_value = mock_query
@@ -6189,7 +6221,7 @@ class TestListTasks:
         with patch.object(service, "_visible_agent_ids", return_value=["agent-1"]):
             result = service.list_tasks(mock_db, user_email="user@test.com", token_teams=["team-a"])
 
-        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}}]
+        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}, "metadata": {"severity": "success"}}]
 
     def test_state_filter_applied(self, service, mock_db):
         """State parameter adds a filter clause."""

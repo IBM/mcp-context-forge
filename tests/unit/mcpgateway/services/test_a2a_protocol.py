@@ -31,6 +31,7 @@ from mcpgateway.services.a2a_protocol import (
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
+    task_state_severity,
 )
 
 # ── is_v1_a2a_protocol ──────────────────────────────────────────────────────
@@ -1177,3 +1178,28 @@ def test_jsonrpc_error_message_shapes(response, expected):
     """Only a valid JSON-RPC 2.0 error member produces a message."""
     message = jsonrpc_error_message(response)
     assert message == expected
+
+
+class TestTaskStateSeverity:
+    """The one map from A2A task state to app status severity."""
+
+    @pytest.mark.parametrize(
+        ("state", "severity"),
+        [
+            ("completed", "success"),
+            ("failed", "error"),
+            ("rejected", "error"),
+            ("input-required", "warning"),
+            ("auth-required", "warning"),
+            ("submitted", "info"),
+            ("working", "info"),
+            ("canceled", "info"),
+            ("TASK_STATE_INPUT_REQUIRED", "warning"),
+            ("cancelled", "info"),
+            ("unknown-state", "info"),
+            (None, "info"),
+        ],
+    )
+    def test_maps_state(self, state, severity):
+        """Each task state maps to its severity."""
+        assert task_state_severity(state) == severity

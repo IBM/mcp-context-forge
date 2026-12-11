@@ -74,6 +74,7 @@ from mcpgateway.services.a2a_protocol import (
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
+    task_state_severity,
 )
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
@@ -811,6 +812,11 @@ def _build_security_scheme(agent: DbA2AAgent) -> tuple[Optional[Dict[str, Any]],
     # repeated "list" field), verified against the installed a2a SDK's own
     # MessageToDict output — not {"list": []}.
     return {scheme_name: scheme}, [{"schemes": {scheme_name: {}}}]
+
+
+def _utc_isoformat(value: datetime) -> str:
+    """Return an ISO 8601 string in UTC. SQLite returns naive values, which the gateway stores in UTC."""
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
 
 class A2AAgentService(BaseService):
@@ -4826,12 +4832,24 @@ class A2AAgentService(BaseService):
         The wire format uses ``id`` (not ``task_id``), ``status.state``
         (not a top-level ``state``), and optional ``history``/``artifacts``.
         ``include_details=False`` omits ``history`` and ``artifacts``.
+        ``status.timestamp`` holds the state change time. ``metadata`` holds the
+        ``severity``, ``createdAt`` and, for a terminal task, ``completedAt``.
         """
         wire: Dict[str, Any] = {
             "id": task.task_id,
             "contextId": task.context_id,
             "status": {"state": task.state},
+            "metadata": {"severity": task_state_severity(task.state)},
         }
+        updated_at = getattr(task, "updated_at", None)
+        if isinstance(updated_at, datetime):
+            wire["status"]["timestamp"] = _utc_isoformat(updated_at)
+        created_at = getattr(task, "created_at", None)
+        if isinstance(created_at, datetime):
+            wire["metadata"]["createdAt"] = _utc_isoformat(created_at)
+        completed_at = getattr(task, "completed_at", None)
+        if isinstance(completed_at, datetime) and is_terminal_task_state(task.state):
+            wire["metadata"]["completedAt"] = _utc_isoformat(completed_at)
         if task.latest_message:
             wire["status"]["message"] = task.latest_message
         if task.last_error and task.state == "failed":
