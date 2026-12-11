@@ -3696,8 +3696,9 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
         return ORJSONResponse(content={"message": f"Missing required field: {e}", "success": False}, status_code=422)
     try:
         user_email = get_user_email(user)
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        team_id = await team_service.verify_team_for_user_strict(user_email, team_id, token_teams)
 
         # Extract metadata for server creation
         creation_metadata = MetadataCapture.extract_creation_metadata(request, user)
@@ -3713,6 +3714,7 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
             created_user_agent=creation_metadata["created_user_agent"],
             team_id=team_id_cast,
             visibility=visibility,
+            token_teams=token_teams,
             oauth_authorized=oauth_authorized,
         )
         return ORJSONResponse(
@@ -3731,6 +3733,9 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except IntegrityError as ex:
         return ORJSONResponse(content=ErrorFormatter.format_database_error(ex), status_code=409)
+    except PermissionError as ex:
+        LOGGER.info(f"PermissionError in admin_add_server: {ex}")
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
     except Exception as ex:
         LOGGER.exception(f"Unexpected error in admin_add_server: {ex}")
         return ORJSONResponse(content={"message": "An unexpected error occurred. Please try again or contact support.", "success": False}, status_code=500)
@@ -3832,7 +3837,8 @@ async def admin_edit_server(
                 team_id = existing_team
 
         team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
+        team_id = await team_service.verify_team_for_user_strict(user_email, team_id, token_teams)
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
 
@@ -3909,6 +3915,7 @@ async def admin_edit_server(
             modified_from_ip=mod_metadata["modified_from_ip"],
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
+            token_teams=token_teams,
             oauth_authorized=oauth_authorized,
         )
 
@@ -12786,8 +12793,14 @@ async def admin_add_tool(
             request_type = "GET"
 
     user_email = get_user_email(user)
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     # Parse tags from comma-separated string
     tags_str = str(form.get("tags", ""))
     tags: list[str] = [tag.strip() for tag in tags_str.split(",") if tag.strip()] if tags_str else []
@@ -12958,8 +12971,14 @@ async def admin_edit_tool(
 
     user_email = get_user_email(user)
     LOGGER.info(f"before Verifying team for user {user_email} with team_id {team_id}")
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     headers_raw2 = form.get("headers")
     input_schema_raw2 = form.get("input_schema")
@@ -13543,9 +13562,15 @@ async def admin_add_gateway(
         return ORJSONResponse(content={"success": False, "message": message, "reason_code": reason_code}, status_code=500)
 
     user_email = get_user_email(user)
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
 
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     try:
         _require_token_exchange_client_secret(gateway.oauth_config)
@@ -13554,7 +13579,6 @@ async def admin_add_gateway(
         metadata = MetadataCapture.extract_creation_metadata(request, user)
 
         team_id_cast = typing_cast(Optional[str], team_id)
-        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.register_gateway(
             db,
             gateway,
@@ -13600,11 +13624,7 @@ async def admin_add_gateway(
     except GatewayConnectionError as ex:
         LOGGER.warning("Gateway registration rejected: reason_code=%s", getattr(ex, "reason_code", "gateway_connection_failed"))
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=502)
-    except GatewayDuplicateConflictError as ex:
-        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
-    except GatewayNameConflictError as ex:
-        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
-    except GatewayToolNameConflictError as ex:
+    except (GatewayDuplicateConflictError, GatewayNameConflictError, GatewayToolNameConflictError) as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
     except RuntimeError as ex:
         LOGGER.exception("Unexpected error in admin_add_gateway")
@@ -13705,8 +13725,14 @@ async def admin_update_gateway_rest(
             if isinstance(existing_team, str) and existing_team:
                 team_id = existing_team
 
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        try:
+            team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+        except PermissionError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+        except PublicValidationError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
         # Set team_id (but not owner_email, which was preserved above)
         data["team_id"] = team_id
@@ -13715,7 +13741,6 @@ async def admin_update_gateway_rest(
         gateway = GatewayUpdate(**data)
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
-        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -13974,8 +13999,14 @@ async def admin_edit_gateway(
                 oauth_config = _merge_token_exchange_edit(oauth_config, existing_oauth, form)
                 _require_token_exchange_client_secret(oauth_config, existing_oauth)
 
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        try:
+            team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+        except PermissionError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+        except PublicValidationError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
         # Auto-detect OAuth: if oauth_config is present and auth_type not explicitly set, use "oauth"
         auth_type_from_form = str(form.get("auth_type", ""))
@@ -14016,7 +14047,6 @@ async def admin_edit_gateway(
         )
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
-        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -14257,8 +14287,14 @@ async def admin_add_resource(request: Request, db: Session = Depends(get_db), us
     visibility = str(form.get("visibility", "public"))
     _check_public_visibility_allowed(visibility, team_id=team_id)
     user_email = get_user_email(user)
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     try:
         # Handle template field: convert empty string to None for optional field
@@ -14402,8 +14438,14 @@ async def admin_edit_resource(
         if isinstance(existing_team, str) and existing_team:
             team_id = existing_team
 
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     # Parse tags from comma-separated string
     tags_str = str(form.get("tags", ""))
@@ -14663,8 +14705,14 @@ async def admin_add_prompt(request: Request, db: Session = Depends(get_db), user
     visibility = str(form.get("visibility", "private"))
     _check_public_visibility_allowed(visibility, team_id=team_id)
     user_email = get_user_email(user)
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     # Parse tags from comma-separated string
     tags_str = str(form.get("tags", ""))
@@ -14802,8 +14850,14 @@ async def admin_edit_prompt(
         if isinstance(existing_team, str) and existing_team:
             team_id = existing_team
 
+    _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     team_service = TeamManagementService(db)
-    team_id = await team_service.verify_team_for_user(user_email, team_id)
+    try:
+        team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
     # Parse tags from comma-separated string
     tags_str = str(form.get("tags", ""))
@@ -17097,9 +17151,19 @@ async def admin_add_a2a_agent(
         user_email = scoped_email or get_user_email(user)
         requested_team_id = team_id or getattr(request.state, "team_id", None)
         requested_team_id = requested_team_id if isinstance(requested_team_id, str) else None
-        team_id = requested_team_id
-        if team_id is None and token_teams != []:
-            team_id = await TeamManagementService(db).verify_team_for_user(user_email) or None
+        team_service = TeamManagementService(db)
+        try:
+            verified_team = await team_service.verify_team_for_user(user_email, requested_team_id, token_teams)
+        except PermissionError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+        except PublicValidationError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
+        if requested_team_id is not None:
+            # A named team stands as requested; require_a2a_registration_scope() authorizes it below.
+            team_id = requested_team_id
+        else:
+            # Public-only tokens never fall back to a team assignment.
+            team_id = None if token_teams == [] else (verified_team or None)
 
         # Process tags
         ts_val = form.get("tags", "")
@@ -17383,8 +17447,14 @@ async def admin_edit_a2a_agent(
             if isinstance(existing_team, str) and existing_team:
                 team_id = existing_team
 
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        try:
+            team_id = await team_service.verify_team_for_user(user_email, team_id, token_teams)
+        except PermissionError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+        except PublicValidationError as ex:
+            return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
 
         # Extract UAID generation fields - allow adding UAID to agents that don't have one
         # UAID is immutable: once generated, it cannot be changed
@@ -17744,9 +17814,17 @@ async def admin_create_grpc_service(
         _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
         metadata = MetadataCapture.extract_creation_metadata(request, user)
         user_email = get_user_email(user)
+        _scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         requested_team_id = getattr(service, "team_id", None)
-        if requested_team_id and await TeamManagementService(db).verify_team_for_user(user_email, requested_team_id) != requested_team_id:
-            raise HTTPException(status_code=403, detail="Access issue: the caller is not a member of the requested team.")
+        if requested_team_id:
+            try:
+                verified_team_id = await TeamManagementService(db).verify_team_for_user(user_email, requested_team_id, token_teams)
+            except PermissionError:
+                raise HTTPException(status_code=403, detail="Access issue: the caller is not a member of the requested team.")
+            except PublicValidationError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if verified_team_id != requested_team_id:
+                raise HTTPException(status_code=403, detail="Access issue: the caller is not a member of the requested team.")
         result = await grpc_service_mgr.register_service(db, service, user_email, metadata)
         return ORJSONResponse(content=jsonable_encoder(result), status_code=201)
     except GrpcServiceNameConflictError as e:
