@@ -78,8 +78,7 @@ async def test_item_from_another_team_is_denied(_kind, require_visible):
     with pytest.raises(ServerError) as exc:
         await require_visible(_db_returning(item), [T1], "user@example.com", ["team-a"])
 
-    assert "do not exist" in str(exc.value)
-    assert T1 in str(exc.value)
+    assert str(exc.value) == f"{_kind.capitalize()}s with ids {[T1]} do not exist."
 
 
 @pytest.mark.asyncio
@@ -127,8 +126,7 @@ async def test_unknown_id_is_denied(_kind, require_visible):
     with pytest.raises(ServerError) as exc:
         await require_visible(_db_returning(), [T1], "user@example.com", ["team-a"])
 
-    assert "do not exist" in str(exc.value)
-    assert T1 in str(exc.value)
+    assert str(exc.value) == f"{_kind.capitalize()}s with ids {[T1]} do not exist."
 
 
 @pytest.mark.asyncio
@@ -193,6 +191,28 @@ async def test_authenticated_admin_can_attach_team_item(kind, require_visible):
     """An authenticated admin with unrestricted token scope can attach a team item."""
     with patch(f"mcpgateway.services.{kind}_service.is_user_admin", return_value=True):
         await require_visible(_db_returning(_scoped_item(T1, "team", "team-a")), [T1], "admin@example.com", None)
+
+
+@pytest.mark.asyncio
+async def test_non_admin_unscoped_token_uses_db_team_membership():
+    """With token_teams=None and a non-admin caller, membership comes from the database."""
+    item = _scoped_item(T1, "team", team_id="team-a")
+    db = _db_returning(item)
+    db.scalars.return_value.all.return_value = ["team-a"]
+    await _require_visible_server_entities(db, SimpleNamespace(associated_tools=[T1], associated_resources=None, associated_prompts=None), "user@example.com", None)
+    assert db.scalars.call_count == 1
+
+    other = _scoped_item(T2, "team", team_id="team-b")
+    denied_db = _db_returning(other)
+    denied_db.scalars.return_value.all.return_value = ["team-a"]
+    with pytest.raises(ServerError) as exc:
+        await _require_visible_server_entities(
+            denied_db,
+            SimpleNamespace(associated_tools=[T2], associated_resources=None, associated_prompts=None),
+            "user@example.com",
+            None,
+        )
+    assert str(exc.value) == f"Tools with ids {[T2]} do not exist."
 
 
 @pytest.mark.parametrize("schema_name", ["ServerCreate", "ServerUpdate"])

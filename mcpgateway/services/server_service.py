@@ -15,7 +15,7 @@ import asyncio
 import binascii
 from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timezone
-from functools import cache
+from functools import cache as memoize_once
 from typing import Any, AsyncGenerator, cast, Dict, List, NamedTuple, Optional, Sequence, Union
 from uuid import uuid4
 
@@ -411,7 +411,7 @@ async def _require_visible_items(
         resolve_team_ids: Caller-local membership lookup.
 
     Raises:
-        ServerError: If any requested item is missing or not visible to the caller.
+        ServerAssociationVisibilityError: If any requested item is missing or not visible to the caller.
     """
     requested = _requested_association_ids(raw_ids, attached)
     if not requested:
@@ -442,10 +442,13 @@ async def _require_visible_server_entities(
 ) -> None:
     """Check new tool, resource and prompt attachments using the read-side visibility rules."""
 
-    @cache
+    @memoize_once
     def resolve_team_ids() -> Collection[str]:
-        # Only resolved on demand for unscoped non-admin callers. Do not reuse
-        # the dashboard helper here: it may commit the surrounding server write.
+        """Return the caller's active team IDs once per association check.
+
+        Only resolved on demand for unscoped non-admin callers. Do not reuse
+        the dashboard helper here: it may commit the surrounding server write.
+        """
         return frozenset(
             db.scalars(
                 select(DbEmailTeamMember.team_id)
@@ -848,7 +851,8 @@ class ServerService(BaseService):
         1. Checks if a server with the same name already exists.
         2. Creates a new server record.
         3. For each ID provided in associated_tools, associated_resources, and associated_prompts,
-            verifies that the corresponding item exists. If an item does not exist, an error is raised.
+            verifies that the corresponding item exists and is visible to the caller. A missing or
+            invisible ID raises the same not-found error.
         4. Associates the verified items to the new server.
         5. Commits the transaction, refreshes the ORM instance, and forces the loading of relationship data.
         6. Constructs a response dictionary that includes lists of associated item IDs.
@@ -874,7 +878,8 @@ class ServerService(BaseService):
         Raises:
             IntegrityError: If a database integrity error occurs.
             ServerNameConflictError: If a server name conflict occurs (public or team visibility).
-            ServerError: If any associated tool, resource, or prompt does not exist, or if any other registration error occurs.
+            ServerAssociationVisibilityError: If any associated tool, resource, or prompt is missing or not visible to the caller.
+            ServerError: If any other registration error occurs.
 
         Examples:
             >>> from mcpgateway.services.server_service import ServerService
@@ -1600,6 +1605,7 @@ class ServerService(BaseService):
             ServerNotFoundError: If the server is not found.
             PermissionError: If user doesn't own the server.
             ServerNameConflictError: If a new name conflicts with an existing server.
+            ServerAssociationVisibilityError: If a newly attached tool, resource, or prompt is missing or not visible to the caller.
             ServerError: For other update errors.
             IntegrityError: If a database integrity error occurs.
             ValueError: If visibility or team constraints are violated.

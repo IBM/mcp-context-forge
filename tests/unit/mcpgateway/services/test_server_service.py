@@ -353,7 +353,7 @@ class TestServerService:
         We mock the DB operations to avoid SQLAlchemy state issues.
         """
         # Pretend there is no existing server with the same name, and return
-        # associated items for the visibility checks added in #7684.
+        # associated items for the visibility checks.
         def _execute(stmt):
             result = MagicMock()
             result.scalar_one_or_none.return_value = None
@@ -546,7 +546,7 @@ class TestServerService:
         Non-existent associated tool raises ServerError.
         We let the real exception flow through without patching DbServer.
         """
-        # No existing server with the same name, and no matching tool for the visibility check
+        # No existing server with the same name, and no matching tool.
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = None
         mock_result.scalars.return_value.all.return_value = []
