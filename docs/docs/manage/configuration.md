@@ -1205,6 +1205,17 @@ The gateway includes built-in observability features for tracking HTTP requests,
 | `USE_POSTGRESDB_PERCENTILES`         | Use PostgreSQL-native percentile_cont            | `true`   | bool        |
 | `YIELD_BATCH_SIZE`                   | Rows per batch when streaming rollup queries     | `1000`   | 100-10000   |
 
+### A2A Task Retention
+
+A cleanup job on the primary worker deletes old A2A task and event rows. A terminal task is deleted together with its events. A task that is not terminal is never deleted, and neither are its events, because the task can still wait on the caller. A window of `0` disables that part of the pass. Each pass logs the number of task and event rows it deleted.
+
+| Setting                           | Description                                                              | Default | Options   |
+| --------------------------------- | ------------------------------------------------------------------------ | ------- | --------- |
+| `A2A_TASK_RETENTION_DAYS`         | Days to keep a terminal task and its events (`0` disables)               | `30`    | 0-3650    |
+| `A2A_TASK_EVENT_RETENTION_DAYS`   | Days to keep an event of a terminal or missing task (`0` disables)       | `30`    | 0-3650    |
+| `A2A_TASK_CLEANUP_INTERVAL_HOURS` | Hours between cleanup passes                                             | `6`     | 1-168     |
+| `A2A_TASK_CLEANUP_BATCH_SIZE`     | Rows deleted in one transaction                                          | `1000`  | 10-100000 |
+
 ### Transport
 
 | Setting                   | Description                        | Default | Options                         |

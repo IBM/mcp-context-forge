@@ -1770,6 +1770,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await metrics_cleanup_service.start()
             logger.info("Metrics cleanup service initialized (retention: %d days)", settings.metrics_retention_days)
 
+        # Initialize A2A task cleanup service: retention for the task and task event tables
+        if settings.mcpgateway_a2a_enabled:
+            # First-Party
+            from mcpgateway.services.a2a_task_cleanup_service import get_a2a_task_cleanup_service  # pylint: disable=import-outside-toplevel
+
+            a2a_task_cleanup_service = get_a2a_task_cleanup_service()
+            await a2a_task_cleanup_service.start()
+
         # Initialize MCP Apps session cleanup service for automatic deletion of expired AppBridge sessions
         if settings.mcpgateway_mcp_apps_enabled and settings.mcpgateway_mcp_apps_session_cleanup_enabled:
             mcp_app_session_cleanup_service = get_mcp_app_session_cleanup_service()
@@ -2000,6 +2008,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
             metrics_cleanup_service = get_metrics_cleanup_service()
             services_to_shutdown.insert(2, metrics_cleanup_service)
+
+        if settings.mcpgateway_a2a_enabled:
+            # First-Party
+            from mcpgateway.services.a2a_task_cleanup_service import get_a2a_task_cleanup_service  # pylint: disable=import-outside-toplevel
+
+            services_to_shutdown.insert(3, get_a2a_task_cleanup_service())
 
         if settings.mcpgateway_mcp_apps_enabled and settings.mcpgateway_mcp_apps_session_cleanup_enabled:
             mcp_app_session_cleanup_service = get_mcp_app_session_cleanup_service()
