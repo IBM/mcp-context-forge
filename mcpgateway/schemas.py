@@ -8342,11 +8342,11 @@ class FeatureFlags(BaseModel):
 
     Attributes:
         a2a: Whether A2A is enabled on this gateway.
-        query_param_auth: Whether query parameter authentication is enabled on this gateway.
+        query_param_auth: Whether the deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.
     """
 
     a2a: bool = Field(description="Whether A2A is enabled on this gateway")
-    query_param_auth: bool = Field(description="Whether query parameter authentication is enabled on this gateway")
+    query_param_auth: bool = Field(description="The deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.")
 
 
 class CurrentUserResponse(EmailUserResponse):

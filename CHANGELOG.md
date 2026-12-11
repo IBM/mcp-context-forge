@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
+
 ### Security
 
 - **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
@@ -102,8 +106,6 @@ Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tigh
   Virtual server responses list enabled agents within the caller's scope. An explicit API list replaces the caller-visible associations, including disabled ones.
   Register an agent to create its derived tool. Manual A2A tool creation is rejected.
   An update may repeat the existing A2A integration type. Valid requests that change agent-managed tool fields receive HTTP 400. Update the agent to change those fields.
-- **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
-
 - **Configuration imports and exports omit credentials** ([#7660](https://github.com/IBM/mcp-context-forge/pull/7660)) - Exports omit recognized credentials. Import ignores credentials in older files.
   Configure credentials again after restoring into an empty registry. A gateway that needs credentials stays pending.
   The CLI removes `--rekey-secret`, and the import API rejects `rekey_secret` with HTTP 400.
