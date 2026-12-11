@@ -6590,8 +6590,11 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
+                            # Unwrap non-object body schemas wrapped by openapi_service for MCP compliance
+                            _body_arg = (tool_payload.get("input_schema") or {}).get("x-body-argument")
+                            json_body = payload[_body_arg] if (_body_arg and _body_arg in payload) else payload
                             return await asyncio.wait_for(
-                                rest_http_client.request(method, final_url, json=payload, **request_options),
+                                rest_http_client.request(method, final_url, json=json_body, **request_options),
                                 timeout=effective_timeout,
                             )
 
