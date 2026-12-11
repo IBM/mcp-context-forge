@@ -22,6 +22,7 @@ Covers:
 """
 
 # Standard
+import json
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -66,6 +67,7 @@ def _make_rec(
     reason: object = None,
     error_code: object = None,
     config_keys: list = None,
+    detections: list = None,
 ) -> MagicMock:
     """Create a minimal ControlExecutionRecord mock."""
     rec = MagicMock()
@@ -84,6 +86,7 @@ def _make_rec(
     rec.reason = reason
     rec.error_code = error_code
     rec.config_keys = config_keys or []
+    rec.detections = detections or []
     return rec
 
 
@@ -549,6 +552,27 @@ class TestPerControlAttributes:
         assert "cpex.control.result.reason" not in attrs
         assert "cpex.control.result.error_code" not in attrs
         assert "cpex.control.config.keys" not in attrs
+        assert "controls.detections" not in attrs
+
+    def test_detections_emitted_as_json_array(self):
+        rec = _make_rec(effective_allow=False, detections=["hap", "violence"])
+        attrs = _per_control_attributes("pre", rec)
+        assert attrs["controls.detections"] == '["hap", "violence"]'
+
+    def test_unsafe_detections_dropped(self):
+        rec = _make_rec(detections=["aws_access_key_id", "bad,code", "AKIA EXAMPLE", "é"])
+        attrs = _per_control_attributes("pre", rec)
+        assert attrs["controls.detections"] == '["aws_access_key_id"]'
+
+    def test_detections_omitted_when_all_unsafe(self):
+        rec = _make_rec(detections=["bad\ncode"])
+        attrs = _per_control_attributes("pre", rec)
+        assert "controls.detections" not in attrs
+
+    def test_detections_bounded(self):
+        rec = _make_rec(detections=[f"code{i}" for i in range(_MAX_CONFIG_KEYS + 10)])
+        attrs = _per_control_attributes("pre", rec)
+        assert len(json.loads(attrs["controls.detections"])) == _MAX_CONFIG_KEYS
 
     def test_reason_omitted_when_flag_disabled(self):
         """reason is not emitted when emit_reason=False (default), even when present."""
