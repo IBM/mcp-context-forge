@@ -14,6 +14,7 @@ import pytest
 
 # First-Party
 from mcpgateway.services.a2a_protocol import (
+    answer_texts,
     _build_default_message,
     _normalize_message,
     _normalize_part,
@@ -22,6 +23,7 @@ from mcpgateway.services.a2a_protocol import (
     _normalize_task_state,
     _normalize_task_status,
     build_a2a_jsonrpc_request,
+    is_auth_required_state,
     is_jsonrpc_a2a_agent,
     is_v1_a2a_protocol,
     jsonrpc_error_message,
@@ -30,6 +32,7 @@ from mcpgateway.services.a2a_protocol import (
     normalize_a2a_version_header,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
+    remove_answer_texts,
     resolve_a2a_headers,
     task_state_severity,
 )
@@ -1203,3 +1206,37 @@ class TestTaskStateSeverity:
     def test_maps_state(self, state, severity):
         """Each task state maps to its severity."""
         assert task_state_severity(state) == severity
+
+
+class TestAnswerHelpers:
+    """Helpers that keep a user's answer out of saved task data."""
+
+    @pytest.mark.parametrize("state", ["auth-required", "auth_required", "TASK_STATE_AUTH_REQUIRED", " Auth-Required "])
+    def test_auth_required_spellings(self, state):
+        assert is_auth_required_state(state) is True
+
+    @pytest.mark.parametrize("state", ["input-required", "TASK_STATE_INPUT_REQUIRED", "working", "", None])
+    def test_other_states_are_not_auth_required(self, state):
+        assert is_auth_required_state(state) is False
+
+    def test_answer_texts_reads_text_parts_in_both_shapes(self):
+        message = {"parts": [{"kind": "text", "text": "one"}, {"text": " two "}, {"kind": "data", "data": {"x": 1}}, {"text": ""}, "odd"]}
+        assert answer_texts(message) == ["one", "two"]
+        assert answer_texts({}) == []
+        assert answer_texts(None) == []
+
+    def test_remove_answer_texts_redacts_whole_strings_and_long_substrings(self):
+        value = {"a": "token-12345678", "b": ["got token-12345678 ok"], "c": 1, "d": None}
+        assert remove_answer_texts(value, ["token-12345678"]) == {"a": "[redacted]", "b": ["got [redacted] ok"], "c": 1, "d": None}
+
+    def test_remove_answer_texts_keeps_a_short_answer_inside_longer_text(self):
+        assert remove_answer_texts(["yes", "yes, done"], ["yes"]) == ["[redacted]", "yes, done"]
+
+    def test_remove_answer_texts_does_not_change_its_input(self):
+        value = {"a": ["token-12345678"]}
+        remove_answer_texts(value, ["token-12345678"])
+        assert value == {"a": ["token-12345678"]}
+
+    def test_remove_answer_texts_without_answers_returns_equal_value(self):
+        value = {"a": ["x", {"b": "y"}]}
+        assert remove_answer_texts(value, []) == value

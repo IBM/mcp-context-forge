@@ -13,7 +13,7 @@ from __future__ import annotations
 import binascii
 from dataclasses import dataclass
 import logging
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 import uuid
 
 # Third-Party
@@ -84,6 +84,65 @@ def is_terminal_task_state(state: Any) -> bool:
     """Return True when ``state`` is a terminal A2A task state in the 0.3 or 1.0 spelling."""
     normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("-", "_")
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
+
+
+_MIN_SUBSTRING_ANSWER_LENGTH = 8
+ANSWER_REDACTION = "[redacted]"
+
+
+def is_auth_required_state(state: Any) -> bool:
+    """Return True for the ``auth-required`` task state in the 0.3 or 1.0 spelling.
+
+    Examples:
+        >>> [is_auth_required_state(s) for s in ("auth-required", "TASK_STATE_AUTH_REQUIRED", "input-required", None)]
+        [True, True, False, False]
+    """
+    normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("_", "-")
+    return normalized == "auth-required"
+
+
+def answer_texts(message: Any) -> List[str]:
+    """Return the non-empty text of each text part in a message the user sent.
+
+    Examples:
+        >>> answer_texts({"parts": [{"text": " s3cret "}, {"kind": "data", "data": {}}, {"text": ""}, "odd"]})
+        ['s3cret']
+    """
+    parts = message.get("parts") if isinstance(message, dict) else None
+    texts = [part["text"].strip() for part in parts or [] if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    return [text for text in texts if text]
+
+
+def remove_answer_texts(value: Any, texts: List[str]) -> Any:
+    """Return a copy of a JSON value without exact copies of the text a user sent.
+
+    A string equal to an answer becomes ``[redacted]``. A string that contains an answer of
+    eight or more characters has that answer replaced. A shorter answer inside a longer string
+    stays, because a word such as ``yes`` would otherwise change unrelated text.
+
+    Args:
+        value: JSON-like value from the agent reply.
+        texts: Texts the user sent, from :func:`answer_texts`.
+
+    Returns:
+        The value with the answers removed. The input is not changed.
+
+    Examples:
+        >>> remove_answer_texts({"a": "tok-12345678", "b": ["got tok-12345678 ok", "yes, I got it"], "c": 1}, ["tok-12345678", "yes"])
+        {'a': '[redacted]', 'b': ['got [redacted] ok', 'yes, I got it'], 'c': 1}
+    """
+    if isinstance(value, str):
+        if value.strip() in texts:
+            return ANSWER_REDACTION
+        for text in texts:
+            if len(text) >= _MIN_SUBSTRING_ANSWER_LENGTH:
+                value = value.replace(text, ANSWER_REDACTION)
+        return value
+    if isinstance(value, dict):
+        return {key: remove_answer_texts(item, texts) for key, item in value.items()}
+    if isinstance(value, list):
+        return [remove_answer_texts(item, texts) for item in value]
+    return value
 
 
 def jsonrpc_error_message(response: Any) -> Optional[str]:
