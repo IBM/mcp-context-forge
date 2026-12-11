@@ -41,6 +41,8 @@ class TestPromptRenderWorker(unittest.TestCase):
             ("{{ '%5s'|format(who) }}", {"who": "A"}, "    A"),
             ("{{ '{:>5}'.format(who) }}", {"who": "A"}, "    A"),
             ("{{ 'A'|safe|replace('A', '&') }}", {}, "&amp;"),
+            ("{{ '{x}'.format_map({'x': name}) }}", {"name": "A"}, "A"),
+            ("{{ text|truncate(5, end='..', leeway=0) }}", {"text": "abcdefghij"}, "abc.."),
         ]
         for template, arguments, expected in cases:
             with self.subTest(template=template):
@@ -64,6 +66,8 @@ class TestPromptRenderWorker(unittest.TestCase):
             ("{{ 'A'|center(20000000)|trim }}", {}),
             ("{{ 'A'|safe|replace('A', padding) }}", {"padding": "&" * 500}),
             ("{{ '{:😀>1024}'.format('A') }}", {}),
+            ("{{ '{x:20000000}'.format_map({'x': name}) }}", {"name": "A"}),
+            ("{{ '{x.__class__}'.format_map({'x': name}) }}", {"name": "A"}),
         ]
         for template, arguments in cases:
             with self.subTest(template=template):
@@ -109,6 +113,32 @@ class TestPromptRenderWorker(unittest.TestCase):
                 self.assertEqual(error is None, width <= 2048)
                 if width <= 2048:
                     self.assertEqual(output, "A")
+
+    def test_nonpositive_limits(self):
+        """Reject every zero or negative worker limit before rendering."""
+        for field in ("output", "intermediate", "source", "arguments", "cache_entries"):
+            for value in (0, -1):
+                with self.subTest(field=field, value=value):
+                    limits = replace(self.limits, **{field: value})
+                    with self.assertRaises(worker.PromptRenderLimitError):
+                        worker.validate_inputs("Hello", {}, limits)
+                    self.assertIsNotNone(worker.render_in_worker("Hello", {}, limits)[1])
+
+    def test_truncate_end_guard_precedes_filter(self):
+        """Reject an oversized truncation suffix before invoking its filter."""
+        calls = []
+
+        def truncate(value, length=255, killwords=False, end="...", leeway=None):
+            """Record any invocation of the allocating filter."""
+            calls.append(end)
+            return value
+
+        env = worker.GuardedEnvironment(64)
+        env.filters["truncate"] = env._guard_filter("truncate", truncate)
+        compiled = env.from_string("{{ 'A'|truncate(end=suffix) }}")
+        with self.assertRaises(SecurityError):
+            compiled.render(suffix="A" * 65)
+        self.assertFalse(calls)
 
     def test_cumulative_output(self):
         """Reject many individually small output chunks."""

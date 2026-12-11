@@ -2123,6 +2123,7 @@ class PromptService(BaseService):
         success = False
         error_message = None
         prompt = None
+        prompt_metadata: Dict[str, Any] = {}
         server_scoped = False
 
         # Create database span for observability dashboard
@@ -2238,6 +2239,8 @@ class PromptService(BaseService):
 
                     raise PromptNotFoundError(f"Prompt not found: {search_key}")
 
+                prompt_metadata = {"id": prompt.id, "name": prompt.name, "team_id": prompt.team_id, "version": getattr(prompt, "version", None)}
+
                 # Access control already applied via scoped query - no additional check needed
 
                 # ═══════════════════════════════════════════════════════════════════════════
@@ -2278,9 +2281,14 @@ class PromptService(BaseService):
                         raise PromptValidationError(f"Missing required arguments: {', '.join(missing)}")
                     try:
                         prompt.validate_arguments(arguments)
-                        rendered = await render_prompt_async(prompt.template, arguments)
+                        template, description = prompt.template, prompt.description
+                        db.commit()
+                        rendered = await render_prompt_async(template, arguments)
                         messages = self._parse_messages(rendered)
-                        result = PromptResult(messages=messages, description=prompt.description)
+                        result = PromptResult(messages=messages, description=description)
+                    except SandboxError as e:
+                        set_span_error(span, e)
+                        raise
                     except Exception as e:
                         set_span_error(span, e)
                         raise PromptError(f"Failed to process prompt: {unexpected_error_detail(e)}")
@@ -2288,7 +2296,7 @@ class PromptService(BaseService):
                 if has_post_fetch:
                     post_result, _ = await plugin_manager.invoke_hook(
                         PromptHookType.PROMPT_POST_FETCH,
-                        payload=PromptPosthookPayload(prompt_id=prompt.name, result=_prompt_result_to_plugin_payload(result)),
+                        payload=PromptPosthookPayload(prompt_id=prompt_metadata["name"], result=_prompt_result_to_plugin_payload(result)),
                         global_context=global_context,
                         local_contexts=context_table,
                         violations_as_exceptions=True,
@@ -2304,9 +2312,9 @@ class PromptService(BaseService):
                     user_id=user or "anonymous",
                     action="view_prompt",
                     resource_type="prompt",
-                    resource_id=str(prompt.id),
-                    resource_name=prompt.name,
-                    team_id=prompt.team_id,
+                    resource_id=str(prompt_metadata["id"]),
+                    resource_name=prompt_metadata["name"],
+                    team_id=prompt_metadata["team_id"],
                     context={
                         "tenant_id": tenant_id,
                         "server_id": server_id,
@@ -2321,12 +2329,12 @@ class PromptService(BaseService):
                     event_type="prompt_viewed",
                     component="prompt_service",
                     user_id=user,
-                    team_id=prompt.team_id,
+                    team_id=prompt_metadata["team_id"],
                     resource_type="prompt",
-                    resource_id=str(prompt.id),
+                    resource_id=str(prompt_metadata["id"]),
                     request_id=request_id,
                     custom_fields={
-                        "prompt_name": prompt.name,
+                        "prompt_name": prompt_metadata["name"],
                         "arguments_provided": arguments_supplied,
                         "tenant_id": tenant_id,
                         "server_id": server_id,
@@ -2337,16 +2345,16 @@ class PromptService(BaseService):
                 if span:
                     set_span_attribute(span, "success", True)
                     set_span_attribute(span, "duration.ms", (time.monotonic() - start_time) * 1000)
-                    set_span_attribute(span, "langfuse.observation.prompt.name", prompt.name)
-                    if getattr(prompt, "version", None) is not None:
-                        set_span_attribute(span, "langfuse.observation.prompt.version", int(prompt.version))
+                    set_span_attribute(span, "langfuse.observation.prompt.name", prompt_metadata["name"])
+                    if prompt_metadata.get("version") is not None:
+                        set_span_attribute(span, "langfuse.observation.prompt.version", int(prompt_metadata["version"]))
                     if result and hasattr(result, "messages"):
                         set_span_attribute(span, "messages.count", len(result.messages))
                         if is_output_capture_enabled("prompt.render"):
                             set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(result))
 
                 success = True
-                logger.info("Retrieved prompt: %s successfully", prompt.id)
+                logger.info("Retrieved prompt: %s successfully", prompt_metadata["id"])
                 return result
 
             except PromptInputRequired:
@@ -2362,7 +2370,7 @@ class PromptService(BaseService):
                 if prompt:
                     try:
                         metrics_buffer.record_prompt_metric(
-                            prompt_id=prompt.id,
+                            prompt_id=prompt_metadata["id"],
                             start_time=start_time,
                             success=success,
                             error_message=error_message,
@@ -3192,20 +3200,18 @@ class PromptService(BaseService):
             Rendered template text
 
         Raises:
-            PromptError: If rendering fails
+            PromptError: If template input or guarded output violates a limit.
+            SandboxBusy: If bounded queue capacity or waiting time is exhausted.
+            SandboxTimeout: If compilation or rendering exceeds its deadline.
+            SandboxUnavailable: If the required worker boundary is unavailable.
+            SandboxError: If a rendering worker fails.
 
-        Examples:
-            >>> from mcpgateway.services.prompt_service import PromptService
-            >>> service = PromptService()
-            >>> result = service._render_template("Hello {{ name }}", {"name": "World"})
-            >>> result
-            'Hello World'
-            >>> service._render_template("No variables", {})
-            'No variables'
+        The worker count bounds active renders. Queue size and timeout bound waiting.
+        Rendering requires Linux unless the explicit development fallback is enabled.
         """
         try:
             return render_prompt(template, arguments)
-        except (PromptRenderLimitError, SandboxError) as exc:
+        except PromptRenderLimitError as exc:
             raise PromptError(f"Failed to render template: {exc}") from exc
 
     def _parse_messages(self, text: str) -> List[Message]:

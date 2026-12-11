@@ -394,8 +394,15 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.PLUGINS_CONFIG_FILE | string | not set (app default: `plugins/config.yaml`) | Set to override plugin config path. `PLUGIN_CONFIG_FILE` also accepted for backwards compatibility |
 | mcpContextForge.config.POLL_INTERVAL | string | `"1.0"` |  |
 | mcpContextForge.config.PORT | string | `"4444"` |  |
-| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` |  |
-| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` |  |
+| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` | Compiled templates per rendering process; positive integer. |
+| mcpContextForge.config.PROMPT_RENDER_ALLOW_INPROCESS_DEV | string | `"false"` | Development-only opt-in fallback without enforced memory or execution-time limits. |
+| mcpContextForge.config.PROMPT_RENDER_MAX_ARGUMENT_BYTES | string | `"262144"` | Aggregate argument UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MAX_INTERMEDIATE_BYTES | string | `"1048576"` | Guarded intermediate UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MEMORY_MB | string | `"128"` | Additional worker address space above startup mappings in MiB (16-1024). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_SIZE | string | `"16"` | Maximum waiting renders per gateway worker (0-128). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_TIMEOUT | string | `"1"` | Maximum rendering slot queue wait in seconds (0-60). |
+| mcpContextForge.config.PROMPT_RENDER_WORKERS | string | `"1"` | Isolated Linux rendering processes per gateway worker (1-8). |
+| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` | Compilation and rendering seconds; excludes queueing and startup. |
 | mcpContextForge.config.PROTOCOL_VERSION | string | `"2025-06-18"` |  |
 | mcpContextForge.config.REDIS_DECODE_RESPONSES | string | `"true"` |  |
 | mcpContextForge.config.REDIS_CLUSTER_MODE | string | `"false"` |  |
@@ -527,9 +534,16 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.TOOL_RATE_LIMIT | string | `"100"` |  |
 | mcpContextForge.config.TOOL_CONCURRENT_LIMIT | string | `"10"` |  |
 | mcpContextForge.config.GATEWAY_TOOL_NAME_SEPARATOR | string | `"-"` |  |
-| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` |  |
-| mcpContextForge.config.MAX_PROMPT_SIZE | string | `"102400"` |  |
-| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` |  |
+| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` | Compiled templates per rendering process; positive integer. |
+| mcpContextForge.config.MAX_PROMPT_SIZE | string | `"102400"` | Rendered UTF-8 output bytes; source uses CONTENT_MAX_PROMPT_SIZE. |
+| mcpContextForge.config.PROMPT_RENDER_ALLOW_INPROCESS_DEV | string | `"false"` | Development-only opt-in fallback without enforced memory or execution-time limits. |
+| mcpContextForge.config.PROMPT_RENDER_MAX_ARGUMENT_BYTES | string | `"262144"` | Aggregate argument UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MAX_INTERMEDIATE_BYTES | string | `"1048576"` | Guarded intermediate UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MEMORY_MB | string | `"128"` | Additional worker address space above startup mappings in MiB (16-1024). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_SIZE | string | `"16"` | Maximum waiting renders per gateway worker (0-128). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_TIMEOUT | string | `"1"` | Maximum rendering slot queue wait in seconds (0-60). |
+| mcpContextForge.config.PROMPT_RENDER_WORKERS | string | `"1"` | Isolated Linux rendering processes per gateway worker (1-8). |
+| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` | Compilation and rendering seconds; excludes queueing and startup. |
 | mcpContextForge.config.HEALTH_CHECK_INTERVAL | string | `"60"` |  |
 | mcpContextForge.config.HEALTH_CHECK_TIMEOUT | string | `"5"` |  |
 | mcpContextForge.config.GATEWAY_HEALTH_CHECK_TIMEOUT | string | `"5.0"` |  |

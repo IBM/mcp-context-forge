@@ -3128,13 +3128,30 @@ class Settings(  # pylint: disable=too-many-ancestors
     mcpgateway_affinity_session_lock_timeout: int = 30  # Max seconds to wait for a same-session forward lock before executing without ordering
 
     # Prompts
-    prompt_cache_size: int = Field(default=100, ge=1, le=256, description="Maximum compiled templates per prompt rendering worker")
-    max_prompt_size: int = Field(default=100 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum rendered prompt size in UTF-8 bytes")
-    prompt_render_timeout: float = Field(default=10, gt=0, le=60, description="Prompt compilation and rendering timeout in seconds, excluding worker startup")
+    prompt_cache_size: int = Field(default=100, ge=1, description="Maximum compiled templates per prompt rendering worker")
+    max_prompt_size: int = Field(default=100 * 1024, ge=1, description="Maximum rendered prompt size in UTF-8 bytes")
+    prompt_render_timeout: float = Field(default=10, gt=0, allow_inf_nan=False, description="Prompt compilation and rendering timeout in seconds, excluding worker startup and queueing")
     prompt_render_workers: int = Field(default=1, ge=1, le=8, description="Isolated prompt rendering processes per gateway worker")
     prompt_render_memory_mb: int = Field(default=128, ge=16, le=1024, description="Additional Linux worker address space in MiB above startup mappings")
     prompt_render_max_intermediate_bytes: int = Field(default=1024 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum guarded intermediate prompt value in UTF-8 bytes")
     prompt_render_max_argument_bytes: int = Field(default=256 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum aggregate prompt argument keys and values in UTF-8 bytes")
+    prompt_render_queue_size: int = Field(default=16, ge=0, le=128, description="Maximum waiting prompt renders per gateway worker")
+    prompt_render_queue_timeout: float = Field(default=1, ge=0, le=60, description="Maximum prompt worker queue wait in seconds")
+    prompt_render_allow_inprocess_dev: bool = Field(default=False, description="Allow guarded in-process rendering on unsupported development hosts without enforced memory or time limits")
+
+    @model_validator(mode="after")
+    def validate_prompt_render_mode(self) -> Self:
+        """Restrict the reduced-isolation fallback to explicit development use.
+
+        Returns:
+            The validated settings instance.
+
+        Raises:
+            ValueError: If the fallback is enabled outside development.
+        """
+        if self.prompt_render_allow_inprocess_dev and self.environment != "development":
+            raise ValueError("PROMPT_RENDER_ALLOW_INPROCESS_DEV requires ENVIRONMENT=development")
+        return self
 
     # Health Checks
     # Interval in seconds between gateway health checks.

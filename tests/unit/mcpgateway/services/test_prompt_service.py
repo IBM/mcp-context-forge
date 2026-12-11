@@ -1918,6 +1918,56 @@ class TestPromptService:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", ["SandboxBusy", "SandboxTimeout", "SandboxUnavailable"])
+async def test_real_render_dispatch_preserves_worker_failures(prompt_service, test_db, monkeypatch, error_type):
+    """Propagate worker failures through the real service-to-pool dispatcher."""
+    # First-Party
+    import mcpgateway.services.prompt_service as service_module
+    from mcpgateway.utils import prompt_renderer as renderer
+    from mcpgateway.utils import sandbox_pool
+
+    renderer.shutdown_prompt_pool()
+    error = getattr(sandbox_pool, error_type)("worker failure")
+    prompt = _build_db_prompt()
+    test_db.execute = Mock(return_value=_make_execute_result(scalar=prompt))
+    test_db.commit = Mock()
+    monkeypatch.setattr(service_module, "render_prompt_async", renderer.render_prompt_async)
+    monkeypatch.setattr(renderer, "allocation_boundary_available", lambda: True)
+    with patch.object(renderer, "SandboxPool") as pool:
+        pool.return_value.submit.side_effect = error
+        try:
+            with pytest.raises(type(error)):
+                await prompt_service.get_prompt(test_db, "1", {"name": "World"})
+            test_db.commit.assert_called_once()
+        finally:
+            renderer.shutdown_prompt_pool()
+
+
+@pytest.mark.asyncio
+async def test_local_render_releases_transaction_and_snapshots_metadata(prompt_service, test_db, monkeypatch):
+    """Release the read transaction and avoid expired fields after rendering."""
+    # First-Party
+    import mcpgateway.services.prompt_service as service_module
+
+    prompt = _build_db_prompt()
+    prompt.version = 1
+    test_db.execute = Mock(return_value=_make_execute_result(scalar=prompt))
+    test_db.commit = Mock()
+
+    async def render(template, arguments):
+        test_db.commit.assert_called_once()
+        prompt.name = "changed-after-commit"
+        prompt.description = "changed-after-commit"
+        return "Hello World"
+
+    monkeypatch.setattr(service_module, "render_prompt_async", render)
+    result = await prompt_service.get_prompt(test_db, "1", {"name": "World"})
+    assert result.description == "greeting"
+    service_module.audit_trail.log_action.assert_called_once()
+    assert service_module.audit_trail.log_action.call_args.kwargs["resource_name"] == "hello"
+
+
 class TestJinjaTemplateCaching:
     """Tests for Jinja template caching (#1814)."""
 

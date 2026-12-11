@@ -7,6 +7,7 @@ Exercise prompt allocation limits through an isolated Linux gateway.
 """
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import secrets
@@ -59,10 +60,13 @@ class TestPromptRenderLimitsLive(unittest.TestCase):
             "LLMCHAT_ENABLED": "false",
             "PLUGINS_ENABLED": "false",
             "OBSERVABILITY_ENABLED": "false",
+            "ENABLE_METRICS": "true",
             "MAX_PROMPT_SIZE": "1024",
             "PROMPT_RENDER_MAX_INTERMEDIATE_BYTES": "2048",
             "PROMPT_RENDER_MEMORY_MB": "32",
-            "PROMPT_RENDER_TIMEOUT": "2",
+            "PROMPT_RENDER_TIMEOUT": "0.25",
+            "PROMPT_RENDER_QUEUE_SIZE": "1",
+            "PROMPT_RENDER_QUEUE_TIMEOUT": "0.05",
             "LOG_LEVEL": "ERROR",
             "PYTHONUNBUFFERED": "1",
         }
@@ -138,6 +142,44 @@ class TestPromptRenderLimitsLive(unittest.TestCase):
             prompt = self._register(template, [{"name": "separator"}, {"name": "text"}, {"name": "x"}])
             response = self.client.post(f"/prompts/{prompt['id']}", headers=self.reader, json={"separator": "A" * 100, "text": "A\nB", "x": "20000000"})
             self.assertEqual(response.status_code, 422, response.text)
+
+    def test_retryable_capacity_timeout_and_recovery(self):
+        """Return retryable REST and RPC errors through the real worker path."""
+        template = "{{ range(100000)" + "|select('defined')" * 32 + "|sum }}"
+        slow = self._register(template)
+        normal = self._register("Hello {{ who }}", [{"name": "who"}])
+        for rpc in (False, True):
+            with self.subTest(rpc=rpc), ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(self.client.post, f"/prompts/{slow['id']}", headers=self.reader, json={"trigger": "yes"})
+                busy = None
+                for _ in range(10):
+                    if pending.done():
+                        break
+                    if rpc:
+                        response = self.client.post(
+                            "/rpc", headers=self.reader, json={"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": normal["name"], "arguments": {"who": "World"}}}
+                        )
+                        if "error" in response.json():
+                            busy = response.json()["error"]["data"]
+                            break
+                    else:
+                        response = self.client.post(f"/prompts/{normal['id']}", headers=self.reader, json={"who": "World"})
+                        if response.status_code == 503:
+                            self.assertEqual(response.headers["Retry-After"], "1")
+                            busy = {"http_status": response.status_code}
+                            break
+                self.assertIsNotNone(busy)
+                self.assertEqual(busy["http_status"], 503)
+                timeout = pending.result(timeout=10)
+                self.assertEqual(timeout.status_code, 504, timeout.text)
+            response = self.client.post(f"/prompts/{normal['id']}", headers=self.reader, json={"who": "World"})
+            self.assertEqual(response.status_code, 200, response.text)
+        timeout = self.client.post("/rpc", headers=self.reader, json={"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": slow["name"], "arguments": {"trigger": "yes"}}})
+        self.assertEqual(timeout.json()["error"]["data"]["http_status"], 504)
+        self.assertEqual(self.client.post(f"/prompts/{normal['id']}", headers=self.reader, json={"who": "World"}).status_code, 200)
+        metrics = self.client.get("/metrics/prometheus", headers=self.admin)
+        self.assertEqual(metrics.status_code, 200)
+        self.assertIn('prompt_render_worker_restarts_total{reason="timeout"}', metrics.text)
 
     def test_authentication_and_permission_denials(self):
         """Keep unauthenticated and insufficient-permission requests denied."""

@@ -1253,11 +1253,43 @@ Federated (upstream) MCP connections also honor `MCP_CLIENT_CONNECT_MODE`, which
 
 ### Prompts
 
-| Setting                 | Description                      | Default  | Options |
-| ----------------------- | -------------------------------- | -------- | ------- |
-| `PROMPT_CACHE_SIZE`     | Cached prompt templates          | `100`    | int > 0 |
-| `MAX_PROMPT_SIZE`       | Max prompt template size (bytes) | `102400` | int > 0 |
-| `PROMPT_RENDER_TIMEOUT` | Jinja render timeout (secs)      | `10`     | int > 0 |
+| Setting | Description | Default | Options |
+| ------- | ----------- | ------- | ------- |
+| `PROMPT_CACHE_SIZE` | Maximum compiled templates per rendering process | `100` | int > 0 |
+| `MAX_PROMPT_SIZE` | Maximum rendered output in UTF-8 bytes | `102400` | int > 0 |
+| `PROMPT_RENDER_TIMEOUT` | Compilation and rendering deadline, excluding queueing and startup (seconds) | `10` | finite number > 0 |
+| `PROMPT_RENDER_WORKERS` | Isolated rendering processes per gateway worker | `1` | int, 1–8 |
+| `PROMPT_RENDER_MEMORY_MB` | Additional Linux worker address space above startup mappings (MiB) | `128` | int, 16–1024 |
+| `PROMPT_RENDER_MAX_INTERMEDIATE_BYTES` | Maximum guarded intermediate value in UTF-8 bytes | `1048576` | int, 512–16777216 |
+| `PROMPT_RENDER_MAX_ARGUMENT_BYTES` | Aggregate argument keys and values in UTF-8 bytes | `262144` | int, 512–16777216 |
+| `PROMPT_RENDER_QUEUE_SIZE` | Maximum waiting renders per gateway worker | `16` | int, 0–128 |
+| `PROMPT_RENDER_QUEUE_TIMEOUT` | Maximum wait for a rendering slot (seconds) | `1` | number, 0–60 |
+| `PROMPT_RENDER_ALLOW_INPROCESS_DEV` | Allow reduced-isolation rendering on unsupported development hosts | `false` | bool; requires `ENVIRONMENT=development` |
+
+`CONTENT_MAX_PROMPT_SIZE` limits template source bytes. `MAX_PROMPT_SIZE` limits rendered output bytes.
+Earlier releases described `MAX_PROMPT_SIZE` as a template limit but did not enforce it in this rendering path.
+Review stored templates that produce more than the configured output limit before upgrading.
+
+The existing cache, output, and timeout settings retain their positive ranges without new upper bounds.
+Timeout values also accept fractional seconds. Zero, negative, and non-finite deadlines are invalid.
+Set output, intermediate, argument, and allocation budgets together when increasing limits.
+
+Workers start during application startup. Each configured rendering slot uses a separate killable process.
+A timed-out render terminates its own slot; other active slots continue. The next request rebuilds that slot.
+Startup and rebuild use a separate warm-up budget of at least ten seconds.
+With `ENABLE_METRICS=true`, `/metrics/prometheus` exposes
+`prompt_render_worker_restarts_total{reason="timeout"|"failure"}` for successful worker replacements.
+
+Active plus waiting capacity is bounded. A full queue or an expired queue wait returns REST HTTP 503 with
+`Retry-After: 1`. An execution timeout returns HTTP 504. Unavailable worker isolation returns HTTP 503.
+JSON-RPC returns a server error with `http_status`, `retryable`, and, for HTTP 503 equivalents, `retry_after` data.
+Template validation and allocation-limit rejections remain prompt errors.
+
+Protected rendering requires Linux or a Linux container. The address-space ceiling limits allocation growth,
+not resident memory. Account for gateway processes, worker startup mappings, caches, and response copies when
+setting container memory limits. Native macOS and Windows development can explicitly enable the fallback.
+It retains template guards and bounded admission but cannot enforce memory or execution-time limits.
+Staging and production reject that flag. Use Linux containers for development with production-equivalent isolation.
 
 ### Schema Validation
 
