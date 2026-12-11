@@ -1184,7 +1184,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # For health checks, we determine the leader instance.
         self.redis_url = settings.redis_url if settings.cache_type == "redis" else None
-        self._instance_id = str(uuid.uuid4())  # Unique ID for this process and DB lifecycle claims
+        self._instance_pid = os.getpid()
+        self._instance_id = str(uuid.uuid4())
 
         # Initialize optional Redis client holder (set in initialize())
         self._redis_client: Optional[Any] = None
@@ -1196,9 +1197,6 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             self._leader_heartbeat_interval = settings.redis_leader_heartbeat_interval
             self._leader_heartbeat_task: Optional[asyncio.Task] = None
             self._follower_election_task: Optional[asyncio.Task] = None
-
-            # Log instance mapping for debugging
-            logger.info("Instance started: instance_id=%s, port=%s, pid=%s", self._instance_id, settings.port, os.getpid())
 
         # Always initialize file lock as fallback (used if Redis connection fails at runtime)
         if settings.cache_type != "none":
@@ -2222,7 +2220,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         Raises:
             ConnectionError: When redis ping fails
         """
-        logger.info("Initializing gateway service")
+        # Gunicorn can preload the service before workers fork.
+        pid = os.getpid()
+        if self._instance_pid != pid:
+            self._instance_id = str(uuid.uuid4())
+            self._instance_pid = pid
+        logger.info("Initializing gateway service: instance_id=%s, port=%s, pid=%s", self._instance_id, settings.port, pid)
 
         # Initialize event service with shared Redis client
         await self._event_service.initialize()
