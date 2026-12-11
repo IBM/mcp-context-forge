@@ -599,6 +599,10 @@ class A2ATestOutcome:
     body: Dict[str, Any]
 
 
+class A2ATaskOwnerError(A2AAgentError):
+    """Raised when an agent reply names a task that another caller created."""
+
+
 class A2ATaskStateError(A2AAgentError):
     """Raised when an A2A task is in a state that does not allow the requested operation."""
 
@@ -3546,6 +3550,7 @@ class A2AAgentService(BaseService):
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
             A2AAgentError: If the agent is disabled or invocation fails.
+            A2ATaskOwnerError: If the agent reply names a task that another caller created and the caller does not manage the agent.
         """
         # Use agent_id if provided, otherwise use agent_name
         identifier = agent_id if agent_id else agent_name
@@ -3987,6 +3992,9 @@ class A2AAgentService(BaseService):
                                     agent_name,
                                     list(task_data.keys()),
                                 )
+                    except A2ATaskOwnerError:
+                        db.rollback()
+                        raise
                     except Exception:
                         # Rollback the failed persistence attempt; if rollback
                         # itself fails, mark the connection invalid so the
@@ -4867,10 +4875,11 @@ class A2AAgentService(BaseService):
     async def _caller_manages_task_owner(self, db: Session, agent_id: str, task_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
         """Return True when the caller may update a task row that another caller created.
 
-        A caller who created the task, or a task without an owner, needs no manage check.
+        A caller who created the task, or a task that has no row yet, needs no manage check.
+        A row without an owner needs the check, so only a manager updates it.
         """
-        existing_owner = db.query(A2ATask.owner_email).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).scalar()
-        if existing_owner is None or existing_owner == user_email:
+        existing = db.query(A2ATask.owner_email).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
+        if existing is None or existing[0] == user_email:
             return False
         return await self.check_agent_manage_access(db, agent_id, user_email, token_teams)
 
@@ -4892,7 +4901,12 @@ class A2AAgentService(BaseService):
 
         ``owner_email`` is the caller whose call creates the row. A later update never changes the owner.
         An update from a caller who is not the task owner and does not manage the agent
-        (``caller_manages`` is false) leaves the row unchanged.
+        (``caller_manages`` is false) raises ``A2ATaskOwnerError`` and leaves the row unchanged.
+        A row without an owner, stored before the owner column existed, counts as owned by nobody.
+        Only a manager updates it.
+
+        Raises:
+            A2ATaskOwnerError: If the row has a different owner and the caller does not manage the agent.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
@@ -4901,9 +4915,9 @@ class A2AAgentService(BaseService):
         if task is None:
             task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
             db.add(task)
-        elif task.owner_email is not None and task.owner_email != owner_email and not caller_manages:
-            logger.warning("A2A task update skipped: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
-            return self._task_to_wire(task)
+        elif task.owner_email != owner_email and not caller_manages:
+            logger.warning("A2A task update refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
+            raise A2ATaskOwnerError(f"The agent returned task '{task_id}', which another caller created")
         task.state = state
         if context_id is not None:
             task.context_id = context_id
