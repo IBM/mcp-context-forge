@@ -4419,6 +4419,20 @@ class TestA2ATaskWireAndUpsert:
         assert "completedAt" not in result["metadata"]
         assert result["metadata"]["severity"] == "warning"
 
+    def test_count_tasks_by_state_matches_a_direct_count(self, service):
+        """The aggregate counts one agent's rows per stored state and ignores other agents."""
+        engine = create_engine("sqlite://")
+        A2ATask.__table__.create(engine)
+        stored = [("agent-1", "working"), ("agent-1", "input-required"), ("agent-1", "input-required"), ("agent-1", "TASK_STATE_INPUT_REQUIRED"), ("agent-2", "working")]
+        with Session(engine) as session:
+            session.add_all(A2ATask(a2a_agent_id=agent, task_id=f"t{i}", state=state) for i, (agent, state) in enumerate(stored))
+            session.commit()
+
+            counts = service.count_tasks_by_state(session, "agent-1")
+            assert counts == {"working": 1, "input-required": 2, "TASK_STATE_INPUT_REQUIRED": 1}
+            assert sum(counts.values()) == session.query(A2ATask).filter(A2ATask.a2a_agent_id == "agent-1").count()
+            assert service.count_tasks_by_state(session, "agent-none") == {}
+        engine.dispose()
 
 @pytest.fixture
 def real_task_db():
