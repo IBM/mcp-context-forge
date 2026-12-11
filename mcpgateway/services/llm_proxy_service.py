@@ -89,6 +89,31 @@ def _usage_trace_attrs(response: ChatCompletionResponse) -> Dict[str, int]:
     }
 
 
+def _ollama_finish_reason(data: Dict[str, Any]) -> Optional[str]:
+    """Map Ollama's ``done``/``done_reason`` to an OpenAI ``finish_reason``.
+
+    Args:
+        data: Raw Ollama response or stream chunk.
+
+    Returns:
+        ``"length"`` if Ollama stopped at the token limit, ``"stop"`` for any other
+        finished response, or ``None`` while the response is still in progress.
+
+    Examples:
+        >>> _ollama_finish_reason({"done": True, "done_reason": "length"})
+        'length'
+        >>> _ollama_finish_reason({"done": True, "done_reason": "stop"})
+        'stop'
+        >>> _ollama_finish_reason({"done": True})
+        'stop'
+        >>> _ollama_finish_reason({"done": False}) is None
+        True
+    """
+    if not data.get("done"):
+        return None
+    return "length" if data.get("done_reason") == "length" else "stop"
+
+
 class LLMProxyError(Exception):
     """Base class for LLM proxy errors."""
 
@@ -791,7 +816,7 @@ class LLMProxyService:
                         role=message.get("role", "assistant"),
                         content=message.get("content", ""),
                     ),
-                    finish_reason="stop" if data.get("done") else None,
+                    finish_reason=_ollama_finish_reason(data),
                 )
             ],
             usage=UsageStats(
@@ -878,7 +903,7 @@ class LLMProxyService:
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": model_id,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": _ollama_finish_reason(data)}],
             }
         else:
             chunk = {
