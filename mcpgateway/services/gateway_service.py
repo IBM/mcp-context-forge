@@ -4798,7 +4798,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             )
             if modified_via == "import":
                 raise
-            raise GatewayError(f"Failed to update gateway: {unexpected_error_detail(e)}")
+            raise GatewayError(f"Failed to update gateway: {unexpected_error_detail(e)}") from e
 
     async def _check_gateway_access(
         self,
