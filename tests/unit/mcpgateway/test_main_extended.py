@@ -5810,6 +5810,87 @@ class TestA2AEndpoints:
             assert response.status_code == 201
             assert response.json()["name"] == "Agent One"
 
+    @pytest.mark.parametrize(
+        ("nested_visibility", "top_level_visibility", "expected_visibility"),
+        [
+            ("private", None, "private"),
+            ("team", None, "team"),
+            ("private", "public", "public"),
+            ("public", "private", "private"),
+            (None, None, "public"),
+        ],
+        ids=["nested-private", "nested-team", "top-level-public-wins", "top-level-private-wins", "default-public"],
+    )
+    def test_create_a2a_agent_resolves_visibility(self, test_client, auth_headers, nested_visibility, top_level_visibility, expected_visibility):
+        agent_payload = {"name": "Agent One", "endpoint_url": "http://example.com/agent"}
+        if nested_visibility is not None:
+            agent_payload["visibility"] = nested_visibility
+        payload = {"agent": agent_payload, "team_id": "team-1" if expected_visibility == "team" else None}
+        if top_level_visibility is not None:
+            payload["visibility"] = top_level_visibility
+        with (
+            patch("mcpgateway.main.a2a_service") as mock_service,
+            patch("mcpgateway.main.require_a2a_registration_scope") as mock_scope,
+            patch(
+                "mcpgateway.main.MetadataCapture.extract_creation_metadata",
+                return_value={
+                    "created_by": "user",
+                    "created_from_ip": "127.0.0.1",
+                    "created_via": "api",
+                    "created_user_agent": "test",
+                    "import_batch_id": None,
+                    "federation_source": None,
+                },
+            ),
+        ):
+            mock_service.register_agent = AsyncMock(return_value=self._agent_read())
+            response = test_client.post("/v1/a2a", json=payload, headers=auth_headers)
+            assert response.status_code == 201
+            assert mock_scope.call_args.args[4] == expected_visibility
+            assert mock_service.register_agent.call_args.kwargs["visibility"] == expected_visibility
+
+    def test_create_a2a_agent_rejects_nested_null_visibility_when_top_level_omitted(self, test_client, auth_headers):
+        payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": None}}
+        with (
+            patch("mcpgateway.main.a2a_service") as mock_service,
+            patch(
+                "mcpgateway.main.MetadataCapture.extract_creation_metadata",
+                return_value={
+                    "created_by": "user",
+                    "created_from_ip": "127.0.0.1",
+                    "created_via": "api",
+                    "created_user_agent": "test",
+                    "import_batch_id": None,
+                    "federation_source": None,
+                },
+            ),
+        ):
+            mock_service.register_agent = AsyncMock(return_value=self._agent_read())
+            response = test_client.post("/v1/a2a", json=payload, headers=auth_headers)
+            assert response.status_code == 400
+            mock_service.register_agent.assert_not_awaited()
+
+    def test_create_a2a_agent_rejects_null_visibility_when_both_fields_null(self, test_client, auth_headers):
+        payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": None}, "visibility": None}
+        with (
+            patch("mcpgateway.main.a2a_service") as mock_service,
+            patch(
+                "mcpgateway.main.MetadataCapture.extract_creation_metadata",
+                return_value={
+                    "created_by": "user",
+                    "created_from_ip": "127.0.0.1",
+                    "created_via": "api",
+                    "created_user_agent": "test",
+                    "import_batch_id": None,
+                    "federation_source": None,
+                },
+            ),
+        ):
+            mock_service.register_agent = AsyncMock(return_value=self._agent_read())
+            response = test_client.post("/v1/a2a", json=payload, headers=auth_headers)
+            assert response.status_code == 400
+            mock_service.register_agent.assert_not_awaited()
+
     def test_update_a2a_agent(self, test_client, auth_headers):
         with (
             patch("mcpgateway.main.a2a_service") as mock_service,
