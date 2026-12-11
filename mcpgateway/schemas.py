@@ -875,6 +875,10 @@ _DEFAULT_INPUT_SCHEMA: dict = {"type": "object", "properties": {}}
 
 _GATEWAY_ID_ALIAS = AliasChoices("gateway_id", "mcp_server_id")
 _GATEWAY_ID_CAMEL_ALIAS = AliasChoices("gatewayId", "gateway_id", "mcpServerId", "mcp_server_id")
+# ``serverId`` comes first: pydantic names the OpenAPI property after the first choice, and the
+# camel-case name is the property name this request body has always had.
+_SERVER_ID_SPELLINGS = ("serverId", "server_id", "virtualServerId", "virtual_server_id")
+_SERVER_ID_ALIAS = AliasChoices(*_SERVER_ID_SPELLINGS)
 
 
 class McpServerIdResponseMixin(BaseModelWithConfigDict):
@@ -2700,7 +2704,22 @@ class ToolPreviewRequest(BaseModelWithConfigDict):
     """
 
     arguments: Dict[str, Any] = Field(default_factory=dict, description="Arguments to validate against the tool's input schema")
-    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(None, description="Optional virtual server ID for server-scoped tool resolution")
+    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(
+        None, description="Optional virtual server ID for server-scoped tool resolution; also accepted as virtual_server_id", validation_alias=_SERVER_ID_ALIAS
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_conflicting_server_id(cls, data: Any) -> Any:
+        """Reject a body that sends several spellings of the virtual server ID with different values.
+
+        Args:
+            data: Raw request body before field validation.
+
+        Returns:
+            Any: ``data`` unchanged.
+        """
+        return _reject_conflicting_aliases(data, *_SERVER_ID_SPELLINGS)
 
     @field_validator("arguments", mode="before")
     @classmethod
@@ -5541,6 +5560,16 @@ class ServerInterfaceRead(BaseModel):
     config: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
+
+    @computed_field(description="Product-terminology alias of server_id")  # type: ignore[prop-decorator]
+    @property
+    def virtual_server_id(self) -> str:
+        """Return the value of ``server_id`` under its product-terminology name.
+
+        Returns:
+            str: The virtual server ID.
+        """
+        return self.server_id
 
 
 class ServerOAuthApprovalRequest(BaseModel):

@@ -55,13 +55,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import Annotated, Any, ClassVar, Dict, List, Literal, NotRequired, Optional, Self, Set, TypedDict
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Mapping, NotRequired, Optional, Self, Set, TypedDict
 from urllib.parse import urlparse, urlsplit
 
 # Third-Party
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 import orjson
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, field_validator, HttpUrl, model_validator, SecretStr, ValidationInfo
 from pydantic_settings import NoDecode
 
@@ -95,6 +96,51 @@ if not logging.getLogger().handlers:
 logger = logging.getLogger(__name__)
 
 FRONTEND_MOUNT_PREFIX = "/app"
+
+
+def _test_endpoint_alias(suffix: str) -> AliasChoices:
+    """Return the accepted names of one ``/admin/gateways/test`` setting.
+
+    The ``MCP_SERVER_TEST_`` name comes first and wins over ``GATEWAY_TEST_`` when both are in
+    the same source. The field name comes last, so ``Settings(gateway_test_<suffix>=...)`` keeps working.
+
+    Args:
+        suffix: Upper-case setting name after the prefix, for example ``DNS_TIMEOUT``.
+
+    Returns:
+        AliasChoices: The three accepted names.
+
+    Examples:
+        >>> _test_endpoint_alias("DNS_TIMEOUT").choices
+        ['MCP_SERVER_TEST_DNS_TIMEOUT', 'GATEWAY_TEST_DNS_TIMEOUT', 'gateway_test_dns_timeout']
+    """
+    return AliasChoices(f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}", f"gateway_test_{suffix.lower()}")
+
+
+_TEST_ENDPOINT_SUFFIXES = ("ALLOWED_HOSTS", "ALLOW_REGISTERED_ONLY", "DNS_TIMEOUT")
+
+
+def _warn_on_conflicting_test_endpoint_names(sources: Mapping[str, Mapping[str, Optional[str]]]) -> None:
+    """Warn when both names of a ``/admin/gateways/test`` setting are set with different values in one source.
+
+    The ``MCP_SERVER_TEST_`` name wins over ``GATEWAY_TEST_`` inside one source, so the other value is
+    ignored without a sign. The warning names the settings and never prints their values. Names match
+    without regard to case, as ``Settings`` reads them.
+
+    Args:
+        sources: Source label (for example ``"the environment"``) mapped to the variables that source holds.
+
+    Examples:
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"MCP_SERVER_TEST_DNS_TIMEOUT": "7", "GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+    """
+    for label, variables in sources.items():
+        lowered = {name.lower(): value for name, value in variables.items()}
+        for suffix in _TEST_ENDPOINT_SUFFIXES:
+            preferred, ignored = f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}"
+            preferred_value, ignored_value = lowered.get(preferred.lower()), lowered.get(ignored.lower())
+            if preferred_value is not None and ignored_value is not None and preferred_value != ignored_value:
+                logger.warning("%s and %s are both set with different values in %s. %s is used and %s is ignored. Remove %s.", preferred, ignored, label, preferred, ignored, ignored)
 
 
 def _normalize_env_list_vars() -> None:
@@ -832,6 +878,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Gateway Test Endpoint Security
     gateway_test_allowed_hosts: List[str] = Field(
         default_factory=list,
+        validation_alias=_test_endpoint_alias("ALLOWED_HOSTS"),
         description=(
             "Allowlist of host patterns for /admin/gateways/test endpoint. Supports exact hostnames "
             "(example.com) and wildcards (*.example.com). Empty list = allow only registered gateways. "
@@ -842,6 +889,7 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     gateway_test_allow_registered_only: bool = Field(
         default=True,
+        validation_alias=_test_endpoint_alias("ALLOW_REGISTERED_ONLY"),
         description=(
             "When true, /admin/gateways/test only allows testing URLs that match registered gateway "
             "base URLs in the database. When false, uses gateway_test_allowed_hosts patterns. "
@@ -850,6 +898,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     )
     gateway_test_dns_timeout: float = Field(
         default=5.0,
+        validation_alias=_test_endpoint_alias("DNS_TIMEOUT"),
         gt=0.0,
         le=30.0,
         description="Timeout in seconds for DNS resolution performed during /admin/gateways/test validation.",
@@ -2751,6 +2800,20 @@ class Settings(  # pylint: disable=too-many-ancestors
         if not validated:
             logger.info("SIEM URL allowlist is empty — all outbound destination URLs are permitted")
         return validated
+
+    @model_validator(mode="after")
+    def warn_on_conflicting_test_endpoint_names(self) -> Self:
+        """Warn when both names of a test endpoint setting disagree within the environment or the ``.env`` file.
+
+        Returns:
+            Self: The settings instance, unchanged.
+        """
+        dotenv_path = self.model_config.get("env_file")
+        sources: Dict[str, Mapping[str, Optional[str]]] = {"the environment": os.environ}
+        if dotenv_path:
+            sources["the .env file"] = dotenv_values(dotenv_path)
+        _warn_on_conflicting_test_endpoint_names(sources)
+        return self
 
     @model_validator(mode="after")
     def load_siem_destinations_from_file(self) -> Self:

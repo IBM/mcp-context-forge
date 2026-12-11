@@ -11,6 +11,7 @@ Author: Mihai Criveti
 import logging
 import os
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 # Third-Party
@@ -2746,3 +2747,122 @@ def test_argon2id_defaults_meet_owasp_floor(monkeypatch):
     s = Settings(environment="development", _env_file=None)
     assert s.argon2id_time_cost >= 2
     assert s.argon2id_memory_cost >= 19456  # KiB (19 MiB)
+
+
+class _TestEndpointSetting(NamedTuple):
+    """One ``/admin/gateways/test`` setting: its field, and an env value with the value it parses to."""
+
+    field: str
+    legacy_value: str
+    legacy_expected: object
+    new_value: str
+    new_expected: object
+    constructor_value: object
+
+
+_TEST_ENDPOINT_ENV = {
+    "ALLOWED_HOSTS": _TestEndpointSetting("gateway_test_allowed_hosts", '["a.example.com"]', ["a.example.com"], '["b.example.com"]', ["b.example.com"], ["c.example.com"]),
+    "ALLOW_REGISTERED_ONLY": _TestEndpointSetting("gateway_test_allow_registered_only", "false", False, "true", True, False),
+    "DNS_TIMEOUT": _TestEndpointSetting("gateway_test_dns_timeout", "7", 7.0, "9", 9.0, 11.0),
+}
+
+
+def _clear_test_endpoint_env(monkeypatch):
+    """Remove every name of the ``/admin/gateways/test`` settings from the environment."""
+    for name in _TEST_ENDPOINT_ENV:
+        monkeypatch.delenv(f"GATEWAY_TEST_{name}", raising=False)
+        monkeypatch.delenv(f"MCP_SERVER_TEST_{name}", raising=False)
+
+
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_mcp_server_test_endpoint_settings_accept_both_prefixes(monkeypatch, suffix):
+    """Read the MCP-server name, the legacy gateway name, and prefer the MCP-server name (#6544)."""
+    setting = _TEST_ENDPOINT_ENV[suffix]
+    legacy, new = f"GATEWAY_TEST_{suffix}", f"MCP_SERVER_TEST_{suffix}"
+    _clear_test_endpoint_env(monkeypatch)
+
+    monkeypatch.setenv(legacy, setting.legacy_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.legacy_expected
+
+    monkeypatch.delenv(legacy)
+    monkeypatch.setenv(new, setting.new_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.new_expected
+
+    monkeypatch.setenv(legacy, setting.legacy_value)
+    assert getattr(Settings(_env_file=None), setting.field) == setting.new_expected
+
+
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_mcp_server_test_endpoint_settings_accept_field_names(monkeypatch, suffix):
+    """Keep every field name usable as a constructor argument."""
+    setting = _TEST_ENDPOINT_ENV[suffix]
+    _clear_test_endpoint_env(monkeypatch)
+    assert getattr(Settings(_env_file=None, **{setting.field: setting.constructor_value}), setting.field) == setting.constructor_value
+
+
+def test_mcp_server_test_endpoint_settings_environment_beats_dotenv_across_prefixes(monkeypatch, tmp_path):
+    """A variable in the environment beats the .env file, even when the file uses the MCP_SERVER_ name (#6544)."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("MCP_SERVER_TEST_DNS_TIMEOUT=7\n")
+    monkeypatch.delenv("MCP_SERVER_TEST_DNS_TIMEOUT", raising=False)
+    monkeypatch.setenv("GATEWAY_TEST_DNS_TIMEOUT", "9")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 9.0
+
+    monkeypatch.delenv("GATEWAY_TEST_DNS_TIMEOUT")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 7.0
+
+    dotenv.write_text("GATEWAY_TEST_DNS_TIMEOUT=6\nMCP_SERVER_TEST_DNS_TIMEOUT=7\n")
+    assert Settings(_env_file=str(dotenv)).gateway_test_dns_timeout == 7.0
+
+
+_CONFLICT_WARNING = "are both set with different values"
+
+
+@pytest.mark.parametrize("suffix", sorted(_TEST_ENDPOINT_ENV))
+def test_conflicting_test_endpoint_names_in_the_environment_log_a_warning(monkeypatch, caplog, suffix):
+    """Warn, without printing the values, when both names differ within the environment (#6544)."""
+    setting = _TEST_ENDPOINT_ENV[suffix]
+    _clear_test_endpoint_env(monkeypatch)
+    monkeypatch.setenv(f"GATEWAY_TEST_{suffix}", setting.legacy_value)
+    monkeypatch.setenv(f"MCP_SERVER_TEST_{suffix}", setting.new_value)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings(_env_file=None)
+
+    warning = next(record.getMessage() for record in caplog.records if _CONFLICT_WARNING in record.getMessage())
+    assert f"MCP_SERVER_TEST_{suffix}" in warning and f"GATEWAY_TEST_{suffix}" in warning and "the environment" in warning
+    assert setting.legacy_value not in warning and setting.new_value not in warning
+
+
+def test_conflicting_test_endpoint_names_in_the_dotenv_file_log_a_warning(monkeypatch, caplog, tmp_path):
+    """Warn when both names differ within the .env file (#6544)."""
+    _clear_test_endpoint_env(monkeypatch)
+    (tmp_path / ".env").write_text("GATEWAY_TEST_DNS_TIMEOUT=6\nmcp_server_test_dns_timeout=7\n")
+    monkeypatch.chdir(tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings()
+
+    assert any(_CONFLICT_WARNING in record.getMessage() and "the .env file" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "dotenv_text, environment",
+    [
+        pytest.param("", {"GATEWAY_TEST_DNS_TIMEOUT": "7", "MCP_SERVER_TEST_DNS_TIMEOUT": "7"}, id="same-value-in-the-environment"),
+        pytest.param("", {"GATEWAY_TEST_DNS_TIMEOUT": "7"}, id="one-name-only"),
+        pytest.param("MCP_SERVER_TEST_DNS_TIMEOUT=7\n", {"GATEWAY_TEST_DNS_TIMEOUT": "9"}, id="different-names-in-different-sources"),
+    ],
+)
+def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, caplog, tmp_path, dotenv_text, environment):
+    """A source that agrees with itself, or sets one name, does not warn. The environment-over-.env rule needs no warning."""
+    _clear_test_endpoint_env(monkeypatch)
+    (tmp_path / ".env").write_text(dotenv_text)
+    monkeypatch.chdir(tmp_path)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    with caplog.at_level(logging.WARNING, logger="mcpgateway.config"):
+        Settings()
+
+    assert not any(_CONFLICT_WARNING in record.getMessage() for record in caplog.records)
