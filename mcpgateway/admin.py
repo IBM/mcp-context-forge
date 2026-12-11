@@ -15761,7 +15761,7 @@ async def admin_events(request: Request, _user=Depends(get_current_user_with_per
 ####################
 
 
-@admin_router.get("/tags", response_model=PaginatedResponse)
+@admin_router.get("/tags", response_model=List[Dict[str, Any]])
 @require_permission("tags.read", allow_admin_bypass=False)
 async def admin_list_tags(
     entity_types: Optional[str] = None,
