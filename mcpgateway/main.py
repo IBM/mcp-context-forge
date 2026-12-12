@@ -61,19 +61,19 @@ from jsonpath_ng.ext import parse
 from jsonpath_ng.jsonpath import JSONPath
 import orjson
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as starletteRequest
 from starlette.responses import Response as starletteResponse
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # First-Party
 # Import the admin routes from the new module
 from mcpgateway import __version__
 from mcpgateway.auth import get_current_user, get_user_team_roles, TokenValidationError, validate_token_user
 from mcpgateway.auth_context import (
+    _has_verified_jwt_payload,
     configuration_export_includes_roots,
     decode_internal_mcp_auth_context,
     encode_internal_mcp_auth_context,
@@ -92,6 +92,7 @@ from mcpgateway.auth_context import (
     selective_selection_includes_roots,
 )
 from mcpgateway.cache import ResourceCache, SessionRegistry
+from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import InitializeResult
 from mcpgateway.common.models import JSONRPCError as PydanticJSONRPCError
 from mcpgateway.common.models import ListResourceTemplatesResult, LogLevel, Root
@@ -108,7 +109,7 @@ from mcpgateway.middleware.auth_context_stack import register_auth_context_middl
 from mcpgateway.middleware.client_disconnect import ClientDisconnectMiddleware
 from mcpgateway.middleware.compression import SSEAwareCompressMiddleware
 from mcpgateway.middleware.correlation_id import CorrelationIDMiddleware
-from mcpgateway.middleware.forwarded_host import ForwardedHostMiddleware
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.header_size_middleware import HeaderSizeMiddleware
 from mcpgateway.middleware.http_auth_middleware import HttpAuthMiddleware
 from mcpgateway.middleware.protocol_version import MCPProtocolVersionMiddleware
@@ -118,7 +119,14 @@ from mcpgateway.middleware.request_logging_middleware import RequestLoggingMiddl
 from mcpgateway.middleware.security_headers import SecurityHeadersMiddleware
 from mcpgateway.middleware.token_scoping import ResourceOwnershipResult, token_scoping_middleware
 from mcpgateway.middleware.validation_middleware import ValidationMiddleware
-from mcpgateway.observability import configure_baggage_span_attribute_policy, extract_baggage_span_attribute_policy, init_telemetry, OpenTelemetryRequestMiddleware, otel_tracing_enabled
+from mcpgateway.observability import (
+    configure_baggage_span_attribute_policy,
+    extract_baggage_span_attribute_policy,
+    FASTAPI_TELEMETRY_CONFIG,
+    init_telemetry,
+    OpenTelemetryRequestMiddleware,
+    otel_tracing_enabled,
+)
 from mcpgateway.plugins import (
     enable_plugins,
     get_plugin_manager,
@@ -141,11 +149,20 @@ from mcpgateway.schemas import (
     A2AFetchCardResponse,
     A2AInvokeResponse,
     A2AJsonRpcResponse,
+    A2APushNotificationConfigDeleteResponse,
+    A2APushNotificationConfigListResponse,
+    A2APushNotificationConfigRead,
     A2APushNotificationConfigRequest,
     A2ACardRefreshRequest,
+    A2ACardDecisionRequest,
+    A2ACardDecisionResponse,
     A2ACardRefreshResponse,
+    A2ACardVersionRead,
+    A2APendingCardRead,
     A2AStoredCardRead,
+    A2ATaskListResponse,
     A2ATaskMessageRequest,
+    A2ATaskResponse,
     A2ATaskState,
     A2ATestErrorResponse,
     A2ATestRequest,
@@ -198,9 +215,14 @@ from mcpgateway.services.a2a_service import (
     A2AAgentNameConflictError,
     A2AAgentNotFoundError,
     A2AAgentService,
+    A2ACardConflictError,
     A2ACardRefreshThrottledError,
+    A2ACardWriteError,
+    A2ARegistrationToolConflictError,
+    A2ARegistrationToolError,
     A2ATaskStateError,
     raise_if_a2a_disabled,
+    require_a2a_registration_scope,
 )
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.cancellation_service import cancellation_service
@@ -276,15 +298,19 @@ from mcpgateway.utils.error_formatter import (
     unexpected_error_detail,
 )
 from mcpgateway.utils.header_filtering import filter_sensitive_headers as _filter_sensitive_headers
+from mcpgateway.utils.header_filtering import is_tool_credential_header_name
 from mcpgateway.utils.internal_http import internal_loopback_base_url, internal_loopback_verify
 from mcpgateway.utils.metadata_capture import MetadataCapture
 from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.passthrough_headers import set_global_passthrough_headers
 from mcpgateway.utils.paths import replace_api_path_alias, resolve_root_path
+from mcpgateway.utils.primary_worker import is_primary_worker
+from mcpgateway.utils.prompt_renderer import render_failure_details, shutdown_prompt_pool, start_prompt_pool
 from mcpgateway.utils.redis_client import close_redis_client, get_redis_client, is_redis_available
 from mcpgateway.utils.redis_isready import wait_for_redis_ready
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import shutdown_validation_pool, start_validation_pool
+from mcpgateway.utils.sandbox_pool import SandboxError
 from mcpgateway.utils.token_scoping import validate_server_access
 from mcpgateway.utils.trace_context import set_trace_context_from_teams, set_trace_session_id
 from mcpgateway.utils.trace_redaction import safe_log_user
@@ -691,20 +717,26 @@ async def _ensure_rpc_permission(user, db: Session, permission: str, method: str
     # by RBAC. Mirrors _authorize_internal_mcp_request(). This only fires for HMAC-trusted internal
     # requests (the auth context is set on request.state only after the trust gate passes); the
     # public /rpc path and authenticated internal callers (is_authenticated True) fall through.
-    if request is not None:
-        _internal_ctx = get_internal_mcp_auth_context(request)
-        if isinstance(_internal_ctx, dict) and _internal_ctx.get("is_authenticated", True) is False:
-            return
+    internal_context = get_internal_mcp_auth_context(request) if request is not None else None
+    if isinstance(internal_context, dict) and internal_context.get("is_authenticated", True) is False:
+        return
 
-    # Layer 1: Token scope cap
-    if request is not None:
+    permission_user = _build_rpc_permission_user(user, db)
+    token_request = None
+    if request is not None and (isinstance(internal_context, dict) or (permission_user.get("auth_method") != "proxy" and _has_verified_jwt_payload(request))):
+        token_request = request
         scoped = _extract_scoped_permissions(request)
         if scoped is not None and "*" not in scoped and permission not in scoped:
             logger.warning("RPC permission denied (token scope): method=%s, required=%s", method, permission)
             raise JSONRPCError(-32003, _ACCESS_DENIED_MSG, {"method": method})
+        permission_user["token_teams"] = get_token_teams_from_request(request)
+        permission_user["token_use"] = getattr(request.state, "token_use", permission_user.get("token_use"))
 
     if permission == "admin.system_config" and _is_permission_admin_user(user):
-        return
+        if token_request is None and permission_user.get("token_teams") is None:
+            return
+        if token_request is not None and await is_unrestricted_platform_admin(token_request, user, db):
+            return
 
     # Layer 2: RBAC check
     # /rpc payloads never carry a resource with an owning team, so we skip
@@ -718,7 +750,7 @@ async def _ensure_rpc_permission(user, db: Session, permission: str, method: str
         team_id = user.get("team_id")
         if not team_id:
             check_any_team = True
-    checker = PermissionChecker(_build_rpc_permission_user(user, db))
+    checker = PermissionChecker(permission_user)
     if not await checker.has_permission(permission, check_any_team=check_any_team, team_id=team_id):
         logger.warning("RPC permission denied (RBAC): method=%s, required=%s", method, permission)
         raise JSONRPCError(-32003, _ACCESS_DENIED_MSG, {"method": method})
@@ -804,6 +836,7 @@ def _serialize_legacy_tool_payloads(tools: List[Any]) -> List[Dict[str, Any]]:
 
 _PUBLIC_ONLY_CREATE_DENIED = "Public-only tokens cannot create team or private resources. Use visibility='public' or obtain a team-scoped token."
 _CREATE_TEAM_DENIED = "Access issue: This API token does not have the required permissions for this team."
+_GATEWAY_WRITE_RESPONSES: dict[int | str, dict[str, Any]] = {403: {"description": "Caller cannot apply the requested gateway configuration"}}
 
 
 class _CreateScopeDenied(Exception):
@@ -1281,6 +1314,43 @@ def _restore_default_sighup_handler() -> None:
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
 
+_WITHHELD_CREDENTIAL_SAMPLE_SIZE = 20
+
+
+async def _warn_tools_without_gateway_credentials() -> None:
+    """Log REST tools that get no gateway credential because their owner fails the gateway bind check.
+
+    Each candidate gets the same decision as at invocation time: the gateway must have a credential
+    at stake, and ``ToolService._owner_may_use_gateway_credential`` must deny the tool owner.
+    """
+    # First-Party
+    from mcpgateway.services.tool_service import _gateway_credential_at_stake  # pylint: disable=import-outside-toplevel
+
+    query = (
+        select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
+        .join(DbGateway, DbGateway.id == DbTool.gateway_id)
+        .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
+    )
+    try:
+        with SessionLocal() as db:
+            tool_ids = []
+            for tool_id, owner_email, tool_auth_type, tool_sigv4_config, gateway in db.execute(query).all():
+                inherits_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway.auth_type == "sigv4"
+                if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
+                    continue
+                if not await tool_service._owner_may_use_gateway_credential(db, owner_email, gateway):  # pylint: disable=protected-access
+                    tool_ids.append(tool_id)
+    except SQLAlchemyError:
+        logger.warning("Gateway credential check skipped: database unavailable")
+        return
+    if tool_ids:
+        logger.warning(
+            "%d REST tool(s) get no gateway credential because their owner may not use the gateway. The gateway owner can create them again. Tool ids: %s",
+            len(tool_ids),
+            ", ".join(str(tool_id) for tool_id in tool_ids[:_WITHHELD_CREDENTIAL_SAMPLE_SIZE]),
+        )
+
+
 def _check_url_scheme_compliance() -> None:
     """Check active gateway, tool, and A2A agent URLs against the configured scheme allowlist.
 
@@ -1347,6 +1417,27 @@ def _check_url_scheme_compliance() -> None:
         raise SystemExit(f"STRICT_SCHEME_ENFORCEMENT is enabled and {len(violations)} record(s) violate the URL scheme allowlist. Fix records or disable enforcement to start.")
 
 
+async def _run_a2a_card_sync_loop() -> None:
+    """Re-fetch the Agent Cards of registered agents at the configured interval, on the primary worker only.
+
+    Raises:
+        asyncio.CancelledError: When the loop is stopped
+    """
+    try:
+        while True:
+            await asyncio.sleep(settings.a2a_card_sync_interval)
+            try:
+                if not is_primary_worker():
+                    continue
+                checked = await a2a_service.sync_cards()
+                logger.debug("Scheduled Agent Card re-sync checked %s agent(s)", checked)
+            except Exception as sync_error:
+                logger.warning("Scheduled Agent Card re-sync failed: %s", sync_error)
+    except asyncio.CancelledError:
+        logger.debug("Agent Card re-sync loop cancelled")
+        raise
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """
@@ -1369,6 +1460,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """
     aggregation_stop_event: Optional[asyncio.Event] = None
     aggregation_loop_task: Optional[asyncio.Task] = None
+    a2a_card_sync_task: Optional[asyncio.Task] = None
     aggregation_backfill_task: Optional[asyncio.Task] = None
     siem_export_service: Optional[Any] = None
     dataplane_publisher_service: Optional[Any] = None
@@ -1382,6 +1474,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A pool that fails to start aborts the boot; a missing sandbox is unsafe.
     start_validation_pool()
     start_cel_pool()
+    start_prompt_pool()
 
     # Wait for the database to be ready, then run bootstrap (alembic + seed).
     # This used to run at module-import time, which made every test that
@@ -1702,6 +1795,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         refresh_slugs_on_startup()
 
         await asyncio.to_thread(_check_url_scheme_compliance)
+        if is_primary_worker():
+            await _warn_tools_without_gateway_credentials()
 
         # Initialize experimental dataplane publisher to send config data to redis
         if settings.dataplane_publisher:
@@ -1801,6 +1896,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         elif settings.metrics_aggregation_enabled:
             logger.info("Metrics aggregation auto-start disabled; performance metrics will be generated on-demand when requested.")
 
+        if a2a_service and settings.a2a_card_sync_enabled:
+            a2a_card_sync_task = asyncio.create_task(_run_a2a_card_sync_loop())
+
         yield
     except Exception as e:
         logger.error(f"Error during startup: {str(e)}")
@@ -1819,7 +1917,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         if aggregation_stop_event is not None:
             aggregation_stop_event.set()
-        for task in (aggregation_backfill_task, aggregation_loop_task):
+        for task in (aggregation_backfill_task, aggregation_loop_task, a2a_card_sync_task):
             if task:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1958,6 +2056,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         # Shut down the sandboxed CEL worker pool
         shutdown_cel_pool()
+        shutdown_prompt_pool()
 
         logger.info("Shutdown complete")
 
@@ -1992,13 +2091,22 @@ async def setup_passthrough_headers():
             "🔐 SECURITY AUDIT: Sensitive Header Passthrough ENABLED - "
             "whitelisted sensitive headers (Authorization, X-API-Key, etc.) will be forwarded to downstream A2A agents. "
             "Monitor metric 'a2a.downstream_headers.forwarded' for visibility (requires OBSERVABILITY_ENABLED=true). "
-            "Only enable when trusted A2A agents require upstream credentials."
+            "MCP gateway tools can also inherit credential headers from the global allowlist. "
+            "Enable sensitive passthrough only for trusted recipients."
         )
 
     db_gen = get_db()
     db = next(db_gen)  # pylint: disable=stop-iteration-return
     try:
         await set_global_passthrough_headers(db)
+        if not settings.enable_sensitive_header_passthrough:
+            allowed_headers = global_config_cache.get_passthrough_headers(db, settings.default_passthrough_headers) or []
+            if any(is_tool_credential_header_name(name) for name in allowed_headers):
+                logger.warning(
+                    "The global passthrough allowlist contains credential headers. "
+                    "MCP gateway tools skip these inherited headers because ENABLE_SENSITIVE_HEADER_PASSTHROUGH is false. "
+                    "Use a gateway-specific allowlist to forward eligible credential headers to an individual gateway."
+                )
     finally:
         db.commit()  # End transaction cleanly
         db.close()
@@ -2012,6 +2120,7 @@ app = FastAPI(
     root_path=settings.app_root_path,
     lifespan=lifespan,
     default_response_class=ORJSONResponse,  # Use orjson for high-performance JSON serialization
+    telemetry=FASTAPI_TELEMETRY_CONFIG,
 )
 
 # Setup metrics instrumentation
@@ -2904,7 +3013,8 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
             if not auth_user_email:
                 return self._error_response(request, root_path, 401, "Authentication required")
 
-            token_teams = getattr(request.state, "token_teams", None)
+            token_teams = getattr(request.state, "token_teams", None) if raw_token else None
+            token_use = getattr(request.state, "token_use", None) if raw_token else None
 
             # Preserve public-only denial invariant.
             if token_teams is not None and len(token_teams) == 0:
@@ -2928,17 +3038,18 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
                 except (ValueError, AttributeError):
                     pass
 
-            validated_team_id = request_team_id if token_teams and request_team_id and request_team_id in token_teams else None
+            validated_team_id = request_team_id if request_team_id and request_team_id in (token_teams or ()) else None
 
             # validate_token_user already returned DB-authoritative is_admin,
             # including platform-admin bootstrap.
-            if not auth_user_is_admin:
+            if not auth_user_is_admin or (token_teams is not None and token_use != "session"):
                 with SessionLocal() as db:
                     permission_service = PermissionService(db)
                     has_admin_access = await permission_service.has_admin_permission(
                         auth_user_email,
                         team_id=validated_team_id,
                         token_teams=token_teams,
+                        token_use=token_use,
                     )
 
                 if not has_admin_access:
@@ -3327,22 +3438,6 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     # This ensures all /admin/* routes (except login/logout) require admin status
     app.add_middleware(AdminAuthMiddleware)
 
-    # Rewrite Host header from X-Forwarded-Host when behind a reverse proxy.
-    # Uvicorn's ProxyHeadersMiddleware handles X-Forwarded-Proto and X-Forwarded-For
-    # but not X-Forwarded-Host (upstream issue encode/uvicorn#965).
-    # This ensures request.base_url reflects the proxy's public host, fixing the
-    # OAuth redirect_uri hint and other URL construction throughout the admin UI.
-    # It does not apply the FORWARDED_ALLOW_IPS peer check below.
-    #
-    # Registered BEFORE ProxyHeadersMiddleware so that it is inner (executes after
-    # ProxyHeadersMiddleware in the ASGI call chain) and can rely on the scheme
-    # already being corrected when deriving the default port for scope["server"].
-    app.add_middleware(ForwardedHostMiddleware)
-
-    # Honor X-Forwarded-For/Proto only from peers in FORWARDED_ALLOW_IPS; any other
-    # peer could otherwise spoof the client IP that IP restrictions and rate limits use.
-    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips)
-
     # Add correlation ID middleware if enabled
     # Note: Registered AFTER RequestLoggingMiddleware so correlation ID is available when RequestLoggingMiddleware executes
     if settings.correlation_id_enabled:
@@ -3417,14 +3512,15 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     sso_user_provisioning_registered = bool(settings.mcpgateway_admin_api_enabled and settings.sso_enabled)
     app.add_middleware(SSOUserProvisioningGateMiddleware, enabled=sso_user_provisioning_registered)
 
-    # Client disconnect middleware — MUST be outermost (added last, runs first).
-    # Cancels in-flight request handlers when the client (nginx) closes the connection,
-    # preventing CLOSE_WAIT accumulation and associated memory leaks.
+    # Keep disconnect handling outside request handlers that can wait on upstream I/O.
     if settings.client_disconnect_middleware_enabled:
         app.add_middleware(ClientDisconnectMiddleware)
         logger.info("Client disconnect middleware enabled - cancels handlers on nginx timeout")
     else:
         logger.debug("Client disconnect middleware disabled (enable with CLIENT_DISCONNECT_MIDDLEWARE_ENABLED=true)")
+
+    # Check the direct peer before any middleware can resolve the client address or request origin.
+    app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=settings.forwarded_allow_ips)
 
     return observability_service, sso_user_provisioning_registered, resolved_origins
 
@@ -4376,6 +4472,7 @@ async def approve_server_oauth(
 @require_permission("servers.update")
 async def set_server_state(
     server_id: str,
+    request: Request,
     activate: bool = True,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
@@ -4385,6 +4482,7 @@ async def set_server_state(
 
     Args:
         server_id (str): The ID of the server to set state for.
+        request: Current request.
         activate (bool): Whether to activate or deactivate the server.
         db (Session): The database session used to interact with the data store.
         user (str): The authenticated user making the request.
@@ -4398,7 +4496,7 @@ async def set_server_state(
     try:
         user_email = get_user_email(user)
         logger.debug(f"User {safe_log_user(user)} is setting server with ID {server_id} to {'active' if activate else 'inactive'}")
-        return await server_service.set_server_state(db, server_id, activate, user_email=user_email)
+        return await server_service.set_server_state(db, server_id, activate, user_email=user_email, token_teams=get_scoped_resource_access_context(request, user)[1])
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except ServerNotFoundError as e:
@@ -4413,6 +4511,7 @@ async def set_server_state(
 @require_permission("servers.update")
 async def toggle_server_status(
     server_id: str,
+    request: Request,
     activate: bool = True,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
@@ -4423,6 +4522,7 @@ async def toggle_server_status(
 
     Args:
         server_id: The server ID.
+        request: Current request.
         activate: Whether to activate (True) or deactivate (False) the server.
         db: Database session.
         user: Authenticated user context.
@@ -4432,7 +4532,7 @@ async def toggle_server_status(
     """
 
     warnings.warn("The /toggle endpoint is deprecated. Use /state instead.", DeprecationWarning, stacklevel=2)
-    return await set_server_state(server_id, activate, db, user)
+    return await set_server_state(server_id, request, activate, db, user)
 
 
 @server_router.post("/{server_id}/test-handshake", response_model=GatewayHandshakeResponse)
@@ -5064,16 +5164,19 @@ async def get_a2a_agent_card(
 async def get_a2a_agent_stored_card(
     agent_id: str,
     request: Request,
+    version: Optional[int] = Query(None, ge=1, description="Applied version to read instead of the current card"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
 ) -> A2AStoredCardRead:
     """Return the Agent Card stored for a registered agent, as fetched.
 
     Every caller with ``a2a.read`` who can see the agent receives the card, including a card fetched with credentials.
+    The current card is returned unless ``version`` names an earlier applied version. A pending or rejected card is not returned.
 
     Args:
         agent_id (str): The ID of the agent.
         request (Request): The FastAPI request object for token scope retrieval.
+        version (Optional[int]): Applied version to read instead of the current card.
         db (Session): The database session used to interact with the data store.
         user (str): The authenticated user making the request.
 
@@ -5087,12 +5190,187 @@ async def get_a2a_agent_stored_card(
         raise HTTPException(status_code=503, detail="A2A service not available")
     user_email, token_teams = get_scoped_resource_access_context(request, user)
     try:
-        card = await a2a_service.get_stored_card(db, agent_id, user_email=user_email, token_teams=token_teams)
+        card = await a2a_service.get_stored_card(db, agent_id, user_email=user_email, token_teams=token_teams, version=version)
     except A2AAgentNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     if card is None:
         raise HTTPException(status_code=404, detail="No stored Agent Card for this agent")
     return card
+
+
+@a2a_router.get("/{agent_id}/stored-card/versions", response_model=List[A2ACardVersionRead])
+@require_permission("a2a.read")
+async def list_a2a_agent_card_versions(
+    agent_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_with_permissions),
+) -> List[A2ACardVersionRead]:
+    """List the applied versions of the public Agent Card of a registered agent, newest first.
+
+    Args:
+        agent_id (str): The ID of the agent.
+        request (Request): The FastAPI request object for token scope retrieval.
+        db (Session): The database session used to interact with the data store.
+        user (str): The authenticated user making the request.
+
+    Returns:
+        List[A2ACardVersionRead]: One summary per applied version, without the card document.
+
+    Raises:
+        HTTPException: If the agent is not visible.
+    """
+    if a2a_service is None:
+        raise HTTPException(status_code=503, detail="A2A service not available")
+    user_email, token_teams = get_scoped_resource_access_context(request, user)
+    try:
+        return await a2a_service.list_card_versions(db, agent_id, user_email=user_email, token_teams=token_teams)
+    except A2AAgentNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@a2a_router.get("/{agent_id}/stored-card/pending", response_model=A2APendingCardRead)
+@require_permission("a2a.update")
+async def get_a2a_agent_pending_card(
+    agent_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_with_permissions),
+) -> A2APendingCardRead:
+    """Return the pending Agent Card beside the current card, with the dotted paths that differ.
+
+    The route needs ``a2a.update`` and agent ownership, like the apply and reject routes it supports.
+
+    Args:
+        agent_id (str): The ID of the agent.
+        request (Request): The FastAPI request object for token scope retrieval.
+        db (Session): The database session used to interact with the data store.
+        user (str): The authenticated user making the request.
+
+    Returns:
+        A2APendingCardRead: The pending and current cards.
+
+    Raises:
+        HTTPException: If the agent is not visible, the caller does not own it, or no card is pending.
+    """
+    if a2a_service is None:
+        raise HTTPException(status_code=503, detail="A2A service not available")
+    user_email, token_teams = await _require_manageable_a2a_agent(a2a_service, db, request, user, agent_id)
+    try:
+        pending = await a2a_service.get_pending_card(db, agent_id, user_email=user_email, token_teams=token_teams)
+    except A2AAgentNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    if pending is None:
+        raise HTTPException(status_code=404, detail="No Agent Card is pending for this agent")
+    return pending
+
+
+@a2a_router.post("/{agent_id}/card/apply", response_model=A2ACardDecisionResponse)
+@require_permission("a2a.update")
+async def apply_a2a_agent_pending_card(
+    agent_id: str,
+    decision: A2ACardDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_with_permissions),
+) -> A2ACardDecisionResponse:
+    """Apply the pending Agent Card: make it current and update the agent fields the gateway calls the agent with.
+
+    The agent name, auth type and credentials never change. An endpoint on another origin is refused when the agent has credentials.
+
+    Args:
+        agent_id (str): The ID of the agent.
+        decision (A2ACardDecisionRequest): The pending version the caller reviewed.
+        request (Request): The FastAPI request object for token scope retrieval.
+        db (Session): The database session used to interact with the data store.
+        user (str): The authenticated user making the request.
+
+    Returns:
+        A2ACardDecisionResponse: The decision with the changed agent fields.
+
+    Raises:
+        HTTPException: If the agent or pending card is not found, the version is stale, or the card cannot be applied.
+    """
+    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, _available_a2a_service().apply_pending_card)
+
+
+@a2a_router.post("/{agent_id}/card/reject", response_model=A2ACardDecisionResponse)
+@require_permission("a2a.update")
+async def reject_a2a_agent_pending_card(
+    agent_id: str,
+    decision: A2ACardDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_with_permissions),
+) -> A2ACardDecisionResponse:
+    """Reject the pending Agent Card: keep the current card and mark the agent as drifted.
+
+    Args:
+        agent_id (str): The ID of the agent.
+        decision (A2ACardDecisionRequest): The pending version the caller reviewed.
+        request (Request): The FastAPI request object for token scope retrieval.
+        db (Session): The database session used to interact with the data store.
+        user (str): The authenticated user making the request.
+
+    Returns:
+        A2ACardDecisionResponse: The decision.
+
+    Raises:
+        HTTPException: If the agent or pending card is not found, or the version is stale.
+    """
+    return await _decide_a2a_pending_card(agent_id, decision, request, db, user, _available_a2a_service().reject_pending_card)
+
+
+def _available_a2a_service() -> A2AAgentService:
+    """Return the A2A service.
+
+    Returns:
+        The A2A service.
+
+    Raises:
+        HTTPException: 503 when A2A is disabled.
+    """
+    if a2a_service is None:
+        raise HTTPException(status_code=503, detail="A2A service not available")
+    return a2a_service
+
+
+async def _decide_a2a_pending_card(
+    agent_id: str, decision: A2ACardDecisionRequest, request: Request, db: Session, user: Any, action: Callable[..., Awaitable[A2ACardDecisionResponse]]
+) -> A2ACardDecisionResponse:
+    """Apply or reject the pending card after the ownership check, and audit the result.
+
+    Args:
+        agent_id: The ID of the agent.
+        decision: The pending version the caller reviewed.
+        request: The FastAPI request object.
+        db: The database session.
+        user: The authenticated user.
+        action: Bound service method that applies or rejects the pending card.
+
+    Returns:
+        The decision.
+
+    Raises:
+        HTTPException: If the agent or pending card is not found (404), the version is stale (409), the card is refused (400), or the database write fails (500).
+    """
+    user_email, token_teams = await _require_manageable_a2a_agent(_available_a2a_service(), db, request, user, agent_id)
+    try:
+        result = await action(db, agent_id, decision.version, user_email=user_email, token_teams=token_teams)
+    except A2AAgentNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except A2ACardConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except A2ACardWriteError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except A2AAgentError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        _audit_a2a_card_decision(request, user, agent_id, result)
+    except Exception as audit_error:  # pylint: disable=broad-except
+        logger.warning("Failed to audit the Agent Card decision for A2A agent %s: %s", SecurityValidator.sanitize_log_message(agent_id), audit_error)
+    logger.info(f"User {safe_log_user(user)} {result.status} version {result.version} of the Agent Card of A2A agent {agent_id}")
+    return result
 
 
 @a2a_router.get("/{agent_id}/stored-card/extended", response_model=A2AStoredCardRead)
@@ -5215,11 +5493,10 @@ async def create_a2a_agent(
         # Extract metadata from request
         metadata = MetadataCapture.extract_creation_metadata(request, user)
 
-        # Get user email and handle team assignment
-        user_email = get_user_email(user)
-
+        scoped_email, token_teams = get_scoped_resource_access_context(request, user)
+        user_email = scoped_email or get_user_email(user)
         token_team_id = getattr(request.state, "team_id", None)
-        token_teams = getattr(request.state, "token_teams", None)
+        visibility = visibility or agent.visibility
 
         # SECURITY: Public-only tokens (teams == []) cannot create team/private resources
         is_public_only_token = token_teams is not None and len(token_teams) == 0
@@ -5242,6 +5519,8 @@ async def create_a2a_agent(
         else:
             team_id = team_id or token_team_id
 
+        require_a2a_registration_scope(db, user_email, token_teams, team_id, visibility)
+
         logger.debug(f"User {SecurityValidator.sanitize_log_message(user_email)} is creating a new A2A agent for team {team_id}")
         return await a2a_service.register_agent(
             db,
@@ -5255,9 +5534,18 @@ async def create_a2a_agent(
             team_id=team_id,
             owner_email=user_email,
             visibility=visibility,
+            token_teams=token_teams,
         )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    except PublicValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except A2AAgentNameConflictError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except A2ARegistrationToolConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except A2ARegistrationToolError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except A2AAgentError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except ValidationError as e:
@@ -5663,7 +5951,24 @@ def _audit_a2a_card_refresh(request: Request, user: Any, agent_id: str, result: 
     )
 
 
-@a2a_router.get("/{agent_id}/tasks")
+def _audit_a2a_card_decision(request: Request, user: Any, agent_id: str, result: A2ACardDecisionResponse) -> None:
+    """Record an audit entry for applying or rejecting a pending Agent Card, which can change how the gateway calls the agent."""
+    user_email, _ = get_request_identity(request, user)
+    get_audit_trail_service().log_action(
+        action="apply_a2a_card" if result.status == "applied" else "reject_a2a_card",
+        resource_type="a2a_agent",
+        resource_id=agent_id,
+        user_id=user_email or "unknown",
+        user_email=user_email,
+        client_ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        request_path=request.url.path,
+        request_method=request.method,
+        details={"status": result.status, "version": result.version, "applied_fields": result.applied_fields},
+    )
+
+
+@a2a_router.get("/{agent_id}/tasks", response_model=A2ATaskListResponse, response_model_exclude_unset=True)
 @require_permission("a2a.read")
 async def list_a2a_tasks(
     agent_id: str,
@@ -5699,7 +6004,7 @@ async def list_a2a_tasks(
     return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}")
+@a2a_router.get("/{agent_id}/tasks/{task_id}", response_model=A2ATaskResponse, response_model_exclude_unset=True)
 @require_permission("a2a.read")
 async def get_a2a_task(
     agent_id: str,
@@ -5731,7 +6036,7 @@ async def get_a2a_task(
     return task
 
 
-@a2a_router.post("/{agent_id}/tasks/{task_id}/cancel")
+@a2a_router.post("/{agent_id}/tasks/{task_id}/cancel", response_model=A2ATaskResponse, response_model_exclude_unset=True)
 @require_permission("a2a.invoke")
 async def cancel_a2a_task(
     agent_id: str,
@@ -5774,7 +6079,7 @@ async def _require_visible_a2a_task(service: A2AAgentService, db: Session, reque
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
 
-@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201)
+@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201, response_model=A2APushNotificationConfigRead, responses={200: {"model": A2APushNotificationConfigRead}})
 @require_permission("a2a.update")
 async def create_a2a_push_config(
     agent_id: str,
@@ -5810,7 +6115,7 @@ async def create_a2a_push_config(
     return config
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs")
+@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", response_model=A2APushNotificationConfigListResponse)
 @require_permission("a2a.read")
 async def list_a2a_push_configs(
     agent_id: str,
@@ -5836,7 +6141,7 @@ async def list_a2a_push_configs(
     return {"configs": service.list_push_configs(db, agent_id=agent_id, task_id=task_id)}
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}")
+@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}", response_model=A2APushNotificationConfigRead)
 @require_permission("a2a.read")
 async def get_a2a_push_config(
     agent_id: str,
@@ -5870,7 +6175,7 @@ async def get_a2a_push_config(
     return config
 
 
-@a2a_router.delete("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}")
+@a2a_router.delete("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}", response_model=A2APushNotificationConfigDeleteResponse)
 @require_permission("a2a.update")
 async def delete_a2a_push_config(
     agent_id: str,
@@ -7749,6 +8054,10 @@ async def get_prompt(
         logger.debug(f"Prompt execution successful for '{prompt_id}'")
     except Exception as ex:
         logger.error(f"Could not retrieve prompt {prompt_id}: {ex}")
+        if isinstance(ex, SandboxError):
+            status_code, message = render_failure_details(ex)
+            headers = {"Retry-After": "1"} if status_code == 503 else None
+            return ORJSONResponse(content={"message": message}, status_code=status_code, headers=headers)
         if isinstance(ex, PluginViolationError):
             # Return the actual plugin violation message
             return ORJSONResponse(content={"message": ex.message, "details": str(ex.violation) if hasattr(ex, "violation") else None}, status_code=422)
@@ -8096,8 +8405,8 @@ async def list_gateways(
     return data
 
 
-@gateway_router.post("", response_model=GatewayRead)
-@gateway_router.post("/", response_model=GatewayRead)
+@gateway_router.post("", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
+@gateway_router.post("/", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
 @require_permission("gateways.create")
 async def register_gateway(
     gateway: GatewayCreate,
@@ -8155,6 +8464,7 @@ async def register_gateway(
 
         logger.debug(f"User {SecurityValidator.sanitize_log_message(user_email)} is creating a new gateway for team {team_id}")
 
+        _, scoped_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.register_gateway(
             db,
             gateway,
@@ -8166,6 +8476,7 @@ async def register_gateway(
             owner_email=user_email,
             visibility=visibility,
             user_id=get_user_id(user),
+            token_teams=scoped_teams,
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):
@@ -8266,7 +8577,7 @@ async def get_gateway_impact_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@gateway_router.put("/{gateway_id}", response_model=GatewayRead)
+@gateway_router.put("/{gateway_id}", response_model=GatewayRead, responses=_GATEWAY_WRITE_RESPONSES)
 @require_permission("gateways.update")
 async def update_gateway(
     gateway_id: str,
@@ -8296,6 +8607,7 @@ async def update_gateway(
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)  # Version will be incremented in service
 
         user_email = get_user_email(user)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -8306,6 +8618,7 @@ async def update_gateway(
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
             user_id=get_user_id(user),
+            token_teams=token_teams,
         )
         result_status = getattr(result, "status", None)
         if result_status is None and isinstance(result, dict):
@@ -9035,15 +9348,10 @@ async def _execute_rpc_tools_call(
     if not name:
         raise JSONRPCError(-32602, "Missing tool name in parameters", params)
 
-    # Layer-1 exception: run ownership is captured below from the raw context,
-    # before admin-bypass normalization is applied.
-    auth_user_email, auth_token_teams, auth_is_admin = get_rpc_filter_context(request, user)
-    run_owner_email = auth_user_email
-    run_owner_team_ids = [] if auth_token_teams is None else list(auth_token_teams)
-    if auth_is_admin and auth_token_teams is None:
-        auth_user_email = None
-    elif auth_token_teams is None:
-        auth_token_teams = []
+    # Layer-1 exception: run ownership records the raw caller and token scope.
+    run_owner_email, run_owner_scope, _ = get_rpc_filter_context(request, user)
+    run_owner_team_ids = [] if run_owner_scope is None else list(run_owner_scope)
+    auth_user_email, auth_token_teams = get_scoped_resource_access_context(request, user)
 
     oauth_user_email = get_user_email(user)
     plugin_context_table = getattr(request.state, "plugin_context_table", None)
@@ -9314,7 +9622,7 @@ async def _handle_app_bridge_tools_call(db: Session, request: Request, app_sessi
 
     try:
         token_teams = app_session.token_teams
-        tool_user_email = None if token_teams is None else app_session.user_email
+        tool_user_email = app_session.user_email
         request_headers = _app_bridge_request_headers(request)
         result = await tool_service.invoke_tool(
             db=db,
@@ -9787,6 +10095,12 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
                 )
                 if hasattr(result, "model_dump"):
                     result = result.model_dump(by_alias=True, exclude_none=True)
+            except SandboxError as e:
+                status_code, message = render_failure_details(e)
+                data = {"http_status": status_code, "retryable": True}
+                if status_code == 503:
+                    data["retry_after"] = 1
+                raise JSONRPCError(-32000, message, data) from e
             except PromptNotFoundError as e:
                 # Prompt not found in the gateway
                 logger.error("Prompt not found: %s", name)
@@ -9957,8 +10271,13 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
             await _ensure_rpc_permission(user, db, "tools.read", method, request=request)
             # MCP spec-compliant completion endpoint
             user_email, token_teams = get_scoped_resource_access_context(request, user)
+            if server_id and not _trusted_internal_mcp_dispatch:
+                try:
+                    await server_service.ensure_server_access(db, server_id, user_email=user_email, token_teams=token_teams)
+                except ServerNotFoundError as exc:
+                    raise JSONRPCError(-32002, f"Server not found: {server_id}", {"server_id": server_id}) from exc
             try:
-                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams)
+                result = await completion_service.handle_completion(db, params, user_email=user_email, token_teams=token_teams, server_id=server_id)
             except CompletionError as e:
                 raise JSONRPCError(completion_error_code(e), str(e)) from e
         elif method.startswith("completion/"):
@@ -9986,15 +10305,7 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
             # This allows both old format (method=tool_name) and new format (method=tools/call)
             await _ensure_rpc_permission(user, db, "tools.execute", method, request=request)
 
-            # Get authorization context (same as tools/call)
-            # Layer-1 exception: tool-execution authorization, not resource visibility.
-            # Kept in sync with _execute_rpc_tools_call.
-            auth_user_email, auth_token_teams, auth_is_admin = get_rpc_filter_context(request, user)
-            if auth_is_admin and auth_token_teams is None:
-                auth_user_email = None
-                # auth_token_teams stays None (unrestricted)
-            elif auth_token_teams is None:
-                auth_token_teams = []  # Non-admin without teams = public-only
+            auth_user_email, auth_token_teams = get_scoped_resource_access_context(request, user)
 
             # Get user email for OAuth token selection
             oauth_user_email = get_user_email(user)

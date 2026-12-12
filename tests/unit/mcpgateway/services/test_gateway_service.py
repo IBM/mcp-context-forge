@@ -567,6 +567,8 @@ def mock_gateway():
     gw.federated_tools = []
     gw.transport = "sse"
     gw.auth_value = {}
+    gw.client_cert = None
+    gw.client_key = None
     gw.team_id = 1  # Ensure team_id is a real value, not a MagicMock
 
     # Mock email_team relationship and team property
@@ -1367,7 +1369,8 @@ class TestGatewayService:
         assert result == already_encrypted
 
     @pytest.mark.asyncio
-    async def test_register_gateway_encrypts_client_key(self, gateway_service, test_db, monkeypatch):
+    @pytest.mark.parametrize("use_paths", [False, True])
+    async def test_register_gateway_encrypts_client_key(self, gateway_service, test_db, monkeypatch, use_paths):
         """register_gateway encrypts client_key before persistence."""
         test_db.execute = Mock(return_value=_make_execute_result(scalar=None))
         test_db.flush = Mock()
@@ -1392,20 +1395,30 @@ class TestGatewayService:
             name="mtls_gateway",
             url="https://example.com/gateway",
             description="mTLS gateway",
-            client_cert="/path/to/cert.pem",
+            client_cert="-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
             client_key=_fake_pem_key("SECRET"),
         )
 
-        await gateway_service.register_gateway(test_db, gateway_create)
+        if use_paths:
+            gateway_create.client_cert = "/operator/client.crt"
+            gateway_create.client_key = "/operator/client.key"
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            await gateway_service.register_gateway(test_db, gateway_create, created_by="admin@example.com", token_teams=None)
+        if use_paths:
+            permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
         stored_gateway = captured_gateway.get("gateway")
         assert stored_gateway is not None
-        assert stored_gateway.client_cert == "/path/to/cert.pem"
+        assert stored_gateway.client_cert == gateway_create.client_cert
         encryption = get_encryption_service(settings.auth_encryption_secret)
         assert encryption.is_encrypted(stored_gateway.client_key)
 
     @pytest.mark.asyncio
-    async def test_update_gateway_persists_ca_and_mtls_fields(self, gateway_service, mock_gateway, test_db):
+    @pytest.mark.parametrize("use_paths", [False, True])
+    async def test_update_gateway_persists_ca_and_mtls_fields(self, gateway_service, mock_gateway, test_db, use_paths):
         """update_gateway persists ca_certificate, ca_certificate_sig, signing_algorithm, client_cert, and client_key."""
         mock_gateway.team_id = 1
         execute_results = [_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)]
@@ -1423,20 +1436,29 @@ class TestGatewayService:
             ca_certificate="-----BEGIN CERTIFICATE-----\nNEWCA\n-----END CERTIFICATE-----",
             ca_certificate_sig="newsig123",
             signing_algorithm="sha256",
-            client_cert="/path/to/new-cert.pem",
+            client_cert="-----BEGIN CERTIFICATE-----\nNEWCERT\n-----END CERTIFICATE-----",
             client_key=_fake_pem_key("NEWKEY"),
         )
 
         mock_gateway_read = MagicMock()
         mock_gateway_read.masked.return_value = mock_gateway_read
 
-        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
-            await gateway_service.update_gateway(test_db, 1, gateway_update)
+        if use_paths:
+            gateway_update.client_cert = "/operator/client.crt"
+            gateway_update.client_key = "/operator/client.key"
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+                await gateway_service.update_gateway(test_db, 1, gateway_update, modified_by="admin@example.com", token_teams=None)
+        if use_paths:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
         assert mock_gateway.ca_certificate == "-----BEGIN CERTIFICATE-----\nNEWCA\n-----END CERTIFICATE-----"
         assert mock_gateway.ca_certificate_sig == "newsig123"
         assert mock_gateway.signing_algorithm == "sha256"
-        assert mock_gateway.client_cert == "/path/to/new-cert.pem"
+        assert mock_gateway.client_cert == gateway_update.client_cert
         # client_key should be encrypted
         encryption = get_encryption_service(settings.auth_encryption_secret)
         assert encryption.is_encrypted(mock_gateway.client_key)
@@ -1445,7 +1467,8 @@ class TestGatewayService:
     async def test_update_gateway_preserves_masked_client_key(self, gateway_service, mock_gateway, test_db):
         """update_gateway skips re-encryption when client_key is the masked placeholder."""
         mock_gateway.team_id = 1
-        mock_gateway.client_key = "existing-encrypted-value"
+        stored_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret(_fake_pem_key())
+        mock_gateway.client_key = stored_key
         execute_results = [_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)]
         test_db.execute = Mock(side_effect=execute_results)
         test_db.commit = Mock()
@@ -1463,7 +1486,7 @@ class TestGatewayService:
             await gateway_service.update_gateway(test_db, 1, gateway_update)
 
         # Should NOT have changed — masked value preserves existing
-        assert mock_gateway.client_key == "existing-encrypted-value"
+        assert mock_gateway.client_key == stored_key
 
     async def _update_with_stored_auth(self, gateway_service, mock_gateway, test_db, stored, update):
         mock_gateway.team_id = 1
@@ -9141,7 +9164,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.settings", mock_settings)
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl:
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
             mock_ssl.return_value = MagicMock()
             await gateway_service._check_single_gateway_health(gw)
 
@@ -9192,7 +9215,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
         with (
-            patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl,
             patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("no enc")),
         ):
             mock_ssl.return_value = MagicMock()
@@ -11712,11 +11735,11 @@ async def test_initialize_gateway_exception_group_empty_str(gateway_service):
 
 
 class TestMtlsDecryptExceptionBranches:
-    """Cover decrypt exception fallback branches in update re-init, activation, and refresh."""
+    """Cover credential policy failures and decryption fallbacks during activation and refresh."""
 
     @pytest.mark.asyncio
-    async def test_update_reinit_decrypt_exception_uses_key_as_is(self, gateway_service, mock_gateway, monkeypatch):
-        """update_gateway re-init falls back to raw key when decryption fails (lines 2164-2165)."""
+    async def test_update_reinit_decrypt_exception_uses_key_as_is(self, gateway_service, mock_gateway):
+        """Preserve stored configuration when unrelated updates cannot decrypt the key."""
         mock_gateway.team_id = 1
         mock_gateway.client_cert = "/path/cert.pem"
         mock_gateway.client_key = "raw-key-not-encrypted"
@@ -11729,7 +11752,7 @@ class TestMtlsDecryptExceptionBranches:
         gateway_service._initialize_gateway = AsyncMock(return_value=({"tools": {}}, [], [], [], [], None))
         gateway_service._notify_gateway_updated = AsyncMock()
 
-        gateway_update = GatewayUpdate(url="http://example.com/updated")
+        gateway_update = GatewayUpdate(description="updated")
 
         mock_gateway_read = MagicMock()
         mock_gateway_read.masked.return_value = mock_gateway_read
@@ -11740,8 +11763,7 @@ class TestMtlsDecryptExceptionBranches:
         ):
             await gateway_service.update_gateway(test_db, 1, gateway_update)
 
-        init_call = gateway_service._initialize_gateway.call_args
-        assert init_call[1]["client_key"] == "raw-key-not-encrypted"
+        assert gateway_service._initialize_gateway.call_args.kwargs["client_key"] == "raw-key-not-encrypted"
 
     @pytest.mark.asyncio
     async def test_refresh_decrypt_exception_uses_key_as_is(self, gateway_service, monkeypatch):
@@ -12701,3 +12723,458 @@ class TestGatewayHandshakeLegacyDiscoverSkip:
 
         # Discover probe was attempted (ResilientHttpClient was instantiated)
         mock_resilient.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# mTLS against peers trusted by the system CA bundle
+#
+# Regression coverage: these outbound clients used to build an SSL context only
+# when a custom CA certificate was configured, so a gateway that required mTLS
+# but presented a publicly trusted server certificate never had its configured
+# client_cert/client_key loaded into the httpx client.
+# ---------------------------------------------------------------------------
+
+
+class TestMtlsWithoutCustomCa:
+    @pytest.mark.asyncio
+    async def test_health_check_records_invalid_tls_material(self, gateway_service):
+        """Count a TLS setup failure before opening a connection."""
+        gateway = _make_gateway(id="mtls-health", reachable=True, url="https://example.com/mcp", client_cert="client-pem", client_key=None)
+        with (
+            patch.object(gateway_service, "_handle_gateway_failure", new_callable=AsyncMock) as failure,
+            patch("mcpgateway.services.gateway_service.build_client_ssl_context", side_effect=ValueError("private diagnostic")),
+            patch("mcpgateway.services.gateway_service.get_isolated_http_client") as client,
+        ):
+            await gateway_service._check_single_gateway_health(gateway)
+        failure.assert_awaited_once()
+        assert str(failure.await_args.kwargs["error"]) == "The gateway TLS configuration could not be loaded"
+        client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_health_check_sends_client_cert_without_custom_ca(self, gateway_service, monkeypatch):
+        """Health check presents the client identity even with no custom CA configured."""
+        encryption = get_encryption_service(settings.auth_encryption_secret)
+        gw = _make_gateway(
+            id="gw-mtls-no-ca",
+            name="mtls-no-ca-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,  # peer chains to the system trust store
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert="/path/to/cert.pem",
+            client_key=encryption.encrypt_secret("my-client-key"),
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(
+                enable_ed25519_signing=False,
+                health_check_timeout=5,
+                auto_refresh_servers=False,
+                httpx_admin_read_timeout=5,
+                mcp_session_pool_enabled=False,
+                auth_encryption_secret=settings.auth_encryption_secret,
+            ),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None  # no custom CA: system trust store retained
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "my-client-key"  # decrypted
+        # The context actually reaches the HTTP client.
+        assert captured["verify"] is sentinel_ctx
+
+    @pytest.mark.asyncio
+    async def test_health_check_without_any_tls_material_uses_default_verify(self, gateway_service, monkeypatch):
+        """With neither a CA nor client certs, no SSL context is built (unchanged behaviour)."""
+        gw = _make_gateway(
+            id="gw-plain-tls",
+            name="plain-tls-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert=None,
+            client_key=None,
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(enable_ed25519_signing=False, health_check_timeout=5, auto_refresh_servers=False, httpx_admin_read_timeout=5, mcp_session_pool_enabled=False),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_not_called()
+        assert captured["verify"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+    async def test_connect_helpers_send_client_cert_without_custom_ca(self, monkeypatch, transport):
+        """connect_to_*_server build an mTLS context when only client cert/key are set."""
+        service = GatewayService()
+        captured: dict = {}
+
+        class DummyClient:
+            server_capabilities = SimpleNamespace(model_dump=lambda **_kw: {})
+            instructions = None
+
+            async def list_tools(self):
+                return SimpleNamespace(tools=[])
+
+            async def list_resources(self):
+                return SimpleNamespace(resources=[])
+
+            async def list_resource_templates(self):
+                return SimpleNamespace(resource_templates=[])
+
+            async def list_prompts(self):
+                return SimpleNamespace(prompts=[])
+
+        class DummyProxyClient:
+            def __init__(self, **kwargs):
+                # Invoking the factory is what exercises the SSL branch under test.
+                kwargs["httpx_client_factory"]()
+
+            async def __aenter__(self):
+                return DummyClient()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        unpinned_target = SimpleNamespace(client_kwargs=lambda **kw: kw)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.resolve_pinned_target", AsyncMock(return_value=unpinned_target))
+        monkeypatch.setattr("mcpgateway.services.gateway_service.httpx2.AsyncClient", lambda **kw: captured.update(kw) or SimpleNamespace())
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_default_verify", lambda: True)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_httpx2_timeout", lambda: None)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.mcp_proxy_client", DummyProxyClient)
+
+        connect = service.connect_to_streamablehttp_server if transport == "streamablehttp" else service.connect_to_sse_server
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await connect(
+                "https://example.com/mcp",
+                ca_certificate=None,  # peer chains to the system trust store
+                client_cert="/path/to/cert.pem",
+                client_key="/path/to/key.pem",
+            )
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "/path/to/key.pem"
+        assert captured["verify"] is sentinel_ctx
+
+
+class TestGatewayClientCredentialPathPolicy:
+    """Protect host-resident client credentials from gateway configuration requests."""
+
+    _CERT = "-----BEGIN CERTIFICATE-----\nSYNTHETIC\n-----END CERTIFICATE-----"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cert_path,key_path", [(True, True), (False, True), (True, False)])
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    async def test_developer_paths_rejected_before_registration(self, gateway_service, test_db, monkeypatch, cert_path, key_path, asynchronous):
+        """Reject each host path before discovery, persistence, or background scheduling."""
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", asynchronous)
+        permission = AsyncMock(return_value=False)
+        gateway_service._prepare_gateway_registration = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock()
+        gateway = GatewayCreate(
+            name="mtls-policy",
+            url="https://example.com/mcp",
+            client_cert="/operator/client.crt" if cert_path else self._CERT,
+            client_key="/operator/client.key" if key_path else _fake_pem_key(),
+        )
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            with pytest.raises(PermissionError, match="Filesystem client certificate"):
+                await gateway_service.register_gateway(test_db, gateway, owner_email="developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
+        gateway_service._prepare_gateway_registration.assert_not_awaited()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_actor_cannot_supply_paths(self):
+        """Reject paths when no authenticated actor reaches the service."""
+        with pytest.raises(PermissionError):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", None)
+
+    @pytest.mark.asyncio
+    async def test_inline_pem_needs_no_platform_permission(self):
+        """Preserve developer access to caller-supplied PEM credentials."""
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), self._CERT, _fake_pem_key(), "developer@example.com")
+        permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_admin_can_supply_paths(self):
+        """Preserve explicitly authorized operator paths."""
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock(return_value=True)) as permission:
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", "admin@example.com", token_teams=None)
+        permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["client_cert", "client_key"])
+    @pytest.mark.parametrize("scope", [[], ["team-a"]])
+    @pytest.mark.parametrize("import_admin", [False, True])
+    async def test_update_rejects_new_path(self, gateway_service, mock_gateway, test_db, field, scope, import_admin):
+        """Reject submitted file references before gateway mutation."""
+        mock_gateway.client_cert = self._CERT
+        mock_gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret(_fake_pem_key())
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        update = GatewayUpdate(**{field: "/operator/client.pem"})
+        permission = AsyncMock(return_value=False)
+        gateway_service._initialize_gateway = AsyncMock()
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+                with pytest.raises(PermissionError, match="Filesystem client certificate"):
+                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com", token_teams=scope, import_platform_admin=import_admin)
+        permission.assert_not_awaited()
+        gateway_service._initialize_gateway.assert_not_awaited()
+        assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
+
+    @staticmethod
+    def _prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch):
+        """Prepare a complete update without upstream requests."""
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
+        mock_gateway.status = "active"
+        mock_gateway.auth_type = None
+        mock_gateway.oauth_config = None
+        mock_gateway.sigv4_config = None
+        mock_gateway.tools = []
+        mock_gateway.client_cert = "/operator/client.crt"
+        mock_gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret("/operator/client.key")
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        gateway_service.convert_gateway_to_read = Mock(return_value="updated")
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("update", [{"description": "updated"}, {"client_cert": "/operator/client.crt"}, {"client_key": "MASKED"}, {"client_cert": "", "client_key": ""}])
+    async def test_update_preserves_existing_configuration(self, gateway_service, mock_gateway, test_db, monkeypatch, update):
+        """Persist unrelated edits and clearing while preserving retained credentials."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        values = {key: settings.masked_auth_value if value == "MASKED" else value for key, value in update.items()}
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+                result = await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**values), user_email="developer@example.com")
+        assert result == "updated"
+        test_db.commit.assert_called_once()
+        permission.assert_not_awaited()
+        if values.get("client_cert") == "":
+            assert mock_gateway.client_cert == ""
+            assert mock_gateway.client_key is None
+        else:
+            assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
+        if "description" in values:
+            assert mock_gateway.description == "updated"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False), (["team-a"], False)])
+    async def test_import_admin_update_respects_scope(self, gateway_service, mock_gateway, test_db, monkeypatch, scope, allowed):
+        """Keep import authority subordinate to the caller's token scope."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            update = GatewayUpdate(client_key="/operator/replacement.key")
+            if allowed:
+                await gateway_service.update_gateway(
+                    test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, import_requires_credentials=True, modified_via="import"
+                )
+                test_db.commit.assert_called_once()
+                encryption = get_encryption_service(settings.auth_encryption_secret)
+                assert encryption.decrypt_secret_or_plaintext(mock_gateway.client_key) == "/operator/replacement.key"
+            else:
+                with pytest.raises(PermissionError):
+                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, modified_via="import")
+                test_db.commit.assert_not_called()
+        if allowed:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_import_clears_stored_paths(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Clear stored paths without decrypting the retained key."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        mock_gateway.client_key = "v2:unreadable"
+        gateway_service._enforce_token_exchange_admin_only = AsyncMock()
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+                await gateway_service.update_gateway(
+                    test_db, "gateway-id", GatewayUpdate(url="https://replacement.example.com/mcp"), user_email="developer@example.com", import_clear_credentials=True, modified_via="import"
+                )
+        permission.assert_not_awaited()
+        gateway_service._enforce_token_exchange_admin_only.assert_awaited()
+        test_db.commit.assert_called_once()
+        assert mock_gateway.client_cert is None
+        assert mock_gateway.client_key is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field,value", [("url", "https://replacement.example.com/mcp"), ("transport", "STREAMABLEHTTP"), ("ca_certificate", "replacement-ca")])
+    @pytest.mark.parametrize("cert_path", [False, True])
+    @pytest.mark.parametrize("status", ["active", "pending"])
+    async def test_destination_change_checks_retained_paths(self, gateway_service, mock_gateway, test_db, monkeypatch, field, value, cert_path, status):
+        """Reject destination changes that retain operator paths before mutation or discovery."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        mock_gateway.status = status
+        if not cert_path:
+            mock_gateway.client_cert = self._CERT
+        original_url = mock_gateway.url
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        permission = AsyncMock(return_value=False)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+                with pytest.raises(PermissionError):
+                    await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**{field: value}), user_email="developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
+        assert (mock_gateway.url, mock_gateway.client_cert, mock_gateway.client_key) == (original_url, stored_cert, stored_key)
+        test_db.commit.assert_not_called()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace_credentials", [False, True])
+    async def test_destination_change_accepts_authorized_configuration(self, gateway_service, mock_gateway, test_db, monkeypatch, replace_credentials):
+        """Persist destination changes with admin paths or replacement inline credentials."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        update = GatewayUpdate(url="https://replacement.example.com/mcp")
+        if replace_credentials:
+            update.client_cert = self._CERT
+            update.client_key = _fake_pem_key()
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            await gateway_service.update_gateway(test_db, "gateway-id", update, modified_by="admin@example.com", token_teams=None)
+        assert mock_gateway.url == str(update.url)
+        test_db.commit.assert_called_once()
+        if replace_credentials:
+            permission.assert_not_awaited()
+            assert mock_gateway.client_cert == self._CERT
+            encryption = get_encryption_service(settings.auth_encryption_secret)
+            assert encryption.decrypt_secret_or_plaintext(mock_gateway.client_key) == update.client_key
+        else:
+            permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+
+    @pytest.mark.asyncio
+    async def test_destination_change_stops_on_unreadable_retained_key(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Stop destination changes when retained key classification fails."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        original_url = mock_gateway.url
+        with patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("classification unavailable")):
+            with pytest.raises(GatewayError):
+                await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(url="https://replacement.example.com/mcp"))
+        assert mock_gateway.url == original_url
+        test_db.commit.assert_not_called()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disabled_gateway_path_attempt_is_logged(self, gateway_service, mock_gateway, test_db):
+        """Record denied path updates even when the gateway is disabled."""
+        mock_gateway.enabled = False
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock(return_value=False)):
+                with patch("mcpgateway.services.gateway_service.structured_logger.log") as log:
+                    with pytest.raises(PermissionError):
+                        await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(client_key="/operator/client.key"), user_email="developer@example.com", include_inactive=False)
+        event = next(call.kwargs for call in log.call_args_list if call.kwargs.get("event_type") == "gateway_update_permission_denied")
+        assert event["resource_id"] == "gateway-id"
+        assert event["user_email"] == "developer@example.com"
+
+    @pytest.mark.asyncio
+    async def test_public_only_admin_cannot_supply_paths(self):
+        """Suppress platform authorization for public-only tokens."""
+        with pytest.raises(PermissionError):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email, [])
+
+    @pytest.mark.asyncio
+    async def test_omitted_scope_does_not_authorize_admin_paths(self):
+        """Treat omitted scope as public-only even for the platform administrator."""
+        with pytest.raises(PermissionError, match="Filesystem client certificate"):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email)
+
+    @pytest.mark.asyncio
+    async def test_registration_denial_logs_without_values(self, gateway_service, test_db):
+        """Record rejected configuration without certificate or key values."""
+        gateway = GatewayCreate(name="path-log", url="https://example.com", client_key="/operator/private.pem")
+        with patch("mcpgateway.services.gateway_service.structured_logger.log") as log:
+            with pytest.raises(PermissionError):
+                await gateway_service.register_gateway(test_db, gateway, owner_email=settings.platform_admin_email, user_id="canonical-user")
+        event = next(call.kwargs for call in log.call_args_list if call.kwargs.get("event_type") == "gateway_register_permission_denied")
+        assert event == {
+            "level": "WARNING",
+            "message": "Gateway registration denied",
+            "event_type": "gateway_register_permission_denied",
+            "component": "gateway_service",
+            "user_id": "canonical-user",
+            "user_email": settings.platform_admin_email,
+            "resource_type": "gateway",
+            "custom_fields": {"gateway_name": "path-log"},
+        }

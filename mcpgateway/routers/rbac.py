@@ -18,17 +18,18 @@ Examples:
 # Standard
 from datetime import datetime, timezone
 import logging
-from typing import Generator, List
+from typing import Generator, Iterable, List, Optional
 
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 # First-Party
+from mcpgateway.auth_context import get_user_id
 from mcpgateway.common.query_params import QueryIdentifierDotted, QueryScopeId, QueryTeamContext
 from mcpgateway.common.validators import SecurityValidator
-from mcpgateway.db import Permissions, SessionLocal
-from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_admin_permission, require_permission
+from mcpgateway.db import Permissions, Role, SessionLocal
+from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
 from mcpgateway.schemas import PermissionCheckRequest, PermissionCheckResponse, PermissionListResponse, RoleCreateRequest, RoleResponse, RoleUpdateRequest, UserRoleAssignRequest, UserRoleResponse
 from mcpgateway.services.permission_service import PermissionService
 from mcpgateway.services.role_service import RoleService
@@ -74,15 +75,80 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+_CONTAINMENT_DENIED_MSG = "Cannot manage a role with permissions you do not hold"
+
+
+async def _ensure_caller_holds(db: Session, user: dict, permissions: Iterable[str], team_id: Optional[str] = None) -> None:
+    """Reject the request unless the caller holds every permission in ``permissions``.
+
+    Each permission goes through ``PermissionService.check_permission``, so admin bypass,
+    token narrowing and the ``*`` wildcard follow the same rules as the route gates.
+    Only a ``*`` holder passes for ``*``.
+
+    Args:
+        db: Database session
+        user: Authenticated user context
+        permissions: Permissions the caller would grant, change or remove
+        team_id: Team context for team-scoped role assignments
+
+    Raises:
+        HTTPException: 403 if any permission is not held by the caller
+    """
+    permission_service = PermissionService(db)
+    identity = get_user_id(user)
+    token_teams = user.get("token_teams")
+    for permission in sorted(set(permissions)):
+        if not await permission_service.check_permission(user_email=identity, permission=permission, team_id=team_id, token_teams=token_teams):
+            logger.warning("Role containment denied: user=%s permission=%s", SecurityValidator.sanitize_log_message(user["email"]), SecurityValidator.sanitize_log_message(permission))
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_CONTAINMENT_DENIED_MSG)
+
+
+async def _role_effective_permissions(role_service: RoleService, permissions: Iterable[str], parent_id: Optional[str]) -> set:
+    """Return ``permissions`` plus the effective permissions inherited from ``parent_id``.
+
+    Args:
+        role_service: Role service bound to the request session
+        permissions: The role's own permissions
+        parent_id: ID of the parent role, or None
+
+    Returns:
+        set: Own and inherited permissions
+    """
+    effective = set(permissions)
+    parent = await role_service.get_role_by_id(parent_id) if parent_id else None
+    if parent:
+        effective.update(parent.get_effective_permissions())
+    return effective
+
+
+async def _get_role_or_404(role_service: RoleService, role_id: str) -> Role:
+    """Load a role by ID.
+
+    Args:
+        role_service: Role service bound to the request session
+        role_id: Role identifier
+
+    Returns:
+        Role: The role
+
+    Raises:
+        HTTPException: 404 if the role does not exist
+    """
+    role = await role_service.get_role_by_id(role_id)
+    if not role:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found")
+    return role
+
+
 # ===== Role Management Endpoints =====
 
 
 @router.post("/roles", response_model=RoleResponse)
-@require_admin_permission()
+@require_permission("admin.user_management")
 async def create_role(role_data: RoleCreateRequest, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)):
     """Create a new role.
 
-    Requires admin permissions to create roles.
+    Requires `admin.user_management` and every permission the new role grants.
 
     Args:
         role_data: Role creation data
@@ -102,6 +168,7 @@ async def create_role(role_data: RoleCreateRequest, user=Depends(get_current_use
     """
     try:
         role_service = RoleService(db)
+        await _ensure_caller_holds(db, user, await _role_effective_permissions(role_service, role_data.permissions, role_data.inherits_from))
         role = await role_service.create_role(
             name=role_data.name,
             description=role_data.description,
@@ -117,6 +184,8 @@ async def create_role(role_data: RoleCreateRequest, user=Depends(get_current_use
         db.close()
         return RoleResponse.model_validate(role)
 
+    except HTTPException:
+        raise
     except PublicValidationError as e:
         logger.error("Role creation validation error: %s", SecurityValidator.sanitize_log_message(str(e)))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -209,7 +278,7 @@ async def get_role(role_id: str, user=Depends(get_current_user_with_permissions)
 
 
 @router.put("/roles/{role_id}", response_model=RoleResponse)
-@require_admin_permission()
+@require_permission("admin.user_management")
 async def update_role(role_id: str, role_data: RoleUpdateRequest, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)):
     """Update an existing role.
 
@@ -232,7 +301,12 @@ async def update_role(role_id: str, role_data: RoleUpdateRequest, user=Depends(g
     """
     try:
         role_service = RoleService(db)
-        role = await role_service.update_role(role_id, **role_data.model_dump(exclude_unset=True))
+        changes = role_data.model_dump(exclude_unset=True)
+        current = await _get_role_or_404(role_service, role_id)
+        new_permissions = changes["permissions"] if changes.get("permissions") is not None else current.permissions
+        new_parent = changes["inherits_from"] if changes.get("inherits_from") is not None else current.inherits_from
+        await _ensure_caller_holds(db, user, set(current.get_effective_permissions()) | await _role_effective_permissions(role_service, new_permissions, new_parent))
+        role = await role_service.update_role(role_id, **changes)
 
         if not role:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found")
@@ -256,7 +330,7 @@ async def update_role(role_id: str, role_data: RoleUpdateRequest, user=Depends(g
 
 
 @router.delete("/roles/{role_id}")
-@require_admin_permission()
+@require_permission("admin.user_management")
 async def delete_role(role_id: str, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)):
     """Delete a role.
 
@@ -278,6 +352,7 @@ async def delete_role(role_id: str, user=Depends(get_current_user_with_permissio
     """
     try:
         role_service = RoleService(db)
+        await _ensure_caller_holds(db, user, (await _get_role_or_404(role_service, role_id)).get_effective_permissions())
         success = await role_service.delete_role(role_id)
 
         if not success:
@@ -328,6 +403,8 @@ async def assign_role_to_user(user_email: str, assignment_data: UserRoleAssignRe
     """
     try:
         role_service = RoleService(db)
+        role = await _get_role_or_404(role_service, assignment_data.role_id)
+        await _ensure_caller_holds(db, user, role.get_effective_permissions(), team_id=assignment_data.scope_id)
         user_role = await role_service.assign_role_to_user(
             user_email=user_email, role_id=assignment_data.role_id, scope=assignment_data.scope, scope_id=assignment_data.scope_id, granted_by=user["email"], expires_at=assignment_data.expires_at
         )
@@ -342,6 +419,8 @@ async def assign_role_to_user(user_email: str, assignment_data: UserRoleAssignRe
         db.close()
         return UserRoleResponse.model_validate(user_role)
 
+    except HTTPException:
+        raise
     except PublicValidationError as e:
         logger.error("Role assignment validation error: %s", SecurityValidator.sanitize_log_message(str(e)))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -429,6 +508,7 @@ async def revoke_user_role(
     """
     try:
         role_service = RoleService(db)
+        await _ensure_caller_holds(db, user, (await _get_role_or_404(role_service, role_id)).get_effective_permissions(), team_id=scope_id)
         success = await role_service.revoke_role_from_user(user_email=user_email, role_id=role_id, scope=scope, scope_id=scope_id)
 
         if not success:

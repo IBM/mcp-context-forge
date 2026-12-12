@@ -8,11 +8,13 @@ Unit tests for A2A Agent Card fetch, normalization and agent-field mapping (#473
 
 # Standard
 import asyncio
+import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
 from fastapi import HTTPException, Request
+import httpx
 import orjson
 import pytest
 
@@ -29,6 +31,7 @@ from mcpgateway.services.a2a_card_import import (
     suggest_agent_fields,
 )
 from mcpgateway.services.a2a_service import A2AAgentService
+from mcpgateway.utils.ssrf_pinning import PinnedTarget
 
 V1_CARD = {
     "name": "weather",
@@ -309,17 +312,117 @@ class TestAuthFields:
         fields, warnings = suggest_agent_fields(card)
         assert "auth_type" not in fields and warnings
 
-    def test_oauth_authorization_code_maps_flow(self):
-        """An authorization-code flow keeps its URLs and requested scopes."""
-        flow = {"authorizationUrl": "https://idp/a", "tokenUrl": "https://idp/t", "scopes": {"read": "r"}}
+    def test_oauth_authorization_code_is_not_suggested(self):
+        """An authorization-code-only card produces no oauth suggestion and names the flow."""
+        flow = {"authorizationUrl": "https://idp.example.com/a", "tokenUrl": "https://idp.example.com/t", "scopes": {"read": "r"}}
         card = {
             "name": "a",
             "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
             "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {"authorizationCode": flow}}}},
             "securityRequirements": [{"schemes": {"s": {"list": ["write"]}}}],
         }
+        fields, warnings = suggest_agent_fields(card)
+        assert "auth_type" not in fields and "oauth_config" not in fields
+        assert any("authorization_code" in warning and "do not support" in warning for warning in warnings)
+
+    @pytest.mark.parametrize(
+        "scheme",
+        [
+            {"openIdConnectSecurityScheme": {}},
+            {"openIdConnectSecurityScheme": {"openIdConnectUrl": ""}},
+            {"oauth2SecurityScheme": {"flows": {"implicit": {}}}},
+            {"oauth2SecurityScheme": {"flows": {"deviceCode": {}}}},
+            {"oauth2SecurityScheme": {"flows": None}},
+        ],
+    )
+    def test_unsupported_or_incomplete_schemes_use_generic_warning(self, scheme):
+        """Missing OIDC URLs and non-authorization_code OAuth2 flows stay generic."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": scheme},
+            "securityRequirements": [{"schemes": {"s": {}}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert "oauth_config" not in fields
+        assert any("is not supported and was ignored" in warning for warning in warnings)
+        assert all("authorization_code" not in warning for warning in warnings)
+
+    def test_oidc_requirement_with_non_dict_scopes_still_maps(self):
+        """A non-dict scopes value does not block mapping; required scopes stay empty."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": ["read"]}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["oauth_config"]["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        assert fields["oauth_config"]["scopes"] == []
+        assert not any("authorization_code" in warning for warning in warnings)
+
+    @pytest.mark.parametrize("code_first", [True, False])
+    def test_authorization_code_beside_supported_alternatives(self, code_first):
+        """Unsupported flow warnings must not describe a supported unselected alternative."""
+        requirements = [{"schemes": {"code": {}}}, {"schemes": {"bearer": {}}}, {"schemes": {"basic": {}}}]
+        if not code_first:
+            requirements = requirements[1:] + requirements[:1]
+        card = {
+            **V1_CARD,
+            "securitySchemes": {
+                "code": {"oauth2SecurityScheme": {"flows": {"authorizationCode": {"tokenUrl": "https://idp.example.com/token"}}}},
+                "bearer": {"httpAuthSecurityScheme": {"scheme": "bearer"}},
+                "basic": {"httpAuthSecurityScheme": {"scheme": "basic"}},
+            },
+            "securityRequirements": requirements,
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["auth_type"] == "bearer"
+        assert "oauth_config" not in fields
+        assert sorted(warnings) == sorted(
+            [
+                "Security scheme 'code' only offers the authorization_code flow, which A2A agents do not support, and was ignored.",
+                "Security scheme 'basic' is an alternative that was not selected.",
+            ]
+        )
+
+    def test_openid_connect_maps_discovery_url_without_token_url(self):
+        """An OIDC card suggests client_credentials with the discovery URL, not a typed token URL."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": {"list": ["read"]}}}],
+        }
         fields, _ = suggest_agent_fields(card)
-        assert fields["oauth_config"] == {"grant_type": "authorization_code", "authorization_url": "https://idp/a", "token_url": "https://idp/t", "scopes": ["write"]}
+        assert fields["auth_type"] == "oauth"
+        assert fields["oauth_config"] == {
+            "grant_type": "client_credentials",
+            "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"},
+            "scopes": ["read"],
+        }
+        assert "token_url" not in fields["oauth_config"]
+        assert A2AAgentCreate(**fields).oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+
+    def test_client_credentials_is_preferred_over_authorization_code_in_same_scheme(self):
+        """A scheme that also advertises authorization_code still maps the supported flow."""
+        card = {
+            "name": "a",
+            "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
+            "securitySchemes": {
+                "s": {
+                    "oauth2SecurityScheme": {
+                        "flows": {
+                            "authorizationCode": {"authorizationUrl": "https://idp.example.com/a", "tokenUrl": "https://idp.example.com/t"},
+                            "clientCredentials": {"tokenUrl": "https://idp.example.com/t"},
+                        }
+                    }
+                }
+            },
+            "securityRequirements": [{"schemes": {"s": {"list": ["read"]}}}],
+        }
+        fields, _ = suggest_agent_fields(card)
+        assert fields["oauth_config"] == {"grant_type": "client_credentials", "token_url": "https://idp.example.com/t", "scopes": ["read"]}
 
     def test_schemes_in_one_requirement_are_not_mapped_separately(self):
         """Schemes in one requirement apply together, so no single auth type is suggested."""
@@ -344,14 +447,13 @@ class TestAuthFields:
         fields, _ = suggest_agent_fields(card)
         assert fields["auth_type"] == "bearer"
 
-    @pytest.mark.parametrize("flow_name, extra", [("clientCredentials", {}), ("authorizationCode", {"authorizationUrl": "https://a.example.com/auth"})])
-    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self, flow_name, extra):
+    def test_empty_required_scopes_are_not_widened_to_advertised_scopes(self):
         """A requirement with no scopes requests none, even when the flow advertises some."""
-        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}, **extra}
+        flow = {"tokenUrl": "https://a.example.com/t", "scopes": {"read": "r", "admin": "a"}}
         card = {
             "name": "a",
             "supportedInterfaces": [{"url": "https://a.example.com", "protocolBinding": "JSONRPC"}],
-            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {flow_name: flow}}}},
+            "securitySchemes": {"s": {"oauth2SecurityScheme": {"flows": {"clientCredentials": flow}}}},
             "securityRequirements": [{"schemes": {"s": {}}}],
         }
         fields, _ = suggest_agent_fields(card)
@@ -416,6 +518,18 @@ class TestSkillAuthAndTransportWarnings:
         fields, warnings = suggest_agent_fields(card)
         assert "auth_type" not in fields
         assert any("is not supported and was ignored" in warning for warning in warnings)
+
+    def test_openid_connect_url_on_foreign_host_warns(self):
+        """A discovery URL that leaves the agent host is flagged before a client secret is entered."""
+        card = {
+            **self._BASE,
+            "securitySchemes": {"s": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "http://idp.example.net/.well-known/openid-configuration"}}},
+            "securityRequirements": [{"schemes": {"s": {}}}],
+        }
+        fields, warnings = suggest_agent_fields(card)
+        assert fields["oauth_config"]["discovery"]["openIdConnectUrl"] == "http://idp.example.net/.well-known/openid-configuration"
+        assert any("idp.example.net" in warning for warning in warnings)
+        assert any("not https" in warning and "openIdConnectUrl" in warning for warning in warnings)
 
     @pytest.mark.parametrize("url, warns", [("http://a.example.com/t", True), ("https://a.example.com/t", False)])
     def test_oauth_url_without_tls_warns_even_on_the_agent_host(self, url, warns):
@@ -664,50 +778,23 @@ class TestGetJson:
 
     async def test_oversized_body_is_discarded(self, monkeypatch):
         """A body larger than the cap yields no document."""
-        target = MagicMock()
-        target.apply_headers.side_effect = lambda h: dict(h)
-        target.pin.return_value = "https://1.2.3.4/card.json"
-        target.validated_url = "https://a.example.com/card.json"
-        target.extensions = {}
-        monkeypatch.setattr(a2a_card_import, "resolve_pinned_target", AsyncMock(return_value=target))
-
-        class _Resp:
-            status_code = 200
-            headers = {}
-
-            async def aiter_raw(self):
-                yield b"x" * (a2a_card_import.MAX_CARD_BYTES + 1)
-
-        class _Stream:
-            async def __aenter__(self):
-                return _Resp()
-
-            async def __aexit__(self, *exc):
-                return False
-
-        class _Client:
-            def stream(self, *args, **kwargs):
-                assert kwargs["extensions"] == {}
-                return _Stream()
-
-        class _Ctx:
-            async def __aenter__(self):
-                return _Client()
-
-            async def __aexit__(self, *exc):
-                return False
-
-        monkeypatch.setattr(a2a_card_import, "get_isolated_http_client", lambda **kwargs: _Ctx())
+        _stub_stream(monkeypatch, _Resp(200, b"x" * (a2a_card_import.MAX_CARD_BYTES + 1)))
         assert await a2a_card_import._get_json("https://a.example.com/card.json", None) == CardResponse(200)  # pylint: disable=protected-access
 
 
-def _stub_stream(monkeypatch, response=None, error=None):
-    """Patch the outbound client so ``stream`` yields ``response`` or raises ``error``."""
-    target = MagicMock()
-    target.apply_headers.side_effect = lambda h: dict(h)
-    target.pin.return_value = "https://1.2.3.4/card.json"
-    target.validated_url = "https://a.example.com/card.json"
-    target.extensions = {}
+def _stub_stream(monkeypatch, response=None, error=None, resolved_ips=("1.2.3.4",)):
+    """Stub the HTTP stream while retaining the real address fallback helper.
+
+    Args:
+        monkeypatch: Fixture that replaces the resolver and client factory.
+        response: Response returned when the stream opens.
+        error: Exception raised when the stream opens.
+        resolved_ips: Validated addresses that the helper can dial.
+
+    Returns:
+        Stream mock that records each connection attempt.
+    """
+    target = PinnedTarget("https://a.example.com/card.json", "a.example.com", "a.example.com", resolved_ips)
     monkeypatch.setattr(a2a_card_import, "resolve_pinned_target", AsyncMock(return_value=target))
 
     class _Stream:
@@ -719,18 +806,19 @@ def _stub_stream(monkeypatch, response=None, error=None):
         async def __aexit__(self, *exc):
             return False
 
-    class _Client:
-        def stream(self, *args, **kwargs):
-            return _Stream()
+    stream = MagicMock(return_value=_Stream())
+    client = SimpleNamespace(stream=stream)
 
     class _Ctx:
         async def __aenter__(self):
-            return _Client()
+            return client
 
         async def __aexit__(self, *exc):
             return False
 
-    monkeypatch.setattr(a2a_card_import, "get_isolated_http_client", lambda **kwargs: _Ctx())
+    monkeypatch.setattr(a2a_card_import, "get_isolated_http_client", MagicMock(return_value=_Ctx()))
+
+    return stream
 
 
 class _Resp:
@@ -744,6 +832,7 @@ class _Resp:
 
 
 @pytest.mark.asyncio
+@pytest.mark.filterwarnings("error:PinnedTarget.pin:DeprecationWarning")
 class TestGetJsonOutcomes:
     """Remaining outcomes of the guarded network read."""
 
@@ -751,6 +840,84 @@ class TestGetJsonOutcomes:
         """A 200 response with a JSON body yields the parsed document."""
         _stub_stream(monkeypatch, _Resp(200, b'{"name": "a"}'))
         assert await a2a_card_import._get_json("https://a.example.com/card.json", {"X-K": "v"}) == CardResponse(200, {"name": "a"})  # pylint: disable=protected-access
+
+    @pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
+    async def test_not_modified_after_address_fallback_preserves_cache_headers(self, monkeypatch, error_type):
+        """Keep conditional request and cache headers when a connection failure precedes HTTP 304."""
+        stream = _stub_stream(monkeypatch, _Resp(304, headers={"etag": '"v1"', "cache-control": "public, max-age=60"}), resolved_ips=("2001:db8::1", "192.0.2.1"))
+        stream.side_effect = [error_type("Connection failed"), stream.return_value]
+
+        result = await a2a_card_import._get_json("https://a.example.com/card.json", None, if_none_match='"v1"')  # pylint: disable=protected-access
+
+        assert result == CardResponse(304, etag='"v1"', max_age=60)
+        assert [call.args for call in stream.call_args_list] == [("GET", "https://[2001:db8::1]/card.json"), ("GET", "https://192.0.2.1/card.json")]
+        for call in stream.call_args_list:
+            assert call.kwargs["headers"]["If-None-Match"] == '"v1"'
+            assert call.kwargs["headers"]["Host"] == "a.example.com"
+            assert call.kwargs["extensions"] == {"sni_hostname": "a.example.com"}
+
+    @pytest.mark.parametrize("resolved_ips", [("2001:db8::1", "192.0.2.1"), ("192.0.2.1", "2001:db8::1")])
+    @pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
+    @pytest.mark.parametrize("payload", [None, {"jsonrpc": "2.0", "id": "1", "method": "GetExtendedAgentCard", "params": {}}])
+    async def test_connection_failure_tries_next_validated_address(self, monkeypatch, resolved_ips, error_type, payload):
+        """Retry connection failures with the validated Host header and TLS hostname on every attempt."""
+        stream = _stub_stream(monkeypatch, _Resp(200, b'{"name": "a"}'), resolved_ips=resolved_ips)
+        stream.side_effect = [error_type("Connection failed"), stream.return_value]
+
+        result = await a2a_card_import._get_json("https://a.example.com/card.json", {"Host": "untrusted.example", "X-K": "v"}, payload)  # pylint: disable=protected-access
+
+        assert result == CardResponse(200, {"name": "a"})
+        assert stream.call_count == 2
+        for call, address in zip(stream.call_args_list, resolved_ips):
+            authority = f"[{address}]" if ":" in address else address
+            assert call.args == ("GET" if payload is None else "POST", f"https://{authority}/card.json")
+            expected_headers = {"Accept": "application/json", "Accept-Encoding": "identity", "Host": "a.example.com", "X-K": "v"}
+            if payload is not None:
+                expected_headers["Content-Type"] = "application/json"
+            assert call.kwargs["headers"] == expected_headers
+            assert call.kwargs["extensions"] == {"sni_hostname": "a.example.com"}
+            assert call.kwargs["content"] == (None if payload is None else orjson.dumps(payload))
+
+    async def test_all_addresses_refused_reports_unreachable(self, monkeypatch):
+        """Return no status after every validated address refuses the connection."""
+        stream = _stub_stream(monkeypatch, error=httpx.ConnectError("Connection refused"), resolved_ips=("192.0.2.1", "192.0.2.2"))
+
+        assert await a2a_card_import._get_json("https://a.example.com/card.json", None) == CardResponse(None)  # pylint: disable=protected-access
+        assert stream.call_count == 2
+
+    async def test_certificate_failure_stops_without_fallback(self, monkeypatch):
+        """Stop after certificate verification fails on the first address."""
+        error = httpx.ConnectError("TLS verification failed")
+        error.__cause__ = ssl.SSLCertVerificationError("Certificate verification failed")
+        stream = _stub_stream(monkeypatch, error=error, resolved_ips=("192.0.2.1", "192.0.2.2"))
+
+        assert await a2a_card_import._get_json("https://a.example.com/card.json", None) == CardResponse(None)  # pylint: disable=protected-access
+        stream.assert_called_once()
+
+    @pytest.mark.parametrize("status", [302, 401, 403, 404, 503])
+    async def test_http_response_does_not_retry_another_address(self, monkeypatch, status):
+        """Return the HTTP status without another address attempt or redirect."""
+        stream = _stub_stream(monkeypatch, _Resp(status), resolved_ips=("192.0.2.1", "192.0.2.2"))
+
+        assert await a2a_card_import._get_json("https://a.example.com/card.json", None) == CardResponse(status)  # pylint: disable=protected-access
+        stream.assert_called_once()
+        a2a_card_import.get_isolated_http_client.assert_called_once_with(follow_redirects=False, timeout=float(a2a_card_import.settings.federation_timeout))
+
+    async def test_response_read_failure_does_not_replay_request(self, monkeypatch):
+        """Return no status without replaying a partially read response."""
+
+        class _BrokenResponse(_Resp):
+            """Fail after yielding the first response chunk."""
+
+            async def aiter_raw(self):
+                """Yield a partial document, then report a read failure."""
+                yield b"{"
+                raise httpx.ReadError("Read failed")
+
+        stream = _stub_stream(monkeypatch, _BrokenResponse(200), resolved_ips=("192.0.2.1", "192.0.2.2"))
+
+        assert await a2a_card_import._get_json("https://a.example.com/card.json", None) == CardResponse(None)  # pylint: disable=protected-access
+        stream.assert_called_once()
 
     @pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "zstd"])
     async def test_content_encoded_response_is_discarded(self, monkeypatch, encoding):
@@ -760,10 +927,9 @@ class TestGetJsonOutcomes:
 
     async def test_requests_identity_encoding(self, monkeypatch):
         """The request asks for an uncompressed body."""
-        _stub_stream(monkeypatch, _Resp(200, b'{"name": "a"}'))
-        target = a2a_card_import.resolve_pinned_target.return_value
+        stream = _stub_stream(monkeypatch, _Resp(200, b'{"name": "a"}'))
         await a2a_card_import._get_json("https://a.example.com/card.json", None)  # pylint: disable=protected-access
-        assert target.apply_headers.call_args.args[0]["Accept-Encoding"] == "identity"
+        assert stream.call_args.kwargs["headers"]["Accept-Encoding"] == "identity"
 
     async def test_slow_response_hits_total_deadline(self, monkeypatch):
         """A server that drips bytes past the total deadline is abandoned as unreachable."""
@@ -826,7 +992,9 @@ class TestRequestSchema:
         with pytest.raises(ValueError):
             A2AFetchCardRequest(baseUrl=base)
 
-    @pytest.mark.parametrize("headers", [{"Content-Length": "1"}, {"Transfer-Encoding": "chunked"}, {"Connection": "close"}, {"Upgrade": "h2c"}, {"Proxy-Authorization": "x"}, {"Accept-Encoding": "gzip"}])
+    @pytest.mark.parametrize(
+        "headers", [{"Content-Length": "1"}, {"Transfer-Encoding": "chunked"}, {"Connection": "close"}, {"Upgrade": "h2c"}, {"Proxy-Authorization": "x"}, {"Accept-Encoding": "gzip"}]
+    )
     def test_framing_headers_rejected(self, headers):
         """Hop-by-hop and framing headers fail validation."""
         with pytest.raises(ValueError):
@@ -932,11 +1100,7 @@ class TestGetJsonTransport:
     def sent(self, monkeypatch):
         """Record the call that reaches the isolated client."""
         record = {}
-        target = MagicMock()
-        target.apply_headers.side_effect = lambda h: dict(h)
-        target.pin.return_value = "https://1.2.3.4/rpc"
-        target.validated_url = "https://a.example.com/rpc"
-        target.extensions = {"sni_hostname": "a.example.com"}
+        target = PinnedTarget("https://a.example.com/rpc", "a.example.com", "a.example.com", ("1.2.3.4",))
         monkeypatch.setattr(a2a_card_import, "resolve_pinned_target", AsyncMock(return_value=target))
 
         class _Resp:

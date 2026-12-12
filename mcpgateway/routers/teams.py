@@ -129,6 +129,7 @@ async def create_team(
         is_admin = await permission_service.check_platform_admin_permission(
             current_user_ctx["email"],
             token_teams=current_user_ctx.get("token_teams"),
+            token_use=current_user_ctx.get("token_use"),
         )
 
         if not settings.allow_team_creation and not is_admin:
@@ -248,6 +249,7 @@ async def list_teams(
         has_admin_team_access = await permission_service.check_platform_admin_permission(
             current_user_ctx["email"],
             token_teams=current_user_ctx.get("token_teams"),
+            token_use=current_user_ctx.get("token_use"),
         )
 
         if has_admin_team_access:
@@ -413,6 +415,7 @@ async def get_team(team_id: str, current_user: dict = Depends(get_current_user_w
         is_admin = await permission_service.check_platform_admin_permission(
             current_user["email"],
             token_teams=current_user.get("token_teams"),
+            token_use=current_user.get("token_use"),
         )
         if not user_role and not is_admin:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
@@ -470,6 +473,7 @@ async def update_team(
         is_admin = await permission_service.check_platform_admin_permission(
             current_user["email"],
             token_teams=current_user.get("token_teams"),
+            token_use=current_user.get("token_use"),
         )
 
         service = TeamManagementService(db)
@@ -551,6 +555,7 @@ async def delete_team(team_id: str, current_user: dict = Depends(get_current_use
         is_admin = await permission_service.check_platform_admin_permission(
             current_user["email"],
             token_teams=current_user.get("token_teams"),
+            token_use=current_user.get("token_use"),
         )
         if role != "owner" and not is_admin:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)

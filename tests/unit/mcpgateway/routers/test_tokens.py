@@ -36,10 +36,12 @@ from mcpgateway.schemas import (
     TokenListResponse,
     TokenResponse,
     TokenRevokeRequest,
+    TokenScopeRequest,
     TokenUpdateRequest,
     TokenUsageStatsResponse,
 )
 from mcpgateway.services.token_catalog_service import TokenScope
+from mcpgateway.utils.error_formatter import PublicValidationError
 
 # Local
 # Test utilities
@@ -226,26 +228,26 @@ class TestCreateToken:
             assert "Invalid request" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
-    async def test_create_token_with_is_active_false(self, mock_db, mock_current_user, mock_token_record):
-        """Test creating token with is_active=False persists the value."""
+    async def test_create_token_with_is_active_false_rejected(self, mock_db, mock_current_user):
+        """Test creating a token as inactive returns 400 with the actionable message."""
         request = TokenCreateRequest(
             name="Inactive Token",
             description="Token created as inactive",
             is_active=False,
         )
-        mock_token_record.is_active = False
 
         with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
             mock_service = mock_service_class.return_value
             mock_service.get_default_team_id = AsyncMock(return_value=None)
-            mock_service.create_token = AsyncMock(return_value=(mock_token_record, "inactive-token"))
+            mock_service.create_token = AsyncMock(
+                side_effect=PublicValidationError("A token cannot be created in an inactive state. Create the token as active and revoke it when it is no longer needed.")
+            )
 
-            response = await create_token(request, current_user=mock_current_user, db=mock_db)
+            with pytest.raises(HTTPException) as exc_info:
+                await create_token(request, current_user=mock_current_user, db=mock_db)
 
-            assert response.token.is_active is False
-            # Verify is_active=False was passed to service
-            call_args = mock_service.create_token.call_args
-            assert call_args[1]["is_active"] is False
+            assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+            assert "inactive state" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -342,6 +344,7 @@ class TestCreateToken:
 @pytest.mark.asyncio
 async def test_create_token_public_validation_error(mock_db, mock_current_user):
     """Test that PublicValidationError messages are exposed even in production mode."""
+    # First-Party
     from mcpgateway.utils.error_formatter import PublicValidationError
 
     request = TokenCreateRequest(
@@ -366,6 +369,7 @@ async def test_create_token_public_validation_error(mock_db, mock_current_user):
 @pytest.mark.asyncio
 async def test_create_team_token_public_validation_error(mock_db, mock_current_user):
     """Test that PublicValidationError messages are exposed in create_team_token."""
+    # First-Party
     from mcpgateway.utils.error_formatter import PublicValidationError
 
     request = TokenCreateRequest(
@@ -510,7 +514,7 @@ class TestUpdateToken:
 
     @pytest.mark.asyncio
     async def test_update_token_with_scope(self, mock_db, mock_current_user, mock_token_record):
-        """Test token update with new scope."""
+        """A scope in the request is passed to the service as a TokenScope for comparison."""
         scope_data = {
             "server_id": "new-server",
             "permissions": ["tools.admin"],
@@ -520,18 +524,17 @@ class TestUpdateToken:
             scope=scope_data,
         )
 
-        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class, patch("mcpgateway.routers.tokens._get_caller_permissions", new_callable=AsyncMock) as mock_perms:
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
             mock_service = mock_service_class.return_value
             mock_service.get_default_team_id = AsyncMock(return_value=None)
-            mock_service.get_token = AsyncMock(return_value=mock_token_record)  # For scope containment lookup
             mock_service.update_token = AsyncMock(return_value=mock_token_record)
-            mock_perms.return_value = ["tools.admin"]  # Return sufficient permissions
 
-            response = await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+            await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
 
             call_args = mock_service.update_token.call_args
             assert call_args[1]["scope"] is not None
             assert isinstance(call_args[1]["scope"], TokenScope)
+            assert "caller_permissions" not in call_args[1]
 
     @pytest.mark.asyncio
     async def test_update_token_not_found(self, mock_db, mock_current_user):
@@ -566,13 +569,15 @@ class TestUpdateToken:
             assert "Invalid request" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
-    async def test_update_token_toggle_is_active(self, mock_db, mock_current_user, mock_token_record):
-        """Test updating token to toggle is_active status."""
-        # Deactivate an active token
+    async def test_update_token_deactivate(self, mock_db, mock_current_user, mock_token_record):
+        """Test deactivating a token passes is_active=False to the service once tokens.revoke is held."""
         request = TokenUpdateRequest(is_active=False)
         mock_token_record.is_active = False
 
-        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
+        with (
+            patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class,
+            patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=True) as mock_check,
+        ):
             mock_service = mock_service_class.return_value
             mock_service.get_default_team_id = AsyncMock(return_value=None)
             mock_service.update_token = AsyncMock(return_value=mock_token_record)
@@ -580,31 +585,125 @@ class TestUpdateToken:
             response = await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
 
             assert response.is_active is False
-            # Verify is_active=False was passed to service
             call_args = mock_service.update_token.call_args
             assert call_args[1]["is_active"] is False
+            mock_check.assert_awaited_once()
+            assert mock_check.await_args.args[1] == "tokens.revoke"
 
     @pytest.mark.asyncio
-    async def test_update_token_reactivate(self, mock_db, mock_current_user, mock_token_record):
-        """Test updating token to reactivate it."""
-        request = TokenUpdateRequest(is_active=True)
-        mock_token_record.is_active = True
+    @pytest.mark.parametrize(
+        "user_team_id, expected_team_id, expected_check_any_team",
+        [
+            ("team-456", "team-456", False),
+            (None, None, True),
+        ],
+    )
+    async def test_update_token_deactivate_resolves_team_like_the_rbac_decorator(self, mock_db, mock_current_user, mock_token_record, user_team_id, expected_team_id, expected_check_any_team):
+        """The tokens.revoke check resolves the team the way @require_permission does, so DELETE and PUT cannot drift apart."""
+        request = TokenUpdateRequest(is_active=False)
+        mock_token_record.is_active = False
+        if user_team_id:
+            mock_current_user["team_id"] = user_team_id
 
-        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
+        with (
+            patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class,
+            patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=True) as mock_check,
+        ):
+            mock_service = mock_service_class.return_value
+            mock_service.update_token = AsyncMock(return_value=mock_token_record)
+
+            await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert mock_check.await_args.args[1] == "tokens.revoke"
+            assert mock_check.await_args.kwargs["team_id"] == expected_team_id
+            assert mock_check.await_args.kwargs["check_any_team"] is expected_check_any_team
+
+    @pytest.mark.asyncio
+    async def test_update_token_deactivate_denied_uses_shared_access_denied_message(self, mock_db, mock_current_user):
+        """The 403 text is the one the RBAC layer uses."""
+        # First-Party
+        from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG
+
+        request = TokenUpdateRequest(is_active=False)
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService"), patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=False):
+            with pytest.raises(HTTPException) as exc_info:
+                await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert exc_info.value.detail == _ACCESS_DENIED_MSG
+
+    @pytest.mark.asyncio
+    async def test_update_token_deactivate_without_revoke_permission_denied(self, mock_db, mock_current_user):
+        """Deactivating revokes the JTI, so a caller without tokens.revoke gets 403 and nothing is written."""
+        request = TokenUpdateRequest(is_active=False)
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class, patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=False):
+            mock_service = mock_service_class.return_value
+            mock_service.update_token = AsyncMock()
+
+            with pytest.raises(HTTPException) as exc_info:
+                await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+            mock_service.update_token.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("update_kwargs", [{"name": "Renamed"}, {"description": "new"}, {"is_active": True}, {"is_active": None}])
+    async def test_update_token_without_deactivation_does_not_require_revoke(self, mock_db, mock_current_user, mock_token_record, update_kwargs):
+        """Only deactivation needs tokens.revoke. Other updates keep needing just tokens.update."""
+        request = TokenUpdateRequest(**update_kwargs)
+
+        with (
+            patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class,
+            patch("mcpgateway.routers.tokens.check_permission_inline", new_callable=AsyncMock, return_value=False) as mock_check,
+        ):
             mock_service = mock_service_class.return_value
             mock_service.get_default_team_id = AsyncMock(return_value=None)
             mock_service.update_token = AsyncMock(return_value=mock_token_record)
 
-            response = await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+            await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
 
-            assert response.is_active is True
-            call_args = mock_service.update_token.call_args
-            assert call_args[1]["is_active"] is True
+            mock_check.assert_not_awaited()
+            mock_service.update_token.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_update_token_reactivate_rejected(self, mock_db, mock_current_user):
+        """Test reactivating a deactivated token returns 400 with the actionable message."""
+        request = TokenUpdateRequest(is_active=True)
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
+            mock_service = mock_service_class.return_value
+            mock_service.get_default_team_id = AsyncMock(return_value=None)
+            mock_service.update_token = AsyncMock(side_effect=PublicValidationError("A deactivated token cannot be reactivated. Create a new token instead."))
+
+            with pytest.raises(HTTPException) as exc_info:
+                await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+            assert "cannot be reactivated" in str(exc_info.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_update_token_scope_change_rejected(self, mock_db, mock_current_user):
+        """Test changing the scope of an issued token returns 400 with the actionable message."""
+        request = TokenUpdateRequest(scope=TokenScopeRequest(server_id="other-server"))
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
+            mock_service = mock_service_class.return_value
+            mock_service.get_default_team_id = AsyncMock(return_value=None)
+            mock_service.update_token = AsyncMock(side_effect=PublicValidationError("The scope of an issued token cannot be changed. Create a new token with the required scope and revoke this one."))
+
+            with pytest.raises(HTTPException) as exc_info:
+                await update_token(token_id="token-123", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+            assert "cannot be changed" in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio
 async def test_update_token_public_validation_error(mock_db, mock_current_user):
     """Test that PublicValidationError messages are exposed in update_token."""
+    # First-Party
     from mcpgateway.utils.error_formatter import PublicValidationError
 
     request = TokenUpdateRequest(name="Updated Token")
@@ -845,6 +944,24 @@ class TestTeamTokens:
             assert call_args[1]["team_id"] == "team-456"
 
     @pytest.mark.asyncio
+    async def test_create_team_token_with_is_active_false_rejected(self, mock_db, mock_current_user):
+        """Creating a team token as inactive returns 400 with the actionable message."""
+        request = TokenCreateRequest(name="Inactive Team Token", is_active=False)
+
+        with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class, patch("mcpgateway.routers.tokens._get_caller_permissions", new_callable=AsyncMock, return_value=["*"]):
+            mock_service = mock_service_class.return_value
+            mock_service.create_token = AsyncMock(
+                side_effect=PublicValidationError("A token cannot be created in an inactive state. Create the token as active and revoke it when it is no longer needed.")
+            )
+
+            with pytest.raises(HTTPException) as exc_info:
+                await create_team_token(team_id="team-456", request=request, current_user=mock_current_user, db=mock_db)
+
+            assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+            assert "inactive state" in str(exc_info.value.detail)
+            assert mock_service.create_token.call_args[1]["is_active"] is False
+
+    @pytest.mark.asyncio
     async def test_create_team_token_validation_error(self, mock_db, mock_current_user):
         """Test team token creation with validation error."""
         request = TokenCreateRequest(name="Invalid")
@@ -968,6 +1085,7 @@ class TestTeamTokens:
 @pytest.mark.asyncio
 async def test_list_team_tokens_public_validation_error(mock_db, mock_current_user):
     """Test that PublicValidationError messages are exposed in list_team_tokens."""
+    # First-Party
     from mcpgateway.utils.error_formatter import PublicValidationError
 
     with patch("mcpgateway.routers.tokens.TokenCatalogService") as mock_service_class:
@@ -1486,6 +1604,7 @@ class TestAdminBypassRouterLevel:
     @pytest.mark.asyncio
     async def test_create_team_token_admin_bypass_with_scope(self, mock_db, mock_admin_user, mock_token_record):
         """Un-narrowed admin can create team token with custom scope."""
+        # First-Party
         from mcpgateway.schemas import TokenScopeRequest
 
         request = TokenCreateRequest(name="Scoped Admin Token", description="With permissions", scope=TokenScopeRequest(permissions=["tools.read"]))

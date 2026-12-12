@@ -13,13 +13,13 @@ Tests cover:
 """
 
 # Standard
-import logging
 from datetime import datetime, timezone
+import logging
 from unittest.mock import MagicMock
 
 # Third-Party
-import pytest
 from pydantic import ValidationError
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -34,10 +34,10 @@ from mcpgateway.schemas import (
     ToolPluginBindingResponse,
 )
 from mcpgateway.services.tool_plugin_binding_service import (
+    get_bindings_for_tool,
     ToolPluginBindingForbiddenError,
     ToolPluginBindingNotFoundError,
     ToolPluginBindingService,
-    get_bindings_for_tool,
 )
 
 # ---------------------------------------------------------------------------
@@ -158,7 +158,6 @@ def simple_request():
                         tool_names=["tool_x"],
                         plugin_id="OutputLengthGuardPlugin",
                         mode=PluginBindingMode.ENFORCE,
-
                         priority=50,
                         config=dict(_OLG),
                     )
@@ -238,7 +237,6 @@ class TestUpsertBindings:
                             tool_names=["tool_x"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.PERMISSIVE,
-
                             priority=10,
                             config=cfg_v1,
                         )
@@ -257,7 +255,6 @@ class TestUpsertBindings:
                             tool_names=["tool_x"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.ENFORCE,
-
                             priority=50,
                             config=cfg_v2,
                         )
@@ -302,7 +299,6 @@ class TestUpsertBindings:
                             tool_names=["tool_a", "tool_b"],
                             plugin_id="RateLimiterPlugin",
                             mode=PluginBindingMode.PERMISSIVE,
-
                             priority=20,
                             config=cfg,
                         )
@@ -481,6 +477,7 @@ class TestListBindings:
         """Returns empty list when no bindings exist for the specified team."""
         results = service.list_bindings(db_session, team_id="team-unknown")
         assert results == []
+
     def test_list_bindings_filters_by_allowed_teams(self, service, db_session):
         """Verify that allowed_teams parameter filters results at SQL level.
 
@@ -538,7 +535,6 @@ class TestListBindings:
         assert len(results) == 0
 
 
-
 # ---------------------------------------------------------------------------
 # delete_binding tests
 # ---------------------------------------------------------------------------
@@ -571,9 +567,7 @@ class TestDeleteBinding:
     def test_delete_binding_foreign_team_raises_forbidden(self, service, db_session):
         """delete_binding raises ToolPluginBindingForbiddenError when allowed_teams
         is set and the binding's team_id is not in the set."""
-        r = ToolPluginBindingRequest(
-            teams={"team-a": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL))])}
-        )
+        r = ToolPluginBindingRequest(teams={"team-a": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL))])})
         inserted = service.upsert_bindings(db_session, r, caller_email="admin@example.com")
         binding_id = inserted[0].id
 
@@ -587,12 +581,8 @@ class TestDeleteBinding:
         """delete_bindings_by_reference only removes bindings whose team_id is in allowed_teams."""
         r = ToolPluginBindingRequest(
             teams={
-                "team-a": TeamPolicies(
-                    policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL), binding_reference_id="ref-123")]
-                ),
-                "team-b": TeamPolicies(
-                    policies=[PluginPolicyItem(tool_names=["tool_y"], plugin_id="RateLimiterPlugin", config=dict(_RL), binding_reference_id="ref-123")]
-                ),
+                "team-a": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL), binding_reference_id="ref-123")]),
+                "team-b": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_y"], plugin_id="RateLimiterPlugin", config=dict(_RL), binding_reference_id="ref-123")]),
             }
         )
         service.upsert_bindings(db_session, r, caller_email="admin@example.com")
@@ -608,9 +598,7 @@ class TestDeleteBinding:
 
     def test_delete_binding_empty_allowed_teams_blocks_own_team(self, service, db_session):
         """allowed_teams=set() (public-only / empty token) blocks deletion even for the binding's own team."""
-        r = ToolPluginBindingRequest(
-            teams={"team-a": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL))])}
-        )
+        r = ToolPluginBindingRequest(teams={"team-a": TeamPolicies(policies=[PluginPolicyItem(tool_names=["tool_x"], plugin_id="RateLimiterPlugin", config=dict(_RL))])})
         inserted = service.upsert_bindings(db_session, r, caller_email="admin@example.com")
         binding_id = inserted[0].id
 
@@ -810,7 +798,6 @@ class TestGetBindingsForTool:
                             tool_names=["tool_x"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.ENFORCE,
-
                             priority=50,
                             config=dict(_OLG),
                         )
@@ -829,7 +816,6 @@ class TestGetBindingsForTool:
                             tool_names=["*"],
                             plugin_id="RateLimiterPlugin",
                             mode=PluginBindingMode.PERMISSIVE,
-
                             priority=10,
                             config={**_RL, "by_user": "100/m", "by_tenant": "1000/m"},
                         )
@@ -868,7 +854,6 @@ class TestGetBindingsForTool:
                             tool_names=["*"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.PERMISSIVE,
-
                             priority=1,
                             config={**_OLG, "max_chars": 100},
                         )
@@ -887,7 +872,6 @@ class TestGetBindingsForTool:
                             tool_names=["tool_z"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.ENFORCE,
-
                             priority=99,
                             config={**_OLG, "max_chars": 9999},
                         )
@@ -916,12 +900,36 @@ class TestGetBindingsForTool:
 
 
 class TestStalePruning:
-    """Tests for the stale-tool pruning logic in upsert_bindings.
+    """Test pruning within a team, reference, and plugin.
 
-    When an upsert includes a binding_reference_id, any existing binding
-    that shares the same (binding_reference_id, plugin_id) pair but whose
-    tool_name is absent from the incoming list is automatically deleted.
+    An upsert with a binding_reference_id defines that team's tool list for the reference and plugin.
+    Pruning removes stored tools absent from that list.
     """
+
+    @pytest.mark.parametrize("include_second_team", [False, True], ids=["single-team", "both-teams"])
+    def test_stale_pruning_is_scoped_to_target_team(self, service, db_session, include_second_team):
+        """Shared references preserve each team's authoritative tool list."""
+
+        def request_for(teams):
+            """Build policies that share a reference and plugin."""
+            return ToolPluginBindingRequest(
+                teams={
+                    team: TeamPolicies(policies=[PluginPolicyItem(tool_names=tools, plugin_id="RateLimiterPlugin", config=dict(_RL), binding_reference_id="shared-ref")])
+                    for team, tools in teams.items()
+                }
+            )
+
+        service.upsert_bindings(db_session, request_for({"team-a": ["keep-a", "keep-b"], "team-b": ["keep-b", "other-b"]}), caller_email="admin@example.com")
+        db_session.commit()
+        teams = {"team-a": ["keep-a"]}
+        if include_second_team:
+            teams["team-b"] = ["keep-b"]
+        service.upsert_bindings(db_session, request_for(teams), caller_email="admin@example.com")
+        remaining = {(row.team_id, row.tool_name) for row in db_session.query(ToolPluginBinding).all()}
+        expected = {("team-a", "keep-a"), ("team-b", "keep-b")}
+        if not include_second_team:
+            expected.add(("team-b", "other-b"))
+        assert remaining == expected
 
     def test_stale_tools_pruned_when_binding_reference_id_present(self, service, db_session):
         """Tools removed from the incoming list are deleted when binding_reference_id is set."""

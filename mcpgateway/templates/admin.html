@@ -446,7 +446,7 @@
           </div>
           {% endif %}
 
-          {% if 'plugins' not in hidden_sections %}
+          {% if 'plugins' not in hidden_sections or (a2a_enabled and 'a2a_agent_plugin_bindings' not in hidden_sections) %}
           <!-- Extensions Section -->
           <div class="sidebar-section mt-4" x-show="!sidebarCollapsed">
             <span class="px-3 text-xs font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider">Extensions</span>

@@ -15,7 +15,11 @@ gateway-specific features:
 - CF-owned ``PluginConfigOverride`` with ``on_error`` field
 - Optional DB wiring for per-tool plugin bindings
 
-Context ID convention: ``"<team_id>::<tool_name>"``
+Context ID convention: ``"<team_id>::<tool_name>"`` for tools and
+``"a2a-agent::<team_id>::<agent_name>"`` for A2A agents. The agent prefix gives
+agents their own cache slots and their own binding table
+(``a2a_agent_plugin_bindings``), so a tool and an agent with the same name never
+share bindings or a cached manager.
 
 Tools of one team that have no tool-specific ``ToolPluginBinding`` rows resolve
 to the same configuration. They share one manager cached under
@@ -40,12 +44,14 @@ from sqlalchemy.orm import Session
 from mcpgateway.plugins._redis import get_shared_redis_client as _redis
 from mcpgateway.plugins._state import active_local_mode_overrides, prune_expired_local_overrides
 from mcpgateway.plugins.metadata import enrich_config_plugin_metadata
+from mcpgateway.services.a2a_agent_plugin_binding_service import get_bindings_for_agent
 from mcpgateway.services.tool_plugin_binding_service import get_bindings_for_tool
 
 logger = logging.getLogger(__name__)
 
 CONTEXT_ID_SEPARATOR = "::"
 SHARED_TOOL_KEY = "*"
+AGENT_CONTEXT_PREFIX = f"a2a-agent{CONTEXT_ID_SEPARATOR}"
 
 _LEGACY_MODE_TO_PLUGIN_MODE: dict[str, tuple[PluginMode, Optional[OnError]]] = {
     "enforce": (PluginMode.SEQUENTIAL, None),
@@ -158,18 +164,34 @@ class TenantPluginManagerFactory:
                     self._inflight.pop(context_id, None)
 
     @staticmethod
-    def _resolve_cache_key(context_id: str, bindings: list[Any]) -> str:
+    def _split_context_id(context_id: str) -> Optional[tuple[bool, str, str]]:
+        """Split *context_id* into ``(is_agent, team_id, asset_name)``.
+
+        Returns ``None`` when the ID has no ``"<team_id>::<name>"`` shape.
+        """
+        is_agent = context_id.startswith(AGENT_CONTEXT_PREFIX)
+        remainder = context_id[len(AGENT_CONTEXT_PREFIX) :] if is_agent else context_id
+        if CONTEXT_ID_SEPARATOR not in remainder:
+            return None
+        team_id, name = remainder.split(CONTEXT_ID_SEPARATOR, 1)
+        return is_agent, team_id, name
+
+    @classmethod
+    def _resolve_cache_key(cls, context_id: str, bindings: list[Any]) -> str:
         """Return the cache key for *context_id* given its resolved bindings.
 
-        A tool without tool-specific rows (wildcard rows only, or none) uses
-        the team's shared key. Any other context keeps its own key.
+        An asset without asset-specific rows (wildcard rows only, or none) uses
+        the team's shared key for its kind. Any other context keeps its own key.
         """
-        if CONTEXT_ID_SEPARATOR not in context_id:
+        parts = cls._split_context_id(context_id)
+        if parts is None:
             return context_id
-        team_id, tool_name = context_id.split(CONTEXT_ID_SEPARATOR, 1)
-        if any(b.tool_name == tool_name for b in bindings):
+        is_agent, team_id, name = parts
+        name_attr = "agent_name" if is_agent else "tool_name"
+        if any(getattr(b, name_attr) == name for b in bindings):
             return context_id
-        return f"{team_id}{CONTEXT_ID_SEPARATOR}{SHARED_TOOL_KEY}"
+        prefix = AGENT_CONTEXT_PREFIX if is_agent else ""
+        return f"{prefix}{team_id}{CONTEXT_ID_SEPARATOR}{SHARED_TOOL_KEY}"
 
     async def _build_manager(self, context_id: str) -> TenantPluginManager:
         """Create, initialise, and cache a new manager for *context_id*.
@@ -378,24 +400,28 @@ class TenantPluginManagerFactory:
                 logger.exception("Failed to shutdown plugin manager")
 
     async def _fetch_bindings(self, context_id: str) -> list[Any]:
-        """Return the ``ToolPluginBinding`` rows that apply to *context_id*.
+        """Return the binding rows that apply to *context_id*.
 
-        Returns an empty list when no *db_factory* is configured or the
-        context ID has no ``"<team_id>::<tool_name>"`` shape.
+        Tool contexts read ``ToolPluginBinding`` rows. Agent contexts read
+        ``A2AAgentPluginBinding`` rows. Returns an empty list when no
+        *db_factory* is configured or the context ID has no
+        ``"<team_id>::<name>"`` shape.
         """
         if self._db_factory is None:
             return []
 
-        if CONTEXT_ID_SEPARATOR not in context_id:
+        parts = self._split_context_id(context_id)
+        if parts is None:
             logger.debug("get_config_from_db: unrecognised context_id format %r, skipping", context_id)
             return []
 
-        team_id, tool_name = context_id.split(CONTEXT_ID_SEPARATOR, 1)
+        is_agent, team_id, name = parts
+        lookup = get_bindings_for_agent if is_agent else get_bindings_for_tool
 
         try:
             db: Session = self._db_factory()
             try:
-                return list(get_bindings_for_tool(db, team_id, tool_name))
+                return list(lookup(db, team_id, name))
             finally:
                 db.close()
         except Exception:
@@ -424,6 +450,12 @@ class TenantPluginManagerFactory:
         for binding in bindings:
             plugin_name = binding.plugin_id
             mapping = _LEGACY_MODE_TO_PLUGIN_MODE.get(binding.mode) if binding.mode else None
+            if binding.mode and mapping is None:
+                logger.warning(
+                    "get_config_from_db: unmapped mode=%r for binding %s; runtime mode will be None",
+                    binding.mode,
+                    binding.plugin_id,
+                )
             mode: Optional[PluginMode] = mapping[0] if mapping is not None else None
             on_error: Optional[OnError] = mapping[1] if mapping is not None else None
 
@@ -459,10 +491,14 @@ class TenantPluginManagerFactory:
                 logger.warning("invalidate_all: reload failed for context_id=%s (%s)", ctx_id, result)
         logger.debug("invalidate_all: rebuilt %d managers (%d failures)", len(context_ids), sum(1 for r in results if isinstance(r, BaseException)))
 
-    async def invalidate_team(self, team_id: str, separator: Optional[str] = None) -> None:
-        """Reload every cached manager whose context_id starts with team_id plus separator."""
+    async def invalidate_team(self, team_id: str, separator: Optional[str] = None, kind: str = "tool") -> None:
+        """Reload every cached manager of one kind whose context_id starts with team_id plus separator.
+
+        *kind* is ``"tool"`` or ``"agent"``. A wildcard tool binding never reloads agent
+        managers, and a wildcard agent binding never reloads tool managers.
+        """
         sep = separator if separator is not None else CONTEXT_ID_SEPARATOR
-        prefix = f"{team_id}{sep}"
+        prefix = f"{AGENT_CONTEXT_PREFIX if kind == 'agent' else ''}{team_id}{sep}"
         async with self._lock:
             context_ids = [cid for cid in self._managers if cid.startswith(prefix)]
         results = await asyncio.gather(
@@ -484,5 +520,13 @@ GatewayTenantPluginManagerFactory = TenantPluginManagerFactory
 
 
 def make_context_id(team_id: str, tool_name: str) -> str:
-    """Build the context_id string expected by TenantPluginManagerFactory."""
+    """Build the tool context_id string expected by TenantPluginManagerFactory."""
     return f"{team_id}{CONTEXT_ID_SEPARATOR}{tool_name}"
+
+
+def make_agent_context_id(team_id: str, agent_name: str) -> str:
+    """Build the A2A agent context_id string expected by TenantPluginManagerFactory.
+
+    The ``a2a-agent::`` prefix keeps agent contexts apart from tool contexts of the same name.
+    """
+    return f"{AGENT_CONTEXT_PREFIX}{team_id}{CONTEXT_ID_SEPARATOR}{agent_name}"

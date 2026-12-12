@@ -37,6 +37,21 @@ from mcpgateway.main import app
 from mcpgateway.services.a2a_service import A2AAgentService
 
 
+@pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth"])
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_agent_headers_exclude_gateway_auth(monkeypatch, auth_header, sensitive):
+    """Gateway authentication does not reach plugins or agents."""
+    # First-Party
+    from mcpgateway.services import a2a_service
+
+    monkeypatch.setattr(a2a_service.settings, "auth_header_name", auth_header)
+    monkeypatch.setattr(a2a_service.settings, "enable_sensitive_header_passthrough", sensitive)
+    headers = {auth_header.lower(): "gateway-value", auth_header.swapcase(): "gateway-value", "x-safe": "safe", "X-Unnormalized": "ignored"}
+    plugin, downstream = A2AAgentService._prepare_header_flows(headers, [auth_header, "X-Safe", "X-Unnormalized"])
+    assert plugin == {"x-safe": "safe"}
+    assert downstream == {"x-safe": "safe"}
+
+
 # Sensitive header patterns (from main.py:4989-4999)
 _SENSITIVE_REQUEST_HEADER_PATTERNS = (
     re.compile(r"^authorization$", re.IGNORECASE),
@@ -832,6 +847,7 @@ class TestStartupSecurityWarning:
 
         # Verify warning message mentions metric name
         warning_message = str(warning_calls[0])
+        assert "MCP gateway tools can also inherit credential headers" in warning_message
         assert "a2a.downstream_headers.forwarded" in warning_message, "Warning should mention metric name for monitoring"
 
     @pytest.mark.asyncio

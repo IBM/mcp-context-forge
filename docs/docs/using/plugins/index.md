@@ -352,6 +352,9 @@ The `conditions` array contains objects that specify when plugins should execute
 | `user_patterns` | `string[]` | Execute for users matching regex patterns | `["admin_.*", ".*@company.com"]` |
 | `content_types` | `string[]` | Execute for specific content types | `["application/json", "text/plain"]` |
 
+!!! note "`server_id` for A2A agent invocations"
+    For an A2A agent invocation, `GlobalContext.server_id` is `<team_id>::<agent_name>`. A tool with the same name has the same value. Do not use `server_id` to identify the asset kind.
+
 #### MCP Configuration Fields
 
 For external plugins (`kind: "external"`), the `mcp` object configures the MCP server connection:

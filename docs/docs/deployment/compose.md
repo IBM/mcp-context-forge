@@ -381,6 +381,16 @@ make compose-tls
 
 For advanced TLS configuration (end-to-end encryption, custom ciphers, etc.), see [TLS Configuration Guide](tls-configuration.md).
 
+### External TLS termination
+
+Bundled nginx sends its incoming connection scheme as `X-Forwarded-Proto` and clears inbound
+`X-Forwarded-Host`. If an external load balancer terminates TLS and connects to nginx over HTTP,
+OAuth discovery uses HTTP. Connect the load balancer to the bundled nginx HTTPS listener to preserve HTTPS discovery.
+
+To keep the HTTP hop, use a custom nginx configuration. Limit origin header processing to identified
+upstream ingress peers. Configure those peers to replace incoming origin values and send one
+`X-Forwarded-Proto` value of `http` or `https`.
+
 ---
 
 ## 🔄 Lifecycle cheatsheet

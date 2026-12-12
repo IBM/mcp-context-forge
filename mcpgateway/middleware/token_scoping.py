@@ -29,7 +29,7 @@ from mcpgateway.auth import normalize_token_teams, resolve_session_teams, valida
 from mcpgateway.auth_context import get_jwt_user_email_from_payload, resolve_jwt_user_email_from_payload
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
-from mcpgateway.db import A2AAgent, Gateway, Permissions, Prompt, Resource, Server, Tool
+from mcpgateway.db import A2AAgent, Gateway, GrpcService, Permissions, Prompt, Resource, Server, Tool
 from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG, _ALL_PERMISSIONS_SCOPE, token_scope_grants
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.utils.orjson_response import ORJSONResponse
@@ -62,6 +62,7 @@ _A2A_AGENT_ID = r"(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})"
 
 # Resource ID extraction patterns (IDs are UUID hex strings)
 _RESOURCE_PATTERNS: List[Tuple[Pattern[str], str]] = [
+    (re.compile(r"^/admin/grpc/([^/]+)(?:/|$)"), "grpc_service"),
     (re.compile(r"/servers/?([a-f0-9\-]+)"), "server"),
     (re.compile(r"/tools/?([a-f0-9\-]+)"), "tool"),
     (re.compile(r"/resources/?([a-f0-9\-]+)"), "resource"),
@@ -99,6 +100,7 @@ class _ResourceOwnershipSpec:
 
 
 _RESOURCE_OWNERSHIP_SPECS = {
+    "grpc_service": _ResourceOwnershipSpec(GrpcService, "gRPC service", "gRPC service", ResourceOwnershipResult.NOT_FOUND),
     "server": _ResourceOwnershipSpec(Server, "server", "Server", ResourceOwnershipResult.NOT_FOUND, private_visibilities=("private",)),
     "tool": _ResourceOwnershipSpec(Tool, "tool", "Tool", ResourceOwnershipResult.DENIED),
     "resource": _ResourceOwnershipSpec(Resource, "resource", "Resource", ResourceOwnershipResult.DENIED),
@@ -234,7 +236,7 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     # Order matters: the first method+path match wins. The stored extended card needs
     # a2a.update, so it precedes the general GET /a2a rule. The concrete /a2a/invoke
     # collection route is listed before the {agent_name}-scoped POST routes.
-    ("GET", re.compile(r"^/a2a/[^/]+/stored-card/extended/?$"), Permissions.A2A_UPDATE),
+    ("GET", re.compile(r"^/a2a/[^/]+/stored-card/(?:extended|pending)/?$"), Permissions.A2A_UPDATE),
     ("GET", re.compile(r"^/a2a(?:$|/)"), Permissions.A2A_READ),
     ("POST", re.compile(r"^/a2a/[^/]+/tasks/[^/]+/cancel/?$"), Permissions.A2A_INVOKE),
     ("POST", re.compile(r"^/a2a/[^/]+/tasks/[^/]+/pushNotificationConfigs/?$"), Permissions.A2A_UPDATE),
@@ -244,7 +246,7 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     # Card fetch makes the gateway issue an outbound request to a caller-chosen URL,
     # so it needs a2a.create rather than a2a.read.
     ("POST", re.compile(r"^/a2a/fetch-card/?$"), Permissions.A2A_CREATE),
-    ("POST", re.compile(r"^/a2a/[^/]+/card/?$"), Permissions.A2A_UPDATE),
+    ("POST", re.compile(r"^/a2a/[^/]+/card(?:/(?:apply|reject))?/?$"), Permissions.A2A_UPDATE),
     ("POST", re.compile(r"^/a2a/invoke/?$"), Permissions.A2A_INVOKE),
     ("POST", re.compile(r"^/a2a/[^/]+/invoke(?:$|/)"), Permissions.A2A_INVOKE),
     ("POST", re.compile(r"^/a2a/[^/]+/jsonrpc(?:$|/)"), Permissions.A2A_INVOKE),
@@ -322,11 +324,14 @@ _ADMIN_PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     ("GET", re.compile(r"^/admin/tokens(?:$|/)"), Permissions.TOKENS_READ),
     ("GET", re.compile(r"^/admin/tags(?:$|/)"), Permissions.TAGS_READ),
     # A2A management
+    ("GET", re.compile(r"^/admin/a2a/plugin-bindings/partial/?$"), Permissions.ADMIN_PLUGINS),
+    ("POST", re.compile(r"^/admin/a2a/plugin-bindings/?$"), Permissions.ADMIN_PLUGINS),
+    ("POST", re.compile(r"^/admin/a2a/plugin-bindings/[^/]+/delete/?$"), Permissions.ADMIN_PLUGINS),
     ("POST", re.compile(r"^/admin/a2a/?$"), Permissions.A2A_CREATE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/delete(?:$|/)"), Permissions.A2A_DELETE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/(?:edit|state)(?:$|/)"), Permissions.A2A_UPDATE),
-    ("POST", re.compile(r"^/admin/a2a/[^/]+/test(?:$|/)"), Permissions.A2A_INVOKE),
-    ("GET", re.compile(r"^/admin/a2a(?:$|/)"), Permissions.A2A_READ),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/delete(?:$|/)"), Permissions.A2A_DELETE),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/(?:edit|state)(?:$|/)"), Permissions.A2A_UPDATE),
+    ("POST", re.compile(r"^/admin/a2a/(?!plugin-bindings/)[^/]+/test(?:$|/)"), Permissions.A2A_INVOKE),
+    ("GET", re.compile(r"^/admin/a2a(?:$|/(?!plugin-bindings(?:$|/)))"), Permissions.A2A_READ),
     # Section partials
     ("GET", re.compile(r"^/admin/sections/resources(?:$|/)"), Permissions.RESOURCES_READ),
     ("GET", re.compile(r"^/admin/sections/prompts(?:$|/)"), Permissions.PROMPTS_READ),

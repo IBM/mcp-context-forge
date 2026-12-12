@@ -667,6 +667,10 @@ class TestTokenScopingMiddleware:
             ("GET", "/a2a/agent-1/card", Permissions.A2A_READ),
             ("POST", "/a2a/agent-1/card", Permissions.A2A_UPDATE),
             ("POST", "/a2a/agent-1/card/", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card/apply", Permissions.A2A_UPDATE),
+            ("POST", "/a2a/agent-1/card/reject", Permissions.A2A_UPDATE),
+            ("GET", "/a2a/agent-1/stored-card/pending", Permissions.A2A_UPDATE),
+            ("GET", "/a2a/agent-1/stored-card/versions", Permissions.A2A_READ),
             ("POST", "/a2a", Permissions.A2A_CREATE),
             ("POST", "/a2a/", Permissions.A2A_CREATE),
             ("POST", "/a2a/fetch-card", Permissions.A2A_CREATE),
@@ -695,6 +699,9 @@ class TestTokenScopingMiddleware:
             ("GET", "/a2a/agent-1/card", Permissions.A2A_UPDATE),
             ("POST", "/a2a/agent-1/card", Permissions.A2A_READ),
             ("POST", "/a2a/agent-1/card", Permissions.A2A_CREATE),
+            ("POST", "/a2a/agent-1/card/apply", Permissions.A2A_READ),
+            ("POST", "/a2a/agent-1/card/reject", Permissions.A2A_CREATE),
+            ("GET", "/a2a/agent-1/stored-card/pending", Permissions.A2A_READ),
             ("POST", "/a2a", Permissions.A2A_READ),
             ("POST", "/a2a/fetch-card", Permissions.A2A_READ),
             ("POST", "/a2a/fetch-card", Permissions.A2A_INVOKE),
@@ -1866,6 +1873,16 @@ class TestTokenScopingMiddleware:
         for path, method, permissions, expected in exact_matches:
             result = middleware._check_permission_restrictions(path, method, permissions)
             assert result == expected, f"Exact match {path} {method} should return {expected}"
+
+    @pytest.mark.parametrize("prefix", ["", "/v1"])
+    def test_admin_a2a_binding_permission_patterns(self, middleware, prefix):
+        """Map only registered Admin UI binding method and path pairs."""
+        base = f"{prefix}/admin/a2a/plugin-bindings"
+        for path, method in ((f"{base}/partial", "GET"), (base, "POST"), (f"{base}/binding-id/delete", "POST")):
+            assert middleware._check_permission_restrictions(path, method, [Permissions.ADMIN_PLUGINS])
+            assert not middleware._check_permission_restrictions(path, method, [Permissions.A2A_READ, Permissions.A2A_DELETE])
+        for path, method in ((base, "GET"), (f"{base}/other", "GET"), (f"{base}/binding-id/delete", "DELETE")):
+            assert not middleware._check_permission_restrictions(path, method, [Permissions.ADMIN_PLUGINS, Permissions.A2A_READ])
 
     @pytest.mark.asyncio
     async def test_server_id_extraction_precision(self, middleware):

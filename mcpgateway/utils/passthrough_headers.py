@@ -45,6 +45,23 @@ from mcpgateway.db import GlobalConfig
 
 logger = logging.getLogger(__name__)
 
+
+def _inbound_headers(request_headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Exclude the gateway authentication header from inbound headers.
+
+    Args:
+        request_headers: Headers received from the caller.
+
+    Returns:
+        Lowercase header names and their values, excluding gateway authentication.
+    """
+    # First-Party
+    from mcpgateway.utils.verify_credentials import _resolve_auth_header_name
+
+    auth_header = _resolve_auth_header_name(settings).lower()
+    return {key.lower(): value for key, value in (request_headers or {}).items() if key.lower() != auth_header}
+
+
 # Header name validation regex - allows letters, numbers, and hyphens
 HEADER_NAME_REGEX = re.compile(r"^[A-Za-z0-9\-]+$")
 
@@ -79,7 +96,7 @@ _INBOUND_PASSTHROUGH_DENYLIST: frozenset[str] = frozenset(
 
 # Gateway auth types whose upstream Authorization credential is owned by the gateway.
 # A caller-supplied X-Upstream-Authorization must never replace it.
-_GATEWAY_MANAGED_AUTH_TYPES: frozenset[str] = frozenset({"oauth", "bearer", "basic", "authheaders", "sigv4"})
+GATEWAY_MANAGED_AUTH_TYPES: frozenset[str] = frozenset({"oauth", "bearer", "basic", "authheaders", "sigv4"})
 
 
 class PassthroughHeadersError(Exception):
@@ -252,12 +269,12 @@ def get_passthrough_headers(request_headers: Dict[str, str], base_headers: Dict[
     # ENABLE_HEADER_PASSTHROUGH. A gateway-managed credential (oauth, bearer, basic,
     # authheaders) must never be replaced by a caller: the audit trail would record only
     # the caller's ContextForge identity while the upstream acts with another credential.
-    request_headers_lower = {k.lower(): v for k, v in request_headers.items()} if request_headers else {}
+    request_headers_lower = _inbound_headers(request_headers)
     upstream_auth = request_headers_lower.get("x-upstream-authorization")
 
-    _gateway_manages_auth = gateway is not None and (gateway.auth_type or "") in _GATEWAY_MANAGED_AUTH_TYPES
+    gateway_manages_auth = gateway is not None and (gateway.auth_type or "") in GATEWAY_MANAGED_AUTH_TYPES
 
-    if upstream_auth and not _gateway_manages_auth:
+    if upstream_auth and not gateway_manages_auth and not any(k.lower() == "authorization" for k in base_headers):
         try:
             sanitized_value = sanitize_header_value(upstream_auth)
             if sanitized_value:
@@ -265,7 +282,7 @@ def get_passthrough_headers(request_headers: Dict[str, str], base_headers: Dict[
                 logger.debug("Renamed X-Upstream-Authorization to Authorization for upstream passthrough")
         except Exception as e:
             logger.warning(f"Failed to sanitize X-Upstream-Authorization header: {e}")
-    elif upstream_auth and _gateway_manages_auth:
+    elif upstream_auth and gateway_manages_auth:
         logger.warning(
             "Blocked X-Upstream-Authorization rename: gateway '%s' (auth_type=%r) manages its own upstream credential. Callers must not override gateway-managed authorization.",
             getattr(gateway, "name", "<unknown>"),
@@ -300,8 +317,8 @@ def get_passthrough_headers(request_headers: Dict[str, str], base_headers: Dict[
         if gateway.passthrough_headers is not None:
             allowed_headers = gateway.passthrough_headers
 
-    # Create case-insensitive lookup for request headers
-    request_headers_lower = {k.lower(): v for k, v in request_headers.items()} if request_headers else {}
+    # The alias is only used for the explicit upstream authorization rename.
+    request_headers_lower.pop("x-upstream-authorization", None)
 
     # Get auth headers to check for conflicts
     base_headers_keys = {key.lower(): key for key in passthrough_headers.keys()}
@@ -335,21 +352,14 @@ def get_passthrough_headers(request_headers: Dict[str, str], base_headers: Dict[
                     continue
 
                 # Skip if header would conflict with existing auth headers
-                if header_lower in base_headers_keys and not settings.enable_overwrite_base_headers:
+                if header_lower in base_headers_keys and (header_lower == "authorization" or not settings.enable_overwrite_base_headers):
                     logger.warning(f"Skipping {header_name} header passthrough as it conflicts with pre-defined headers")
                     continue
 
                 # Skip if header would conflict with gateway auth
-                if gateway:
-                    if gateway.auth_type == "basic" and header_lower == "authorization":
-                        logger.warning(f"Skipping Authorization header passthrough due to basic auth configuration on gateway {gateway.name}")
-                        continue
-                    if gateway.auth_type == "bearer" and header_lower == "authorization":
-                        logger.warning(f"Skipping Authorization header passthrough due to bearer auth configuration on gateway {gateway.name}")
-                        continue
-                    if gateway.auth_type == "sigv4" and header_lower == "authorization":
-                        logger.warning(f"Skipping Authorization header passthrough due to sigv4 auth configuration on gateway {gateway.name}")
-                        continue
+                if header_lower == "authorization" and gateway_manages_auth and gateway is not None:
+                    logger.warning("Skipping Authorization header passthrough due to %s auth configuration on gateway %s", gateway.auth_type, gateway.name)
+                    continue
 
                 # Use original header name casing from configuration, sanitized value from request
                 passthrough_headers[header_name] = sanitized_value
@@ -383,10 +393,8 @@ def compute_passthrough_headers_cached(
         allowed_headers: List of header names allowed to pass through (from GlobalConfig).
         gateway_auth_type: The gateway's auth_type (basic, bearer, oauth, none) if applicable.
         gateway_passthrough_headers: Gateway-specific passthrough headers override.
-        is_token_exchange: True when base_headers["Authorization"] was produced by a
-            token-exchange resolver. Blocks the X-Upstream-Authorization rename and the
-            auth_type="none" client-Authorization passthrough from overwriting it, since
-            either would let a caller replace the exchanged token with an arbitrary one.
+        is_token_exchange: True when a token-exchange resolver supplies upstream
+            authorization. Reserve Authorization for the resolver.
 
     Returns:
         Combined dictionary of base headers plus allowed passthrough headers.
@@ -410,13 +418,13 @@ def compute_passthrough_headers_cached(
 
     # X-Upstream-Authorization is renamed to Authorization for upstream, independent of
     # ENABLE_HEADER_PASSTHROUGH. Token-exchange and gateway-managed credentials must never
-    # be replaced by a caller (see _GATEWAY_MANAGED_AUTH_TYPES).
-    request_headers_lower = {k.lower(): v for k, v in request_headers.items()} if request_headers else {}
+    # be replaced by a caller (see GATEWAY_MANAGED_AUTH_TYPES).
+    request_headers_lower = _inbound_headers(request_headers)
     upstream_auth = request_headers_lower.get("x-upstream-authorization")
 
-    _cached_gateway_manages_auth = (gateway_auth_type or "") in _GATEWAY_MANAGED_AUTH_TYPES
+    gateway_manages_auth = is_token_exchange or (gateway_auth_type or "") in GATEWAY_MANAGED_AUTH_TYPES
 
-    if upstream_auth and not is_token_exchange and not _cached_gateway_manages_auth:
+    if upstream_auth and not gateway_manages_auth and not any(k.lower() == "authorization" for k in base_headers):
         try:
             sanitized_value = sanitize_header_value(upstream_auth)
             if sanitized_value:
@@ -424,13 +432,13 @@ def compute_passthrough_headers_cached(
                 logger.debug("Renamed X-Upstream-Authorization to Authorization for upstream passthrough")
         except Exception as e:
             logger.warning(f"Failed to sanitize X-Upstream-Authorization header: {e}")
-    elif upstream_auth and (is_token_exchange or _cached_gateway_manages_auth):
+    elif upstream_auth and gateway_manages_auth:
         logger.warning(
             "Blocked X-Upstream-Authorization rename: gateway (auth_type=%r, is_token_exchange=%r) manages its own upstream credential. Callers must not override gateway-managed authorization.",
             gateway_auth_type,
             is_token_exchange,
         )
-    elif gateway_auth_type == "none" and not is_token_exchange:
+    elif gateway_auth_type == "none" and not gateway_manages_auth:
         # When gateway has no auth, pass through client's Authorization if present
         client_auth = request_headers_lower.get("authorization")
         if client_auth and "authorization" not in [h.lower() for h in base_headers.keys()]:
@@ -446,6 +454,8 @@ def compute_passthrough_headers_cached(
     if not settings.enable_header_passthrough:
         logger.debug("Header passthrough is disabled via ENABLE_HEADER_PASSTHROUGH flag")
         return passthrough_headers
+
+    request_headers_lower.pop("x-upstream-authorization", None)
 
     # Use gateway-specific headers if provided, otherwise use global allowed_headers
     effective_allowed = gateway_passthrough_headers if gateway_passthrough_headers is not None else allowed_headers
@@ -482,12 +492,12 @@ def compute_passthrough_headers_cached(
                     continue
 
                 # Skip if header would conflict with existing auth headers
-                if header_lower in base_headers_keys and not settings.enable_overwrite_base_headers:
+                if header_lower in base_headers_keys and (header_lower == "authorization" or not settings.enable_overwrite_base_headers):
                     logger.warning(f"Skipping {header_name} header passthrough as it conflicts with pre-defined headers")
                     continue
 
                 # Skip if header would conflict with gateway auth
-                if gateway_auth_type in ("basic", "bearer", "sigv4") and header_lower == "authorization":
+                if header_lower == "authorization" and gateway_manages_auth:
                     logger.warning(f"Skipping Authorization header passthrough due to {gateway_auth_type} auth configuration")
                     continue
 

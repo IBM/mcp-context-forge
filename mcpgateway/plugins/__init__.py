@@ -94,6 +94,7 @@ class _TeamBindingChangeMsg(BaseModel):
 
     type: Literal["team_binding_change"]
     team_id: str
+    kind: Literal["tool", "agent"] = "tool"
 
 
 _InvalidationMsg = Union[_GlobalToggleMsg, _ModeChangeMsg, _BindingChangeMsg, _TeamBindingChangeMsg]
@@ -296,9 +297,12 @@ async def publish_binding_change(context_id: str) -> bool:
     return await _publish_invalidation({"type": "binding_change", "context_id": context_id})
 
 
-async def publish_team_binding_change(team_id: str) -> bool:
-    """Broadcast a wildcard binding change — every worker evicts every cached context for the team."""
-    return await _publish_invalidation({"type": "team_binding_change", "team_id": team_id})
+async def publish_team_binding_change(team_id: str, kind: str = "tool") -> bool:
+    """Broadcast a wildcard binding change — every worker evicts every cached context of that kind for the team."""
+    frame: dict[str, Any] = {"type": "team_binding_change", "team_id": team_id}
+    if kind != "tool":
+        frame["kind"] = kind
+    return await _publish_invalidation(frame)
 
 
 def init_plugin_manager_factory(
@@ -467,9 +471,9 @@ async def _handle_invalidation_message(message: dict[str, Any]) -> None:
             await invalidate_all_plugin_managers()
             _logger.debug("Pub/sub: mode change for %s, all managers invalidated", plugin)
 
-        case _TeamBindingChangeMsg(team_id=team_id) if _plugin_manager_factory is not None:
+        case _TeamBindingChangeMsg(team_id=team_id, kind=kind) if _plugin_manager_factory is not None:
             try:
-                await _plugin_manager_factory.invalidate_team(team_id)
+                await _plugin_manager_factory.invalidate_team(team_id, kind=kind)
                 _logger.debug("Pub/sub: team_binding_change, invalidated team %s", team_id)
             except Exception as exc:
                 _logger.warning("Pub/sub team_binding_change failed for %s (%s)", team_id, exc)
