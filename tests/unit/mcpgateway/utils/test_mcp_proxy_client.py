@@ -564,6 +564,8 @@ async def test_caller_envelope_meta_is_not_relayed_to_a_handshake_upstream(mode:
         assert not MCP_ENVELOPE_META_KEYS & seen.keys()
     else:
         assert seen[CLIENT_CAPABILITIES_META_KEY] == envelope[CLIENT_CAPABILITIES_META_KEY]
+
+
 def test_module_imports_in_a_fresh_interpreter() -> None:
     """The module must not import ``mcpgateway.services`` at load time: that package imports this module back."""
     result = subprocess.run([sys.executable, "-c", "import mcpgateway.utils.mcp_proxy_client"], check=False, capture_output=True, text=True)  # nosec B603
