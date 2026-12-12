@@ -1035,25 +1035,66 @@ def test_gateway_create_rejects_oauth_authorization_servers_with_blocked_urls():
     assert "SSRF protection" in str(exc_info.value)
 
 
-def test_gateway_create_rejects_ssrf_redirect_uri():
-    """Gateway creation should reject blocked oauth_config.redirect_uri (issue #407 Gap B)."""
+def _authorization_code_gateway(redirect_uri):
+    """Build an authorization-code gateway with the given redirect_uri.
+
+    Args:
+        redirect_uri: Value for ``oauth_config.redirect_uri``.
+
+    Returns:
+        GatewayCreate: The validated gateway.
+    """
+    return GatewayCreate(
+        name="oauth-redirect-uri",
+        url="https://example.com/sse",
+        auth_type="oauth",
+        oauth_config={
+            "grant_type": "authorization_code",
+            "client_id": "client-id",
+            "client_secret": "test-client-secret",  # pragma: allowlist secret
+            "authorization_url": "https://issuer.example/authorize",
+            "token_url": "https://issuer.example/token",
+            "redirect_uri": redirect_uri,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "http://localhost:4444/oauth/callback",
+        "https://10.0.0.5/oauth/callback",
+        "https://100.64.0.10/oauth/callback",  # CGNAT stays blocked even with private networks allowed
+    ],
+)
+def test_gateway_create_accepts_internal_redirect_uri(monkeypatch, redirect_uri):
+    """redirect_uri is never fetched by the gateway, so internal callback hosts are not SSRF-blocked (#7151)."""
+    from mcpgateway.config import settings
+
+    monkeypatch.setattr(settings, "ssrf_allow_localhost", False)
+    monkeypatch.setattr(settings, "ssrf_allow_private_networks", False)
+
+    gateway = _authorization_code_gateway(redirect_uri)
+
+    assert gateway.oauth_config["redirect_uri"] == redirect_uri
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "javascript:alert(1)",
+        "ftp://gateway.example.com/oauth/callback",
+        "https://user:pass@gateway.example.com/oauth/callback",  # pragma: allowlist secret
+        "https://gateway.example.com/oauth/callback\r\nX-Injected: 1",
+        "/oauth/callback",
+    ],
+)
+def test_gateway_create_rejects_malformed_redirect_uri(redirect_uri):
+    """Shape checks still apply to redirect_uri after it leaves the SSRF check."""
     with pytest.raises(ValidationError) as exc_info:
-        GatewayCreate(
-            name="blocked-oauth-redirect-uri",
-            url="https://example.com/sse",
-            auth_type="oauth",
-            oauth_config={
-                "grant_type": "authorization_code",
-                "client_id": "client-id",
-                "client_secret": "test-client-secret",  # pragma: allowlist secret
-                "authorization_url": "https://issuer.example/authorize",
-                "token_url": "https://issuer.example/token",
-                "redirect_uri": "http://169.254.169.254/latest/meta-data/",
-            },
-        )
+        _authorization_code_gateway(redirect_uri)
 
     assert "OAuth config redirect_uri" in str(exc_info.value)
-    assert "SSRF protection" in str(exc_info.value)
 
 
 def test_gateway_create_rejects_ssrf_jwks_uri():

@@ -326,16 +326,57 @@ async def test_prepare_runtime_credentials_rejects_ssrf_token_url(oauth_manager)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field_name", ["redirect_uri", "jwks_uri"])
-async def test_prepare_runtime_credentials_rejects_ssrf_redirect_and_jwks_uri(oauth_manager, field_name):
-    """redirect_uri and jwks_uri are validated against SSRF rules (Gap B)."""
-    credentials = {field_name: "http://169.254.169.254/latest/meta-data/"}
+async def test_prepare_runtime_credentials_rejects_ssrf_jwks_uri(oauth_manager):
+    """jwks_uri is fetched by the gateway, so it stays under the SSRF rules."""
+    credentials = {"jwks_uri": "http://169.254.169.254/latest/meta-data/"}
 
     with (
         patch("mcpgateway.services.oauth_manager.decrypt_oauth_config_for_runtime", new_callable=AsyncMock, return_value=credentials.copy()),
         pytest.raises(ValueError, match="SSRF protection"),
     ):
         await oauth_manager._prepare_runtime_credentials(credentials, "client_credentials")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "http://localhost:4444/oauth/callback",
+        "https://10.0.0.5/oauth/callback",
+        "https://100.64.0.10/oauth/callback",
+    ],
+)
+async def test_prepare_runtime_credentials_accepts_internal_redirect_uri(oauth_manager, monkeypatch, redirect_uri):
+    """The code exchange and refresh must not fail because APP_DOMAIN is internal (#7151)."""
+    from mcpgateway.config import settings
+
+    monkeypatch.setattr(settings, "ssrf_allow_localhost", False)
+    monkeypatch.setattr(settings, "ssrf_allow_private_networks", False)
+    credentials = {"redirect_uri": redirect_uri}
+
+    with patch("mcpgateway.services.oauth_manager.decrypt_oauth_config_for_runtime", new_callable=AsyncMock, return_value=credentials.copy()):
+        runtime_credentials = await oauth_manager._prepare_runtime_credentials(credentials, "authorization_code_exchange")
+
+    assert runtime_credentials["redirect_uri"] == redirect_uri
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "javascript:alert(1)",
+        "https://user:pass@gateway.example.com/oauth/callback",  # pragma: allowlist secret
+    ],
+)
+async def test_prepare_runtime_credentials_rejects_malformed_redirect_uri(oauth_manager, redirect_uri):
+    """A stored redirect_uri still gets the shape checks at runtime."""
+    credentials = {"redirect_uri": redirect_uri}
+
+    with (
+        patch("mcpgateway.services.oauth_manager.decrypt_oauth_config_for_runtime", new_callable=AsyncMock, return_value=credentials.copy()),
+        pytest.raises(ValueError, match="OAuth config redirect_uri"),
+    ):
+        await oauth_manager._prepare_runtime_credentials(credentials, "authorization_code_exchange")
 
 
 @pytest.mark.asyncio

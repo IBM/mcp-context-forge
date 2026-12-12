@@ -2556,6 +2556,32 @@ def validate_core_url(value: str, field_name: str = "URL") -> str:
     return SecurityValidator.validate_url(value, field_name)
 
 
+def validate_core_redirect_url(value: str, field_name: str = "URL") -> str:
+    """Validate a URL the gateway sends to a browser or an authorization server but never fetches.
+
+    Runs the same syntax, scheme, credential and injection checks as
+    :func:`validate_core_url`, without the DNS and IP-range checks. Those checks
+    protect requests the gateway makes itself; applied to an OAuth ``redirect_uri``
+    they reject the gateway's own callback when ``APP_DOMAIN`` is internal.
+
+    Args:
+        value: The URL string to validate.
+        field_name: Descriptive name for error messages.
+
+    Returns:
+        The validated URL string.
+
+    Examples:
+        >>> validate_core_redirect_url("https://100.64.0.10/oauth/callback")
+        'https://100.64.0.10/oauth/callback'
+        >>> validate_core_redirect_url("javascript:alert(1)")
+        Traceback (most recent call last):
+        ...
+        mcpgateway.common.validators.UrlPolicyError: URL must start with one of: http://, https://, ws://, wss://
+    """
+    return SecurityValidator.validate_url(value, field_name, skip_ssrf=True)
+
+
 # CWE-400: Limits for user-supplied meta_data forwarded to upstream MCP servers.
 # Keeps arbitrarily large dicts from amplifying into downstream network/DB load.
 # These are now read from config (settings.meta_max_keys, etc.) but kept as

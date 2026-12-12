@@ -40,7 +40,7 @@ from mcpgateway.common.oauth import (
     SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
     validate_loaded_private_key,
 )
-from mcpgateway.common.validators import SecurityValidator, validate_core_url
+from mcpgateway.common.validators import SecurityValidator, validate_core_redirect_url, validate_core_url
 from mcpgateway.config import get_settings
 from mcpgateway.services.cimd_service import CimdKeyError, CimdService, load_cimd_private_key
 from mcpgateway.services.dcr_service import DcrError, DcrIssuerMismatchError, DcrService, validate_issuer_scoped_endpoint
@@ -359,7 +359,9 @@ class OAuthManager:
         for url_key in ("redirect_uri", "jwks_uri"):
             url_value = runtime_credentials.get(url_key)
             if isinstance(url_value, str) and url_value:
-                runtime_credentials[url_key] = validate_core_url(url_value, f"OAuth config {url_key}")
+                # redirect_uri is never fetched by the gateway, so it skips the DNS/IP-range checks.
+                validate_url = validate_core_redirect_url if url_key == "redirect_uri" else validate_core_url
+                runtime_credentials[url_key] = validate_url(url_value, f"OAuth config {url_key}")
 
         auth_servers = runtime_credentials.get("authorization_servers")
         if auth_servers not in (None, ""):
