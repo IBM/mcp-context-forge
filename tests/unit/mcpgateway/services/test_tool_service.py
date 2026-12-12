@@ -1037,12 +1037,13 @@ class TestToolService:
         tool_service.register_tool = AsyncMock(return_value=tool_read)
 
         tool_db = MagicMock()
-        test_db.get = Mock(return_value=tool_db)
+        test_db.get = Mock(side_effect=[agent, tool_db])
 
         result = await tool_service.create_tool_from_a2a_agent(
             test_db,
             agent,
             created_by="creator@example.com",
+            token_teams=[agent.team_id],
         )
 
         tool_service.register_tool.assert_awaited_once()
@@ -1050,7 +1051,7 @@ class TestToolService:
         assert kwargs["team_id"] == agent.team_id
         assert kwargs["owner_email"] == agent.owner_email
         assert kwargs["visibility"] == agent.visibility
-        test_db.get.assert_called_once_with(DbTool, tool_read.id)
+        test_db.get.assert_called_with(DbTool, tool_read.id)
         assert result == tool_db
 
     @pytest.mark.asyncio
@@ -1072,10 +1073,11 @@ class TestToolService:
         )
 
         # Should raise ToolError due to missing slug on NoneType
-        with pytest.raises(ToolError) as exc_info:
-            await tool_service.register_tool(test_db, tool_create)
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind, pytest.raises(ToolError) as exc_info:
+            await tool_service.register_tool(test_db, tool_create, created_by="owner@example.com", token_teams=["team-a"])
             # The service wraps exceptions, so check the message
             assert "Failed to register tool" in str(exc_info.value)
+        bind.assert_awaited_once_with(test_db, "1", "owner@example.com", ["team-a"], require_sigv4=False)
 
     @pytest.mark.asyncio
     async def test_register_tool_ignores_nested_team_and_owner(self, tool_service, test_db):
@@ -2044,8 +2046,10 @@ class TestToolService:
             description="An updated test tool",
         )
 
-        # Call method
-        result = await tool_service.update_tool(test_db, 1, tool_update)
+        # Call method; the URL change runs the gateway bind check
+        with patch.object(tool_service, "_require_gateway_bind_access", new=AsyncMock()) as bind:
+            result = await tool_service.update_tool(test_db, 1, tool_update, modified_by="editor@example.com")
+        bind.assert_awaited_once_with(test_db, "1", "editor@example.com", None, require_sigv4=False)
 
         # Verify DB operations
         test_db.get.assert_called_once_with(DbTool, 1)
@@ -2168,6 +2172,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_extra_fields(self, tool_service, mock_tool, test_db):
         """Test updating extra fields in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2190,6 +2195,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2216,6 +2222,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_bearer_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -2237,6 +2244,7 @@ class TestToolService:
     @pytest.mark.asyncio
     async def test_update_tool_empty_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
+        mock_tool.gateway_id = None
         # Mock DB get to return None
         mock_tool.id = "999"
         test_db.get = Mock(return_value=mock_tool)
@@ -5649,6 +5657,64 @@ class TestToolService:
         session_mock.call_tool.assert_awaited_once()
 
     @pytest.mark.parametrize(
+        "gateway_allowlist, sensitive_enabled, expected",
+        [
+            (None, False, {"X-Tenant-Id"}),
+            (None, True, {"X-Tenant-Id", "Cookie", "X-API-Key"}),
+            ([], True, set()),
+            (["X-Other", "Cookie", "X-API-Key", "Authorization"], False, {"X-Other", "Cookie", "X-API-Key"}),
+        ],
+        ids=["inherited", "inherited-sensitive", "empty", "explicit-credentials-with-flag-off"],
+    )
+    async def test_invoke_tool_mcp_applies_gateway_allowlist_policy(self, tool_service, mock_tool, mock_gateway, test_db, gateway_allowlist, sensitive_enabled, expected):
+        """Apply the credential policy to the inherited MCP gateway allowlist."""
+        mock_tool.integration_type = "MCP"
+        mock_tool.request_type = "sse"
+        mock_gateway.auth_value = None
+        mock_gateway.passthrough_headers = gateway_allowlist
+
+        mock_scalar1 = Mock()
+        mock_scalar1.scalar_one_or_none.return_value = mock_tool
+        mock_scalar1.scalars.return_value = mock_scalar1
+        mock_scalar1.all.return_value = [mock_tool]
+        mock_scalar2 = Mock()
+        mock_scalar2.scalar_one_or_none.return_value = mock_gateway
+        mock_scalar3 = Mock()
+        mock_scalar3.scalar_one_or_none.return_value = mock_gateway
+        test_db.execute = Mock(side_effect=[mock_scalar1, mock_scalar2, mock_scalar3])
+
+        session_mock = AsyncMock()
+        session_mock.initialize = AsyncMock()
+        session_mock.call_tool = AsyncMock(return_value=ToolResult(content=[TextContent(type="text", text="ok")]))
+        session_mock.session.call_tool = session_mock.call_tool
+        client_session_cm = AsyncMock()
+        client_session_cm.__aenter__.return_value = session_mock
+        client_session_cm.__aexit__.return_value = AsyncMock()
+        mcp_proxy_client_mock = Mock(return_value=client_session_cm)
+
+        request_headers = dict.fromkeys(["X-Tenant-Id", "X-Other", "Cookie", "X-API-Key", "Authorization"], "fixture")
+
+        # First-Party
+        import mcpgateway.utils.passthrough_headers as passthrough_headers_module
+
+        with (
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", mcp_proxy_client_mock),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", side_effect=lambda data, _filt: data),
+            patch("mcpgateway.services.tool_service.global_config_cache.get_passthrough_headers", return_value=["X-Tenant-Id", "Cookie", "X-API-Key", "Authorization"]),
+            patch.object(passthrough_headers_module.settings, "enable_header_passthrough", True),
+            patch.object(passthrough_headers_module.settings, "enable_sensitive_header_passthrough", sensitive_enabled),
+            patch.object(passthrough_headers_module.settings, "auth_header_name", "Authorization"),
+            patch.object(passthrough_headers_module.settings, "enable_overwrite_base_headers", False),
+        ):
+            await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=request_headers)
+
+        session_mock.call_tool.assert_awaited_once()
+        forwarded = mcp_proxy_client_mock.call_args.kwargs["headers"]
+        for name, value in request_headers.items():
+            assert forwarded.get(name) == (value if name in expected else None)
+
+    @pytest.mark.parametrize(
         ("gateway_setting", "expect_identity"),
         [
             ({"enabled": False}, False),
@@ -5729,6 +5795,28 @@ class TestToolService:
         assert ("user" in sent_meta) is expect_identity
         if not expect_identity:
             assert "alice@example.com" not in str(sent_headers) + str(sent_meta)
+
+    @pytest.mark.parametrize("allowlist, legacy", [(None, False), ([], False), ([], True), (["X-Trace-Id"], True)], ids=["inherited", "empty", "legacy-empty", "legacy-list"])
+    async def test_gateway_allowlist_on_tool_cache_hit(self, tool_service, mock_tool, mock_gateway, test_db, monkeypatch, allowlist, legacy):
+        """Read current and legacy allowlists without changing the entry seen by older workers."""
+        monkeypatch.setattr(settings, "tool_lookup_cache_enabled", True)
+        monkeypatch.setattr(settings, "tool_lookup_cache_l2_enabled", False)
+        cache = ToolLookupCache()
+        mock_gateway.passthrough_headers = allowlist
+        payload = tool_service._build_tool_cache_payload(mock_tool, mock_gateway)
+        if legacy:
+            del payload["gateway"]["inherits_passthrough_headers"]
+        await cache.set(mock_tool.name, payload)
+        with (
+            patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=cache),
+            patch.object(tool_service, "_select_invocable_tool") as db_lookup,
+        ):
+            resolved = await tool_service._resolve_tool_for_invocation(test_db, mock_tool.name, None, None, None, None, False, False)
+
+        assert cache.stats()["l1_hit_count"] == 1
+        db_lookup.assert_not_called()
+        assert resolved.gateway_payload["passthrough_headers"] == allowlist
+        assert (await cache.get(mock_tool.name))["gateway"]["passthrough_headers"] == (allowlist or [])
 
     async def test_invoke_tool_cache_hit_without_identity_propagation_key_falls_back_to_global(self, tool_service, test_db, monkeypatch):
         """A cache payload from an older worker lacks the key and must follow the global setting, not disable identity."""
@@ -6108,6 +6196,9 @@ class TestToolService:
         resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -6164,6 +6255,9 @@ class TestToolService:
         oauth_config = {"grant_type": "client_credentials"}
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -6191,9 +6285,10 @@ class TestToolService:
 
         resolve.assert_awaited_once_with("agent-1", "agent-one", "http://agent.example/a2a", oauth_config)
 
-    async def test_invoke_tool_a2a_passes_protocol_binding(self, tool_service, test_db):
-        """The A2A tool path hands the agent's stored protocol_binding to prepare_a2a_invocation."""
+    async def test_invoke_tool_a2a_excludes_gateway_auth_and_passes_protocol_binding(self, tool_service, test_db, monkeypatch):
+        """Filter gateway auth before the A2A tool hook and HTTP call."""
         # First-Party
+        from mcpgateway.services.a2a_protocol import prepare_a2a_invocation
         from mcpgateway.services.tool_service import ResolvedTool
 
         tool_payload = {
@@ -6213,6 +6308,9 @@ class TestToolService:
         resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a/",
             agent_type="generic",
@@ -6222,24 +6320,41 @@ class TestToolService:
             auth_value=None,
             auth_query_params=None,
             oauth_config=None,
-            passthrough_headers=[],
+            passthrough_headers=["Authorization", "X-Safe"],
         )
         agent_query = MagicMock()
         agent_query.scalar_one_or_none.return_value = agent
         test_db.execute = MagicMock(return_value=agent_query)
-        prepare = MagicMock(side_effect=RuntimeError("stop here"))
+        monkeypatch.setattr(settings, "auth_header_name", "Authorization")
+        monkeypatch.setattr(settings, "enable_header_passthrough", True)
+        monkeypatch.setattr(settings, "enable_sensitive_header_passthrough", True)
+        prepare = Mock(wraps=prepare_a2a_invocation)
+        plugin = MagicMock()
+        plugin.has_hooks_for.side_effect = lambda hook: hook == ToolHookType.TOOL_PRE_INVOKE
+        plugin.invoke_hook = AsyncMock(return_value=(PluginResult(continue_processing=True), None))
+        client = AsyncMock()
+        client.post.return_value = Mock(status_code=200, json=Mock(return_value={"response": "ok"}), text='{"response":"ok"}')
+        client_context = AsyncMock()
+        client_context.__aenter__.return_value = client
+        pin = AsyncMock(side_effect=lambda prepared: SimpleNamespace(endpoint_url=prepared.endpoint_url, headers=prepared.headers, extensions={}))
 
         with (
             patch.object(tool_service, "_resolve_tool_for_invocation", AsyncMock(return_value=resolved)),
             patch.object(tool_service, "_pydantic_tool_from_payload", return_value=None),
             patch("mcpgateway.services.tool_service.global_config_cache", MagicMock(get_passthrough_headers=MagicMock(return_value=[]))),
-            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)),
+            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=plugin)),
             patch("mcpgateway.services.tool_service.prepare_a2a_invocation", prepare),
+            patch("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", pin),
+            patch("mcpgateway.services.tool_service.get_isolated_http_client", return_value=client_context),
         ):
-            with pytest.raises(Exception):
-                await tool_service.invoke_tool(test_db, "a2a-tool", {"query": "value"}, request_headers=None)
+            result = await tool_service.invoke_tool(test_db, "a2a-tool", {"query": "value"}, request_headers={"authorization": "gateway-value", "x-safe": "safe"})
 
+        assert not result.is_error
         assert prepare.call_args.kwargs["protocol_binding"] == "http_json"
+        plugin_headers = plugin.invoke_hook.call_args.kwargs["payload"].headers.root
+        upstream_headers = client.post.call_args.kwargs["headers"]
+        for headers in (plugin_headers, upstream_headers):
+            assert {key.lower(): value for key, value in headers.items() if key.lower() in {"authorization", "x-safe"}} == {"x-safe": "safe"}
 
     async def test_invoke_tool_post_invoke_violation_emits_control_telemetry(self, tool_service, mock_tool, mock_global_config_obj, test_db):
         """Post-invoke policy denials flush a denied control result before raising."""
@@ -7081,6 +7196,9 @@ class TestInvokeToolCancellationOutcome:
         resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
         agent = SimpleNamespace(
             enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
             name="agent-one",
             endpoint_url="http://agent.example/a2a",
             agent_type="generic",
@@ -10071,6 +10189,13 @@ class TestToolServiceHelpers:
         assert "auth_value" not in payload["tool"]
         assert "oauth_config" not in payload["tool"]
         assert payload["gateway"]["passthrough_headers"] == []
+        assert payload["gateway"]["inherits_passthrough_headers"] is True
+        gateway.passthrough_headers = []
+        empty_gateway = service._build_tool_cache_payload(tool, gateway)["gateway"]
+        assert empty_gateway["passthrough_headers"] == []
+        assert empty_gateway["inherits_passthrough_headers"] is False
+        gateway.passthrough_headers = ["X-Tenant-Id"]
+        assert service._build_tool_cache_payload(tool, gateway)["gateway"]["passthrough_headers"] == ["X-Tenant-Id"]
         # auth_value is now included in gateway cache payload (required by Gateway Pydantic model)
         assert payload["gateway"]["auth_value"] == "secret"
         assert "identity_propagation" in payload["gateway"]
@@ -10662,6 +10787,7 @@ class TestToolServiceBulkImport:
         lookup_cache = SimpleNamespace(invalidate=AsyncMock())
 
         with (
+            patch.object(service, "_require_gateway_bind_access", new=AsyncMock()) as bind,
             patch.object(service, "_process_tool_chunk", return_value={"created": 1, "updated": 0, "skipped": 0, "failed": 0, "errors": []}),
             patch("mcpgateway.services.tool_service._get_registry_cache", return_value=registry_cache),
             patch("mcpgateway.services.tool_service._get_tool_lookup_cache", return_value=lookup_cache),
@@ -10677,6 +10803,8 @@ class TestToolServiceBulkImport:
             )
 
         assert result["created"] == 1
+        bind.assert_awaited_once()
+        assert bind.await_args.args[1:] == ("gw-1", "creator@example.com", None)
         registry_cache.invalidate_tools.assert_awaited_once()
         lookup_cache.invalidate.assert_has_awaits(
             [
@@ -10906,6 +11034,8 @@ class TestToolServiceBulkImport:
         tool = _make_bulk_tool_create(name="owned-tool")
         existing_tool = SimpleNamespace(
             name=tool.name,
+            integration_type="REST",
+            gateway_id=None,
             team_id="owner-team",
             url="https://old",
             headers={},
@@ -11131,6 +11261,53 @@ class TestInvokeToolDirect:
             yield mock_db
 
         return mock_fresh_session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_header", "gateway_auth_type", "base", "expected_auth"),
+        [
+            ("Authorization", None, {}, {}),
+            ("X-Gateway-Auth", None, {"aUtHoRiZaTiOn": "stored"}, {"aUtHoRiZaTiOn": "stored"}),
+            ("X-Gateway-Auth", "oauth", {}, {}),
+            ("X-Gateway-Auth", "authheaders", {}, {}),
+            ("X-Gateway-Auth", "none", {}, {"AuThOrIzAtIoN": "downstream"}),
+        ],
+    )
+    async def test_direct_proxy_excludes_inbound_auth(self, tool_service, mock_direct_gateway, auth_header, gateway_auth_type, base, expected_auth):
+        """Reserve gateway auth and preserve eligible per-gateway passthrough."""
+        mock_direct_gateway.auth_type = gateway_auth_type
+        mock_direct_gateway.passthrough_headers = [auth_header.swapcase(), "AuThOrIzAtIoN", "X-Safe"]
+        session = AsyncMock()
+        session.session.call_tool = AsyncMock(return_value=MagicMock())
+        captured = {}
+
+        @asynccontextmanager
+        async def client(**kwargs):
+            captured.update(kwargs["headers"])
+            yield session
+
+        with (
+            patch("mcpgateway.services.tool_service.fresh_db_session", self._make_fresh_db_session(mock_direct_gateway)),
+            patch("mcpgateway.services.tool_service.settings") as mock_settings,
+            patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
+            patch("mcpgateway.services.tool_service.build_gateway_auth_headers", return_value=base.copy()),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", client),
+        ):
+            mock_settings.auth_header_name = auth_header
+            mock_settings.enable_header_passthrough = False
+            mock_settings.mcpgateway_direct_proxy_enabled = True
+            mock_settings.mcpgateway_direct_proxy_timeout = 30
+            await tool_service.invoke_tool_direct(
+                gateway_id="gw-direct-1",
+                name="remote_tool",
+                arguments={},
+                user_email="user@example.com",
+                token_teams=[],
+                request_headers={"authorization": "downstream", auth_header.lower(): "inbound", "x-safe": "safe"},
+            )
+        assert {key: value for key, value in captured.items() if key.lower() == "authorization"} == expected_auth
+        assert captured["X-Safe"] == "safe"
+        assert all(key.lower() != "x-gateway-auth" for key in captured)
 
     @pytest.mark.asyncio
     async def test_invoke_tool_direct_success(self, tool_service, mock_direct_gateway):

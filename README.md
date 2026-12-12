@@ -60,7 +60,7 @@ It runs as a fully compliant MCP server, deployable via PyPI or Docker, and scal
 | **[Getting Help](https://github.com/IBM/mcp-context-forge/issues/2504)** | Support options, FAQ, community channels |
 | **[Issue Guide](https://github.com/IBM/mcp-context-forge/issues/2502)** | How to file bugs, request features, contribute |
 | **[Full Documentation](https://ibm.github.io/mcp-context-forge/)** | Complete guides, tutorials, API reference |
-| **[Deprecations](https://ibm.github.io/mcp-context-forge/deprecations/)** | Deprecated runtime paths and migration guidance |
+| **[Deprecations](https://ibm.github.io/mcp-context-forge/latest/deprecations/)** | Deprecated runtime paths and migration guidance |
 
 ---
 
@@ -851,8 +851,12 @@ make compose-down        # Stop the stack
 ### Manual (Uvicorn)
 
 ```bash
-uvicorn mcpgateway.main:app --host 0.0.0.0 --port 4444 --workers 4
+uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 4444 --workers 4
 ```
+
+The application checks the direct peer against `FORWARDED_ALLOW_IPS` before accepting forwarded origin headers. Configure any ingress on that allowlist to replace client-supplied origin headers. For chained proxies, use a custom proxy configuration that accepts origin headers only from identified upstream ingress peers. Restrict access to the inner proxy to those peers.
+`FORWARDED_ALLOW_IPS` requires the original connection peer. Disable server-level proxy processing
+in custom launchers. When you launch the gateway with bare Uvicorn, pass `--no-proxy-headers`.
 
 ---
 

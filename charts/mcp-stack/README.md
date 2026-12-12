@@ -25,6 +25,21 @@ A full-stack Helm chart for IBM's **Model Context Protocol (MCP) Gateway
 
 Kubernetes: `>=1.21.0-0`
 
+## Forwarded origin and TLS
+
+Bundled nginx sends its incoming scheme as `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`.
+The standard chart Ingress routes directly to the gateway Service. Add the ingress controller's direct peers to
+`mcpContextForge.config.FORWARDED_ALLOW_IPS` only if the controller replaces client-supplied origin headers.
+
+If a custom ingress or load balancer terminates TLS and sends HTTP to bundled nginx, OAuth discovery uses HTTP.
+To preserve HTTPS discovery, configure one of these paths:
+
+- Connect to nginx over HTTPS. On OpenShift, use `route.tls.termination=reencrypt` and `nginxProxy.tls.enabled=true`.
+  Allowlist the direct nginx peers. See the [OpenShift re-encrypt guide](../../docs/docs/deployment/openshift-pgo.md#required-proxy-allowlist-for-https-discovery).
+- Keep the HTTP hop and use a custom nginx configuration. Accept origin headers only from identified ingress peers.
+  Require those peers to replace incoming values and send one lowercase `http` or `https` value. See the
+  [trusted upstream proxy guidance](../../docs/docs/deployment/compose.md#external-tls-termination).
+
 ## SSRF and In-Cluster Tool Registration
 
 By default, the chart uses strict SSRF settings:
@@ -218,7 +233,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.APP_NAME | string | `"ContextForge"` |  |
 | mcpContextForge.config.HOST | string | `"0.0.0.0"` |  |
 | mcpContextForge.config.PORT | string | `"4444"` |  |
-| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Proxies allowed to set X-Forwarded-For/Proto. Set to the ingress or proxy CIDR to keep client IPs. |
+| mcpContextForge.config.FORWARDED_ALLOW_IPS | string | `"127.0.0.1,::1"` | Direct proxies allowed to set `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`. |
 | mcpContextForge.config.APP_ROOT_PATH | string | `""` |  |
 | mcpContextForge.config.CLIENT_MODE | string | `"false"` |  |
 | mcpContextForge.config.TEMPLATES_DIR | string | `"/app/mcpgateway/templates"` |  |
@@ -343,7 +358,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.OBSERVABILITY_ENABLED | string | `"false"` |  |
 | mcpContextForge.config.OBSERVABILITY_EVENTS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_EXCLUDE_PATHS | string | `"[\"/health\", \"/healthz\", \"/ready\", \"/metrics\", \"/static/.*\"]"` |  |
-| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a(?:/|$)\"]"` |  |
+| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a/invoke/?$\", \"^/a2a/[^/]+/invoke/?$\", \"^/a2a/[^/]+/jsonrpc/?$\", \"^/v1/a2a/invoke/?$\", \"^/v1/a2a/[^/]+/invoke/?$\", \"^/v1/a2a/[^/]+/jsonrpc/?$\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_MAX_TRACES | string | `"100000"` |  |
 | mcpContextForge.config.OBSERVABILITY_METRICS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_SAMPLE_RATE | string | `"1.0"` |  |
@@ -394,8 +409,15 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.PLUGINS_CONFIG_FILE | string | not set (app default: `plugins/config.yaml`) | Set to override plugin config path. `PLUGIN_CONFIG_FILE` also accepted for backwards compatibility |
 | mcpContextForge.config.POLL_INTERVAL | string | `"1.0"` |  |
 | mcpContextForge.config.PORT | string | `"4444"` |  |
-| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` |  |
-| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` |  |
+| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` | Compiled templates per rendering process; positive integer. |
+| mcpContextForge.config.PROMPT_RENDER_ALLOW_INPROCESS_DEV | string | `"false"` | Development-only opt-in fallback without enforced memory or execution-time limits. |
+| mcpContextForge.config.PROMPT_RENDER_MAX_ARGUMENT_BYTES | string | `"262144"` | Aggregate argument UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MAX_INTERMEDIATE_BYTES | string | `"1048576"` | Guarded intermediate UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MEMORY_MB | string | `"128"` | Additional worker address space above startup mappings in MiB (16-1024). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_SIZE | string | `"16"` | Maximum waiting renders per gateway worker (0-128). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_TIMEOUT | string | `"1"` | Maximum rendering slot queue wait in seconds (0-60). |
+| mcpContextForge.config.PROMPT_RENDER_WORKERS | string | `"1"` | Isolated Linux rendering processes per gateway worker (1-8). |
+| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` | Compilation and rendering seconds; excludes queueing and startup. |
 | mcpContextForge.config.PROTOCOL_VERSION | string | `"2025-06-18"` |  |
 | mcpContextForge.config.REDIS_DECODE_RESPONSES | string | `"true"` |  |
 | mcpContextForge.config.REDIS_CLUSTER_MODE | string | `"false"` |  |
@@ -527,9 +549,16 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.TOOL_RATE_LIMIT | string | `"100"` |  |
 | mcpContextForge.config.TOOL_CONCURRENT_LIMIT | string | `"10"` |  |
 | mcpContextForge.config.GATEWAY_TOOL_NAME_SEPARATOR | string | `"-"` |  |
-| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` |  |
-| mcpContextForge.config.MAX_PROMPT_SIZE | string | `"102400"` |  |
-| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` |  |
+| mcpContextForge.config.PROMPT_CACHE_SIZE | string | `"100"` | Compiled templates per rendering process; positive integer. |
+| mcpContextForge.config.MAX_PROMPT_SIZE | string | `"102400"` | Rendered UTF-8 output bytes; source uses CONTENT_MAX_PROMPT_SIZE. |
+| mcpContextForge.config.PROMPT_RENDER_ALLOW_INPROCESS_DEV | string | `"false"` | Development-only opt-in fallback without enforced memory or execution-time limits. |
+| mcpContextForge.config.PROMPT_RENDER_MAX_ARGUMENT_BYTES | string | `"262144"` | Aggregate argument UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MAX_INTERMEDIATE_BYTES | string | `"1048576"` | Guarded intermediate UTF-8 byte limit (512-16777216). |
+| mcpContextForge.config.PROMPT_RENDER_MEMORY_MB | string | `"128"` | Additional worker address space above startup mappings in MiB (16-1024). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_SIZE | string | `"16"` | Maximum waiting renders per gateway worker (0-128). |
+| mcpContextForge.config.PROMPT_RENDER_QUEUE_TIMEOUT | string | `"1"` | Maximum rendering slot queue wait in seconds (0-60). |
+| mcpContextForge.config.PROMPT_RENDER_WORKERS | string | `"1"` | Isolated Linux rendering processes per gateway worker (1-8). |
+| mcpContextForge.config.PROMPT_RENDER_TIMEOUT | string | `"10"` | Compilation and rendering seconds; excludes queueing and startup. |
 | mcpContextForge.config.HEALTH_CHECK_INTERVAL | string | `"60"` |  |
 | mcpContextForge.config.HEALTH_CHECK_TIMEOUT | string | `"5"` |  |
 | mcpContextForge.config.GATEWAY_HEALTH_CHECK_TIMEOUT | string | `"5.0"` |  |
@@ -604,7 +633,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.config.OBSERVABILITY_TRACE_RETENTION_DAYS | string | `"7"` |  |
 | mcpContextForge.config.OBSERVABILITY_MAX_TRACES | string | `"100000"` |  |
 | mcpContextForge.config.OBSERVABILITY_SAMPLE_RATE | string | `"1.0"` |  |
-| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a(?:/|$)\"]"` |  |
+| mcpContextForge.config.OBSERVABILITY_INCLUDE_PATHS | string | `"[\"^/rpc/?$\", \"^/sse$\", \"^/message$\", \"^/mcp(?:/|$)\", \"^/servers/[^/]+/mcp/?$\", \"^/servers/[^/]+/sse$\", \"^/servers/[^/]+/message$\", \"^/a2a/invoke/?$\", \"^/a2a/[^/]+/invoke/?$\", \"^/a2a/[^/]+/jsonrpc/?$\", \"^/v1/a2a/invoke/?$\", \"^/v1/a2a/[^/]+/invoke/?$\", \"^/v1/a2a/[^/]+/jsonrpc/?$\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_EXCLUDE_PATHS | string | `"[\"/health\", \"/healthz\", \"/ready\", \"/metrics\", \"/static/.*\"]"` |  |
 | mcpContextForge.config.OBSERVABILITY_METRICS_ENABLED | string | `"true"` |  |
 | mcpContextForge.config.OBSERVABILITY_EVENTS_ENABLED | string | `"true"` |  |

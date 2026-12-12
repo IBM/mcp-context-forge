@@ -289,7 +289,7 @@ async def test_check_permission_admin_bypass_unaffected_by_narrowing(svc):
     """Admin bypass works regardless of token_teams narrowing."""
     with patch.object(svc, "_is_user_admin", return_value=True):
         # Admin with narrowed token still bypasses
-        result = await svc.check_permission("admin@test.com", "teams.create", check_any_team=True, token_teams=["team-a"], allow_admin_bypass=True)
+        result = await svc.check_permission("admin@test.com", "teams.create", check_any_team=True, token_teams=["team-a"], token_use="session", allow_admin_bypass=True)
         assert result is True, "Admin bypass should work with narrowed token"
 
 
@@ -416,7 +416,7 @@ async def test_admin_bypass_works_for_narrowed_token(svc):
     """Admin bypass still works for narrowed (non-empty) tokens."""
     with patch.object(svc, "_is_user_admin", return_value=True):
         # Admin with narrowed token should still get admin bypass
-        result = await svc.check_permission("admin@test.com", "teams.read", token_teams=["team-a"], allow_admin_bypass=True)  # Narrowed, not public-only
+        result = await svc.check_permission("admin@test.com", "teams.read", token_teams=["team-a"], token_use="session", allow_admin_bypass=True)  # Narrowed, not public-only
 
         # Should be allowed (admin bypass works)
         assert result is True, "Admin bypass should work for narrowed tokens"
@@ -466,7 +466,7 @@ async def test_check_admin_permission_allows_with_proper_scope(svc):
     with patch.object(svc, "_is_user_admin", return_value=False):
         with patch.object(svc, "get_user_permissions", return_value=set(admin_perms)):
             # User with admin permissions and properly scoped token
-            result = await svc.check_admin_permission("user@test.com", token_teams=["team-a"])  # Narrowed token
+            result = await svc.check_admin_permission("user@test.com", token_teams=["team-a"], token_use="session")  # Narrowed token
 
             # Should be allowed
             assert result is True, "check_admin_permission should allow with proper token scope"
@@ -621,7 +621,7 @@ async def test_has_admin_permission_works_for_narrowed_token(svc):
     with patch.object(svc, "_is_user_admin", return_value=True):
         result = await svc.has_admin_permission(
             "admin@test.com",
-            token_teams=["team-a"],  # Narrowed, not public-only
+            token_teams=["team-a"], token_use="session",  # Narrowed, not public-only
         )
         assert result is True, "has_admin_permission should work for narrowed tokens"
 
@@ -633,11 +633,43 @@ async def test_has_admin_permission_forwards_token_teams(svc):
 
     with patch.object(svc, "_is_user_admin", return_value=False):
         with patch.object(svc, "get_user_permissions", return_value=admin_perms) as mock_get_perms:
-            await svc.has_admin_permission("user@test.com", token_teams=["team-a"])
+            await svc.has_admin_permission("user@test.com", token_teams=["team-a"], token_use="session")
             mock_get_perms.assert_called_once_with("user@test.com", team_id=None, token_teams=["team-a"])
 
 
-# ---------- Codex Review Findings: Regression Tests ----------
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_use", [None, "api"])
+async def test_scoped_admin_ui_requires_dashboard_permission(svc, token_use):
+    """Require a dashboard grant within the token's team scope."""
+    with patch.object(svc, "_is_user_admin", return_value=True) as db_admin, patch.object(svc, "get_user_permissions", return_value={"admin.user_management"}) as grants:
+        assert not await svc.has_admin_permission("admin@test.com", token_teams=["team-a"], token_use=token_use)
+        grants.return_value = {"admin.dashboard"}
+        assert await svc.has_admin_permission("admin@test.com", token_teams=["team-a"], token_use=token_use)
+        assert await svc.has_admin_permission("admin@test.com", team_id="team-a", token_teams=["team-a"], token_use=token_use)
+        assert not await svc.has_admin_permission("admin@test.com", team_id="team-b", token_teams=["team-a"], token_use=token_use)
+        db_admin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teams", [[], ["team-a"], ["team-a", "team-b"]])
+@pytest.mark.parametrize("token_use", [None, "api"])
+@pytest.mark.parametrize("permission", ["admin.system_config", "admin.user_management", "admin.overview"])
+@pytest.mark.parametrize("authority", ["db-admin", "wildcard", "permission"])
+async def test_scoped_tokens_cannot_grant_platform_administration(svc, teams, token_use, permission, authority):
+    """Reject platform permissions before database admin and role grants."""
+    grants = {"db-admin": set(), "wildcard": {"*"}, "permission": {permission}}[authority]
+    with patch.object(svc, "_is_user_admin", return_value=authority == "db-admin"), patch.object(svc, "get_user_permissions", return_value=grants):
+        assert not await svc.check_permission("admin@test.com", permission, token_teams=teams, token_use=token_use)
+        assert not await svc.check_admin_permission("admin@test.com", token_teams=teams, token_use=token_use)
+        assert not await svc.check_platform_admin_permission("admin@test.com", token_teams=teams, token_use=token_use)
+
+
+@pytest.mark.asyncio
+async def test_session_global_role_retains_platform_administration(svc):
+    """Preserve global role grants for session team memberships."""
+    with patch.object(svc, "_is_user_admin", return_value=False), patch.object(svc, "get_user_permissions", return_value={"*"}):
+        assert await svc.check_permission("member@test.com", "admin.user_management", token_teams=["team-a"], token_use="session")
+        assert await svc.check_admin_permission("member@test.com", token_teams=["team-a"], token_use="session")
 
 
 @pytest.mark.asyncio

@@ -45,6 +45,8 @@ from mcpgateway.schemas import (
     ToolPluginBindingRequest,
     ToolPluginBindingResponse,
 )
+
+# Local
 from tests.utils.rbac_mocks import patch_rbac_decorators, restore_rbac_decorators
 
 # ---------------------------------------------------------------------------
@@ -122,7 +124,6 @@ def _simple_request() -> ToolPluginBindingRequest:
                         tool_names=["tool_x"],
                         plugin_id="OutputLengthGuardPlugin",
                         mode=PluginBindingMode.ENFORCE,
-
                         priority=50,
                         config=dict(_OLG),
                     )
@@ -142,7 +143,6 @@ def _two_team_request() -> ToolPluginBindingRequest:
                         tool_names=["tool_x"],
                         plugin_id="OutputLengthGuardPlugin",
                         mode=PluginBindingMode.ENFORCE,
-
                         priority=50,
                         config=dict(_OLG),
                     )
@@ -154,7 +154,6 @@ def _two_team_request() -> ToolPluginBindingRequest:
                         tool_names=["tool_y"],
                         plugin_id="RateLimiterPlugin",
                         mode=PluginBindingMode.PERMISSIVE,
-
                         priority=30,
                         config={**_RL, "by_user": "60/m", "by_tenant": "600/m"},
                     )
@@ -176,7 +175,8 @@ class TestToolPluginBindingsRouter:
     def setup_rbac_mocks(self):
         """Bypass RBAC decorators for every test in this class."""
         originals = patch_rbac_decorators()
-        yield
+        with patch("mcpgateway.middleware.rbac.check_permission_inline", new_callable=AsyncMock, return_value=True):
+            yield
         restore_rbac_decorators(originals)
 
     # ------------------------------------------------------------------
@@ -219,7 +219,6 @@ class TestToolPluginBindingsRouter:
                             tool_names=["tool_x"],
                             plugin_id="OutputLengthGuardPlugin",
                             mode=PluginBindingMode.PERMISSIVE,
-
                             priority=99,
                             config={**_OLG, "max_chars": 500, "strategy": "block"},
                         )
@@ -733,6 +732,7 @@ class TestToolPluginBindingsRouter:
         """After a successful upsert the router calls reload_plugin_context with
         the canonical context_id (team_id::tool_name) for every affected binding.
         """
+        # Standard
         from unittest.mock import AsyncMock
 
         with patch(
@@ -750,6 +750,7 @@ class TestToolPluginBindingsRouter:
     @pytest.mark.asyncio
     async def test_upsert_two_teams_calls_reload_for_each_context(self, user_ctx, db_session):
         """Upsert with two teams calls reload_plugin_context once per unique context_id."""
+        # Standard
         from unittest.mock import AsyncMock
 
         with patch(
@@ -770,6 +771,7 @@ class TestToolPluginBindingsRouter:
         """After a successful delete the router calls reload_plugin_context with
         the canonical context_id for the deleted binding.
         """
+        # Standard
         from unittest.mock import AsyncMock
 
         # Seed a binding first (with real reload so it doesn't interfere)
@@ -898,6 +900,7 @@ class TestToolPluginBindingsRouter:
     @pytest.mark.asyncio
     async def test_delete_by_reference_calls_reload_plugin_context(self, user_ctx, db_session):
         """DELETE ?binding_reference_id= calls reload_plugin_context for each deleted binding."""
+        # Standard
         from unittest.mock import AsyncMock
 
         ref_request = ToolPluginBindingRequest(
@@ -1009,6 +1012,40 @@ class TestToolPluginBindingsRouter:
         assert result.bindings[0].team_id == "team-a"
         assert result.bindings[0].binding_reference_id == "cross-team-ref"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["upsert", "delete"])
+    async def test_member_without_management_permission_preserves_binding(self, operation, user_ctx, db_session):
+        """A visible team requires its own plugin management grant."""
+        created = await upsert_tool_plugin_bindings(request=_simple_request(), current_user_ctx=user_ctx, db=db_session)
+        binding_id = created.bindings[0].id
+        before = await list_tool_plugin_bindings(current_user_ctx=user_ctx, db=db_session)
+        member = {**user_ctx, "is_admin": False, "token_teams": ["team-a", "unrelated-team"]}
+        with patch("mcpgateway.routers.tool_plugin_bindings.get_authorized_teams", new_callable=AsyncMock, return_value=set()) as check:
+            with pytest.raises(HTTPException) as exc:
+                if operation == "upsert":
+                    await upsert_tool_plugin_bindings(request=_simple_request(), current_user_ctx=member, db=db_session)
+                else:
+                    await delete_tool_plugin_binding(binding_id=binding_id, current_user_ctx=member, db=db_session)
+        assert exc.value.status_code == 403
+        check.assert_awaited_once()
+        assert check.await_args.kwargs["candidate_teams"] == {"team-a"}
+        remaining = await list_tool_plugin_bindings(current_user_ctx=user_ctx, db=db_session)
+        assert remaining.bindings == before.bindings
+
+    @pytest.mark.asyncio
+    async def test_reference_deletion_checks_each_visible_team(self, db_session):
+        """Reference deletion excludes teams without a management grant."""
+        member = {"email": "member@example.com", "is_admin": False, "token_teams": ["team-a", "team-b"], "team_id": "team-a"}
+        with (
+            patch("mcpgateway.middleware.rbac.check_permission_inline", new_callable=AsyncMock, side_effect=lambda *args, **kwargs: kwargs["team_id"] == "team-a"),
+            patch("mcpgateway.routers.tool_plugin_bindings._service") as service,
+            patch("mcpgateway.routers.tool_plugin_bindings._invalidate_and_broadcast", new_callable=AsyncMock),
+        ):
+            service.delete_bindings_by_reference.return_value = []
+            result = await delete_tool_plugin_bindings_by_reference(binding_reference_id="shared-reference", current_user_ctx=member, db=db_session)
+        service.delete_bindings_by_reference.assert_called_once_with(db_session, "shared-reference", allowed_teams={"team-a"})
+        assert result.total == 0
+
 
 class TestWildcardInvalidation:
     """Regression pin on the wildcard branch of ``_invalidate_and_broadcast``.
@@ -1022,6 +1059,7 @@ class TestWildcardInvalidation:
 
     @pytest.mark.asyncio
     async def test_wildcard_binding_invalidates_team_and_broadcasts(self):
+        # First-Party
         from mcpgateway.routers.tool_plugin_bindings import _invalidate_and_broadcast
 
         mock_factory = MagicMock()
@@ -1055,6 +1093,7 @@ class TestWildcardInvalidation:
     @pytest.mark.asyncio
     async def test_wildcard_still_broadcasts_when_factory_is_none(self):
         """Nodes where opportunistic factory init failed must still publish so healthy peers converge."""
+        # First-Party
         from mcpgateway.routers.tool_plugin_bindings import _invalidate_and_broadcast
 
         wildcard = MagicMock()

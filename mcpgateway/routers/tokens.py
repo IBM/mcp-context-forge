@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from mcpgateway.auth_context import get_user_email
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.db import get_db
-from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
+from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG, _resolve_team_and_check_mode, check_permission_inline, get_current_user_with_permissions, require_permission
 from mcpgateway.schemas import TokenCreateRequest, TokenCreateResponse, TokenListResponse, TokenResponse, TokenRevokeRequest, TokenUpdateRequest, TokenUsageStatsResponse
 from mcpgateway.services.permission_service import PermissionService
 from mcpgateway.services.token_catalog_service import TokenCatalogService, TokenScope
@@ -461,6 +461,9 @@ async def update_token(
 ) -> TokenResponse:
     """Update an existing token.
 
+    Deactivating a token (``is_active=false``) revokes it. That requires the ``tokens.revoke``
+    permission as well as ``tokens.update``. The scope of an issued token cannot be changed.
+
     Args:
         token_id: Token ID to update
         request: Token update request
@@ -471,21 +474,21 @@ async def update_token(
         TokenResponse: Updated token details
 
     Raises:
-        HTTPException: If token not found or validation fails
+        HTTPException: If the caller lacks ``tokens.revoke`` for a deactivation (403),
+            the token is not found (404), or validation fails (400)
     """
     _require_authenticated_session(current_user)
 
-    service = TokenCatalogService(db)
+    # Deactivating revokes the token's JTI, which DELETE guards with tokens.revoke.
+    # Apply the same check here so tokens.update alone cannot revoke a token. The team is
+    # resolved the way @require_permission resolves it, so the two cannot drift apart.
+    if request.is_active is False:
+        team_id, check_any_team = await _resolve_team_and_check_mode(current_user, {"db": db})
+        if not await check_permission_inline(current_user, "tokens.revoke", team_id=team_id, check_any_team=check_any_team, db=db):
+            logger.warning("Permission denied: user=%s, permission=tokens.revoke (deactivation via update)", SecurityValidator.sanitize_log_message(current_user["email"]))
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
 
-    # For update, get caller permissions using token's team_id
-    caller_permissions = None
-    if request.scope and request.scope.permissions:
-        # Get existing token to find its team_id
-        existing_token = await service.get_token(token_id, current_user["email"])
-        if not existing_token:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
-        # Use token's team_id for permission lookup
-        caller_permissions = await _get_caller_permissions(db, current_user, existing_token.team_id)
+    service = TokenCatalogService(db)
 
     # Convert request to TokenScope if provided
     scope = None
@@ -506,7 +509,6 @@ async def update_token(
             description=request.description,
             scope=scope,
             tags=request.tags,
-            caller_permissions=caller_permissions,
             is_active=request.is_active,
         )
 

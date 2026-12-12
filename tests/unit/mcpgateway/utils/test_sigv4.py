@@ -204,9 +204,9 @@ class TestSigningOverhead:
             signer.sign("POST", url, headers, body)
         samples = []
         for _ in range(TestSigningOverhead.REQUESTS):
-            start = time.perf_counter_ns()
+            start = time.thread_time_ns()
             signer.sign("POST", url, headers, body)
-            samples.append(time.perf_counter_ns() - start)
+            samples.append(time.thread_time_ns() - start)
         samples.sort()
         return samples[int(len(samples) * 0.99) - 1] / 1_000_000
 

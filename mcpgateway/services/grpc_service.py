@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway import translate_grpc
+from mcpgateway.auth_context import get_user_email
 from mcpgateway.config import settings
 from mcpgateway.db import EmailTeam
 from mcpgateway.db import GrpcService as DbGrpcService
@@ -43,13 +44,14 @@ from mcpgateway.db import server_tool_association
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import ToolMetric
 from mcpgateway.schemas import GrpcServiceCreate, GrpcServiceRead, GrpcServiceUpdate
+from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.team_management_service import TeamManagementService
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.display_name import generate_display_name
-from mcpgateway.utils.grpc_validation import _validate_grpc_target, _validate_tls_path, GrpcServiceError
-from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.error_formatter import unexpected_error_detail
+from mcpgateway.utils.grpc_validation import _validate_grpc_target, _validate_tls_path, _validate_tls_paths, GrpcServiceError, GrpcServiceValidationError
+from mcpgateway.utils.pagination import unified_paginate
 
 # Initialize logging
 logging_service = LoggingService()
@@ -64,11 +66,35 @@ _GRPC_MAX_TOTAL_DESCRIPTOR_BYTES = 8 * 1024 * 1024
 _GRPC_TOOL_NAME_MAX_LENGTH = 256
 
 
-async def _invalidate_tools_cache() -> None:
-    """Drop cached tool lists so every worker sees committed gRPC tool changes."""
+def _get_tool_cache_targets(db: Session, service_id: str) -> set[tuple[str, Optional[str]]]:
+    """Collect child tool names and virtual servers before their rows change.
+
+    Args:
+        db: Database session.
+        service_id: Parent gRPC service ID.
+
+    Returns:
+        Tool names paired with their virtual server IDs, or None for unattached tools.
+    """
+    query = select(DbTool.name, server_tool_association.c.server_id).where(DbTool.grpc_service_id == service_id)
+    query = query.outerjoin(server_tool_association, server_tool_association.c.tool_id == DbTool.id)
+    return {(row.name, row.server_id) for row in db.execute(query).all()}
+
+
+async def _invalidate_tools_cache(targets: set[tuple[str, Optional[str]]]) -> None:
+    """Invalidate cached lists and invocation payloads after committed gRPC tool changes.
+
+    Args:
+        targets: Child tool names and affected virtual server IDs.
+    """
     # First-Party
     from mcpgateway.cache.registry_cache import get_registry_cache  # pylint: disable=import-outside-toplevel
+    from mcpgateway.cache.tool_lookup_cache import tool_lookup_cache  # pylint: disable=import-outside-toplevel
 
+    for name in sorted({name for name, _server_id in targets}):
+        await tool_lookup_cache.invalidate(name)
+    for server_id in sorted({server_id for _name, server_id in targets if server_id}):
+        await tool_lookup_cache.invalidate_server(server_id)
     await get_registry_cache().invalidate_tools()
 
 
@@ -143,11 +169,72 @@ class GrpcServiceNameConflictError(GrpcServiceError):
         super().__init__(msg)
 
 
-class GrpcService:
-    """Service for managing gRPC services with reflection-based discovery."""
+class GrpcService(BaseService):
+    """Manage gRPC services with canonical visibility scopes.
 
-    def __init__(self):
-        """Initialize the gRPC service manager."""
+    ``token_teams=None`` permits administrator visibility or resolves a known user's DB teams.
+    ``[]`` permits public services only. A nonempty list permits its teams and the caller's private services.
+    An absent identity always receives public-only visibility. Routes derive scope with ``get_scoped_resource_access_context()``.
+    Management of team-less services requires a global or personal ``admin.grpc`` grant.
+    """
+
+    _visibility_model_cls = DbGrpcService
+
+    async def _scoped_query(self, db: Session, user_email: Optional[str], token_teams: Optional[List[str]], team_id: Optional[str] = None) -> Any:
+        """Build a service query with public-only visibility for an absent identity.
+
+        Args:
+            db: Database session.
+            user_email: Authenticated caller email, or None.
+            token_teams: Canonical scope described by this service's contract.
+            team_id: Optional additional team filter.
+
+        Returns:
+            The visibility-filtered service query.
+        """
+        return await self._apply_access_control(select(DbGrpcService), db, user_email, token_teams if user_email else [], team_id)
+
+    async def _get_service(self, db: Session, service_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> DbGrpcService:
+        """Fetch a service within the caller's visibility scope.
+
+        Args:
+            db: Database session.
+            service_id: Requested service ID.
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
+
+        Returns:
+            The visible service row.
+
+        Raises:
+            GrpcServiceNotFoundError: If the service is absent or hidden.
+        """
+        query = (await self._scoped_query(db, user_email, token_teams)).where(DbGrpcService.id == service_id)
+        service = db.execute(query).scalar_one_or_none()
+        if not service:
+            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        return service
+
+    async def _require_management_permission(self, db: Session, user_email: Optional[str], user_context: Optional[Dict[str, Any]], team_id: Optional[str]) -> None:
+        """Require management permission within the selected team.
+
+        Args:
+            db: Database session.
+            user_email: Authenticated caller email.
+            user_context: Verified permission context.
+            team_id: Stored or selected team ID.
+
+        Raises:
+            PermissionError: If identity, token scope, or permission excludes the operation.
+        """
+        # Service authorization also protects non-HTTP callers. Route decorators provide an additional check.
+        # First-Party
+        from mcpgateway.middleware.rbac import check_permission_inline  # pylint: disable=import-outside-toplevel
+
+        if not user_context or not user_email or get_user_email(user_context) != user_email:
+            raise PermissionError("gRPC management permission required")
+        if not await check_permission_inline(user_context, "admin.grpc", team_id=team_id, check_any_team=False, db=db, allow_admin_bypass=False):
+            raise PermissionError("gRPC management permission required")
 
     async def register_service(
         self,
@@ -155,6 +242,9 @@ class GrpcService:
         service_data: GrpcServiceCreate,
         user_email: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        token_teams: Optional[List[str]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> GrpcServiceRead:
         """Register a new gRPC service.
 
@@ -163,13 +253,25 @@ class GrpcService:
             service_data: gRPC service creation data
             user_email: Email of the user creating the service
             metadata: Additional metadata (IP, user agent, etc.)
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Returns:
             GrpcServiceRead: The created service
 
         Raises:
+            GrpcServiceValidationError: If the target, TLS path, or metadata is invalid.
+            PermissionError: If the caller lacks management authority.
             GrpcServiceNameConflictError: If service name already exists
         """
+        await self._require_management_permission(db, user_email, user_context, service_data.team_id)
+        if service_data.team_id and token_teams is not None and service_data.team_id not in token_teams:
+            raise PermissionError("gRPC management permission required")
+        if service_data.team_id and await TeamManagementService(db).verify_team_for_user(user_email, service_data.team_id) != service_data.team_id:
+            raise PermissionError("gRPC management permission required")
+        _validate_grpc_target(service_data.target)
+        _validate_tls_paths(service_data.tls_cert_path, service_data.tls_key_path)
+
         # Check for name conflicts
         existing = db.execute(select(DbGrpcService).where(DbGrpcService.name == service_data.name)).scalar_one_or_none()  # pylint: disable=comparison-with-callable
 
@@ -188,7 +290,7 @@ class GrpcService:
             grpc_metadata=service_data.grpc_metadata or {},
             tags=service_data.tags or [],
             team_id=service_data.team_id,
-            owner_email=user_email or service_data.owner_email,
+            owner_email=user_email,
             visibility=service_data.visibility,
             created_at=datetime.now(timezone.utc),
             updated_at=datetime.now(timezone.utc),
@@ -226,6 +328,7 @@ class GrpcService:
         per_page: Optional[int] = None,
         user_email: Optional[str] = None,
         team_id: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
     ) -> Union[tuple[List[GrpcServiceRead], Optional[str]], Dict[str, Any]]:
         """List gRPC services with pagination and optional filtering.
 
@@ -236,24 +339,15 @@ class GrpcService:
             limit: Maximum number of services to return. None for default, 0 for unlimited
             page: Page number for page-based pagination (1-indexed). Mutually exclusive with cursor
             per_page: Items per page for page-based pagination
-            user_email: Filter by user email for team access control
+            user_email: Authenticated identity for ownership checks, or None for public-only visibility.
             team_id: Filter by team ID
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             If page is provided: Dict with {"data": [...], "pagination": {...}, "links": {...}}
             If cursor is provided or neither: tuple of (list of GrpcServiceRead objects, next_cursor)
         """
-        # Build base query with ordering
-        query = select(DbGrpcService).order_by(desc(DbGrpcService.created_at), desc(DbGrpcService.id))
-
-        # Apply team filtering
-        if user_email and team_id:
-            team_service = TeamManagementService(db)
-            team_filter = await team_service.build_team_filter_clause(DbGrpcService, user_email, team_id)  # pylint: disable=no-member
-            if team_filter is not None:
-                query = query.where(team_filter)
-        elif team_id:
-            query = query.where(DbGrpcService.team_id == team_id)
+        query = (await self._scoped_query(db, user_email, token_teams, team_id)).order_by(desc(DbGrpcService.created_at), desc(DbGrpcService.id))
 
         # Apply active filter
         if not include_inactive:
@@ -315,6 +409,7 @@ class GrpcService:
         db: Session,
         service_id: str,
         user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
     ) -> GrpcServiceRead:
         """Get a specific gRPC service by ID.
 
@@ -322,6 +417,7 @@ class GrpcService:
             db: Database session
             service_id: Service ID
             user_email: Email for team access control
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             The gRPC service
@@ -329,19 +425,7 @@ class GrpcService:
         Raises:
             GrpcServiceNotFoundError: If service not found or access denied
         """
-        query = select(DbGrpcService).where(DbGrpcService.id == service_id)
-
-        # Apply team access control
-        if user_email:
-            team_service = TeamManagementService(db)
-            team_filter = await team_service.build_team_filter_clause(DbGrpcService, user_email, None)  # pylint: disable=no-member
-            if team_filter is not None:
-                query = query.where(team_filter)
-
-        service = db.execute(query).scalar_one_or_none()
-
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        service = await self._get_service(db, service_id, user_email, token_teams)
 
         return GrpcServiceRead.model_validate(service)
 
@@ -352,6 +436,9 @@ class GrpcService:
         service_data: GrpcServiceUpdate,
         user_email: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        token_teams: Optional[List[str]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> GrpcServiceRead:
         """Update an existing gRPC service.
 
@@ -361,18 +448,20 @@ class GrpcService:
             service_data: Update data
             user_email: Email of user performing update
             metadata: Audit metadata
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Returns:
             Updated service
 
         Raises:
+            GrpcServiceValidationError: If the target, TLS path, or metadata is invalid.
+            PermissionError: If the caller lacks management authority.
             GrpcServiceNotFoundError: If service not found
             GrpcServiceNameConflictError: If new name conflicts
         """
-        service = db.execute(select(DbGrpcService).where(DbGrpcService.id == service_id)).scalar_one_or_none()
-
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        service = await self._get_service(db, service_id, user_email, token_teams)
+        await self._require_management_permission(db, user_email, user_context, service.team_id)
 
         # Check name conflict if name is being changed
         if service_data.name and service_data.name != service.name:
@@ -383,6 +472,17 @@ class GrpcService:
 
         # Update fields
         update_data = service_data.model_dump(exclude_unset=True)
+        if "target" in update_data:
+            _validate_grpc_target(update_data["target"])
+        _validate_tls_paths(update_data.get("tls_cert_path"), update_data.get("tls_key_path"))
+        if "grpc_metadata" in update_data:
+            metadata_values = update_data["grpc_metadata"]
+            if metadata_values is None:
+                raise GrpcServiceValidationError("gRPC metadata must be an object")
+            stored_metadata = service.grpc_metadata or {}
+            if any(value == settings.masked_auth_value and key not in stored_metadata for key, value in metadata_values.items()):
+                raise GrpcServiceValidationError("Masked gRPC metadata requires an existing value")
+            update_data["grpc_metadata"] = {key: stored_metadata[key] if value == settings.masked_auth_value else value for key, value in metadata_values.items()}
         # Layer 1 invariant: visibility/team/owner changes on the parent service must propagate
         # to every child tool in the same transaction, or already-discovered tools will keep the
         # old token-scoping. Snapshot the previous values before mutation so we know what changed.
@@ -403,14 +503,16 @@ class GrpcService:
         service.version += 1
 
         scoping_changed = {f: getattr(service, f) for f in scoping_fields if getattr(service, f) != previous_scoping[f]}
+        tool_cache_targets: set[tuple[str, Optional[str]]] = set()
         if scoping_changed:
+            tool_cache_targets = _get_tool_cache_targets(db, service.id)
             db.execute(update(DbTool).where(DbTool.grpc_service_id == service.id).values(**scoping_changed))
             logger.info("Propagated %s change(s) on gRPC service %s to child tools", sorted(scoping_changed), service.name)
 
         db.commit()
-        db.refresh(service)
         if scoping_changed:
-            await _invalidate_tools_cache()
+            await _invalidate_tools_cache(tool_cache_targets)
+        db.refresh(service)
 
         logger.info("Updated gRPC service: %s", service.name)
 
@@ -420,33 +522,39 @@ class GrpcService:
         self,
         db: Session,
         service_id: str,
-        activate: bool,
+        activate: Optional[bool],
+        *,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> GrpcServiceRead:
         """Set a gRPC service's enabled status.
 
         Args:
             db: Database session
             service_id: Service ID
-            activate: True to enable, False to disable
+            activate: True to enable, False to disable, or None to toggle.
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Returns:
             Updated service
 
         Raises:
+            PermissionError: If the caller lacks management authority.
             GrpcServiceNotFoundError: If service not found
         """
-        service = db.execute(select(DbGrpcService).where(DbGrpcService.id == service_id)).scalar_one_or_none()
+        service = await self._get_service(db, service_id, user_email, token_teams)
+        await self._require_management_permission(db, user_email, user_context, service.team_id)
 
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
-
-        service.enabled = activate
+        service.enabled = not service.enabled if activate is None else activate
         service.updated_at = datetime.now(timezone.utc)
 
         db.commit()
         db.refresh(service)
 
-        action = "activated" if activate else "deactivated"
+        action = "activated" if service.enabled else "deactivated"
         logger.info("gRPC service %s %s", service.name, action)
 
         return GrpcServiceRead.model_validate(service)
@@ -455,6 +563,10 @@ class GrpcService:
         self,
         db: Session,
         service_id: str,
+        *,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Delete a gRPC service and its associated tools.
 
@@ -465,18 +577,21 @@ class GrpcService:
         Args:
             db: Database session
             service_id: Service ID to delete
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Raises:
+            PermissionError: If the caller lacks management authority.
             GrpcServiceNotFoundError: If service not found
         """
-        service = db.execute(select(DbGrpcService).where(DbGrpcService.id == service_id)).scalar_one_or_none()
-
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        service = await self._get_service(db, service_id, user_email, token_teams)
+        await self._require_management_permission(db, user_email, user_context, service.team_id)
 
         # Explicitly delete tool children before deleting the service
         # (mirrors gateway_service.delete_gateway pattern)
         tool_ids = [t.id for t in service.tools]
+        tool_cache_targets = _get_tool_cache_targets(db, service.id) if tool_ids else set()
         if tool_ids:
             for i in range(0, len(tool_ids), 500):
                 chunk = tool_ids[i : i + 500]
@@ -487,7 +602,7 @@ class GrpcService:
         db.delete(service)
         db.commit()
         if tool_ids:
-            await _invalidate_tools_cache()
+            await _invalidate_tools_cache(tool_cache_targets)
 
         logger.info("Deleted gRPC service: %s (removed %d tools)", service.name, len(tool_ids))
 
@@ -495,28 +610,36 @@ class GrpcService:
         self,
         db: Session,
         service_id: str,
+        *,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> GrpcServiceRead:
         """Trigger reflection on a gRPC service to discover services and methods.
 
         Args:
             db: Database session
             service_id: Service ID
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
+            user_context: Verified permission context.
 
         Returns:
             Updated service with reflection results
 
         Raises:
+            PermissionError: If the caller lacks management authority.
             GrpcServiceNotFoundError: If service not found
             GrpcServiceError: If reflection fails
         """
-        service = db.execute(select(DbGrpcService).where(DbGrpcService.id == service_id)).scalar_one_or_none()
-
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        service = await self._get_service(db, service_id, user_email, token_teams)
+        await self._require_management_permission(db, user_email, user_context, service.team_id)
 
         try:
             await self._perform_reflection(db, service)
             logger.info("Reflection completed for %s: %s services, %s methods", service.name, service.service_count, service.method_count)
+        except GrpcServiceValidationError:
+            raise
         except Exception as e:
             logger.error("Reflection failed for %s: %s", service.name, e)
             service.reachable = False
@@ -529,12 +652,17 @@ class GrpcService:
         self,
         db: Session,
         service_id: str,
+        *,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Get the list of methods for a gRPC service.
 
         Args:
             db: Database session
             service_id: Service ID
+            user_email: Authenticated caller email.
+            token_teams: Canonical scope described by this service's contract.
 
         Returns:
             List of method descriptors
@@ -542,10 +670,7 @@ class GrpcService:
         Raises:
             GrpcServiceNotFoundError: If service not found
         """
-        service = db.execute(select(DbGrpcService).where(DbGrpcService.id == service_id)).scalar_one_or_none()
-
-        if not service:
-            raise GrpcServiceNotFoundError(f"gRPC service with ID '{service_id}' not found")
+        service = await self._get_service(db, service_id, user_email, token_teams)
 
         methods = []
         discovered = service.discovered_services or {}
@@ -700,7 +825,9 @@ class GrpcService:
             service.reachable = True
 
             # Sync discovered methods as MCP tools
+            tool_cache_targets = _get_tool_cache_targets(db, service.id)
             self._sync_tools_from_reflection(db, service)
+            tool_cache_targets.update(_get_tool_cache_targets(db, service.id))
 
             db.commit()
 
@@ -713,7 +840,7 @@ class GrpcService:
         finally:
             channel.close()
 
-        await _invalidate_tools_cache()
+        await _invalidate_tools_cache(tool_cache_targets)
 
     def _sync_tools_from_reflection(
         self,

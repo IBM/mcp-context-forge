@@ -10,7 +10,7 @@ This module is exposed as a **console-script** via:
     mcpgateway = "mcpgateway.cli:main"
 
 so that a user can simply type `mcpgateway ...` instead of the longer
-`uvicorn mcpgateway.main:app ...`.
+`uvicorn mcpgateway.main:app --no-proxy-headers ...`.
 
 Features
 ─────────
@@ -19,8 +19,8 @@ Features
 * Adds sensible default host/port (127.0.0.1:4444) unless the user passes
   ``--host``/``--port`` or overrides them via the environment variables
   ``HOST`` and ``PORT`` (legacy aliases: ``MCG_HOST`` and ``MCG_PORT``).
-* Forwards *all* remaining arguments verbatim to Uvicorn's own CLI, so
-  `--reload`, `--workers`, etc. work exactly the same.
+* Forwards arguments to Uvicorn's CLI. For the gateway app, it disables
+  Uvicorn's proxy middleware so the gateway can check the direct peer.
 
 Typical usage
 ─────────────
@@ -130,6 +130,10 @@ def _insert_defaults(raw_args: List[str]) -> List[str]:
             args.extend(["--host", ListenerHostSettings().host])
         if not has_option("--port"):
             args.extend(["--port", str(ListenerPortSettings().port)])
+
+    if args[0] == DEFAULT_APP:
+        args = [arg for arg in args if arg not in ("--proxy-headers", "--no-proxy-headers")]
+        args.append("--no-proxy-headers")
 
     return args
 
@@ -365,6 +369,9 @@ def main() -> None:  # noqa: D401 - imperative mood is fine here
     except ValidationError as exc:
         print(f"Invalid listener configuration: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+
+    if uvicorn_argv[0] == DEFAULT_APP and "--proxy-headers" in user_args:
+        print("ContextForge uses --no-proxy-headers for the gateway. The application applies FORWARDED_ALLOW_IPS.", file=sys.stderr)
 
     # Uvicorn's `main()` uses sys.argv - patch it in and run.
     sys.argv = ["mcpgateway", *uvicorn_argv]

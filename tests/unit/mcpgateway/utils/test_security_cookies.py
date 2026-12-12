@@ -18,6 +18,24 @@ import pytest
 import mcpgateway.utils.security_cookies as security_cookies
 
 
+@pytest.mark.parametrize(
+    ("cookie", "expected"),
+    [
+        ('theme="light"; key=a=b; key=two', 'theme="light"; key=a=b; key=two'),
+        ('jwt_token=first; theme="light"; access_token=second; key=a=b; jwt_token=third', 'theme="light"; key=a=b'),
+        ("access_token=first; jwt_token=second; ", None),
+        ("sso_session_id=fixture; theme=light; sso_id_token_hint=fixture", "theme=light"),
+    ],
+)
+def test_without_gateway_auth_cookies(cookie, expected):
+    """Preserve ordinary cookie pairs and the original request."""
+    headers = {"cOoKiE": cookie, "X-Trace-Id": "trace"}
+    filtered = security_cookies.without_gateway_auth_cookies(headers)
+    assert filtered.get("cOoKiE") == expected
+    assert filtered["X-Trace-Id"] == "trace"
+    assert headers["cOoKiE"] == cookie
+
+
 def test_set_auth_cookie_uses_short_expiry_and_insecure_in_dev(monkeypatch) -> None:
     monkeypatch.setattr(
         security_cookies,

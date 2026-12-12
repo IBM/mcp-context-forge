@@ -37,6 +37,7 @@ from mcpgateway.services.permission_service import PermissionService
 from mcpgateway.sso_provider_ids import SSOProviderValidationError
 
 # Local
+from tests.helpers.auth import make_test_jwt
 from tests.helpers.router_helpers import collect_routes
 
 PATH = "/v1/admin/users/sso"
@@ -272,7 +273,7 @@ def test_cookie_csrf_denial_precedes_parsing(harness, headers, token):
 def test_cookie_csrf_success(harness):
     """Valid cookie authentication and CSRF can provision users."""
     client, _, _ = harness.build()
-    client.cookies.set("jwt_token", "session")
+    client.cookies.set("jwt_token", make_test_jwt(is_admin=True, teams=None, token_use="session"))
     client.cookies.set("mcpgateway_csrf_token", "csrf")
     assert client.post(PATH, json=PAYLOAD, headers={"Origin": "http://testserver", "X-CSRF-Token": "csrf"}).status_code == 201
 

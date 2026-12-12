@@ -9,22 +9,168 @@
 
 ## [Unreleased]
 
-=======
+### Added
 
-- **Configuration imports and exports omit credentials** - Exports omit recognized credentials. Import ignores credentials in older files.
+- **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
+
+### Security
+
+- **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
+  Team membership alone cannot authorize writes. Tool pruning preserves bindings in other teams that share a reference ID.
+  Removing a team from an upsert preserves that team's bindings. Delete those bindings explicitly with an authorized token.
+  Reference deletion removes bindings only in teams where the caller holds `tools.manage_plugins`.
+  A2A POST requests accept `binding_reference_id` for reference filtering and deletion.
+- **Global log routes require global grants** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
+  Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
+  `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
+- **`completion/complete` honors the caller's virtual server** - The method searched every prompt and resource the caller could see, not only those attached to the caller's virtual server. On `/servers/{id}/mcp`, and on `/rpc` with a `server_id` (named in the request or set by a server-scoped token), completion now covers only the prompts and resources attached to that server. A prompt or resource template outside the server returns `Prompt not found` or `Resource template not found`, and the gateway sends no completion request to its upstream. The resource URI list contains only resources attached to the server. A client that relied on completing items of another server now receives these errors. Global `/mcp` and `POST /protocol/completion/complete` stay gateway-wide.
+
+### Changed
+
+- Local prompt rendering requires Linux worker isolation by default. Native development can explicitly enable
+  `PROMPT_RENDER_ALLOW_INPROCESS_DEV` with `ENVIRONMENT=development`. Production and staging reject this flag.
+  `MAX_PROMPT_SIZE` now bounds rendered UTF-8 output. `PROMPT_CACHE_SIZE` applies per rendering process.
+  Existing positive cache, output, and timeout values retain their ranges. See [configuration](docs/docs/manage/configuration.md#prompts).
+
+- **MCP gateway header inheritance on upgrade** ([#6963](https://github.com/IBM/mcp-context-forge/issues/6963)).
+  With `ENABLE_HEADER_PASSTHROUGH=true`, existing gateways with an unset allowlist start forwarding eligible global headers on tool calls.
+  Set `passthrough_headers: []` on a gateway to keep blocking ordinary forwarding.
+  If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
+  During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
+
+- **gRPC management configuration** - Team-less registrations require a global or personal `admin.grpc` grant.
+  Metadata responses mask every value with `MASKED_AUTH_VALUE`. Ownership comes from the authenticated caller.
+  Configuration errors return 400. Runtime failures retain a generic 500. Conflicts return a generic 409.
+  See [gRPC management](docs/docs/using/grpc-services.md#team-management).
+
+- **Bundled nginx derives the forwarded origin from the incoming connection.** It sends its local scheme as
+  `X-Forwarded-Proto` and clears inbound `X-Forwarded-Host`. The gateway accepts one HTTP protocol value of
+  lowercase `http` or `https` from an allowlisted proxy. It uses the native scheme for invalid, repeated, or list values.
+  If external TLS termination sends HTTP to bundled nginx, route HTTPS into nginx where available.
+  On OpenShift, use a re-encrypt Route. To keep the HTTP hop, use a custom nginx configuration that
+  accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
+  origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
+
+## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
+
+### Overview
+
+Release 1.1.3 adds **A2A Agent Card refresh with apply or reject**. It also tightens **role management, restricted-token, and gateway ownership checks**, and hardens **API token lifecycle** rules.
+
+- **API & Platform** - A2A gains Agent Card refresh with pending, apply, and reject steps. A2A agents expose their tool on virtual servers.
+- **Security & Auth** - Role management needs `admin.user_management`. Restricted tokens cannot administer the platform. A tool bound to a gateway needs gateway ownership. Deactivated API tokens are revoked.
+- **Operations & Tooling** - Gateway configuration, header passthrough, and configuration import and export change as listed below.
+
+### Added
+
+- **Agent Card re-fetch with apply or reject** ([#7540](https://github.com/IBM/mcp-context-forge/issues/7540), [#7634](https://github.com/IBM/mcp-context-forge/pull/7634), [#7661](https://github.com/IBM/mcp-context-forge/issues/7661), [#7663](https://github.com/IBM/mcp-context-forge/pull/7663)) - `POST /a2a/{agent_id}/card` fetches the card of a registered agent again. It uses the `base_url` of the request, then the stored `source_url` with its `ETag` in `If-None-Match`, then the URLs derived from `endpoint_url`. A `base_url` in the request also needs `a2a.create`. The agent credential goes only to a URL on the origin of `endpoint_url`. `A2A_CARD_REFRESH_MIN_INTERVAL` limits calls per agent. The first refresh that stores a card applies it and returns `created`. An unchanged card returns `unchanged`, adds no version and sets `checked_at`. A changed card waits for a decision, because the card controls how the gateway calls the agent. The response `status` is `pending`, `version` is the applied version, `pendingVersion` is the new version, and `changedKeys` lists dotted paths such as `capabilities.streaming`. The refresh also clears `unverified` and `drifted` as described in the A2A guide. Call `POST /a2a/{agent_id}/card/apply` with `{"version": N}`, or `POST /a2a/{agent_id}/card/reject`. `GET /a2a/{agent_id}/stored-card/pending` returns the pending card beside the current card. `GET /a2a/{agent_id}/stored-card/versions` and `stored-card?version=N` read applied versions. Apply updates `endpoint_url`, `protocol_version`, `capabilities` and `skills`, runs the UAID allowlist check, updates the linked tool, and refuses an endpoint on another origin when the agent has credentials. A failed database write returns 500. The agent read has the new fields `drifted` and `unverified`. The extended card is outside the pending flow. The gateway stores it at once. For each agent, `A2A_CARD_RETAINED_VERSIONS` limits superseded and rejected versions separately. The gateway deletes the oldest versions above each limit and always keeps applied and pending versions. New settings: `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10), `A2A_CARD_SYNC_ENABLED` (default `false`) and `A2A_CARD_SYNC_INTERVAL` (60 to 604800 seconds, default 3600). Alembic revision `b9d2f4a6c8e1` adds `checked_at`. Alembic revision `c4e8a1d7f2b9` adds `a2a_agent_cards.status`, a unique index for one pending public card per agent, `a2a_agents.drifted` and `a2a_agents.unverified`. Its downgrade deletes every card that is not applied.
+
+- **Product-terminology aliases for virtual server IDs and test-endpoint settings** ([#6544](https://github.com/IBM/mcp-context-forge/issues/6544)) - Each protocol interface in a virtual server response now carries `virtual_server_id` next to `server_id`, with the same value. `POST /tools/preview/{name}` accepts `virtual_server_id` (and `virtualServerId`) for `server_id`. A body with different values under both spellings returns `422`. The settings `GATEWAY_TEST_ALLOWED_HOSTS`, `GATEWAY_TEST_ALLOW_REGISTERED_ONLY` and `GATEWAY_TEST_DNS_TIMEOUT` also read from `MCP_SERVER_TEST_ALLOWED_HOSTS`, `MCP_SERVER_TEST_ALLOW_REGISTERED_ONLY` and `MCP_SERVER_TEST_DNS_TIMEOUT`. A variable in the environment beats the same setting in `.env`, whichever name each uses. When both names are in the same source, the `MCP_SERVER_` name wins, and the gateway logs a warning at startup if their values differ. The original names keep working.
+
+### Security
+
+- **Role management requires `admin.user_management` and permission containment** ([#7830](https://github.com/IBM/mcp-context-forge/pull/7830)) - `POST /rbac/roles`, `PUT /rbac/roles/{role_id}` and `DELETE /rbac/roles/{role_id}` now require `admin.user_management`. Before, any administration permission (`admin.security_audit`, `admin.system_config`) satisfied these routes. Role create, update, delete, assign and revoke now also require the caller to hold every effective permission of the role, including permissions inherited through `inherits_from`. Only a `*` holder can manage a role that contains `*`. A failed check returns 403. Operators should review custom roles that a non-platform-admin created or changed, and check them for `*`, `admin.*` permissions or an `inherits_from` parent with high privileges.
+
+- **Binding a tool to a gateway requires gateway ownership** ([#7831](https://github.com/IBM/mcp-context-forge/pull/7831), [#7860](https://github.com/IBM/mcp-context-forge/pull/7860)) - Breaking. A tool bound to a gateway (`gateway_id`) uses the gateway credentials. A REST tool receives them at its own URL: the token-exchange retry, an inherited SigV4 signature, and identity claims with the gateway as audience. Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator can bind a tool to a gateway. Visibility of the gateway is not enough.
+  - `POST /tools` returns 403 for any other caller. `PUT /tools/{id}` and the Admin UI edit form return 403 when the update changes `url`, `auth`, or `integration_type`. A description-only edit still succeeds. Bulk registration reports the tool as failed and logs the bind denial. The Admin UI add form has no gateway field.
+  - At invocation, a REST tool whose owner fails the check gets no gateway credential. Tools bound before this change stop authenticating through the gateway. A SigV4 tool that inherits the gateway credential fails with `SigV4 gateway credential withheld: the tool owner may not use the gateway`. The gateway logs `Gateway credential withheld from REST tool` once per tool and worker at `INFO`.
+  - Gateway ownership transfer moves only the REST tools whose owner passed the check before the transfer. Tools of other integration types always move. The audit entry lists the REST tools that keep their owner in `tools_kept`. Every transfer clears the tool lookup cache of the gateway.
+  - At startup, the primary worker logs a `WARNING` with the number and IDs of the affected REST tools. It counts a tool only when its gateway has a credential at stake: a token-exchange grant, an inherited SigV4 credential, or identity propagation. To list the candidates in SQL, run `SELECT t.id, t.name, t.owner_email, g.owner_email AS gateway_owner, g.team_id, g.visibility FROM tools t JOIN gateways g ON g.id = t.gateway_id WHERE t.integration_type = 'REST' AND t.owner_email IS DISTINCT FROM g.owner_email;`. A platform administrator is not affected, except on the private gateway of another user. A tool owner who owns `g.team_id` is not affected when `g.visibility = 'team'`. The gateway owner can create an affected tool again.
+
+### Added
+
+- **Typed A2A task route responses** ([#7796](https://github.com/IBM/mcp-context-forge/issues/7796)) - The task list, task read, cancel and push notification config routes under `/v1/a2a/{agent_id}/tasks` now declare response models, so OpenAPI describes them and a generated client produces a model. Every task response adds `status.timestamp` (the state change time), `metadata.severity`, `metadata.createdAt` and, for a terminal task, `metadata.completedAt`. `severity` is one of `success`, `info`, `warning` and `error`. The gateway sets it from the task state in one map, `task_state_severity()` in `a2a_protocol.py`. Existing response fields and values do not change. The internal routes behave as before. Time values use the `Z` suffix for UTC.
+
+### Changed
+
+- **Breaking: compliance and gateway ownership transfer need a specific permission** ([#7830](https://github.com/IBM/mcp-context-forge/pull/7830)) - `/compliance/*` routes now require `admin.security_audit`. `POST /admin/gateways/{gateway_id}/transfer-ownership` now requires `admin.user_management`. Before, any administration permission satisfied these routes. Grant the specific permission to delegates that use them. The `require_admin_permission()` decorator is removed.
+
+- **Breaking: Restricted API and legacy tokens cannot administer the platform.** ([#7806](https://github.com/IBM/mcp-context-forge/pull/7806))
+  Platform `admin.*` permissions and generic admin checks reject restricted team scopes, including public-only scope.
+  Wildcard grants and inherited token permissions respect the same boundary.
+  Eligible callers can still use the team dashboard and manage A2A bindings in authorized teams.
+  Team owners can search for candidates from the team member management view.
+  See [RBAC and token scope](docs/docs/manage/rbac.md#token-scoping-contract).
+
+- **Web UI v0.4.0** ([release notes](https://github.com/contextforge-org/contextforge-web-ui/releases/tag/v0.4.0)) - The Web UI is updated to v0.4.0, which adds A2A agent management: stored Agent Cards with OAuth, edit agent, a Try it tab, skills, agents in the virtual server builder, and an A2A runtime card on the home page.
+
+### Fixed
+
+- **An A2A agent on a virtual server exposes its tool** ([#7672](https://github.com/IBM/mcp-context-forge/issues/7672), [#7674](https://github.com/IBM/mcp-context-forge/pull/7674)) - Adding an A2A agent to a virtual server now also adds the tool derived from the agent (`a2a_{slug}`), so the server lists it and MCP clients can call it. Before, only `server_a2a_association` changed, and the server listed no tool for the agent. A `PUT` that replaces `associated_tools` without the derived tool no longer detaches it. This includes a client that sends back the `associated_tools` of a read, where a disabled derived tool is hidden. A `PUT` that removes an agent also removes its derived tool, even when the same request lists that tool in `associated_tools`. Another agent on the server that uses the same tool keeps it attached. A tool that an operator attached by hand and that belongs to a removed agent leaves with the agent. A `PUT` that changes `associated_tools` or `associated_a2a_agents` attaches the derived tool of each remaining agent again, including one that the Admin UI form cleared. A `PUT` that changes neither field leaves the tools unchanged. Each attach and detach logs one INFO line. A caller can attach only the agents that the caller can see. `POST /servers` and `PUT /servers/{id}` return 400 for an agent ID that is missing or not visible to the caller, with the same message for both. An agent that is already attached stays allowed. `A2AAgentRead` gains `tool_id`. It is empty when registration did not create a tool.
+
+- **One OTEL server span per request** ([#7607](https://github.com/IBM/mcp-context-forge/issues/7607), [#7643](https://github.com/IBM/mcp-context-forge/pull/7643)) - With FastAPI 0.142.0 or later and gateway OTEL tracing on, requests to gateway-traced paths such as `/rpc`, `/mcp`, `/servers/<id>/mcp` and A2A invoke had 2 sibling `SERVER` spans: one from `OpenTelemetryRequestMiddleware` and one from FastAPI native tracing. FastAPI now skips its span on those paths. They keep the gateway span and lose the `fastapi.dependencies`, `fastapi.endpoint` and `fastapi.serialization` child spans. Other routes, and all routes when gateway tracing is off, keep the FastAPI span. The minimum FastAPI version is now 0.142.0.
+- **A2A agent plugin bindings now apply at invoke time** ([#7589](https://github.com/IBM/mcp-context-forge/issues/7589)) - An agent invocation read `tool_plugin_bindings`, so agent bindings never ran, and a tool binding with the same name (or a `*` tool binding) applied to the agent. Agent contexts now use the ID `a2a-agent::<team_id>::<agent_name>`. They read `a2a_agent_plugin_bindings` and keep their own cached managers. Binding writes evict only the agent contexts. The `GlobalContext.server_id` value does not change. The list routes accept an `agent_name` filter. During a rolling upgrade, older workers ignore `kind` on the team-wide frame. They evict the tool contexts of the team and keep their agent contexts. They hold no stale agent bindings, because they never read agent rows. An agent with no team still has no bindings, because the binding table requires a team.
+
+- **A2A agent team scoping** ([#7690](https://github.com/IBM/mcp-context-forge/pull/7690)) - Apply the same team scoping to A2A agents as to other resource types.
+
+- **A2A OAuth discovery** ([#7594](https://github.com/IBM/mcp-context-forge/pull/7594)) - Do not suggest `authorization_code` for an A2A agent, and map OIDC discovery.
+
+- **Observability metrics report the enabled state** ([#7326](https://github.com/IBM/mcp-context-forge/pull/7326)) - `GET /observability/metrics/timeseries` and `GET /observability/metrics/percentiles` now include the boolean field `enabled`. It defaults to `true`. When observability is disabled, both endpoints return `enabled: false` and empty series.
+
+- **mTLS with system CA verification** ([#6771](https://github.com/IBM/mcp-context-forge/issues/6771), [#6772](https://github.com/IBM/mcp-context-forge/pull/6772)) - Gateways present client certificates without a custom CA. Handshake tests decrypt stored keys and preserve candidate credential isolation.
+
+- **Outbound DNS address fallback** ([#7407](https://github.com/IBM/mcp-context-forge/issues/7407), [#7409](https://github.com/IBM/mcp-context-forge/pull/7409)) - OAuth token requests, LLM completions, cross-gateway A2A calls, and SSE health checks try all validated addresses after connection failures. Each attempt preserves the validated Host header and TLS hostname. Certificate verification failures stop immediately. Streaming requests retry connection setup only, without replaying caller, response-read, or cleanup failures. Each helper requires a client isolated to one validated hostname. A2A invocation through `a2a_protocol.py`, dynamic client registration, OpenAPI fetching, and REST tool invocation remain single-address paths. `PinnedTarget.pin()` now emits `DeprecationWarning`.
+
+- **Gateway configuration handling** ([#7764](https://github.com/IBM/mcp-context-forge/pull/7764)) - New client TLS file references require platform administrator access.
+  Inline PEM remains available. Unrelated edits preserve stored configuration.
+
+- **Gateway authentication header passthrough** ([#7744](https://github.com/IBM/mcp-context-forge/pull/7744)) - ContextForge excludes its inbound authentication header from caller passthrough.
+  The shared merge preserves base `Authorization` even with overwrite enabled. For eligible calls, the merge consumes
+  `X-Upstream-Authorization` and sends it under the `Authorization` name only.
+  New REST tool writes normalize `auth_type=none` to no auth. Existing tools stored with `none` can still forward a
+  distinct downstream `Authorization` when `AUTH_HEADER_NAME` uses a different name.
+
+- **CEL sandbox rebuild no longer races the per-call timeout** ([#7701](https://github.com/IBM/mcp-context-forge/pull/7701)) - After a runaway expression gets its worker killed, the replacement pool now starts and warms its workers before taking the next call, as the pool already did at startup. The first call after a kill no longer spends its own budget on process creation, which made the recovery test flaky on loaded CI runners. The warm-up runs outside the pool's state lock, so a slow rebuild never delays shutdown or a concurrent timeout. Killing a worker no longer lets the executor fork a replacement mid-shutdown, which could leave an orphaned worker that wedged interpreter exit.
+- **Validate A2A agent plugin binding mode, priority, on_error, and plugin_id** ([#7590](https://github.com/IBM/mcp-context-forge/issues/7590), [#7718](https://github.com/IBM/mcp-context-forge/pull/7718)) - Behavior change: `POST /v1/a2a-agents/plugin-bindings` now rejects previously accepted inputs. `mode` is typed as `A2AAgentPluginBindingMode` (`enforce`, `enforce_ignore_error`, `permissive`, `disabled` — the four values `_LEGACY_MODE_TO_PLUGIN_MODE` can apply). `on_error` is restricted to `fail`/`ignore`/`disable`, and `priority` is bounded to 1–1000. Unknown `mode`/`on_error`/`priority` values such as `report` now return 422. When the plugin catalog is available, an unknown `plugin_id` is rejected with 400 and nothing is stored. Clients that re-POST an older binding with a free-form `mode`, an out-of-range `priority`, an invalid `on_error`, or an unknown `plugin_id` now fail instead of storing a row that cannot run. Validation is skipped when the plugin manager is not initialized or plugins are disabled. The admin form uses the same request schema and sets the priority input to `min="1"` `max="1000"`. Rows stored earlier with an unmapped `mode` are left in place and run with `mode=None`; a warning is logged when such a row is applied. Operators can find those rows with `SELECT id, team_id, agent_name, plugin_id, mode FROM a2a_agent_plugin_bindings WHERE mode NOT IN ('enforce', 'enforce_ignore_error', 'permissive', 'disabled');` and update or delete them.
+- **A2A registration fails when the gateway cannot create the agent tool** ([#7604](https://github.com/IBM/mcp-context-forge/issues/7604), [#7753](https://github.com/IBM/mcp-context-forge/pull/7753)) - `POST /v1/a2a` previously returned 201 for an agent without a tool. No virtual server or MCP client could invoke that agent. The request now removes the agent, writes a failed `create_a2a_agent` entry to the audit trail, and returns an error. A tool name that conflicts with an existing tool returns HTTP 409 and tells the caller to change the agent name. Any other tool failure returns HTTP 500. The response has a generic message. The log and the audit entry keep the detail, so the response does not reveal a tool of another team. When the gateway cannot remove the agent, the request returns HTTP 500 and names the agent ID. The Admin UI uses the same status codes. `PUT /v1/a2a/{agent_id}` creates the missing tool for an agent that has none, so an existing agent needs no delete and re-registration. When the update is saved but the tool cannot be created, the request returns HTTP 400.
+- **A2A agent `reachable` reports an observation** ([#7603](https://github.com/IBM/mcp-context-forge/issues/7603), [#7751](https://github.com/IBM/mcp-context-forge/pull/7751)) - The gateway sets `reachable` and the new `last_seen` field (`lastSeen` in API responses) each time it invokes an agent through the A2A API or an MCP tool call. Agent Card fetches, refreshes, and extended-card calls do not change them. Any HTTP response marks the agent reachable, including a non-200 and a JSON-RPC error. A failed connection or a timeout marks it unreachable. Every other failure changes nothing: a request that the outbound URL policy blocks, one that fails before the gateway sends it, and one that fails after the agent began to answer. The tool call path skips the write when the stored state already matches and is under 30 seconds old, and never waits more than 250 ms for the row lock. A disabled agent reports `null` for both fields. The Admin UI shows `null` as "Not checked". `null` means no observation. Migration `c3e5a7b9d1f2` adds `last_seen` and sets `reachable` to `null` for existing agents, because the old default of `true` was never an observation. Clients that read `reachable` as a boolean must handle `null`. Deploy the migration and the code together. Code from before this change fails to read `null`, so roll the code back only after you run `alembic downgrade` to the revision before `c3e5a7b9d1f2`.
+
+- **Admin UI encodes user fields in HTML fragments** ([#7725](https://github.com/IBM/mcp-context-forge/pull/7725)) - The user edit form encodes the full name, email, and update URL. Team member and join request messages encode member emails and error text.
+- **Virtual-server reads include disabled tools, resources, and prompts** ([#7282](https://github.com/IBM/mcp-context-forge/pull/7282)) - `ServerRead` (`GET /servers`, `GET /servers/{id}`, and the Admin UI) includes disabled attachments in these lists so edit forms can preserve them. Invocation listings such as `list_server_tools(include_inactive=False)` exclude disabled components. Check each component's `enabled` state before counting it as active.
+- **A2A tools and virtual servers** ([#7700](https://github.com/IBM/mcp-context-forge/pull/7700)) - Tool calls respect `MCPGATEWAY_A2A_ENABLED` and the caller's agent access.
+  Virtual server responses list enabled agents within the caller's scope. An explicit API list replaces the caller-visible associations, including disabled ones.
+  Register an agent to create its derived tool. Manual A2A tool creation is rejected.
+  An update may repeat the existing A2A integration type. Valid requests that change agent-managed tool fields receive HTTP 400. Update the agent to change those fields.
+- **Configuration imports and exports omit credentials** ([#7660](https://github.com/IBM/mcp-context-forge/pull/7660)) - Exports omit recognized credentials. Import ignores credentials in older files.
   Configure credentials again after restoring into an empty registry. A gateway that needs credentials stays pending.
   The CLI removes `--rekey-secret`, and the import API rejects `rekey_secret` with HTTP 400.
   Use `python -m mcpgateway.scripts.migrate_enc_secret` to [rotate the encryption secret](docs/docs/operations/auth-encryption-secret-rotation.md).
-- **Admin config endpoint masks all connection URLs** - `GET /admin/config/settings` now returns `settings.masked_auth_value` (`*****`) for any non-empty `database_url` or `redis_url`. Previously, URLs without credentials (such as default `sqlite:///./mcp.db` or `redis://localhost:6379/0`) appeared in cleartext. Clients and operators can no longer inspect backend hostnames or database types through this endpoint.
-- **Virtual-server OAuth requires administrator approval** - Only unrestricted platform administrators can submit
-  `oauth_enabled` or `oauth_config`. Non-admin clients must omit both fields, including unchanged values and defaults,
-  or receive HTTP 403. Migration `b7e291a4c630` marks existing configurations unapproved while retaining their settings.
-  Tokens from a pending server issuer receive HTTP 503. Protected-resource metadata excludes pending issuers.
-  Deploy the migration and application together. Restart all workers to stop existing authenticated streams.
-  Review each issuer with unrestricted administrator credentials, then approve the reviewed server version through
-  `POST /servers/{server_id}/oauth/approve` or the Admin UI review action. Unrelated edits do not approve settings.
-  See [OAuth approval and upgrade steps](docs/docs/manage/sso.md#virtual-server-oauth-approval-and-upgrades).
+- **Instana 3.12 to 3.19 no longer return HTTP 500 for `traceparent`** ([#7696](https://github.com/IBM/mcp-context-forge/issues/7696), [#7698](https://github.com/IBM/mcp-context-forge/pull/7698)) - Instana Python 3.12 to 3.19
+  raised `TypeError: parent_context must be an Instana SpanContext or None` for requests with a `traceparent` header. The Instana adapter now converts
+  the OpenTelemetry parent into an Instana span context first. Instana 3.20 and later are unchanged.
+- **A2A agent reads report the stored card version** ([#7605](https://github.com/IBM/mcp-context-forge/issues/7605), [#7719](https://github.com/IBM/mcp-context-forge/pull/7719)) - `A2AAgentRead` now includes `card_version`, set to the highest version in `a2a_agent_cards` for that agent across every card kind (public and extended) and status, or `null` when no card is stored. This can differ from the public card version returned by `GET /a2a/{id}/stored-card`. List requests resolve versions in one batched query, with large ID lists queried in chunks. Card refresh invalidates the agent list cache after a new card record is committed so subsequent `GET /a2a` responses are not stale.
 
+### Breaking Changes
+
+- **Breaking: a changed Agent Card waits for apply or reject** ([#7661](https://github.com/IBM/mcp-context-forge/issues/7661)) - Clients that read `updated` must read `pending` and use `pendingVersion` to apply the change or reject the pending card. The applied version stays active until a client applies the change.
+- Other changes that require client or operator action include [gateway ownership for tool binding](https://github.com/IBM/mcp-context-forge/pull/7831), [credential changes for bound tools](https://github.com/IBM/mcp-context-forge/pull/7860), [role management permissions](https://github.com/IBM/mcp-context-forge/pull/7830), [compliance and ownership transfer permissions](https://github.com/IBM/mcp-context-forge/pull/7830), [administration with restricted tokens](https://github.com/IBM/mcp-context-forge/pull/7806), [plugin binding validation](https://github.com/IBM/mcp-context-forge/pull/7718), [A2A registration failures](https://github.com/IBM/mcp-context-forge/pull/7753), [removal of `rekey_secret`](https://github.com/IBM/mcp-context-forge/pull/7660), [administrator access for new client TLS file references](https://github.com/IBM/mcp-context-forge/pull/7764).
+- **API token lifecycle hardening (breaking for `/tokens` clients)** ([#7712](https://github.com/IBM/mcp-context-forge/pull/7712)) - Deactivating a token and changing its scope now follow the rules of the issued bearer, which carries its scope and stays valid until its JTI is revoked.
+    - `PUT /tokens/{token_id}` with `is_active=false` now revokes the token, so the issued bearer stops working immediately. Before, it only hid the token from listings.
+    - `PUT /tokens/{token_id}` with `is_active=false` now also requires the `tokens.revoke` permission, in addition to `tokens.update`, because it revokes the token. Callers holding only `tokens.update` get HTTP 403. The built-in `team_admin`, `developer`, `viewer` and `platform_viewer` roles hold both permissions. Other updates still need only `tokens.update`.
+    - Deactivation is permanent. `PUT /tokens/{token_id}` with `is_active=true` on a deactivated token returns HTTP 400.
+    - `POST /tokens` and `POST /tokens/teams/{team_id}` with `is_active=false` return HTTP 400. Before, they returned a bearer for a token marked inactive.
+    - `PUT /tokens/{token_id}` with a `scope` that differs from the issued scope (`server_id`, permissions, IP, time or usage restrictions) returns HTTP 400. Resending the issued scope is accepted. Every scope field, including usage limits, is fixed once issued, held fixed by policy.
+    - API tokens deactivated before this change stop working. Authentication now rejects the bearer of any deactivated API token, and migration `8edbbca3e19d` records a revocation for each one. The migration does not undo on downgrade, because that would re-enable those bearers. Deploy the migration and the application together. The backfill does nothing when the token tables are absent. Any client still using the bearer of a deactivated token gets HTTP 401.
+    - To reactivate a token or change its scope, create a new token and revoke the old one.
+
+### Documentation
+
+- **Release procedure** ([#7704](https://github.com/IBM/mcp-context-forge/pull/7704)) - Update the release end-to-end test and documentation versioning steps.
+
+- **SigV4 registration** ([#7689](https://github.com/IBM/mcp-context-forge/pull/7689)) - Clarify SigV4 gateway and tool registration.
+
+### Chores
+
+| PR | Description |
+|----|-------------|
+| [#7755](https://github.com/IBM/mcp-context-forge/pull/7755) | Update UBI 10 base images to the latest builds. |
+| [#7695](https://github.com/IBM/mcp-context-forge/pull/7695) | Share one SigV4 redaction-name constant across redaction lists. |
+| [#7777](https://github.com/IBM/mcp-context-forge/pull/7777) | Update dependencies and resolve an npm security advisory. |
+| [#5935](https://github.com/IBM/mcp-context-forge/pull/5935) | Remove the outdated `tests/compliance` suite. |
+
+### Fixed
+
+- **A2A observability traces only invocation routes** ([#6527](https://github.com/IBM/mcp-context-forge/issues/6527)) - Default `observability_include_paths` no longer matches A2A management reads and writes. `GET /a2a`, `GET /a2a/{id}`, and the A2A create/update/delete/toggle routes are not recorded as executions. `POST /a2a/invoke`, `POST /a2a/{name}/invoke`, and `POST /a2a/{name}/jsonrpc` (and the `/v1` equivalents) remain traced. The A2A test, task message, task cancel, push-notification config, and card routes are intentionally left untraced by default, because #6527 limits the default list to those invocation routes. Set `OBSERVABILITY_INCLUDE_PATHS` to trace them.
 
 ## [1.1.2] - MCP Subscriptions, A2A Agent Cards, AWS SigV4, and Security Hardening
 
@@ -203,8 +349,6 @@ Release 1.1.2 adds **MCP subscriptions**, **A2A Agent Cards**, **AWS Signature V
 - **Outbound MCP connections in LLM Chat** ([#7658](https://github.com/IBM/mcp-context-forge/pull/7658)) - Apply outbound URL checks and DNS pinning to MCP connections from LLM Chat.
 
 ### Fixed
-
-- **An A2A agent on a virtual server exposes its tool** ([#7672](https://github.com/IBM/mcp-context-forge/issues/7672)) - Adding an A2A agent to a virtual server now also adds the tool derived from the agent (`a2a_{slug}`), so the server lists it and MCP clients can call it. Before, only `server_a2a_association` changed, and the server listed no tool for the agent. A `PUT` that replaces `associated_tools` without the derived tool no longer detaches it. This includes a client that sends back the `associated_tools` of a read, where a disabled derived tool is hidden. A `PUT` that removes an agent also removes its derived tool, even when the same request lists that tool in `associated_tools`. Another agent on the server that uses the same tool keeps it attached. A tool that an operator attached by hand and that belongs to a removed agent leaves with the agent. A `PUT` that changes `associated_tools` or `associated_a2a_agents` attaches the derived tool of each remaining agent again, including one that the Admin UI form cleared. A `PUT` that changes neither field leaves the tools unchanged. Each attach and detach logs one INFO line. A caller can attach only the agents that the caller can see. `POST /servers` and `PUT /servers/{id}` return 400 for an agent ID that is missing or not visible to the caller, with the same message for both. An agent that is already attached stays allowed. `A2AAgentRead` gains `tool_id`. It is empty when registration did not create a tool.
 
 - **Cancelled tool calls are no longer recorded as failures** ([#6646](https://github.com/IBM/mcp-context-forge/issues/6646), [#7530](https://github.com/IBM/mcp-context-forge/pull/7530)) - A tool call cancelled with no known failure, for example a client disconnect or `notifications/cancelled`, now logs `Tool '<name>' invocation cancelled` at INFO instead of an ERROR failure. Its `tool.invoke` database span ends with status `cancelled`, and it records no tool or server execution metric. Known failures, such as timeouts, upstream error results, and exceptions, keep the ERROR log, the `error` span status, and the failure metric, even when a cancel arrives later, for example during a plugin retry backoff or the timeout post-invoke hook. The OpenTelemetry `tool.invoke` span of a cancelled call ends with status OK, not ERROR, and gains a `cancelled` attribute. A cancel after a known failure keeps the ERROR status. A client disconnect cancels a running tool call only on `/rpc`, SSE `/message`, `/mcp` SSE streams (requests with a progress token), and stateful `/mcp` sessions (`notifications/cancelled`). On default `/mcp` (JSON responses, stateless), a disconnect does not cancel the call, so the call records its real outcome.
 

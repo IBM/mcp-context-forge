@@ -135,14 +135,17 @@ export const viewA2AAgent = async function (agentId) {
                   <svg class="ml-1 h-4 w-4 text-red-600 self-center" fill="currentColor" viewBox="0 0 20 20">
                       <path fill-rule="evenodd" d="M6.293 6.293a1 1 0 011.414 0L10 8.586l2.293-2.293a1 1 0 111.414 1.414L11.414 10l2.293 2.293a1 1 0 11-1.414 1.414L10 11.414l-2.293 2.293a1 1 0 11-1.414-1.414L8.586 10 6.293 7.707a1 1 0 010-1.414z" clip-rule="evenodd"></path>
                   </svg>`;
-      } else if (agent.enabled && agent.reachable) {
+      } else if (agent.reachable === null || agent.reachable === undefined) {
+        statusText = "Not checked";
+        statusClass = "bg-gray-100 text-gray-800";
+      } else if (agent.reachable) {
         statusText = "Active";
         statusClass = "bg-green-100 text-green-800";
         statusIcon = `
                   <svg class="ml-1 h-4 w-4 text-green-600 self-center" fill="currentColor" viewBox="0 0 20 20">
                       <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm-1-4.586l5.293-5.293-1.414-1.414L9 11.586 7.121 9.707 5.707 11.121 9 14.414z" clip-rule="evenodd"></path>
                   </svg>`;
-      } else if (agent.enabled && !agent.reachable) {
+      } else {
         statusText = "Offline";
         statusClass = "bg-yellow-100 text-yellow-800";
         statusIcon = `

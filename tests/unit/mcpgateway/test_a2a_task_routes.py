@@ -27,15 +27,29 @@ from mcpgateway.services.a2a_service import A2AAgentService
 
 BASE = "/v1/a2a/agent-1/tasks"
 HEADERS = {"Authorization": "Bearer test-token"}
-CONFIG = {"id": "cfg-1", "a2a_agent_id": "agent-1", "task_id": "t1", "webhook_url": "https://example.com/hook", "events": None, "enabled": True}
+CONFIG = {
+    "id": "cfg-1",
+    "a2a_agent_id": "agent-1",
+    "task_id": "t1",
+    "webhook_url": "https://example.com/hook",
+    "events": None,
+    "enabled": True,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z",
+}
+
+
+def _wire(task_id: str, state: str = "working", severity: str = "info") -> dict:
+    """Return a task in the wire format the service emits."""
+    return {"id": task_id, "contextId": None, "status": {"state": state, "timestamp": "2026-01-01T00:00:00Z"}, "metadata": {"severity": severity, "createdAt": "2026-01-01T00:00:00Z"}}
 
 
 @pytest.fixture
 def service():
     """Patch the module-level A2A service."""
     with patch("mcpgateway.main.a2a_service") as svc:
-        svc.get_task = AsyncMock(return_value={"id": "t1"})
-        svc.cancel_task = AsyncMock(return_value={"id": "t1", "status": {"state": "canceled"}})
+        svc.get_task = AsyncMock(return_value=_wire("t1"))
+        svc.cancel_task = AsyncMock(return_value=_wire("t1", "canceled"))
         svc.check_agent_manage_access = AsyncMock(return_value=True)
         svc.list_tasks_page = MagicMock(return_value=[])
         svc.has_push_config = MagicMock(return_value=False)
@@ -98,7 +112,7 @@ class TestTasks:
     def test_list_paginates(self, service, client):
         """A full extra row yields a nextPageToken built from the last returned row."""
         ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        service.list_tasks_page.return_value = [({"id": f"t{i}"}, ts, f"r{i}") for i in range(3)]
+        service.list_tasks_page.return_value = [(_wire(f"t{i}"), ts, f"r{i}") for i in range(3)]
         body = client.get(BASE, params={"pageSize": 2}, headers=HEADERS).json()
         assert [t["id"] for t in body["tasks"]] == ["t0", "t1"]
         assert _decode_a2a_page_token(body["nextPageToken"]) == (ts, "r1")
@@ -107,9 +121,9 @@ class TestTasks:
     def test_list_last_page_has_empty_token(self, service, client):
         """The last page returns an empty nextPageToken and passes the cursor to the service."""
         ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        service.list_tasks_page.return_value = [({"id": "t0"}, ts, "r0")]
+        service.list_tasks_page.return_value = [(_wire("t0"), ts, "r0")]
         body = client.get(BASE, params={"pageSize": 2, "pageToken": _encode_a2a_page_token(ts, "r9")}, headers=HEADERS).json()
-        assert body == {"tasks": [{"id": "t0"}], "nextPageToken": ""}
+        assert body == {"tasks": [_wire("t0")], "nextPageToken": ""}
         assert service.list_tasks_page.call_args.kwargs["after"] == (ts, "r9")
 
     def test_list_bad_state_422(self, service, client):
@@ -130,7 +144,7 @@ class TestTasks:
 
     def test_get_found(self, service, client):
         """GET returns the task."""
-        assert client.get(f"{BASE}/t1", headers=HEADERS).json() == {"id": "t1"}
+        assert client.get(f"{BASE}/t1", headers=HEADERS).json() == _wire("t1")
 
     def test_get_not_visible_404(self, service, client):
         """A task hidden by visibility scoping returns 404."""
@@ -380,3 +394,30 @@ class TestManageAccess:
         svc = A2AAgentService()
         assert await svc.check_agent_manage_access(real_db, "agent-1", None, None)
         assert not await svc.check_agent_manage_access(real_db, "agent-1", None, [])
+
+
+class TestOpenApiTypes:
+    """The task routes declare typed responses (issue #7796)."""
+
+    def test_task_routes_reference_models(self):
+        """Each task route names its response model in OpenAPI."""
+        schema = app.openapi()
+        path = "/v1/a2a/{agent_id}/tasks"
+
+        def ref(route: str, method: str) -> str:
+            return schema["paths"][route][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+
+        assert ref(path, "get").endswith("/A2ATaskListResponse")
+        assert ref(f"{path}/{{task_id}}", "get").endswith("/A2ATaskResponse")
+        assert ref(f"{path}/{{task_id}}/cancel", "post").endswith("/A2ATaskResponse")
+        assert ref(f"{path}/{{task_id}}/pushNotificationConfigs", "get").endswith("/A2APushNotificationConfigListResponse")
+        register = schema["paths"][f"{path}/{{task_id}}/pushNotificationConfigs"]["post"]["responses"]
+        for status in ("200", "201"):
+            assert register[status]["content"]["application/json"]["schema"]["$ref"].endswith("/A2APushNotificationConfigRead")
+        assert ref(f"{path}/{{task_id}}/pushNotificationConfigs/{{config_id}}", "get").endswith("/A2APushNotificationConfigRead")
+        assert ref(f"{path}/{{task_id}}/pushNotificationConfigs/{{config_id}}", "delete").endswith("/A2APushNotificationConfigDeleteResponse")
+
+    def test_task_model_requires_severity_and_state(self):
+        """The task model marks the id, status, and metadata as required."""
+        props = app.openapi()["components"]["schemas"]["A2ATaskResponse"]["required"]
+        assert {"id", "status", "metadata"} <= set(props)

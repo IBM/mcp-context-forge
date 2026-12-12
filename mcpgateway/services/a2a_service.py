@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import time
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 import uuid
@@ -26,9 +27,9 @@ import uuid
 # Third-Party
 from fastapi import HTTPException
 import httpx
-from pydantic import ValidationError
-from sqlalchemy import and_, case, delete, desc, func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
+from sqlalchemy import and_, case, cast, delete, desc, func, or_, select, String, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 # First-Party
@@ -40,15 +41,43 @@ from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import A2AAgentCard
 from mcpgateway.db import A2AAgentMetric, A2AAgentMetricsHourly, A2ATask, EmailTeam
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
-from mcpgateway.db import fresh_db_session, get_for_update, server_tool_association
+from mcpgateway.db import fresh_db_session, get_for_update, server_tool_association, utc_now
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.observability import create_span, inject_trace_context_headers, set_span_attribute, set_span_error
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
-from mcpgateway.schemas import A2AAgentAggregateMetrics, A2AAgentCreate, A2AAgentMetrics, A2AAgentRead, A2AAgentUpdate, A2AFetchCardRequest, A2AFetchCardResponse, A2AStoredCardRead, A2ATestError
-from mcpgateway.services.a2a_card_import import fetch_agent_card, same_origin
+from mcpgateway.schemas import (
+    A2AAgentAggregateMetrics,
+    A2AAgentCreate,
+    A2AAgentMetrics,
+    A2AAgentSkill,
+    A2AAgentRead,
+    A2AAgentUpdate,
+    A2ACardDecisionResponse,
+    A2ACardVersionRead,
+    A2APendingCardRead,
+    A2ACardRefreshRequest,
+    A2ACardRefreshResponse,
+    A2AFetchCardRequest,
+    A2AFetchCardResponse,
+    A2AStoredCardRead,
+    A2ATestError,
+)
+from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.a2a_protocol import (
+    dump_agent_skills,
+    get_agent_skills,
+    is_terminal_task_state,
+    is_v1_a2a_protocol,
+    jsonrpc_error_message,
+    prepare_a2a_invocation,
+    prepare_pinned_a2a_invocation,
+    resolve_a2a_headers,
+    task_state_severity,
+)
+from mcpgateway.services.a2a_reachability import apply_observation, observation_for
+from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
 from mcpgateway.services.gateway_service_token_cache import get_service_token_cache
@@ -58,7 +87,7 @@ from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batche
 from mcpgateway.services.observability_service import current_trace_id, ObservabilityService
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
-from mcpgateway.utils.admin_check import is_user_admin
+from mcpgateway.utils.admin_check import agent_visible_to, is_user_admin
 from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.header_filtering import filter_sensitive_headers as _filter_sensitive_headers
@@ -246,36 +275,6 @@ def _validate_uaid_endpoint_domain(endpoint_url: str, operation_context: str = "
         )
 
 
-def _jsonrpc_error_message(response: Any) -> Optional[str]:
-    """Describe a JSON-RPC error carried in an A2A response.
-
-    A2A runs JSON-RPC over HTTP, so an agent can reject a call while the
-    transport still answers 200. Returns None for a response without an error.
-
-    Args:
-        response: The decoded A2A response body.
-
-    Returns:
-        A human-readable error message, or None when the response is not a
-        JSON-RPC error.
-    """
-    if not isinstance(response, dict):
-        return None
-    if response.get("jsonrpc") != "2.0":
-        return None
-    error = response.get("error")
-    if not error:
-        return None
-    detail = None
-    if isinstance(error, dict):
-        detail = error.get("message")
-        if not detail and "code" in error:
-            detail = f"code {error['code']}"
-    elif isinstance(error, str):
-        detail = error
-    return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
-
-
 def _is_jwt_token(token: str) -> bool:
     """Check if a token looks like a JWT (has 2 dots, 3 base64url parts).
 
@@ -424,17 +423,18 @@ def _schedule_a2a_invalidation(agent_name: str) -> None:
 
 
 def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, Any]], stored_config: Optional[Dict[str, Any]]) -> None:
-    """Refuse to reuse a stored client secret for a different token URL.
+    """Refuse to reuse a stored client secret for a different token endpoint source.
 
-    A masked placeholder keeps the stored secret. If the token URL also changes, the
-    gateway would send that secret to the new host, so the caller must send the secret again.
+    A masked placeholder keeps the stored secret. If the token URL or OIDC discovery
+    URL changes, the gateway could send that secret to a new host, so the caller must
+    send the secret again.
 
     Args:
         new_config: Incoming ``oauth_config`` of an update.
         stored_config: ``oauth_config`` stored for the agent.
 
     Raises:
-        PublicValidationError: If a masked secret is kept while ``token_url`` changes.
+        PublicValidationError: If a masked secret is kept while the token or discovery URL changes.
 
     Examples:
         >>> _require_secret_reentry_on_token_url_change({"token_url": "https://a/t", "client_secret": "new"}, {"token_url": "https://b/t"})  # pragma: allowlist secret
@@ -442,14 +442,89 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
         >>> _require_secret_reentry_on_token_url_change({"token_url": "https://a/t", "client_secret": "*****"}, {"token_url": "https://b/t"})  # pragma: allowlist secret
         Traceback (most recent call last):
             ...
-        mcpgateway.utils.error_formatter.PublicValidationError: Send the OAuth client secret again when you change the token URL.
+        mcpgateway.utils.error_formatter.PublicValidationError: Send the OAuth client secret again when you change the token URL or the discovery URL.
     """
     if not isinstance(new_config, dict) or not isinstance(stored_config, dict):
         return
-    if new_config.get("token_url") == stored_config.get("token_url"):
+    new_discovery = new_config.get("discovery")
+    stored_discovery = stored_config.get("discovery")
+    new_discovery_url = new_discovery.get("openIdConnectUrl") if isinstance(new_discovery, dict) else None
+    stored_discovery_url = stored_discovery.get("openIdConnectUrl") if isinstance(stored_discovery, dict) else None
+    if new_config.get("token_url") == stored_config.get("token_url") and new_discovery_url == stored_discovery_url:
         return
     if any(is_sensitive_oauth_key(key) and value == settings.masked_auth_value for key, value in new_config.items()):
-        raise PublicValidationError("Send the OAuth client secret again when you change the token URL.")
+        raise PublicValidationError("Send the OAuth client secret again when you change the token URL or the discovery URL.")
+
+
+def _credential_changed(current: Optional[str], original: Optional[str]) -> bool:
+    """Return whether two stored credentials hold different values.
+
+    Stored credentials are encrypted with a random nonce, so equal values have different ciphertext.
+
+    Args:
+        current: Stored credential after the edit.
+        original: Stored credential before the edit.
+
+    Returns:
+        ``True`` when the decoded values differ, or when either cannot be decoded.
+    """
+    if current == original:
+        return False
+    try:
+        return decode_auth(current) != decode_auth(original)
+    except Exception:  # pylint: disable=broad-except
+        return True
+
+
+def _origin_of(url: Optional[str]) -> Optional[str]:
+    """Return the scheme, host, and port of a URL as an origin URL, parsed as the card fetch parses it.
+
+    The well-known card path belongs to the origin, not to the path of the agent endpoint.
+
+    Args:
+        url: Agent endpoint URL, or ``None``.
+
+    Returns:
+        The origin without path, query, or fragment, or ``None`` when ``url`` is missing or invalid.
+
+    Examples:
+        >>> _origin_of("https://agent.example.com/rpc/v1?x=1")
+        'https://agent.example.com'
+        >>> _origin_of("http://127.0.0.1:9100/rpc")
+        'http://127.0.0.1:9100'
+        >>> _origin_of("https://agent.example.com:443/rpc")
+        'https://agent.example.com'
+        >>> _origin_of("not a url") is None
+        True
+        >>> _origin_of(None) is None
+        True
+    """
+    if not url:
+        return None
+    try:
+        parsed = TypeAdapter(AnyHttpUrl).validate_python(url)
+    except ValidationError:
+        return None
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = f":{parsed.port}" if parsed.port and parsed.port != default_port else ""
+    return f"{parsed.scheme}://{parsed.host}{port}"
+
+
+class A2ACardRefreshThrottledError(Exception):
+    """Raised when an agent card is re-fetched again before the minimum interval has passed.
+
+    Attributes:
+        retry_after: Seconds until the next re-fetch is allowed.
+    """
+
+    def __init__(self, retry_after: int):
+        """Store the wait time.
+
+        Args:
+            retry_after: Seconds until the next re-fetch is allowed.
+        """
+        super().__init__(f"Agent Card was re-fetched recently. Retry in {retry_after} seconds")
+        self.retry_after = retry_after
 
 
 class A2AAgentNotFoundError(A2AAgentError):
@@ -467,6 +542,37 @@ class A2AAgentNotFoundError(A2AAgentError):
         ...     isinstance(e, A2AAgentError)  # Should inherit from A2AAgentError
         True
     """
+
+
+_CARD_CREDENTIAL_AUTH_TYPES = ("basic", "bearer", "authheaders")
+
+
+class A2ACardNotFoundError(A2AAgentNotFoundError):
+    """Raised when no Agent Card is pending for the agent."""
+
+
+class A2ACardConflictError(A2AAgentError):
+    """Raised when the caller reviewed a pending version that another refresh replaced."""
+
+
+class A2ACardWriteError(A2AAgentError):
+    """Raised when the database write of a card decision fails."""
+
+
+class A2ARegistrationToolError(A2AAgentError):
+    """Raised when a registration fails because the agent tool cannot be created."""
+
+
+class A2ARegistrationToolConflictError(A2ARegistrationToolError):
+    """Raised when a registration fails because the agent tool name conflicts with an existing tool."""
+
+
+class A2ARegistrationCleanupError(A2ARegistrationToolError):
+    """Raised when a registration failed and the gateway could not remove the agent it had committed."""
+
+
+class A2AAgentToolSyncError(A2AAgentError):
+    """Raised when an agent update succeeded but the gateway could not create the tool the agent lacks."""
 
 
 class A2AAgentDisabledError(A2AAgentError):
@@ -574,6 +680,41 @@ def _validate_a2a_team_assignment(db: Session, user_email: Optional[str], target
         raise PublicValidationError("User membership in team not sufficient for this update.")
 
 
+def require_a2a_registration_scope(db: Session, user_email: Optional[str], token_teams: Optional[List[str]], team_id: Optional[str], visibility: str) -> None:
+    """Validate the caller's visibility on a proposed agent.
+
+    Args:
+        db: Database session for admin lookup.
+        user_email: Authenticated agent owner.
+        token_teams: Effective caller team scope.
+        team_id: Resolved agent team.
+        visibility: Proposed agent visibility.
+
+    Raises:
+        PermissionError: If the agent would fall outside the caller's scope.
+        PublicValidationError: If the visibility or team assignment is invalid.
+    """
+    if visibility not in {"public", "private", "team"}:
+        raise PublicValidationError("Invalid A2A agent visibility")
+    if visibility == "team" and not team_id:
+        raise PublicValidationError("Team visibility requires a team")
+    proposed = DbA2AAgent(visibility=visibility, team_id=team_id, owner_email=user_email)
+    denied = "The requested A2A agent is outside your access scope"
+    if (team_id and token_teams is not None and team_id not in token_teams) or not agent_visible_to(db, proposed, user_email, token_teams):
+        raise PermissionError(denied)
+    if team_id:
+        team_query = select(EmailTeam.id).where(EmailTeam.id == team_id, EmailTeam.is_active.is_(True))
+        if not (token_teams is None and is_user_admin(db, user_email)):
+            team_query = team_query.join(DbEmailTeamMember, DbEmailTeamMember.team_id == EmailTeam.id).where(DbEmailTeamMember.user_email == user_email, DbEmailTeamMember.is_active.is_(True))
+        try:
+            active_team_id = db.scalar(team_query)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise PermissionError(denied) from exc
+        if active_team_id != team_id:
+            raise PermissionError(denied)
+
+
 _SAFE_OAUTH_CONFIG_KEYS = ("grant_type", "authorization_url", "token_url", "scopes", "scope")
 
 
@@ -674,63 +815,9 @@ def _build_security_scheme(agent: DbA2AAgent) -> tuple[Optional[Dict[str, Any]],
     return {scheme_name: scheme}, [{"schemes": {scheme_name: {}}}]
 
 
-def agent_visible_to(db: Session, agent: DbA2AAgent, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
-    """Check if a caller can see an agent based on visibility rules.
-
-    Access rules (matching tools/resources/prompts):
-    - public visibility: Always allowed
-    - token_teams is None AND user_email is None: Admin bypass — public + team agents only (private excluded per PR #4341)
-    - No user context (but not admin): Deny access to non-public agents
-    - team visibility: Allowed if agent.team_id in token_teams
-    - private visibility: Allowed if owner (requires user_email and non-empty token_teams)
-
-    Args:
-        db: Database session for admin lookup
-        agent: The agent to check access for
-        user_email: User's email for owner matching
-        token_teams: Teams from JWT. None = admin bypass ONLY when user_email is also None; [] = public-only
-
-    Returns:
-        True if access allowed, False otherwise.
-    """
-    # Public agents are accessible by everyone
-    if agent.visibility == "public":
-        return True
-
-    # Admin bypass (PR #4341 invariant): never reveal another user's private agents.
-    # Anonymous bypass sees public + team only; a DB-resolved admin session
-    # additionally sees their own private agents. Mirrors _check_*_access in
-    # tool/prompt/resource services for consistency.
-    if token_teams is None and user_email is None:
-        return agent.visibility != "private"
-    if token_teams is None and user_email and is_user_admin(db, user_email):
-        return agent.visibility != "private" or agent.owner_email == user_email
-
-    # No user context (but not admin) = deny access to non-public agents
-    if not user_email:
-        return False
-
-    # Public-only tokens (empty teams array) can ONLY access public agents
-    is_public_only_token = token_teams is not None and len(token_teams) == 0
-    if is_public_only_token:
-        return False  # Already checked public above
-
-    # Owner can access their own private agents
-    if agent.visibility == "private" and agent.owner_email and agent.owner_email == user_email:
-        return True
-
-    # Team agents: check team membership
-    # token_teams=None with user_email set → admin context, allow all team agents if caller is admin
-    # ([] already handled by public-only check above)
-    if agent.visibility == "team":
-        if token_teams is None:
-            # Upstream token normalization prevents non-admins from reaching
-            # this state, but defend-in-depth: only admins get the unscoped
-            # team bypass here.
-            return is_user_admin(db, user_email)
-        return agent.team_id in token_teams
-
-    return False
+def _utc_isoformat(value: datetime) -> str:
+    """Return an ISO 8601 string in UTC. SQLite returns naive values, which the gateway stores in UTC."""
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
 
 class A2AAgentService(BaseService):
@@ -746,6 +833,7 @@ class A2AAgentService(BaseService):
         """Initialize a new A2AAgentService instance."""
         self._initialized = False
         self._event_streams: List[AsyncGenerator[str, None]] = []
+        self._card_refresh_attempts: Dict[str, float] = {}
 
     async def initialize(self) -> None:
         """Initialize the A2A agent service."""
@@ -796,6 +884,35 @@ class A2AAgentService(BaseService):
         teams = db.query(EmailTeam.id, EmailTeam.name).filter(EmailTeam.id.in_(team_ids), EmailTeam.is_active.is_(True)).all()
 
         return {team.id: team.name for team in teams}
+
+    # SQLite and some other dialects cap bound parameters; chunk large IN lists.
+    CARD_VERSION_IN_CHUNK = 500
+
+    def batch_get_card_versions(self, db: Session, agent_ids: List[str]) -> Dict[str, int]:
+        """Return the highest stored Agent Card version for each agent.
+
+        The version is the maximum across every stored kind (public and extended)
+        and status. Agents with no stored card are omitted from the result.
+        Callers treat a missing key as null. Large ID lists are queried in chunks
+        so a single IN clause does not exceed database parameter limits.
+
+        Args:
+            db (Session): Database session for querying stored cards.
+            agent_ids (List[str]): Agent IDs to look up.
+
+        Returns:
+            Dict[str, int]: Mapping of agent_id -> highest card version.
+        """
+        if not agent_ids:
+            return {}
+
+        versions: Dict[str, int] = {}
+        chunk_size = self.CARD_VERSION_IN_CHUNK
+        for offset in range(0, len(agent_ids), chunk_size):
+            chunk = agent_ids[offset : offset + chunk_size]
+            rows = db.query(A2AAgentCard.a2a_agent_id, func.max(A2AAgentCard.version)).filter(A2AAgentCard.a2a_agent_id.in_(chunk)).group_by(A2AAgentCard.a2a_agent_id).all()
+            versions.update(rows)
+        return versions
 
     async def _check_agent_access(
         self,
@@ -903,6 +1020,29 @@ class A2AAgentService(BaseService):
             query = query.filter(predicate)
         return [row[0] for row in query.all()]
 
+    async def _enforce_token_team_scope(
+        self,
+        db: Session,
+        agent: DbA2AAgent,
+        user_email: Optional[str],
+        token_teams: Optional[List[str]],
+    ) -> None:
+        """Deny a mutation when the token's team scope does not cover the agent.
+
+        Args:
+            db: Database session.
+            agent: The agent targeted by the mutation.
+            user_email: Caller's email.
+            token_teams: Teams from the token. None means no token narrowing.
+
+        Raises:
+            PermissionError: If the agent is outside the token's team scope.
+        """
+        if token_teams is None:
+            return
+        if not await self._check_agent_access(db, agent, user_email, token_teams):
+            raise PermissionError("Agent is outside the token's team scope")
+
     async def _check_agent_access_by_id(
         self,
         db: Session,
@@ -933,6 +1073,7 @@ class A2AAgentService(BaseService):
         team_id: Optional[str] = None,
         owner_email: Optional[str] = None,
         visibility: Optional[str] = "public",
+        token_teams: Optional[List[str]] = None,
     ) -> A2AAgentRead:
         """Register a new A2A agent.
 
@@ -948,6 +1089,7 @@ class A2AAgentService(BaseService):
             team_id (Optional[str]): ID of the team to assign the agent to.
             owner_email (Optional[str]): Email of the agent owner.
             visibility (Optional[str]): Visibility level ('public', 'team', 'private').
+            token_teams: Caller team scope.
 
         Returns:
             A2AAgentRead: The created agent object.
@@ -1098,6 +1240,7 @@ class A2AAgentService(BaseService):
                     config=agent_data.config,
                     auth_type=auth_type,
                     auth_value=auth_value,  # This should be encrypted in practice
+                    unverified=auth_type in _CARD_CREDENTIAL_AUTH_TYPES and bool(auth_value),
                     auth_query_params=auth_query_params_encrypted,  # Encrypted query param auth
                     oauth_config=oauth_config,
                     tags=agent_data.tags,
@@ -1147,10 +1290,9 @@ class A2AAgentService(BaseService):
 
                 _schedule_a2a_invalidation(new_agent.name)
 
-                # Automatically create a tool for the A2A agent if not already present
-                # Tool creation is wrapped in try/except to ensure agent registration succeeds
-                # even if tool creation fails (e.g., due to visibility or permission issues)
-                tool_db = None
+                # The agent is useless without its tool: a virtual server and an MCP client
+                # invoke the tool. A tool failure therefore fails the registration.
+                agent_id, agent_name = str(new_agent.id), new_agent.name
                 try:
                     # First-Party
                     from mcpgateway.services.tool_service import tool_service
@@ -1158,32 +1300,31 @@ class A2AAgentService(BaseService):
                     tool_db = await tool_service.create_tool_from_a2a_agent(
                         db=db,
                         agent=new_agent,
+                        token_teams=token_teams,
+                        user_email=owner_email,
                         created_by=created_by,
                         created_from_ip=created_from_ip,
                         created_via=created_via,
                         created_user_agent=created_user_agent,
                     )
-
-                    # Associate the tool with the agent using the relationship
-                    # This sets both the tool_id foreign key and the tool relationship
-                    new_agent.tool = tool_db
-                    db.commit()
-                    db.refresh(new_agent)
-                    logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
                 except Exception as tool_error:
-                    # Log the error but don't fail agent registration
-                    # Agent was already committed above, so it persists even if tool creation fails
-                    logger.warning("Failed to create tool for A2A agent %s: %s", new_agent.name, tool_error)
-                    structured_logger.warning(
-                        f"A2A agent '{new_agent.name}' created without tool association",  # noqa: G004
-                        user_id=created_by,
-                        resource_type="a2a_agent",
-                        resource_id=str(new_agent.id),
-                        custom_fields={"error": str(tool_error), "agent_name": new_agent.name},
+                    removed = await self._abort_registration_without_tool(
+                        db, new_agent, agent_id, agent_name, tool_error, created_by=created_by, created_from_ip=created_from_ip, created_user_agent=created_user_agent
                     )
-                    # Refresh the agent to ensure it's in a clean state after any rollback
-                    db.refresh(new_agent)
-                    logger.info("Registered new A2A agent: %s (ID: %s) without tool", new_agent.name, new_agent.id)
+                    if not removed:
+                        raise A2ARegistrationCleanupError(
+                            f"Agent '{agent_name}' (ID: {agent_id}) was registered without a tool and the gateway could not remove it. Update the agent to create the tool, or delete the agent."
+                        ) from tool_error
+                    # The tool error can describe a tool of another team, so the response omits it. The log and the audit entry keep it.
+                    # First-Party
+                    from mcpgateway.services.tool_service import ToolNameConflictError  # pylint: disable=import-outside-toplevel
+
+                    if isinstance(tool_error, ToolNameConflictError):
+                        raise A2ARegistrationToolConflictError(f"Agent '{agent_name}' was not registered because its tool name conflicts with an existing tool. Change the agent name.") from tool_error
+                    raise A2ARegistrationToolError(f"Agent '{agent_name}' was not registered because the gateway could not create its tool. Try again or contact an administrator.") from tool_error
+
+                db.refresh(new_agent)
+                logger.info("Registered new A2A agent: %s (ID: %s) with tool ID: %s", new_agent.name, new_agent.id, tool_db.id)
 
                 # Log A2A agent registration for lifecycle tracking
                 structured_logger.info(
@@ -1220,10 +1361,99 @@ class A2AAgentService(BaseService):
             except ValueError as ve:
                 set_span_error(span, ve)
                 raise ve
+            except A2ARegistrationToolError as registration_error:
+                set_span_error(span, registration_error)
+                raise
             except Exception as e:
                 set_span_error(span, e)
                 db.rollback()
                 raise A2AAgentError(f"Failed to register A2A agent: {unexpected_error_detail(e)}")
+
+    async def _abort_registration_without_tool(
+        self,
+        db: Session,
+        agent: DbA2AAgent,
+        agent_id: str,
+        agent_name: str,
+        tool_error: Exception,
+        created_by: Optional[str],
+        created_from_ip: Optional[str],
+        created_user_agent: Optional[str],
+    ) -> bool:
+        """Remove a committed agent whose tool creation failed and record the failure.
+
+        The agent and any tool that tool creation committed before it failed are removed together.
+
+        Args:
+            db: Database session.
+            agent: Agent committed by ``register_agent``.
+            agent_id: ID of the agent.
+            agent_name: Name of the agent.
+            tool_error: Error raised by tool creation.
+            created_by: Username that requested the registration.
+            created_from_ip: IP address of the requester.
+            created_user_agent: User agent of the requester.
+
+        Returns:
+            ``True`` when the agent was removed, ``False`` when the removal failed and the agent stays registered.
+        """
+        team_id, owner_email = agent.team_id, agent.owner_email
+        logger.warning("Failed to create tool for A2A agent %s: %s", agent_name, tool_error)
+        db.rollback()
+        removed = True
+        try:
+            persisted_agent = db.get(DbA2AAgent, agent_id)
+            if persisted_agent is not None:
+                # First-Party
+                from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+                await tool_service.delete_tool_from_a2a_agent(db=db, agent=persisted_agent)
+                db.delete(persisted_agent)
+                db.commit()
+        except Exception as cleanup_error:
+            db.rollback()
+            removed = False
+            logger.error("Failed to remove A2A agent %s after tool creation failed; the agent has no tool: %s", agent_id, cleanup_error)
+        await self._invalidate_after_agent_removal(agent_id, agent_name)
+        get_audit_trail_service().log_action(
+            user_id=created_by or "system",
+            action="create_a2a_agent",
+            resource_type="a2a_agent",
+            resource_id=agent_id,
+            resource_name=agent_name,
+            user_email=owner_email,
+            team_id=team_id,
+            client_ip=created_from_ip,
+            user_agent=created_user_agent,
+            success=False,
+            error_message=f"Tool creation failed: {tool_error}" + ("" if removed else ". The agent could not be removed and stays registered without a tool."),
+        )
+        return removed
+
+    @staticmethod
+    async def _invalidate_after_agent_removal(agent_id: str, agent_name: str) -> None:
+        """Clear the caches and state that depend on an agent after the gateway removes it.
+
+        A failure is logged and never raised, because the removal is already committed.
+
+        Args:
+            agent_id: ID of the removed agent.
+            agent_name: Name of the removed agent.
+        """
+        try:
+            a2a_stats_cache.invalidate()
+            await _get_registry_cache().invalidate_agents()
+            await get_service_token_cache().invalidate(agent_id, A2A_OAUTH_TOKEN_PURPOSE)
+            forget_a2a_oauth_failures(agent_id)
+            # First-Party
+            from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
+            from mcpgateway.cache.metrics_cache import metrics_cache  # pylint: disable=import-outside-toplevel
+
+            await admin_stats_cache.invalidate_tags()
+            metrics_cache.invalidate("a2a")
+        except Exception as cache_error:
+            logger.warning("Cache invalidation failed after removing A2A agent %s: %s", agent_id, cache_error)
+        _schedule_a2a_invalidation(agent_name)
 
     @staticmethod
     async def _fetch_registration_card(
@@ -1308,6 +1538,572 @@ class A2AAgentService(BaseService):
             db.rollback()
             logger.warning("Failed to store Agent Card for A2A agent %s", agent.id, exc_info=True)
 
+    def _reserve_card_refresh(self, agent_id: str) -> None:
+        """Reserve a card re-fetch slot for ``agent_id`` or raise when the interval has not passed.
+
+        Each re-fetch makes an outbound request, so one agent allows one attempt per
+        ``a2a_card_refresh_min_interval`` seconds, failed attempts included. The limit holds per worker.
+
+        Args:
+            agent_id: Agent ID.
+
+        Raises:
+            A2ACardRefreshThrottledError: If the last attempt is younger than the minimum interval.
+        """
+        interval = settings.a2a_card_refresh_min_interval
+        now = time.monotonic()
+        attempts = self._card_refresh_attempts
+        last = attempts.get(agent_id)
+        if interval and last is not None and now - last < interval:
+            raise A2ACardRefreshThrottledError(int(interval - (now - last)) + 1)
+        attempts[agent_id] = now
+        if len(attempts) > 10000:
+            for key in [key for key, value in attempts.items() if now - value >= interval]:
+                del attempts[key]
+
+    @staticmethod
+    def _card_credentials(agent: DbA2AAgent, url: str) -> Optional[Dict[str, str]]:
+        """Return the stored agent credential as headers when ``url`` shares the origin of the endpoint.
+
+        Args:
+            agent: Registered agent row.
+            url: Card URL about to be fetched.
+
+        Returns:
+            Credential headers, or ``None`` when the agent has none or ``url`` is another origin.
+        """
+        if agent.auth_type not in ("basic", "bearer", "authheaders") or not agent.auth_value:
+            return None
+        try:
+            card_url = TypeAdapter(AnyHttpUrl).validate_python(url)
+        except ValidationError:
+            return None
+        if not same_origin(card_url, agent.endpoint_url):
+            return None
+        return {str(key): str(value) for key, value in decode_auth(agent.auth_value).items()}
+
+    async def _fetch_refresh_card(self, agent: DbA2AAgent, latest: Optional[A2AAgentCard], payload: A2ACardRefreshRequest) -> A2AFetchCardResponse:
+        """Fetch the card from the first available URL: caller ``base_url``, stored ``source_url``, then the endpoint.
+
+        Args:
+            agent: Registered agent row.
+            latest: Current stored card, or ``None``.
+            payload: Caller request.
+
+        Returns:
+            The fetch result. The credential of the agent goes only to a URL on the endpoint origin.
+        """
+        if payload.base_url is not None:
+            request = A2AFetchCardRequest(base_url=payload.base_url, headers=payload.headers)
+            return await fetch_agent_card(str(request.base_url), None, request.headers)
+        if latest is not None:
+            fetched = await fetch_agent_card(latest.source_url, None, self._card_credentials(agent, latest.source_url), latest.etag)
+            if fetched.outcome != "no_card":
+                return fetched
+        origin = _origin_of(agent.endpoint_url)
+        if origin is None:
+            return A2AFetchCardResponse(found=False, outcome="no_card")
+        return await fetch_agent_card(origin, None, self._card_credentials(agent, origin))
+
+    @staticmethod
+    def _latest_card(db: Session, agent_id: str, kind: str = "public", status: str = "applied") -> Optional[A2AAgentCard]:
+        """Return the highest stored card version of one kind and status for an agent.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            kind: ``public`` or ``extended``.
+            status: ``applied`` for the current card, ``pending`` for the card waiting for a decision, or ``rejected``.
+
+        Returns:
+            The matching card row, or ``None``.
+        """
+        query = select(A2AAgentCard).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == kind, A2AAgentCard.status == status)
+        return db.execute(query.order_by(A2AAgentCard.version.desc()).limit(1)).scalar_one_or_none()
+
+    async def refresh_card(
+        self,
+        db: Session,
+        agent_id: str,
+        payload: A2ACardRefreshRequest,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+    ) -> A2ACardRefreshResponse:
+        """Re-fetch the Agent Card of a registered agent and hold a changed card as a pending version.
+
+        The caller must pass the ownership check first. The current card and the agent fields stay as they are
+        until a caller applies the pending version. A failed fetch leaves the stored cards unchanged.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            payload: Optional ``base_url`` and request-only ``headers``.
+            user_email: Requester email for visibility checks.
+            token_teams: Token team scope for visibility checks.
+
+        Returns:
+            Whether the card is unchanged, pending, or created, with the dotted paths that changed.
+        """
+        await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
+        return await self._refresh_card(db, agent_id, payload)
+
+    async def _refresh_card(self, db: Session, agent_id: str, payload: A2ACardRefreshRequest) -> A2ACardRefreshResponse:
+        """Fetch the card and record the result. The caller has checked access.
+
+        The database connection returns to the pool before the outbound fetch.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            payload: Optional ``base_url`` and request-only ``headers``.
+
+        Returns:
+            The refresh outcome.
+
+        Raises:
+            A2AAgentError: If no card could be fetched, or the stored card changed during the fetch.
+        """
+        row = db.execute(select(DbA2AAgent).where(DbA2AAgent.id == agent_id)).scalar_one()
+        agent = SimpleNamespace(endpoint_url=row.endpoint_url, auth_type=row.auth_type, auth_value=row.auth_value)
+        stored = self._latest_card(db, agent_id)
+        latest = SimpleNamespace(version=stored.version, source_url=stored.source_url, etag=stored.etag, card=stored.card) if stored is not None else None
+        db.commit()
+        db.close()
+
+        self._reserve_card_refresh(agent_id)
+        fetched = await self._fetch_refresh_card(agent, latest, payload)
+        if fetched.outcome == "auth_required":
+            raise A2AAgentError("The Agent Card requires credentials")
+        if fetched.outcome == "unreachable":
+            raise A2AAgentError("The Agent Card URL could not be reached")
+        if not fetched.found and fetched.outcome != "not_modified":
+            raise A2AAgentError("No A2A Agent Card was found")
+        if fetched.outcome == "not_modified" and latest is not None:
+            result = await fetch_stored_extended_card(latest.card, latest.source_url, self._card_credentials(agent, latest.source_url))
+            if result is not None:
+                apply_extended_result(fetched, result)
+        checked_url = fetched.source_url or (latest.source_url if latest is not None else "")
+        # A public card endpoint ignores credentials, so sending them proves nothing. Only an extended card request
+        # that the agent accepted shows that the stored credential is valid.
+        credential_checked = payload.base_url is None and bool(checked_url) and self._card_credentials(agent, checked_url) is not None and fetched.extended_outcome == "found"
+        result = self._record_card_check(db, agent_id, fetched, latest.version if latest is not None else None, credential_checked)
+        try:
+            cache = _get_registry_cache()
+            await cache.invalidate_agents()
+        except Exception as cache_error:  # pylint: disable=broad-except
+            logger.warning("Cache invalidation failed after Agent Card refresh for A2A agent %s: %s", agent_id, cache_error)
+        return result
+
+    async def sync_cards(self) -> int:
+        """Re-fetch the card of every enabled agent that has a stored card, for the scheduled re-sync.
+
+        Each agent uses its own session and the per-agent minimum interval of the on-demand route.
+        A failure on one agent does not stop the others. Changed cards become pending versions and are never applied.
+
+        Returns:
+            The number of agents whose check ran without error.
+        """
+        with fresh_db_session() as db:
+            agent_ids = list(db.execute(select(DbA2AAgent.id).where(DbA2AAgent.enabled.is_(True), DbA2AAgent.id.in_(select(A2AAgentCard.a2a_agent_id).where(A2AAgentCard.kind == "public")))).scalars())
+        checked = 0
+        for agent_id in agent_ids:
+            try:
+                with fresh_db_session() as db:
+                    await self._refresh_card(db, agent_id, A2ACardRefreshRequest())
+                checked += 1
+            except A2ACardRefreshThrottledError:
+                continue
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning("Scheduled Agent Card re-sync failed for A2A agent %s: %s", SecurityValidator.sanitize_log_message(agent_id), SecurityValidator.sanitize_log_message(str(exc)))
+        return checked
+
+    def _store_refreshed_extended_card(self, db: Session, agent_id: str, fetched: A2AFetchCardResponse, now: Any) -> None:
+        """Store a changed extended card as the next version, without committing.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            fetched: Fetch result. Only a ``found`` extended outcome stores a row.
+            now: Time of the check.
+        """
+        if fetched.extended_outcome != "found" or fetched.extended_card is None:
+            return
+        document = fetched.extended_raw_card if fetched.extended_raw_card is not None else fetched.extended_card
+        current = self._latest_card(db, agent_id, "extended")
+        if current is not None and same_json(current.card, document):
+            current.checked_at = now
+            return
+        top = db.execute(select(func.max(A2AAgentCard.version)).where(A2AAgentCard.a2a_agent_id == agent_id)).scalar() or 0
+        db.add(
+            A2AAgentCard(
+                a2a_agent_id=agent_id,
+                version=top + 1,
+                kind="extended",
+                card=document,
+                detected_version=fetched.detected_version,
+                source_url=fetched.source_url,
+                etag=fetched.extended_etag,
+                max_age=fetched.extended_max_age,
+                fetched_at=now,
+                checked_at=now,
+            )
+        )
+        db.flush()
+        self._prune_card_history(db, agent_id)
+
+    @staticmethod
+    def _prune_card_history(db: Session, agent_id: str) -> None:
+        """Delete the oldest superseded and rejected public cards and the oldest extended cards beyond the retention limit.
+
+        Each group keeps its newest ``a2a_card_retained_versions`` rows. Applied and pending public rows are never
+        deleted, and the newest row of each group stays, so version numbers are never reused and a rejected
+        card is still recognised when the remote serves it again.
+
+        Args:
+            db: Database session. The caller commits.
+            agent_id: Agent ID.
+        """
+        keep = settings.a2a_card_retained_versions
+        for kind, status in (("public", "superseded"), ("public", "rejected"), ("extended", "applied")):
+            stale = (
+                db.execute(
+                    select(A2AAgentCard.id).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == kind, A2AAgentCard.status == status).order_by(A2AAgentCard.version.desc()).offset(keep)
+                )
+                .scalars()
+                .all()
+            )
+            if stale:
+                db.execute(delete(A2AAgentCard).where(A2AAgentCard.id.in_(stale)))
+
+    def _add_public_card(self, db: Session, agent_id: str, fetched: A2AFetchCardResponse, document: Dict[str, Any], status: str, now: Any) -> A2AAgentCard:
+        """Add a public card row as the next version and flush it.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            fetched: Fetch result that carries the metadata.
+            document: Card document as fetched.
+            status: ``applied`` or ``pending``.
+            now: Time of the check.
+
+        Returns:
+            The new row.
+        """
+        top = db.execute(select(func.max(A2AAgentCard.version)).where(A2AAgentCard.a2a_agent_id == agent_id)).scalar() or 0
+        row = A2AAgentCard(
+            a2a_agent_id=agent_id,
+            version=top + 1,
+            kind="public",
+            status=status,
+            card=document,
+            detected_version=fetched.detected_version,
+            source_url=fetched.source_url,
+            etag=fetched.etag,
+            max_age=fetched.max_age,
+            fetched_at=now,
+            checked_at=now,
+        )
+        db.add(row)
+        db.flush()
+        return row
+
+    def _record_card_check(self, db: Session, agent_id: str, fetched: A2AFetchCardResponse, base_version: Optional[int] = None, credential_checked: bool = False) -> A2ACardRefreshResponse:
+        """Record the check of the remote card against the current, pending and rejected cards.
+
+        The first card is applied. A card that differs from the current one becomes the pending version and
+        replaces an older pending version. A card equal to the current one drops the pending version and clears the
+        drift flag. A card equal to a rejected one drops any other pending version, marks the agent drifted and creates no new pending version.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            fetched: Fetch result with outcome ``found`` or ``not_modified``.
+            base_version: Version of the current card when the fetch started, or ``None`` when none existed.
+            credential_checked: Whether the agent accepted the stored credential on the extended card request.
+
+        Returns:
+            The refresh outcome.
+
+        Raises:
+            A2AAgentError: If the write fails, or another refresh stored a card since the fetch started.
+        """
+        now = utc_now()
+        try:
+            agent = get_for_update(db, DbA2AAgent, agent_id)
+            latest = self._latest_card(db, agent_id)
+            if (latest.version if latest is not None else None) != base_version:
+                db.rollback()
+                raise A2AAgentError("The stored Agent Card changed during the refresh. Try again.")
+            if credential_checked and agent is not None:
+                agent.unverified = False
+            document = (fetched.raw_card if fetched.raw_card is not None else fetched.card) or {}
+            pending = self._latest_card(db, agent_id, status="pending")
+            if latest is not None and (fetched.outcome == "not_modified" or same_json(latest.card, document)):
+                if pending is not None:
+                    pending.status = "superseded"
+                    db.flush()
+                    self._prune_card_history(db, agent_id)
+                if agent is not None:
+                    agent.drifted = False
+                self._store_refreshed_extended_card(db, agent_id, fetched, now)
+                latest.checked_at = now
+                if fetched.outcome == "not_modified":
+                    if fetched.etag:
+                        latest.etag = fetched.etag
+                    if fetched.max_age is not None:
+                        latest.max_age = fetched.max_age
+                else:
+                    latest.source_url = fetched.source_url
+                    latest.etag = fetched.etag
+                    latest.max_age = fetched.max_age
+                db.commit()
+                return A2ACardRefreshResponse(status="unchanged", version=latest.version, source_url=latest.source_url, checked_at=now)
+            if latest is None:
+                created = self._add_public_card(db, agent_id, fetched, document, "applied", now)
+                self._store_refreshed_extended_card(db, agent_id, fetched, now)
+                db.commit()
+                return A2ACardRefreshResponse(status="created", version=created.version, changed_keys=changed_card_paths({}, document), source_url=fetched.source_url, checked_at=now)
+            changed = changed_card_paths(latest.card, document)
+            drifted = bool(agent.drifted) if agent is not None else False
+            if pending is not None and same_json(pending.card, document):
+                pending.checked_at = now
+                db.commit()
+                return A2ACardRefreshResponse(
+                    status="pending", version=latest.version, pending_version=pending.version, changed_keys=changed, drifted=drifted, source_url=pending.source_url, checked_at=now
+                )
+            rejected = self._latest_card(db, agent_id, status="rejected")
+            if rejected is not None and rejected.version > latest.version and same_json(rejected.card, document):
+                rejected.checked_at = now
+                if pending is not None:
+                    pending.status = "superseded"
+                if agent is not None:
+                    agent.drifted = True
+                db.commit()
+                return A2ACardRefreshResponse(status="unchanged", version=latest.version, drifted=True, source_url=latest.source_url, checked_at=now)
+            if pending is not None:
+                pending.status = "superseded"
+            created = self._add_public_card(db, agent_id, fetched, document, "pending", now)
+            self._store_refreshed_extended_card(db, agent_id, fetched, now)
+            self._prune_card_history(db, agent_id)
+            db.commit()
+            return A2ACardRefreshResponse(
+                status="pending", version=latest.version, pending_version=created.version, changed_keys=changed, drifted=drifted, source_url=fetched.source_url, checked_at=now
+            )
+        except A2AAgentError:
+            raise
+        except IntegrityError as exc:
+            db.rollback()
+            raise A2AAgentError("The stored Agent Card changed during the refresh. Try again.") from exc
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Failed to store refreshed Agent Card for A2A agent %s", agent_id, exc_info=True)
+            raise A2AAgentError("Failed to store the Agent Card") from exc
+
+    async def get_pending_card(self, db: Session, agent_id: str, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> Optional[A2APendingCardRead]:
+        """Return the pending card beside the current card.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            user_email: Requester email for visibility checks.
+            token_teams: Token team scope for visibility checks.
+
+        Returns:
+            The pending and current cards with the paths that differ, or ``None`` when no card is pending.
+        """
+        await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
+        pending = self._latest_card(db, agent_id, status="pending")
+        if pending is None:
+            return None
+        current = self._latest_card(db, agent_id)
+        return A2APendingCardRead(
+            current=A2AStoredCardRead.model_validate(current) if current is not None else None,
+            pending=A2AStoredCardRead.model_validate(pending),
+            changed_keys=changed_card_paths(current.card if current is not None else {}, pending.card),
+        )
+
+    async def list_card_versions(self, db: Session, agent_id: str, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> List[A2ACardVersionRead]:
+        """List the applied versions of the public card, newest first.
+
+        Pending and rejected versions are not listed. Their readers need ``a2a.update``.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            user_email: Requester email for visibility checks.
+            token_teams: Token team scope for visibility checks.
+
+        Returns:
+            One summary per applied version.
+        """
+        await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
+        query = select(A2AAgentCard).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == "public", A2AAgentCard.status == "applied")
+        return [A2ACardVersionRead.model_validate(row) for row in db.execute(query.order_by(A2AAgentCard.version.desc())).scalars()]
+
+    def _card_agent_fields(self, card: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+        """Map a stored card onto the agent fields the gateway calls the agent with.
+
+        Args:
+            card: Stored card document.
+
+        Returns:
+            ``(fields, warnings)``. ``fields`` holds ``endpoint_url``, ``protocol_version``, ``capabilities`` and, when valid, ``skills``.
+
+        Raises:
+            A2AAgentError: If the card has no callable interface.
+        """
+        normalized = normalize_card(card)[0]
+        try:
+            suggested, suggestion_warnings = suggest_agent_fields(normalized)
+        except (IndexError, KeyError, TypeError) as exc:
+            raise A2AAgentError("The pending Agent Card declares no callable interface") from exc
+        fields: Dict[str, Any] = {key: suggested[key] for key in ("endpoint_url", "protocol_version", "capabilities") if key in suggested}
+        warnings = list(suggestion_warnings)
+        try:
+            fields["skills"] = dump_agent_skills([A2AAgentSkill.model_validate(skill) for skill in normalized.get("skills") or []])
+        except ValidationError:
+            warnings.append("The card skills do not match the skill format. The agent skills are unchanged.")
+        return fields, warnings
+
+    def _pending_for_decision(self, db: Session, agent_id: str, version: int) -> Tuple[DbA2AAgent, A2AAgentCard]:
+        """Lock the agent row and return it with the pending card the caller reviewed.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            version: Pending version the caller reviewed.
+
+        Returns:
+            ``(agent, pending)``.
+
+        Raises:
+            A2ACardNotFoundError: If no card is pending.
+            A2ACardConflictError: If the pending card has another version.
+        """
+        agent = get_for_update(db, DbA2AAgent, agent_id)
+        pending = self._latest_card(db, agent_id, status="pending")
+        if agent is None or pending is None:
+            db.rollback()
+            raise A2ACardNotFoundError("No Agent Card is pending for this agent")
+        if pending.version != version:
+            db.rollback()
+            raise A2ACardConflictError(f"The pending Agent Card is version {pending.version}, not {version}")
+        return agent, pending
+
+    async def apply_pending_card(self, db: Session, agent_id: str, version: int, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> A2ACardDecisionResponse:
+        """Apply the pending card: make it current and update the agent fields the gateway calls the agent with.
+
+        An endpoint on another origin is refused when the agent holds credentials, so a changed card cannot send them elsewhere.
+        The agent name, auth type and credentials are never changed. A UAID agent keeps the endpoint allowlist check. The linked tool follows the agent.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            version: Pending version the caller reviewed.
+            user_email: Requester email for visibility checks.
+            token_teams: Token team scope for visibility checks.
+
+        Returns:
+            The decision with the changed agent fields.
+
+        Raises:
+            A2ACardNotFoundError: If no card is pending.
+            A2ACardConflictError: If the pending card has another version.
+            A2ACardWriteError: If the database write fails.
+            A2AAgentError: If the card endpoint is not allowed.
+        """
+        await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
+        agent, pending = self._pending_for_decision(db, agent_id, version)
+        try:
+            fields, warnings = self._card_agent_fields(pending.card)
+            endpoint = fields.get("endpoint_url")
+            if endpoint is not None and endpoint != agent.endpoint_url:
+                try:
+                    SecurityValidator.validate_url(endpoint, "Agent endpoint URL")
+                    new_origin = TypeAdapter(AnyHttpUrl).validate_python(endpoint)
+                except (ValueError, ValidationError) as exc:
+                    raise A2AAgentError("The pending Agent Card declares an endpoint URL that is not allowed") from exc
+                if agent.auth_type and not same_origin(new_origin, agent.endpoint_url):
+                    raise A2AAgentError("The pending Agent Card moves the endpoint to another origin. Update the agent endpoint directly")
+                if agent.uaid:
+                    try:
+                        _validate_uaid_endpoint_domain(endpoint, operation_context="Agent Card apply")
+                    except ValueError as exc:
+                        raise A2AAgentError(f"The pending Agent Card endpoint is not allowed for this UAID agent: {exc}") from exc
+            applied = [name for name, value in fields.items() if (getattr(agent, name) or ([] if name == "skills" else None)) != value]
+            for name in applied:
+                setattr(agent, name, fields[name])
+            pending.status = "applied"
+            agent.drifted = False
+            if applied:
+                agent.version += 1
+                agent.modified_by = user_email
+                agent.modified_via = "a2a_card_apply"
+            db.commit()
+        except A2AAgentError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Failed to apply the pending Agent Card of A2A agent %s", agent_id, exc_info=True)
+            raise A2ACardWriteError("Failed to apply the Agent Card") from exc
+        if applied:
+            await self._sync_tool_after_card_apply(db, agent, user_email, token_teams)
+            cache = _get_registry_cache()
+            await cache.invalidate_agents()
+            _schedule_a2a_invalidation(agent.name)
+        return A2ACardDecisionResponse(status="applied", version=pending.version, drifted=False, applied_fields=sorted(applied), warnings=warnings)
+
+    @staticmethod
+    async def _sync_tool_after_card_apply(db: Session, agent: DbA2AAgent, user_email: Optional[str], token_teams: Optional[List[str]] = None) -> None:
+        """Update the linked tool after a card apply, or create it when the agent has none. A failure is logged.
+
+        Args:
+            db: Database session.
+            agent: The updated agent.
+            user_email: User who applied the card.
+            token_teams: Caller team scope.
+        """
+        try:
+            # First-Party
+            from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+            await tool_service.update_tool_from_a2a_agent(db=db, agent=agent, modified_by=user_email, modified_via="a2a_card_apply", token_teams=token_teams, user_email=user_email)
+        except Exception as tool_err:  # pylint: disable=broad-except
+            logger.warning("Failed to sync tool for A2A agent %s after an Agent Card apply: %s. The tool may be out of sync.", agent.id, tool_err)
+
+    async def reject_pending_card(self, db: Session, agent_id: str, version: int, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> A2ACardDecisionResponse:
+        """Reject the pending card: keep the current card and mark the agent as drifted.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            version: Pending version the caller reviewed.
+            user_email: Requester email for visibility checks.
+            token_teams: Token team scope for visibility checks.
+
+        Returns:
+            The decision.
+
+        Raises:
+            A2ACardNotFoundError: If no card is pending.
+            A2ACardConflictError: If the pending card has another version.
+            A2ACardWriteError: If the database write fails.
+        """
+        await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
+        agent, pending = self._pending_for_decision(db, agent_id, version)
+        try:
+            pending.status = "rejected"
+            agent.drifted = True
+            db.flush()
+            self._prune_card_history(db, agent_id)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Failed to reject the pending Agent Card of A2A agent %s", agent_id, exc_info=True)
+            raise A2ACardWriteError("Failed to reject the Agent Card") from exc
+        return A2ACardDecisionResponse(status="rejected", version=pending.version, drifted=True)
+
     async def get_stored_card(
         self,
         db: Session,
@@ -1315,8 +2111,9 @@ class A2AAgentService(BaseService):
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         kind: str = "public",
+        version: Optional[int] = None,
     ) -> Optional[A2AStoredCardRead]:
-        """Return the current stored Agent Card of a visible agent.
+        """Return the current stored Agent Card of a visible agent, or one earlier applied version.
 
         Args:
             db: Database session.
@@ -1324,12 +2121,16 @@ class A2AAgentService(BaseService):
             user_email: Requester email for visibility checks.
             token_teams: Token team scope for visibility checks.
             kind: ``public`` for the card read without credentials, ``extended`` for the authenticated extended card.
+            version: Applied version to read instead of the current one.
 
         Returns:
-            The highest stored card version of that kind, or ``None`` when the agent has none.
+            The highest applied card version of that kind, the requested version, or ``None`` when there is none.
         """
         await self.get_agent(db, agent_id, user_email=user_email, token_teams=token_teams)
-        row = db.execute(select(A2AAgentCard).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == kind).order_by(A2AAgentCard.version.desc()).limit(1)).scalar_one_or_none()
+        query = select(A2AAgentCard).where(A2AAgentCard.a2a_agent_id == agent_id, A2AAgentCard.kind == kind, A2AAgentCard.status == "applied")
+        if version is not None:
+            query = query.where(A2AAgentCard.version == version)
+        row = db.execute(query.order_by(A2AAgentCard.version.desc()).limit(1)).scalar_one_or_none()
         return A2AStoredCardRead.model_validate(row) if row else None
 
     async def list_agents(
@@ -1447,12 +2248,17 @@ class A2AAgentService(BaseService):
         )
 
         next_cursor = None
+        a2a_agents_db: List[DbA2AAgent]
         # Extract servers based on pagination type
         if page is not None:
             # Page-based: pag_result is a dict
-            a2a_agents_db = pag_result["data"]
+            if not isinstance(pag_result, dict):
+                raise TypeError("Page-based pagination must return a dict")
+            a2a_agents_db = list(pag_result["data"])
         else:
             # Cursor-based: pag_result is a tuple
+            if not isinstance(pag_result, tuple):
+                raise TypeError("Cursor pagination must return a tuple")
             a2a_agents_db, next_cursor = pag_result
 
         # Fetch team names for the agents (common for both pagination types)
@@ -1462,6 +2268,8 @@ class A2AAgentService(BaseService):
             teams = db.execute(select(EmailTeam.id, EmailTeam.name).where(EmailTeam.id.in_(team_ids_set), EmailTeam.is_active.is_(True))).all()
             team_map = {team.id: team.name for team in teams}
 
+        card_version_map = self.batch_get_card_versions(db, [s.id for s in a2a_agents_db])
+
         db.commit()  # Release transaction to avoid idle-in-transaction
 
         # Convert to A2AAgentRead (common for both pagination types)
@@ -1469,7 +2277,7 @@ class A2AAgentService(BaseService):
         for s in a2a_agents_db:
             try:
                 s.team = team_map.get(s.team_id) if s.team_id else None
-                result.append(self.convert_agent_to_read(s, include_metrics=False, db=db, team_map=team_map))
+                result.append(self.convert_agent_to_read(s, include_metrics=False, db=db, team_map=team_map, card_version_map=card_version_map))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert A2A agent %s (%s): %s", getattr(s, "id", "unknown"), getattr(s, "name", "unknown"), e)
                 # Continue with remaining agents instead of failing completely
@@ -1585,6 +2393,7 @@ class A2AAgentService(BaseService):
         # Batch fetch team names to avoid N+1 queries
         team_ids = list({a.team_id for a in agents if a.team_id})
         team_map = self._batch_get_team_names(db, team_ids)
+        card_version_map = self.batch_get_card_versions(db, [a.id for a in agents])
 
         db.commit()  # Release transaction to avoid idle-in-transaction
 
@@ -1592,7 +2401,7 @@ class A2AAgentService(BaseService):
         result = []
         for agent in agents:
             try:
-                result.append(self.convert_agent_to_read(agent, include_metrics=False, db=db, team_map=team_map))
+                result.append(self.convert_agent_to_read(agent, include_metrics=False, db=db, team_map=team_map, card_version_map=card_version_map))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert A2A agent %s (%s): %s", getattr(agent, "id", "unknown"), getattr(agent, "name", "unknown"), e)
                 # Continue with remaining agents instead of failing completely
@@ -1915,6 +2724,7 @@ class A2AAgentService(BaseService):
         modified_via: Optional[str] = None,
         modified_user_agent: Optional[str] = None,
         user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
     ) -> A2AAgentRead:
         """Update an existing A2A agent.
 
@@ -1927,14 +2737,16 @@ class A2AAgentService(BaseService):
             modified_via: Modification method.
             modified_user_agent: User agent of modification request.
             user_email: Email of user performing update (for ownership check).
+            token_teams: Teams from the caller's token. None means no token narrowing.
 
         Returns:
             Updated agent data.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found.
-            PermissionError: If user doesn't own the agent.
+            PermissionError: If user doesn't own the agent or the agent is outside the token's team scope.
             A2AAgentNameConflictError: If name conflicts with another agent.
+            A2AAgentToolSyncError: If the update is saved but the gateway cannot create the tool of an agent that has none.
             A2AAgentError: For other errors during update.
             IntegrityError: If a database integrity error occurs.
             ValueError: If query_param auth is disabled or host not in allowlist.
@@ -1945,6 +2757,8 @@ class A2AAgentService(BaseService):
 
             if not agent:
                 raise A2AAgentNotFoundError(f"A2A Agent not found with ID: {agent_id}")
+
+            await self._enforce_token_team_scope(db, agent, user_email, token_teams)
 
             # Check ownership if user_email provided
             if user_email:
@@ -1979,6 +2793,7 @@ class A2AAgentService(BaseService):
 
             # Track original auth_type and endpoint_url before updates
             original_auth_type = agent.auth_type
+            original_auth_value = agent.auth_value
             original_endpoint_url = agent.endpoint_url
 
             for field, value in update_data.items():
@@ -2215,6 +3030,12 @@ class A2AAgentService(BaseService):
                 except Exception as uaid_error:
                     logger.warning("Failed to generate UAID for agent %s: %s. Continuing without UAID.", agent.name, uaid_error)
 
+            credential_stored = agent.auth_type in _CARD_CREDENTIAL_AUTH_TYPES and bool(agent.auth_value)
+            if not credential_stored:
+                agent.unverified = False
+            elif agent.auth_type != original_auth_type or _credential_changed(agent.auth_value, original_auth_value):
+                agent.unverified = True
+
             # Update metadata
             if modified_by:
                 agent.modified_by = modified_by
@@ -2241,23 +3062,19 @@ class A2AAgentService(BaseService):
 
             _schedule_a2a_invalidation(agent.name)
 
-            # Update the associated tool if it exists
-            # Wrap in try/except to handle tool sync failures gracefully - the agent
-            # update is the primary operation and should succeed even if tool sync fails
-            try:
-                # First-Party
-                from mcpgateway.services.tool_service import tool_service
-
-                await tool_service.update_tool_from_a2a_agent(
-                    db=db,
-                    agent=agent,
-                    modified_by=modified_by,
-                    modified_from_ip=modified_from_ip,
-                    modified_via=modified_via,
-                    modified_user_agent=modified_user_agent,
-                )
-            except Exception as tool_err:
-                logger.warning("Failed to sync tool for A2A agent %s: %s. Agent update succeeded but tool may be out of sync.", agent.id, tool_err)
+            # Sync the associated tool, or create it when the agent has none. The agent update is
+            # the primary operation, so a failure to sync an existing tool is only logged. A failure
+            # to create a missing tool reaches the caller, because the agent is unusable without it.
+            await self._sync_tool_after_update(
+                db,
+                agent,
+                modified_by=modified_by,
+                modified_from_ip=modified_from_ip,
+                modified_via=modified_via,
+                modified_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
 
             logger.info("Updated A2A agent: %s (ID: %s)", agent.name, agent.id)
             return self.convert_agent_to_read(agent, db=db)
@@ -2270,6 +3087,9 @@ class A2AAgentService(BaseService):
         except A2AAgentNotFoundError as nf:
             db.rollback()
             raise nf
+        except A2AAgentToolSyncError:
+            db.rollback()
+            raise
         except IntegrityError as ie:
             db.rollback()
             logger.error("IntegrityErrors in group: %s", ie)
@@ -2278,22 +3098,31 @@ class A2AAgentService(BaseService):
             db.rollback()
             raise A2AAgentError(f"Failed to update A2A agent: {unexpected_error_detail(e)}")
 
-    async def set_agent_state(self, db: Session, agent_id: str, activate: bool, reachable: Optional[bool] = None, user_email: Optional[str] = None) -> A2AAgentRead:
+    async def set_agent_state(
+        self,
+        db: Session,
+        agent_id: str,
+        activate: bool,
+        reachable: Optional[bool] = None,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+    ) -> A2AAgentRead:
         """Set the activation status of an A2A agent.
 
         Args:
             db: Database session.
             agent_id: Agent ID.
             activate: True to activate, False to deactivate.
-            reachable: Optional reachability status.
+            reachable: Reachability to record on activation, with ``last_seen`` set to now. Ignored on deactivation, which clears ``reachable`` and ``last_seen``.
             user_email: Optional[str] The email of the user to check if the user has permission to modify.
+            token_teams: Teams from the caller's token. None means no token narrowing.
 
         Returns:
             Updated agent data.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found.
-            PermissionError: If user doesn't own the agent.
+            PermissionError: If user doesn't own the agent or the agent is outside the token's team scope.
         """
         with create_span(
             "a2a.state_change",
@@ -2310,6 +3139,8 @@ class A2AAgentService(BaseService):
                 if not agent:
                     raise A2AAgentNotFoundError(f"A2A Agent not found with ID: {agent_id}")
 
+                await self._enforce_token_team_scope(db, agent, user_email, token_teams)
+
                 if user_email:
                     # First-Party
                     from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
@@ -2319,8 +3150,11 @@ class A2AAgentService(BaseService):
                         raise PermissionError("Only the owner can activate the Agent" if activate else "Only the owner can deactivate the Agent")
 
                 agent.enabled = activate
-                if reachable is not None:
-                    agent.reachable = reachable
+                if not activate:
+                    agent.reachable = None
+                    agent.last_seen = None
+                else:
+                    apply_observation(agent, reachable)
 
                 db.commit()
                 db.refresh(agent)
@@ -2337,10 +3171,11 @@ class A2AAgentService(BaseService):
                 # failures propagate so the caller knows the operation was incomplete.
                 if agent.tool_id:
                     now = datetime.now(timezone.utc)
+                    expected_agent_reference = json.dumps(agent.id)
                     # A tool the validation policy refused stays disabled.
                     tool_result = db.execute(
                         update(DbTool)
-                        .where(DbTool.id == agent.tool_id)
+                        .where(DbTool.id == agent.tool_id, DbTool.integration_type == "A2A", cast(DbTool.annotations["a2a_agent_id"], String) == expected_agent_reference)
                         .where(DbTool.enabled != activate)
                         .values(enabled=case((DbTool.validation_refusal.is_(None), activate), else_=False), updated_at=now)
                     )
@@ -2385,7 +3220,55 @@ class A2AAgentService(BaseService):
                 set_span_error(span, exc)
                 raise
 
-    async def delete_agent(self, db: Session, agent_id: str, user_email: Optional[str] = None, purge_metrics: bool = False) -> None:
+    @staticmethod
+    async def _sync_tool_after_update(
+        db: Session,
+        agent: DbA2AAgent,
+        modified_by: Optional[str],
+        modified_from_ip: Optional[str],
+        modified_via: Optional[str],
+        modified_user_agent: Optional[str],
+        token_teams: Optional[List[str]],
+        user_email: Optional[str],
+    ) -> None:
+        """Sync the tool of an updated agent, or create the tool the agent lacks.
+
+        Args:
+            db: Database session.
+            agent: The updated and committed agent.
+            modified_by: Username who modified the agent.
+            modified_from_ip: IP address of the modifier.
+            modified_via: Modification method.
+            modified_user_agent: User agent of the modification request.
+            token_teams: Caller team scope.
+            user_email: Authenticated requester.
+
+        Raises:
+            A2AAgentToolSyncError: If the gateway cannot create the tool of an agent that had none.
+        """
+        agent_id, agent_name = str(agent.id), agent.name
+        tool_id = getattr(agent, "tool_id", None)
+        had_tool = bool(tool_id and db.get(DbTool, tool_id))
+        try:
+            # First-Party
+            from mcpgateway.services.tool_service import tool_service  # pylint: disable=import-outside-toplevel
+
+            await tool_service.update_tool_from_a2a_agent(
+                db=db,
+                agent=agent,
+                modified_by=modified_by,
+                modified_from_ip=modified_from_ip,
+                modified_via=modified_via,
+                modified_user_agent=modified_user_agent,
+                token_teams=token_teams,
+                user_email=user_email,
+            )
+        except Exception as tool_err:  # pylint: disable=broad-except
+            logger.warning("Failed to sync tool for A2A agent %s: %s. Agent update succeeded but tool may be out of sync.", agent_id, tool_err)
+            if not had_tool:
+                raise A2AAgentToolSyncError(f"Agent '{agent_name}' was updated, but the gateway could not create its tool. Change the agent name or contact an administrator.") from tool_err
+
+    async def delete_agent(self, db: Session, agent_id: str, user_email: Optional[str] = None, purge_metrics: bool = False, token_teams: Optional[List[str]] = None) -> None:
         """Delete an A2A agent.
 
         Args:
@@ -2393,10 +3276,11 @@ class A2AAgentService(BaseService):
             agent_id: Agent ID.
             user_email: Email of user performing delete (for ownership check).
             purge_metrics: If True, delete raw + rollup metrics for this agent.
+            token_teams: Teams from the caller's token. None means no token narrowing.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found.
-            PermissionError: If user doesn't own the agent.
+            PermissionError: If user doesn't own the agent or the agent is outside the token's team scope.
         """
         with create_span(
             "a2a.delete",
@@ -2412,6 +3296,8 @@ class A2AAgentService(BaseService):
 
                 if not agent:
                     raise A2AAgentNotFoundError(f"A2A Agent not found with ID: {agent_id}")
+
+                await self._enforce_token_team_scope(db, agent, user_email, token_teams)
 
                 # Check ownership if user_email provided
                 if user_email:
@@ -2437,19 +3323,7 @@ class A2AAgentService(BaseService):
                 db.delete(agent)
                 db.commit()
 
-                # Invalidate caches since agent count changed
-                a2a_stats_cache.invalidate()
-                cache = _get_registry_cache()
-                await cache.invalidate_agents()
-                await get_service_token_cache().invalidate(agent_id, A2A_OAUTH_TOKEN_PURPOSE)
-                forget_a2a_oauth_failures(agent_id)
-                # Also invalidate tags cache since agent tags may have changed
-                # First-Party
-                from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
-
-                await admin_stats_cache.invalidate_tags()
-
-                _schedule_a2a_invalidation(agent_name)
+                await self._invalidate_after_agent_removal(agent_id, agent_name)
 
                 logger.info("Deleted A2A agent: %s (ID: %s)", agent_name, agent_id)
 
@@ -2495,7 +3369,12 @@ class A2AAgentService(BaseService):
         if not request_headers or not agent_passthrough_headers:
             return {}, {}
 
+        # First-Party
+        from mcpgateway.utils.verify_credentials import _resolve_auth_header_name  # pylint: disable=import-outside-toplevel
+
+        auth_header = _resolve_auth_header_name(settings).lower()
         whitelist_lower = {h.lower() for h in agent_passthrough_headers}
+        whitelist_lower.discard(auth_header)
         whitelisted_headers = {k: v for k, v in request_headers.items() if k in whitelist_lower}
 
         # Plugin hooks ALWAYS get sanitized headers (no sensitive headers ever)
@@ -2851,6 +3730,8 @@ class A2AAgentService(BaseService):
         start_time = datetime.now(timezone.utc)
         success = False
         error_message = None
+        reachable_observation: Optional[bool] = None
+        observed_at: Optional[datetime] = None
         response = None
 
         # ═══════════════════════════════════════════════════════════════════════════
@@ -2898,10 +3779,10 @@ class A2AAgentService(BaseService):
         )
 
         # First-Party
-        from mcpgateway.plugins.gateway_plugin_manager import make_context_id  # pylint: disable=import-outside-toplevel
+        from mcpgateway.plugins.gateway_plugin_manager import make_agent_context_id, make_context_id  # pylint: disable=import-outside-toplevel
         from mcpgateway.schemas import A2A_AGENT_METADATA, PydanticA2AAgent  # pylint: disable=import-outside-toplevel
 
-        agent_context_id = make_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id
+        agent_context_id = make_agent_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id
         plugin_manager = await self._get_plugin_manager(agent_context_id)
         context_table: Dict[str, Any] = {}
         plugin_returned_headers: Optional[Dict[str, str]] = None
@@ -2909,7 +3790,7 @@ class A2AAgentService(BaseService):
         # Build GlobalContext for plugin hooks
         global_context = GlobalContext(
             request_id=correlation_id or "",
-            server_id=agent_context_id if agent_team_id else agent_id,
+            server_id=make_context_id(str(agent_team_id), agent_name) if agent_team_id else agent_id,
             tenant_id=agent_team_id if agent_team_id and isinstance(agent_team_id, str) else None,
             user=user_email,
         )
@@ -3060,8 +3941,15 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError(error_message) from validation_error
 
                 # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-                async with get_isolated_http_client(follow_redirects=False) as client:
-                    http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                try:
+                    async with get_isolated_http_client(follow_redirects=False) as client:
+                        http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                except Exception as post_error:
+                    reachable_observation = observation_for(post_error)
+                    observed_at = datetime.now(timezone.utc)
+                    raise
+                reachable_observation = observation_for()
+                observed_at = datetime.now(timezone.utc)
                 status_code = http_response.status_code
                 response_json = http_response.json() if status_code == 200 else None
                 response_text = http_response.text
@@ -3070,7 +3958,7 @@ class A2AAgentService(BaseService):
 
                 if status_code == 200:
                     response = response_json if response_json is not None else {"response": response_text}
-                    jsonrpc_error = _jsonrpc_error_message(response)
+                    jsonrpc_error = jsonrpc_error_message(response)
                     if jsonrpc_error is not None:
                         success = False
                         error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
@@ -3228,6 +4116,7 @@ class A2AAgentService(BaseService):
                         db_agent = get_for_update(ts_db, DbA2AAgent, agent_id)
                         if db_agent and getattr(db_agent, "enabled", False):
                             db_agent.last_interaction = end_time
+                            apply_observation(db_agent, reachable_observation, observed_at)
                             ts_db.commit()
                 except Exception as ts_error:
                     logger.warning("Failed to update last_interaction for '%s': %s", agent_name, ts_error)
@@ -3480,12 +4369,13 @@ class A2AAgentService(BaseService):
             # connections by origin and ignores sni_hostname, so a pinned IP shared with another hostname
             # would reuse a connection whose certificate was verified for that other name.
             async with get_isolated_http_client(follow_redirects=False) as client:
-                http_response = await client.post(
-                    pinned_target.pin(url),
+                http_response = await pinned_target.connect_async(
+                    client,
+                    "POST",
+                    url,
                     json=request_data,
-                    headers=pinned_target.apply_headers(headers),
+                    headers=headers,
                     timeout=30.0,
-                    extensions=pinned_target.extensions,
                 )
             call_duration_ms = (datetime.now(timezone.utc) - call_start_time).total_seconds() * 1000
 
@@ -3851,7 +4741,14 @@ class A2AAgentService(BaseService):
             agent.auth_value = encode_auth(agent.auth_value)
         return agent
 
-    def convert_agent_to_read(self, db_agent: DbA2AAgent, include_metrics: bool = False, db: Optional[Session] = None, team_map: Optional[Dict[str, str]] = None) -> A2AAgentRead:
+    def convert_agent_to_read(
+        self,
+        db_agent: DbA2AAgent,
+        include_metrics: bool = False,
+        db: Optional[Session] = None,
+        team_map: Optional[Dict[str, str]] = None,
+        card_version_map: Optional[Dict[str, int]] = None,
+    ) -> A2AAgentRead:
         """Convert database model to schema.
 
         Args:
@@ -3859,9 +4756,12 @@ class A2AAgentService(BaseService):
             include_metrics (bool): Whether to include metrics in the result. Defaults to False.
                 Set to False for list operations to avoid N+1 query issues.
             db (Optional[Session]): Database session. Only required if team name is not pre-populated
-                on the db_agent object and team_map is not provided.
+                on the db_agent object and team_map is not provided, and card_version_map is not provided.
             team_map (Optional[Dict[str, str]]): Pre-fetched team_id -> team_name mapping.
                 If provided, avoids N+1 queries for team name lookups in list operations.
+            card_version_map (Optional[Dict[str, int]]): Pre-fetched agent_id -> highest stored
+                card version mapping. If provided, avoids N+1 queries for card versions in list
+                operations. A missing key means the agent has no stored card.
 
         Returns:
             A2AAgentRead: Agent read schema.
@@ -3916,12 +4816,22 @@ class A2AAgentService(BaseService):
             metrics = None
 
         # Build dict from ORM model
-        agent_data = {k: getattr(db_agent, k, None) for k in A2AAgentRead.model_fields.keys()}
-        agent_data["metrics"] = metrics
+        agent_data = {k: (metrics if k == "metrics" else getattr(db_agent, k, None)) for k in A2AAgentRead.model_fields.keys()}
         agent_data["skills"] = get_agent_skills(db_agent)
         agent_data["team"] = getattr(db_agent, "team", None)
         # Include auth_query_params for the _mask_query_param_auth validator
         agent_data["auth_query_params"] = getattr(db_agent, "auth_query_params", None)
+
+        if card_version_map is not None:
+            agent_data["card_version"] = card_version_map.get(db_agent.id)
+        elif db is not None:
+            agent_data["card_version"] = self.batch_get_card_versions(db, [db_agent.id]).get(db_agent.id)
+        else:
+            logger.warning(
+                "convert_agent_to_read omitted db and card_version_map; card_version is null and cannot be distinguished from an agent with no stored card (agent_id=%s)",
+                getattr(db_agent, "id", "unknown"),
+            )
+            agent_data["card_version"] = None
 
         # Validate using Pydantic model
         validated_agent = A2AAgentRead.model_validate(agent_data)
@@ -3936,12 +4846,24 @@ class A2AAgentService(BaseService):
         The wire format uses ``id`` (not ``task_id``), ``status.state``
         (not a top-level ``state``), and optional ``history``/``artifacts``.
         ``include_details=False`` omits ``history`` and ``artifacts``.
+        ``status.timestamp`` holds the state change time. ``metadata`` holds the
+        ``severity``, ``createdAt`` and, for a terminal task, ``completedAt``.
         """
         wire: Dict[str, Any] = {
             "id": task.task_id,
             "contextId": task.context_id,
             "status": {"state": task.state},
+            "metadata": {"severity": task_state_severity(task.state)},
         }
+        updated_at = getattr(task, "updated_at", None)
+        if isinstance(updated_at, datetime):
+            wire["status"]["timestamp"] = _utc_isoformat(updated_at)
+        created_at = getattr(task, "created_at", None)
+        if isinstance(created_at, datetime):
+            wire["metadata"]["createdAt"] = _utc_isoformat(created_at)
+        completed_at = getattr(task, "completed_at", None)
+        if isinstance(completed_at, datetime) and is_terminal_task_state(task.state):
+            wire["metadata"]["completedAt"] = _utc_isoformat(completed_at)
         if task.latest_message:
             wire["status"]["message"] = task.latest_message
         if task.last_error and task.state == "failed":

@@ -1,6 +1,6 @@
 # REST API population framework dependencies
 # These are already included in the project's dev dependencies
-faker>=40.54.0
-httpx>=0.28.1
-pyyaml>=6.0.3
+faker>=40.69.0
+httpx>=0.29.0
+pyyaml>=6.0.4
 rich>=15.0.0

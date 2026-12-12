@@ -42,14 +42,15 @@ def test_trusted_output_resolves_credentials_and_received_header_removal(output,
 
 
 def test_prepare_header_flows_with_flag_enabled(monkeypatch):
-    """Caller passthrough can include sensitive headers while plugin input remains sanitized."""
+    """Allow downstream authorization while keeping it out of plugin input."""
     from mcpgateway import config
     from mcpgateway.services.a2a_service import A2AAgentService
 
     monkeypatch.setattr(config.settings, "enable_sensitive_header_passthrough", True)
+    monkeypatch.setattr(config.settings, "auth_header_name", "X-Gateway-Auth")
 
     request_headers = {
-        "authorization": "Bearer token",  # Lowercase as it would be in reality
+        "authorization": "Bearer upstream-token",
         "x-custom-header": "value",
     }
     whitelist = ["Authorization", "X-Custom-Header"]
@@ -59,12 +60,10 @@ def test_prepare_header_flows_with_flag_enabled(monkeypatch):
         agent_passthrough_headers=whitelist,
     )
 
-    # Plugin headers never include sensitive
     assert "authorization" not in plugin_headers
     assert plugin_headers.get("x-custom-header") == "value"
 
-    # Downstream DOES include sensitive when flag enabled (line 1966)
-    assert downstream_headers.get("authorization") == "Bearer token"
+    assert downstream_headers.get("authorization") == "Bearer upstream-token"
     assert downstream_headers.get("x-custom-header") == "value"
 
 
