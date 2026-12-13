@@ -1404,6 +1404,7 @@ def test_upstream_request_context_is_a_noop_without_otel_baggage(monkeypatch):
         pytest.param({"type": "http", "path": "/health"}, True, True, id="health-probe"),
         pytest.param({"type": "http", "path": "/healthz"}, True, True, id="healthz-probe"),
         pytest.param({"type": "http", "path": "/ready"}, True, True, id="readiness-probe"),
+        pytest.param({"type": "http", "path": "/health/"}, True, True, id="probe-trailing-slash"),
         pytest.param({"type": "http", "path": "/health/security"}, True, False, id="not-a-probe"),
         pytest.param({"type": "http", "path": "/health"}, False, False, id="probe-gateway-tracing-off"),
         pytest.param({"type": "websocket", "path": "/rpc"}, True, False, id="websocket"),

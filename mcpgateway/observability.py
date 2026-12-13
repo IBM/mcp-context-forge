@@ -1319,8 +1319,9 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
 
     FastAPI native tracing calls this predicate as ``TelemetryConfig["exclude"]``. FastAPI skips
     its own server span when the predicate returns ``True``, so each request gets 1 server span.
-    Probe paths (``/health``, ``/healthz``, ``/ready``) also return ``True``: the gateway
-    middleware does not trace them either, so a probe produces no span at all.
+    Probe paths (``/health``, ``/healthz``, ``/ready``, with or without a trailing slash) also
+    return ``True``: the gateway middleware does not trace them either, so a probe produces no
+    span at all.
 
     Args:
         scope: ASGI connection scope.
@@ -1340,6 +1341,9 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
         ...     gateway_owns_request_span({"type": "http", "path": "/health"})
         True
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/health/"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
         ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
         False
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
@@ -1350,7 +1354,7 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
     if scope.get("type") != "http" or not otel_tracing_enabled():
         return False
     path = str(scope.get("path", "") or "")
-    if path in _UNTRACED_PROBE_PATHS:
+    if (path.rstrip("/") or "/") in _UNTRACED_PROBE_PATHS:
         return True
     return _should_trace_request_path(path)
 
