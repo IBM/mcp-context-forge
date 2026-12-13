@@ -26,7 +26,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [
     pytest.mark.e2e,
@@ -67,7 +67,7 @@ def _get(base_url: str, path: str, token: str | None) -> httpx.Response:
         return client.get(path)
 
 
-def test_gateway_models_requires_llm_read(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_gateway_models_requires_llm_read(isolated_gateway: GatewayFixture) -> None:
     """The gateway model list needs ``llm.read`` on both route aliases."""
     admin, _token, base_url, _key = isolated_gateway
 

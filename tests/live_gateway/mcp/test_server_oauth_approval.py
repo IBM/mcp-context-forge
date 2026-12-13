@@ -31,7 +31,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import isolated_gateway
+from tests.live_gateway.helpers import isolated_gateway as shared_gateway
 
 pytestmark = pytest.mark.e2e
 
@@ -140,7 +140,7 @@ def oauth_gateway(tmp_path):
         request = SimpleNamespace(
             param={"MCPGATEWAY_UI_ENABLED": "true", "MCP_REQUIRE_AUTH": "false", "SSL_CERT_FILE": issuer["ca_file"], "HTTPX_TRUST_ENV": "true", "ENVIRONMENT": "development", "SECURE_COOKIES": "false"}
         )
-        for gateway in isolated_gateway.__wrapped__(tmp_path, request):
+        for gateway in shared_gateway.isolated_gateway.__wrapped__(tmp_path, request):
             yield (*gateway, issuer, tmp_path / "gateway.db")
 
 

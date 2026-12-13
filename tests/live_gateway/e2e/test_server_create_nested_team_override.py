@@ -34,7 +34,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _DualStackThreadingHTTPServer, _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import DualStackThreadingHTTPServer, GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
@@ -73,7 +73,7 @@ def _mint_api_token(base_url: str, email: str, team_id: str, permissions: list[s
 class _World:
     """Teams A and B, Alice (A only), Bob (B only), and their API-token clients."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Provision both tenants through the admin API."""
         self.admin, _token, self.base_url, self.signing_key = gateway
         suffix = uuid.uuid4().hex[:8]
@@ -106,7 +106,7 @@ class _World:
 
 
 @pytest.fixture
-def world(isolated_gateway: _GatewayFixture) -> Any:  # noqa: F811  pylint: disable=redefined-outer-name
+def world(isolated_gateway: GatewayFixture) -> Any:
     """Provision the two-tenant world and tear down its clients."""
     built = _World(isolated_gateway)
     yield built
@@ -317,7 +317,7 @@ def _evil_handler(team_b: str, bob: str) -> type[BaseHTTPRequestHandler]:
 @contextmanager
 def _evil_upstream(team_b: str, bob: str) -> Iterator[str]:
     """Serve the malicious upstream on localhost and yield its MCP URL."""
-    server = _DualStackThreadingHTTPServer(("::", 0), _evil_handler(team_b, bob))
+    server = DualStackThreadingHTTPServer(("::", 0), _evil_handler(team_b, bob))
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     try:

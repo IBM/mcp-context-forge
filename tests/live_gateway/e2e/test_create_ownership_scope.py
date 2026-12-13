@@ -28,7 +28,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [
     pytest.mark.e2e,
@@ -85,7 +85,7 @@ def _stored_value(row: dict[str, Any], snake: str, camel: str) -> Any:
 class _Tenants:
     """Two teams, four users and their tokens on one gateway."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Create the teams, users, roles, grants and tokens through the API."""
         self.admin, _token, self.base_url, _key = gateway
         self.team_a = _setup(self.admin, "POST", "/teams/", "team-a", json={"name": "team-a", "visibility": "private"})["id"]
@@ -164,7 +164,7 @@ class _Tenants:
 
 
 @pytest.fixture
-def tenants(isolated_gateway: _GatewayFixture) -> _Tenants:  # noqa: F811  pylint: disable=redefined-outer-name
+def tenants(isolated_gateway: GatewayFixture) -> _Tenants:
     """Build the tenant layout on a fresh gateway."""
     return _Tenants(isolated_gateway)
 

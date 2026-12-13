@@ -17,7 +17,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 from tests.live_gateway.e2e.test_global_only_admin_permissions import _Actor, _api
 
 pytestmark = pytest.mark.e2e
@@ -95,7 +95,7 @@ class _BindingCase:
 
 
 @pytest.fixture(params=["tool", "a2a"])
-def binding_case(isolated_gateway: _GatewayFixture, request: pytest.FixtureRequest) -> _BindingCase:  # noqa: F811  pylint: disable=redefined-outer-name
+def binding_case(isolated_gateway: GatewayFixture, request: pytest.FixtureRequest) -> _BindingCase:
     """Create an actor, a visible team, and a foreign team through HTTP."""
     actor = _Actor(isolated_gateway)
     target = _api(actor.admin, "POST", "/teams/", json={"name": f"target-{uuid.uuid4().hex[:8]}", "visibility": "private"})["id"]
@@ -190,7 +190,7 @@ def test_target_team_and_global_management_grants(binding_case: _BindingCase, to
         case.upsert(client, case.foreign, expected=(403,))
 
 
-def test_tool_upsert_pruning_preserves_other_teams(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_tool_upsert_pruning_preserves_other_teams(isolated_gateway: GatewayFixture) -> None:
     """A shared reference cannot prune policies in another team."""
     actor = _Actor(isolated_gateway)
     target = _api(actor.admin, "POST", "/teams/", json={"name": f"prune-{uuid.uuid4().hex[:8]}", "visibility": "private"})["id"]
