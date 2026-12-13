@@ -3,7 +3,12 @@
 Copyright contributors to the MCP-CONTEXT-FORGE project
 SPDX-License-Identifier: Apache-2.0
 
-Collection-time gate for the live-gateway suites.
+Collection-time gate and shared fixtures for the live-gateway suites.
+
+``isolated_gateway`` (from ``helpers/isolated_gateway.py``) is registered here so
+every suite under ``tests/live_gateway/`` can use it without importing it from a
+sibling test module. A module that defines its own ``isolated_gateway`` still
+overrides it.
 
 Every suite under ``tests/live_gateway/`` self-skips when the gateway is
 unreachable, which is right for an opportunistic local run but means a target
@@ -26,6 +31,7 @@ from __future__ import annotations
 import pytest
 
 # Local
+from tests.live_gateway.helpers.isolated_gateway import isolated_gateway  # noqa: F401  pylint: disable=unused-import
 from tests.live_gateway.helpers.mcp_test_helpers import live_gateway_requirement_error
 
 

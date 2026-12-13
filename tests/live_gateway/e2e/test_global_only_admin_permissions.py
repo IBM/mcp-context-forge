@@ -26,7 +26,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
@@ -44,7 +44,7 @@ def _api(client: httpx.Client, method: str, path: str, *, expected: tuple[int, .
 class _Actor:
     """A non-admin team member, the admin client and the ``platform_admin`` role ID."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Create a shared team with one non-admin member."""
         self.admin, _token, self.base_url, self.key = gateway
         self.team_id = _api(self.admin, "POST", "/teams/", json={"name": f"global-only-{uuid.uuid4().hex[:8]}", "visibility": "private"})["id"]
@@ -72,7 +72,7 @@ class _Actor:
         return httpx.Client(base_url=self.base_url, headers=make_auth_headers(token), timeout=30, trust_env=False)
 
 
-def test_team_scoped_user_management_cannot_assign_global_role(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scoped_user_management_cannot_assign_global_role(isolated_gateway: GatewayFixture) -> None:
     """A team-scoped ``admin.user_management`` grant cannot assign a global role."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.user_management"], scope="team")
@@ -82,7 +82,7 @@ def test_team_scoped_user_management_cannot_assign_global_role(isolated_gateway:
     assert all(role["role_id"] != actor.platform_admin_role_id for role in assigned)
 
 
-def test_team_scoped_user_management_cannot_set_is_admin(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scoped_user_management_cannot_set_is_admin(isolated_gateway: GatewayFixture) -> None:
     """A team-scoped ``admin.user_management`` grant cannot set ``is_admin`` on a user."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.user_management"], scope="team")
@@ -91,7 +91,7 @@ def test_team_scoped_user_management_cannot_set_is_admin(isolated_gateway: _Gate
     assert _api(actor.admin, "GET", f"/auth/email/admin/users/{actor.email}")["is_admin"] is False
 
 
-def test_team_scoped_security_audit_cannot_read_other_users_permissions(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scoped_security_audit_cannot_read_other_users_permissions(isolated_gateway: GatewayFixture) -> None:
     """A team-scoped ``admin.security_audit`` grant cannot read another user's permissions."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.security_audit"], scope="team")
@@ -99,7 +99,7 @@ def test_team_scoped_security_audit_cannot_read_other_users_permissions(isolated
         _api(client, "GET", f"/rbac/permissions/user/{_ADMIN_EMAIL}", expected=(403,))
 
 
-def test_global_user_management_grant_still_works(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_global_user_management_grant_still_works(isolated_gateway: GatewayFixture) -> None:
     """A global ``admin.user_management`` grant keeps access to user administration."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.user_management"], scope="global")
@@ -108,7 +108,7 @@ def test_global_user_management_grant_still_works(isolated_gateway: _GatewayFixt
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"MCPGATEWAY_UI_ENABLED": "true"}], indirect=True)
-def test_scoped_admin_tokens_cannot_read_platform_data(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_scoped_admin_tokens_cannot_read_platform_data(isolated_gateway: GatewayFixture) -> None:
     """Scoped tokens deny platform reads while unrestricted tokens retain access."""
     admin, _token, base_url, key = isolated_gateway
     team = _api(admin, "POST", "/teams/", json={"name": f"platform-scope-{uuid.uuid4().hex[:8]}", "visibility": "private"})["id"]
@@ -147,7 +147,7 @@ def test_scoped_admin_tokens_cannot_read_platform_data(isolated_gateway: _Gatewa
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"MCPGATEWAY_UI_ENABLED": "true", "MCPGATEWAY_A2A_ENABLED": "true"}], indirect=True)
-def test_scoped_a2a_binding_read_keeps_platform_boundary(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_scoped_a2a_binding_read_keeps_platform_boundary(isolated_gateway: GatewayFixture) -> None:
     """Keep delegated binding reads inside the authorized team."""
     admin, _token, base_url, _key = isolated_gateway
     team_name = f"binding-team-{uuid.uuid4().hex[:8]}"
@@ -176,7 +176,7 @@ def test_scoped_a2a_binding_read_keeps_platform_boundary(isolated_gateway: _Gate
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"SSO_ENABLED": "true"}], indirect=True)
-def test_team_scoped_sso_provider_grant_cannot_create_provider(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scoped_sso_provider_grant_cannot_create_provider(isolated_gateway: GatewayFixture) -> None:
     """A team-scoped ``admin.sso_providers:create`` grant cannot register an identity provider."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.sso_providers:create"], scope="team")
@@ -210,7 +210,7 @@ def test_team_scoped_sso_provider_grant_cannot_create_provider(isolated_gateway:
     ],
 )
 def test_global_log_routes_reject_team_scoped_readers(
-    isolated_gateway: _GatewayFixture,  # noqa: F811
+    isolated_gateway: GatewayFixture,
     session: bool,
     method: str,
     path: str,

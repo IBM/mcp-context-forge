@@ -22,7 +22,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt, make_test_password
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
@@ -54,7 +54,7 @@ def _state_digest(value: Any) -> str:
     ],
     indirect=True,
 )
-def test_team_scope_live(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scope_live(isolated_gateway: GatewayFixture) -> None:
     """Cross-team tokens cannot read private data or persist member changes."""
     admin, _, base_url, signing_key = isolated_gateway
     suffix = uuid.uuid4().hex[:10]
@@ -206,7 +206,7 @@ def test_team_scope_live(isolated_gateway: _GatewayFixture) -> None:  # noqa: F8
     ],
     indirect=True,
 )
-def test_proxy_team_scope_live(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_proxy_team_scope_live(isolated_gateway: GatewayFixture) -> None:
     """Verified proxy identity keeps local membership despite conflicting signed JWTs."""
     admin, _, base_url, signing_key = isolated_gateway
     admin.headers["X-Authenticated-User"] = "admin@example.com"
@@ -273,7 +273,7 @@ def test_proxy_team_scope_live(isolated_gateway: _GatewayFixture) -> None:  # no
 
 
 @pytest.fixture
-def ui_scope(isolated_gateway: _GatewayFixture) -> Iterator[dict[str, Any]]:  # noqa: F811  pylint: disable=redefined-outer-name
+def ui_scope(isolated_gateway: GatewayFixture) -> Iterator[dict[str, Any]]:
     """Provision private teams and real API tokens for the expanded UI boundary."""
     from contextlib import suppress
 
@@ -395,7 +395,7 @@ def ui_scope(isolated_gateway: _GatewayFixture) -> Iterator[dict[str, Any]]:  # 
     ],
     indirect=True,
 )
-def test_expanded_admin_team_authorization_live(ui_scope: dict[str, Any], isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_expanded_admin_team_authorization_live(ui_scope: dict[str, Any], isolated_gateway: GatewayFixture) -> None:
     """All audited UI gaps reject foreign scope and preserve permitted controls."""
     import re
 

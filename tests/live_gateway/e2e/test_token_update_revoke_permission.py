@@ -28,7 +28,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [
     pytest.mark.e2e,
@@ -53,7 +53,7 @@ def _api(client: httpx.Client, method: str, path: str, *, expected: tuple[int, .
 class _Caller:
     """A non-admin user holding only the permissions granted to it."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Create the user and grant ``_BASE_PERMISSIONS`` globally."""
         self.admin, _token, self.base_url, self.key = gateway
         self.email = f"token-caller-{uuid.uuid4().hex[:8]}@example.com"
@@ -87,7 +87,7 @@ def _issue_token(client: httpx.Client) -> tuple[str, str]:
     return body["token"]["id"], body["access_token"]
 
 
-def test_deactivate_without_revoke_permission_is_refused(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_deactivate_without_revoke_permission_is_refused(isolated_gateway: GatewayFixture) -> None:
     """tokens.update alone cannot deactivate a token, and the issued bearer keeps working."""
     caller = _Caller(isolated_gateway)
     with caller.client() as client:
@@ -100,7 +100,7 @@ def test_deactivate_without_revoke_permission_is_refused(isolated_gateway: _Gate
         assert _api(client, "GET", f"/tokens/{token_id}")["is_active"] is True
 
 
-def test_other_updates_do_not_need_revoke_permission(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_other_updates_do_not_need_revoke_permission(isolated_gateway: GatewayFixture) -> None:
     """tokens.update still covers changes that do not deactivate the token."""
     caller = _Caller(isolated_gateway)
     with caller.client() as client:
@@ -111,7 +111,7 @@ def test_other_updates_do_not_need_revoke_permission(isolated_gateway: _GatewayF
         assert caller.bearer_status(bearer) == 200
 
 
-def test_deactivate_with_revoke_permission_revokes_the_bearer(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_deactivate_with_revoke_permission_revokes_the_bearer(isolated_gateway: GatewayFixture) -> None:
     """With tokens.revoke as well, deactivation succeeds and the bearer is rejected."""
     caller = _Caller(isolated_gateway)
     caller.grant(["tokens.revoke"])

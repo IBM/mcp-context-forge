@@ -25,11 +25,10 @@ import httpx
 import pytest
 
 # Local
-from tests.live_gateway.e2e import test_candidate_credential_handshake as handshake_fixtures
+from tests.live_gateway.helpers.isolated_gateway import DualStackThreadingHTTPServer
 from tests.live_gateway.plugins._helpers import wait_for_gateway_tools
 
 pytestmark = pytest.mark.e2e
-isolated_gateway = handshake_fixtures.isolated_gateway
 
 
 @pytest.fixture
@@ -151,7 +150,7 @@ def upstream(certificates):
         def log_message(self, format, *args):
             """Suppress fixture HTTP logs."""
 
-    server = handshake_fixtures._DualStackThreadingHTTPServer(("::", 0), Handler)
+    server = DualStackThreadingHTTPServer(("::", 0), Handler)
     ca, server_cert, server_key, _, _ = certificates
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(server_cert, server_key)
