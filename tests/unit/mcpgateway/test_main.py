@@ -1608,6 +1608,30 @@ class TestToolEndpoints:
         response = test_client.post("/tools/1/state?activate=false", headers=auth_headers)
         assert response.status_code == 404
 
+    @pytest.mark.parametrize("key", ["server_id", "serverId", "virtual_server_id", "virtualServerId"])
+    @patch("mcpgateway.main.server_service.ensure_server_access", new_callable=AsyncMock)
+    @patch("mcpgateway.main.tool_service.preview_tool_invocation", new_callable=AsyncMock)
+    def test_preview_tool_endpoint_accepts_every_server_id_spelling(self, mock_preview, mock_access, key, test_client, auth_headers):
+        """POST /tools/preview/{name} scopes the preview to the server named under any spelling (#6544)."""
+        # First-Party
+        from mcpgateway.schemas import ToolAnnotations, ToolPreviewResponse, ToolPreviewTarget
+
+        mock_preview.return_value = ToolPreviewResponse(validated=True, resolved_arguments={}, target=ToolPreviewTarget(kind="local"), annotations=ToolAnnotations(), pre_hooks_run=[], warnings=[])
+
+        response = test_client.post("/tools/preview/get_weather", json={"arguments": {}, key: "srv-1"}, headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert mock_access.await_args.kwargs["server_id"] == "srv-1"
+        assert mock_preview.await_args.kwargs["server_id"] == "srv-1"
+
+    @patch("mcpgateway.main.tool_service.preview_tool_invocation", new_callable=AsyncMock)
+    def test_preview_tool_endpoint_rejects_conflicting_server_id_spellings(self, mock_preview, test_client, auth_headers):
+        """POST /tools/preview/{name} returns 422 and previews nothing when two spellings name different servers (#6544)."""
+        response = test_client.post("/tools/preview/get_weather", json={"arguments": {}, "server_id": "srv-1", "virtual_server_id": "srv-2"}, headers=auth_headers)
+
+        assert response.status_code == 422
+        mock_preview.assert_not_awaited()
+
     @patch("mcpgateway.main.tool_service.preview_tool_invocation", new_callable=AsyncMock)
     def test_preview_tool_endpoint(self, mock_preview, test_client, auth_headers):
         """POST /tools/preview/{name} returns 200 wrapping the service's dry-run envelope (#5629)."""

@@ -67,7 +67,6 @@ from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as starletteRequest
 from starlette.responses import Response as starletteResponse
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # First-Party
 # Import the admin routes from the new module
@@ -110,7 +109,7 @@ from mcpgateway.middleware.auth_context_stack import register_auth_context_middl
 from mcpgateway.middleware.client_disconnect import ClientDisconnectMiddleware
 from mcpgateway.middleware.compression import SSEAwareCompressMiddleware
 from mcpgateway.middleware.correlation_id import CorrelationIDMiddleware
-from mcpgateway.middleware.forwarded_host import ForwardedHostMiddleware
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.header_size_middleware import HeaderSizeMiddleware
 from mcpgateway.middleware.http_auth_middleware import HttpAuthMiddleware
 from mcpgateway.middleware.protocol_version import MCPProtocolVersionMiddleware
@@ -150,6 +149,9 @@ from mcpgateway.schemas import (
     A2AFetchCardResponse,
     A2AInvokeResponse,
     A2AJsonRpcResponse,
+    A2APushNotificationConfigDeleteResponse,
+    A2APushNotificationConfigListResponse,
+    A2APushNotificationConfigRead,
     A2APushNotificationConfigRequest,
     A2ACardRefreshRequest,
     A2ACardDecisionRequest,
@@ -158,7 +160,9 @@ from mcpgateway.schemas import (
     A2ACardVersionRead,
     A2APendingCardRead,
     A2AStoredCardRead,
+    A2ATaskListResponse,
     A2ATaskMessageRequest,
+    A2ATaskResponse,
     A2ATaskState,
     A2ATestErrorResponse,
     A2ATestRequest,
@@ -301,10 +305,12 @@ from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.passthrough_headers import set_global_passthrough_headers
 from mcpgateway.utils.paths import replace_api_path_alias, resolve_root_path
 from mcpgateway.utils.primary_worker import is_primary_worker
+from mcpgateway.utils.prompt_renderer import render_failure_details, shutdown_prompt_pool, start_prompt_pool
 from mcpgateway.utils.redis_client import close_redis_client, get_redis_client, is_redis_available
 from mcpgateway.utils.redis_isready import wait_for_redis_ready
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import shutdown_validation_pool, start_validation_pool
+from mcpgateway.utils.sandbox_pool import SandboxError
 from mcpgateway.utils.token_scoping import validate_server_access
 from mcpgateway.utils.trace_context import set_trace_context_from_teams, set_trace_session_id
 from mcpgateway.utils.trace_redaction import safe_log_user
@@ -1468,6 +1474,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A pool that fails to start aborts the boot; a missing sandbox is unsafe.
     start_validation_pool()
     start_cel_pool()
+    start_prompt_pool()
 
     # Wait for the database to be ready, then run bootstrap (alembic + seed).
     # This used to run at module-import time, which made every test that
@@ -2049,6 +2056,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         # Shut down the sandboxed CEL worker pool
         shutdown_cel_pool()
+        shutdown_prompt_pool()
 
         logger.info("Shutdown complete")
 
@@ -3430,22 +3438,6 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     # This ensures all /admin/* routes (except login/logout) require admin status
     app.add_middleware(AdminAuthMiddleware)
 
-    # Rewrite Host header from X-Forwarded-Host when behind a reverse proxy.
-    # Uvicorn's ProxyHeadersMiddleware handles X-Forwarded-Proto and X-Forwarded-For
-    # but not X-Forwarded-Host (upstream issue encode/uvicorn#965).
-    # This ensures request.base_url reflects the proxy's public host, fixing the
-    # OAuth redirect_uri hint and other URL construction throughout the admin UI.
-    # It does not apply the FORWARDED_ALLOW_IPS peer check below.
-    #
-    # Registered BEFORE ProxyHeadersMiddleware so that it is inner (executes after
-    # ProxyHeadersMiddleware in the ASGI call chain) and can rely on the scheme
-    # already being corrected when deriving the default port for scope["server"].
-    app.add_middleware(ForwardedHostMiddleware)
-
-    # Honor X-Forwarded-For/Proto only from peers in FORWARDED_ALLOW_IPS; any other
-    # peer could otherwise spoof the client IP that IP restrictions and rate limits use.
-    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips)
-
     # Add correlation ID middleware if enabled
     # Note: Registered AFTER RequestLoggingMiddleware so correlation ID is available when RequestLoggingMiddleware executes
     if settings.correlation_id_enabled:
@@ -3520,14 +3512,15 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
     sso_user_provisioning_registered = bool(settings.mcpgateway_admin_api_enabled and settings.sso_enabled)
     app.add_middleware(SSOUserProvisioningGateMiddleware, enabled=sso_user_provisioning_registered)
 
-    # Client disconnect middleware — MUST be outermost (added last, runs first).
-    # Cancels in-flight request handlers when the client (nginx) closes the connection,
-    # preventing CLOSE_WAIT accumulation and associated memory leaks.
+    # Keep disconnect handling outside request handlers that can wait on upstream I/O.
     if settings.client_disconnect_middleware_enabled:
         app.add_middleware(ClientDisconnectMiddleware)
         logger.info("Client disconnect middleware enabled - cancels handlers on nginx timeout")
     else:
         logger.debug("Client disconnect middleware disabled (enable with CLIENT_DISCONNECT_MIDDLEWARE_ENABLED=true)")
+
+    # Check the direct peer before any middleware can resolve the client address or request origin.
+    app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=settings.forwarded_allow_ips)
 
     return observability_service, sso_user_provisioning_registered, resolved_origins
 
@@ -5982,7 +5975,7 @@ def _audit_a2a_card_decision(request: Request, user: Any, agent_id: str, result:
     )
 
 
-@a2a_router.get("/{agent_id}/tasks")
+@a2a_router.get("/{agent_id}/tasks", response_model=A2ATaskListResponse, response_model_exclude_unset=True)
 @require_permission("a2a.read")
 async def list_a2a_tasks(
     agent_id: str,
@@ -6018,7 +6011,7 @@ async def list_a2a_tasks(
     return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}")
+@a2a_router.get("/{agent_id}/tasks/{task_id}", response_model=A2ATaskResponse, response_model_exclude_unset=True)
 @require_permission("a2a.read")
 async def get_a2a_task(
     agent_id: str,
@@ -6050,7 +6043,7 @@ async def get_a2a_task(
     return task
 
 
-@a2a_router.post("/{agent_id}/tasks/{task_id}/cancel")
+@a2a_router.post("/{agent_id}/tasks/{task_id}/cancel", response_model=A2ATaskResponse, response_model_exclude_unset=True)
 @require_permission("a2a.invoke")
 async def cancel_a2a_task(
     agent_id: str,
@@ -6093,7 +6086,7 @@ async def _require_visible_a2a_task(service: A2AAgentService, db: Session, reque
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
 
-@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201)
+@a2a_router.post("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", status_code=201, response_model=A2APushNotificationConfigRead, responses={200: {"model": A2APushNotificationConfigRead}})
 @require_permission("a2a.update")
 async def create_a2a_push_config(
     agent_id: str,
@@ -6129,7 +6122,7 @@ async def create_a2a_push_config(
     return config
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs")
+@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs", response_model=A2APushNotificationConfigListResponse)
 @require_permission("a2a.read")
 async def list_a2a_push_configs(
     agent_id: str,
@@ -6155,7 +6148,7 @@ async def list_a2a_push_configs(
     return {"configs": service.list_push_configs(db, agent_id=agent_id, task_id=task_id)}
 
 
-@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}")
+@a2a_router.get("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}", response_model=A2APushNotificationConfigRead)
 @require_permission("a2a.read")
 async def get_a2a_push_config(
     agent_id: str,
@@ -6189,7 +6182,7 @@ async def get_a2a_push_config(
     return config
 
 
-@a2a_router.delete("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}")
+@a2a_router.delete("/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}", response_model=A2APushNotificationConfigDeleteResponse)
 @require_permission("a2a.update")
 async def delete_a2a_push_config(
     agent_id: str,
@@ -8068,6 +8061,10 @@ async def get_prompt(
         logger.debug(f"Prompt execution successful for '{prompt_id}'")
     except Exception as ex:
         logger.error(f"Could not retrieve prompt {prompt_id}: {ex}")
+        if isinstance(ex, SandboxError):
+            status_code, message = render_failure_details(ex)
+            headers = {"Retry-After": "1"} if status_code == 503 else None
+            return ORJSONResponse(content={"message": message}, status_code=status_code, headers=headers)
         if isinstance(ex, PluginViolationError):
             # Return the actual plugin violation message
             return ORJSONResponse(content={"message": ex.message, "details": str(ex.violation) if hasattr(ex, "violation") else None}, status_code=422)
@@ -10105,6 +10102,12 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
                 )
                 if hasattr(result, "model_dump"):
                     result = result.model_dump(by_alias=True, exclude_none=True)
+            except SandboxError as e:
+                status_code, message = render_failure_details(e)
+                data = {"http_status": status_code, "retryable": True}
+                if status_code == 503:
+                    data["retry_after"] = 1
+                raise JSONRPCError(-32000, message, data) from e
             except PromptNotFoundError as e:
                 # Prompt not found in the gateway
                 logger.error("Prompt not found: %s", name)

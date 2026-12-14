@@ -66,12 +66,12 @@ This means that even within a single worker process, Pydantic's Rust core can ru
 
 ### ContextForge's Solution: Gunicorn with Multiple Workers
 
-ContextForge uses **Gunicorn with UvicornWorker** to spawn multiple worker processes:
+ContextForge uses **Gunicorn with GatewayUvicornWorker** to spawn multiple worker processes.
+Set the worker count and timeout in the bundled `gunicorn.config.py`:
 
 ```python
 # gunicorn.config.py
 workers = 8                    # Multiple processes bypass the GIL
-worker_class = "uvicorn.workers.UvicornWorker"  # Async support
 timeout = 600                  # 10-minute timeout for long-running operations
 preload_app = True            # Load app once, then fork (memory efficient)
 ```
@@ -80,7 +80,7 @@ preload_app = True            # Load app once, then fork (memory efficient)
 
 - Each worker is a separate process with its own GIL
 - 8 workers = ability to use 8 CPU cores
-- UvicornWorker enables async I/O within each worker
+- GatewayUvicornWorker enables async I/O within each worker
 - Preloading reduces memory footprint (shared code segments)
 
 The trade-off is that you are running multiple Python interpreter instances, and each consumes additional memory.
@@ -254,10 +254,9 @@ PYTHON_GIL=0 python3.14 -m gunicorn ...
 
 **Migration strategy:**
 
-1. **Now (Python 3.11-3.13)**: Continue using multi-process Gunicorn
+1. **Now (Python 3.11-3.13)**: Continue using multi-process Gunicorn with the bundled configuration.
    ```python
    workers = 16                    # Multiple processes
-   worker_class = "uvicorn.workers.UvicornWorker"
    ```
 
 2. **Python 3.14 beta**: Test in staging environment
@@ -274,7 +273,6 @@ PYTHON_GIL=0 python3.14 -m gunicorn ...
    ```python
    workers = 4                     # Fewer processes
    threads = 8                     # More threads per process
-   worker_class = "uvicorn.workers.UvicornWorker"
    ```
 
 4. **Post-migration**: Thread-based scaling
@@ -1232,7 +1230,8 @@ GUNICORN_PRELOAD_APP=true
 GUNICORN_DEV_MODE=false
 ```
 
-**Worker Class**: UvicornWorker (default) for async support.
+Use `./run-gunicorn.sh` or `gunicorn -c gunicorn.config.py mcpgateway.main:app` to load the
+bundled `GatewayUvicornWorker`. This worker leaves proxy header processing to the application.
 
 ### Application Tuning
 

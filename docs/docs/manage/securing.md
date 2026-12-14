@@ -482,6 +482,25 @@ CONTENT_MAX_RESOURCE_SIZE=102400  # 100KB for resources (range: 1KB–10MB)
 CONTENT_MAX_PROMPT_SIZE=10240     # 10KB for prompt templates (range: 512B–1MB)
 ```
 
+### Prompt Render Sandbox
+
+Local prompt compilation and rendering use isolated Linux workers with guarded operations, output limits,
+and an allocation ceiling. Keep `PROMPT_RENDER_ALLOW_INPROCESS_DEV=false` in shared environments.
+Production and staging reject the reduced-isolation flag.
+
+Set `PROMPT_RENDER_WORKERS`, `PROMPT_RENDER_MEMORY_MB`, `PROMPT_RENDER_MAX_INTERMEDIATE_BYTES`,
+`PROMPT_RENDER_MAX_ARGUMENT_BYTES`, `MAX_PROMPT_SIZE`, and `PROMPT_RENDER_TIMEOUT` for the expected workload.
+`PROMPT_RENDER_QUEUE_SIZE` and `PROMPT_RENDER_QUEUE_TIMEOUT` bound waiting requests.
+A timeout replaces only the affected worker slot. Monitor `prompt_render_worker_restarts_total` for recurring failures.
+
+Native macOS and Windows development can use a Linux container or explicitly set
+`ENVIRONMENT=development` and `PROMPT_RENDER_ALLOW_INPROCESS_DEV=true`.
+The fallback warns and uses guarded in-process rendering without enforced memory or execution-time limits.
+It is unsuitable for untrusted templates or shared development gateways.
+
+See [Prompt configuration](configuration.md#prompts) for defaults, ranges, and migration behavior.
+
+
 - [ ] Review default size limits for your use case
 - [ ] Monitor 413 responses in logs for legitimate content being blocked
 

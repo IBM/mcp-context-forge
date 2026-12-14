@@ -29,7 +29,7 @@ from mcpgateway.auth import normalize_token_teams, resolve_session_teams, valida
 from mcpgateway.auth_context import get_jwt_user_email_from_payload, resolve_jwt_user_email_from_payload
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
-from mcpgateway.db import A2AAgent, Gateway, Permissions, Prompt, Resource, Server, Tool
+from mcpgateway.db import A2AAgent, Gateway, GrpcService, Permissions, Prompt, Resource, Server, Tool
 from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG, _ALL_PERMISSIONS_SCOPE, token_scope_grants
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.utils.orjson_response import ORJSONResponse
@@ -62,6 +62,7 @@ _A2A_AGENT_ID = r"(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})"
 
 # Resource ID extraction patterns (IDs are UUID hex strings)
 _RESOURCE_PATTERNS: List[Tuple[Pattern[str], str]] = [
+    (re.compile(r"^/admin/grpc/([^/]+)(?:/|$)"), "grpc_service"),
     (re.compile(r"/servers/?([a-f0-9\-]+)"), "server"),
     (re.compile(r"/tools/?([a-f0-9\-]+)"), "tool"),
     (re.compile(r"/resources/?([a-f0-9\-]+)"), "resource"),
@@ -99,6 +100,7 @@ class _ResourceOwnershipSpec:
 
 
 _RESOURCE_OWNERSHIP_SPECS = {
+    "grpc_service": _ResourceOwnershipSpec(GrpcService, "gRPC service", "gRPC service", ResourceOwnershipResult.NOT_FOUND),
     "server": _ResourceOwnershipSpec(Server, "server", "Server", ResourceOwnershipResult.NOT_FOUND, private_visibilities=("private",)),
     "tool": _ResourceOwnershipSpec(Tool, "tool", "Tool", ResourceOwnershipResult.DENIED),
     "resource": _ResourceOwnershipSpec(Resource, "resource", "Resource", ResourceOwnershipResult.DENIED),

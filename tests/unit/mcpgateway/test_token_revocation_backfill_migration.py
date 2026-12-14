@@ -101,7 +101,8 @@ def test_backfill_skips_missing_tables():
     engine.dispose()
 
 
-def test_backfill_is_the_single_alembic_head():
+def test_backfill_is_in_a_single_alembic_chain():
     """The revision extends the chain and does not fork it."""
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
-    assert script.get_heads() == [REVISION]
+    assert len(script.get_heads()) == 1
+    assert REVISION in {revision.revision for revision in script.walk_revisions()}

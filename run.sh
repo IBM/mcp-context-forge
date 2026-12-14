@@ -15,6 +15,7 @@ RELOAD=${RELOAD:-false}
 WORKERS=${WORKERS:-1}
 ACCESS_LOG=${ACCESS_LOG:-true}
 APP_MODULE=${APP_MODULE:-mcpgateway.main:app}
+PROXY_ARGS=()
 
 # Help message
 show_help() {
@@ -34,6 +35,7 @@ show_help() {
     echo "  -w, --workers N      Number of worker processes (default: 1)"
     echo "  -n, --no-access-log  Disable access log"
     echo "  -m, --module MODULE  Use specified app module (default: mcpgateway.main:app)"
+    echo "  --proxy-headers, --no-proxy-headers  Configure Uvicorn proxy headers for custom apps"
     echo ""
 }
 
@@ -75,6 +77,10 @@ while [[ $# -gt 0 ]]; do
         -m|--module)
             APP_MODULE="$2"
             shift 2
+            ;;
+        --proxy-headers|--no-proxy-headers)
+            PROXY_ARGS=("$1")
+            shift
             ;;
         *)
             echo "Unknown option: $1"
@@ -172,6 +178,10 @@ if [ "$ACCESS_LOG" = "false" ]; then
     LOG_CONFIG="$LOG_CONFIG --no-access-log"
 fi
 
+if [[ "$APP_MODULE" == "mcpgateway.main:app" ]]; then
+    PROXY_ARGS=(--no-proxy-headers)
+fi
+
 # Check if running in development mode
 if [ "$RELOAD" = "true" ]; then
     echo "Starting ContextForge in development mode..."
@@ -180,7 +190,7 @@ if [ "$RELOAD" = "true" ]; then
         --host "$HOST" \
         --port "$PORT" \
         --reload \
-        $LOG_CONFIG
+        $LOG_CONFIG "${PROXY_ARGS[@]}"
 else
     echo "Starting ContextForge in production mode..."
     echo "Running: uvicorn $APP_MODULE --host $HOST --port $PORT --workers $WORKERS $LOG_CONFIG"
@@ -188,5 +198,5 @@ else
         --host "$HOST" \
         --port "$PORT" \
         --workers "$WORKERS" \
-        $LOG_CONFIG
+        $LOG_CONFIG "${PROXY_ARGS[@]}"
 fi

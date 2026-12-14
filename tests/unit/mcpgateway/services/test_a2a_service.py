@@ -18,6 +18,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import uuid
 
 # Third-Party
+import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -876,6 +877,34 @@ class TestA2AAgentService:
         mock_db.commit.assert_called_once()
         assert service.convert_agent_to_read.called
 
+    async def test_set_agent_state_deactivate_clears_reachability(self, service, mock_db, sample_db_agent):
+        """A disabled agent reports no observation."""
+        sample_db_agent.reachable = True
+        sample_db_agent.last_seen = datetime.now(timezone.utc)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, False)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
+    async def test_set_agent_state_activate_does_not_invent_observation(self, service, mock_db, sample_db_agent):
+        """Activation without an explicit reachable value leaves the status unobserved."""
+        sample_db_agent.reachable = None
+        sample_db_agent.last_seen = None
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, True)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
     async def test_delete_agent_success(self, service, mock_db, sample_db_agent):
         """Test successful agent deletion."""
         # Mock database query
@@ -1007,6 +1036,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -1051,36 +1081,6 @@ class TestA2AAgentService:
         mock_metrics_buffer.record_a2a_agent_metric_with_duration.assert_called_once()
         # last_interaction updated via fresh_db_session
         mock_ts_db.commit.assert_called()
-
-    @pytest.mark.parametrize(
-        "response,expected",
-        [
-            ({"jsonrpc": "2.0", "error": {"message": "boom"}}, "A2A agent returned a JSON-RPC error: boom"),
-            ({"jsonrpc": "2.0", "error": "flat error"}, "A2A agent returned a JSON-RPC error: flat error"),
-            ({"jsonrpc": "2.0", "error": {"code": -1}}, "A2A agent returned a JSON-RPC error: code -1"),
-            ({"jsonrpc": "2.0", "error": {"foo": 1}}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": [1]}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": 42}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "1.0", "error": {"message": "x"}}, None),
-            ([{"jsonrpc": "2.0", "error": {"message": "x"}}], None),
-            ({"jsonrpc": "2.0", "error": {}}, None),
-            ({"jsonrpc": "2.0", "error": False}, None),
-            ({"jsonrpc": "2.0", "error": ""}, None),
-            ({"jsonrpc": "2.0", "error": 0}, None),
-            ({"jsonrpc": "2.0", "error": None}, None),
-            ({"jsonrpc": "2.0", "result": "ok"}, None),
-            ({"error": {"message": "boom"}}, None),
-            ({"error": False, "result": "ok"}, None),
-            ("not-an-object", None),
-        ],
-    )
-    def test_jsonrpc_error_message_shapes(self, response, expected):
-        """Only a valid JSON-RPC 2.0 error member produces a message."""
-        # First-Party
-        from mcpgateway.services.a2a_service import _jsonrpc_error_message
-
-        message = _jsonrpc_error_message(response)
-        assert message == expected
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -1424,6 +1424,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -2153,7 +2154,7 @@ class TestSetAgentStateEdgeCases:
 
     async def test_set_state_with_reachable(self, service, mock_db):
         """Setting reachable flag together with activation."""
-        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, tool_id=None)
+        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, last_seen=None, tool_id=None)
         mock_db.execute.return_value.scalar_one_or_none.return_value = agent
         mock_db.commit = MagicMock()
         mock_db.refresh = MagicMock()
@@ -2162,6 +2163,21 @@ class TestSetAgentStateEdgeCases:
         await service.set_agent_state(mock_db, "a1", activate=True, reachable=True)
         assert agent.enabled is True
         assert agent.reachable is True
+        assert agent.last_seen is not None
+
+    @pytest.mark.parametrize(("activate", "reachable", "expected_reachable", "has_last_seen"), [(True, False, False, True), (False, True, None, False)])
+    async def test_set_state_explicit_reachable_follows_activation(self, service, mock_db, activate, reachable, expected_reachable, has_last_seen):
+        """An explicit reachable value is recorded with last_seen on activation. Deactivation ignores it and clears both fields."""
+        agent = SimpleNamespace(id="a1", enabled=not activate, name="ag", reachable=True, last_seen=datetime(2026, 1, 1, tzinfo=timezone.utc), tool_id=None)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, "a1", activate=activate, reachable=reachable)
+
+        assert agent.reachable is expected_reachable
+        assert (agent.last_seen is not None) is has_last_seen
 
 
 class TestDeleteAgentEdgeCases:
@@ -3279,6 +3295,104 @@ class TestInvokeAgentEdgeCases:
         assert result["ok"] is True
         mock_ts_db.commit.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("response", "transport_error", "expected_reachable", "raises"),
+        [
+            (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True, None),
+            (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True, None),
+            (MagicMock(status_code=500, text="server error"), None, True, A2AAgentError),
+            (None, httpx.ConnectError("refused"), False, A2AAgentError),
+            (None, httpx.ReadTimeout("slow"), False, A2AAgentError),
+            (None, ValueError("Out of range float values are not JSON compliant"), None, A2AAgentError),
+            (None, httpx.LocalProtocolError("Illegal header value"), None, A2AAgentError),
+            (None, httpx.RemoteProtocolError("Server disconnected"), None, A2AAgentError),
+            (None, httpx.ReadError("connection reset"), None, A2AAgentError),
+        ],
+        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error", "local-protocol-error", "remote-protocol-error", "read-error"],
+    )
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, raises, service, mock_db, monkeypatch):
+        """An answer of any kind marks the agent reachable. A transport failure marks it unreachable. A local failure records nothing."""
+        mock_client = AsyncMock()
+        if transport_error is not None:
+            mock_client.post.side_effect = transport_error
+        else:
+            mock_client.post.return_value = response
+        mock_get_client.return_value = mock_client
+
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=None,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        if raises:
+            with pytest.raises(raises):
+                await service.invoke_agent(mock_db, "ag", {})
+        else:
+            await service.invoke_agent(mock_db, "ag", {})
+
+        assert agent.reachable is expected_reachable
+        assert (agent.last_seen is not None) is (expected_reachable is not None)
+
+    @patch("mcpgateway.services.a2a_service.prepare_pinned_a2a_invocation")
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    async def test_invoke_policy_block_leaves_reachability_unchanged(self, mock_fresh_db, mock_metrics_fn, mock_prepare, service, mock_db, monkeypatch):
+        """A request the gateway blocks before sending says nothing about the agent."""
+        mock_prepare.side_effect = ValueError("blocked")
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=True,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        with pytest.raises(A2AAgentError):
+            await service.invoke_agent(mock_db, "ag", {})
+
+        assert agent.reachable is True
+        assert agent.last_seen is None
+
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")
@@ -4154,6 +4268,38 @@ class TestA2ATaskWireAndUpsert:
         result = service._task_to_wire(task)
 
         assert result["status"]["message"]["parts"][0]["text"] == "boom"
+
+    def test_task_to_wire_emits_times_and_severity(self, service):
+        """The wire task carries the state time, the creation and completion times, and the severity."""
+        created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        updated = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        done = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="completed", latest_message=None, last_error=None, payload=None, created_at=created, updated_at=updated, completed_at=done)
+
+        result = service._task_to_wire(task)
+
+        assert result["status"]["timestamp"] == updated.isoformat()
+        assert result["metadata"] == {"severity": "success", "createdAt": created.isoformat(), "completedAt": done.isoformat()}
+
+    def test_task_to_wire_marks_naive_times_as_utc(self, service):
+        """A naive database datetime is emitted as UTC."""
+        naive = datetime(2026, 1, 1, 12, 0, 0)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, created_at=naive, updated_at=naive, completed_at=None)
+
+        result = service._task_to_wire(task)
+
+        assert result["status"]["timestamp"] == "2026-01-01T12:00:00+00:00"
+        assert result["metadata"]["createdAt"] == "2026-01-01T12:00:00+00:00"
+
+    def test_task_to_wire_omits_completed_at_for_non_terminal_task(self, service):
+        """A task that is not terminal has no completion time."""
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="input-required", latest_message=None, last_error=None, payload=None, created_at=now, updated_at=now, completed_at=None)
+
+        result = service._task_to_wire(task, include_details=False)
+
+        assert "completedAt" not in result["metadata"]
+        assert result["metadata"]["severity"] == "warning"
 
     def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
         mock_query = MagicMock()
@@ -6219,7 +6365,7 @@ class TestListTasks:
         with patch.object(service, "_visible_agent_ids", return_value=["agent-1"]):
             result = service.list_tasks(mock_db, user_email="user@test.com", token_teams=["team-a"])
 
-        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}}]
+        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}, "metadata": {"severity": "success"}}]
 
     def test_state_filter_applied(self, service, mock_db):
         """State parameter adds a filter clause."""

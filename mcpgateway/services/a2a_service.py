@@ -65,7 +65,18 @@ from mcpgateway.schemas import (
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import dump_agent_skills, get_agent_skills, is_terminal_task_state, is_v1_a2a_protocol, prepare_a2a_invocation, prepare_pinned_a2a_invocation, resolve_a2a_headers
+from mcpgateway.services.a2a_protocol import (
+    dump_agent_skills,
+    get_agent_skills,
+    is_terminal_task_state,
+    is_v1_a2a_protocol,
+    jsonrpc_error_message,
+    prepare_a2a_invocation,
+    prepare_pinned_a2a_invocation,
+    resolve_a2a_headers,
+    task_state_severity,
+)
+from mcpgateway.services.a2a_reachability import apply_observation, observation_for
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
@@ -262,36 +273,6 @@ def _validate_uaid_endpoint_domain(endpoint_url: str, operation_context: str = "
             f"Allowed domains: {allowed_domains!r}. "
             f"Add the domain to UAID_ALLOWED_DOMAINS or set UAID_ALLOW_ALL_DOMAINS=true for development."
         )
-
-
-def _jsonrpc_error_message(response: Any) -> Optional[str]:
-    """Describe a JSON-RPC error carried in an A2A response.
-
-    A2A runs JSON-RPC over HTTP, so an agent can reject a call while the
-    transport still answers 200. Returns None for a response without an error.
-
-    Args:
-        response: The decoded A2A response body.
-
-    Returns:
-        A human-readable error message, or None when the response is not a
-        JSON-RPC error.
-    """
-    if not isinstance(response, dict):
-        return None
-    if response.get("jsonrpc") != "2.0":
-        return None
-    error = response.get("error")
-    if not error:
-        return None
-    detail = None
-    if isinstance(error, dict):
-        detail = error.get("message")
-        if not detail and "code" in error:
-            detail = f"code {error['code']}"
-    elif isinstance(error, str):
-        detail = error
-    return f"A2A agent returned a JSON-RPC error: {detail or 'unknown error'}"
 
 
 def _is_jwt_token(token: str) -> bool:
@@ -832,6 +813,11 @@ def _build_security_scheme(agent: DbA2AAgent) -> tuple[Optional[Dict[str, Any]],
     # repeated "list" field), verified against the installed a2a SDK's own
     # MessageToDict output — not {"list": []}.
     return {scheme_name: scheme}, [{"schemes": {scheme_name: {}}}]
+
+
+def _utc_isoformat(value: datetime) -> str:
+    """Return an ISO 8601 string in UTC. SQLite returns naive values, which the gateway stores in UTC."""
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
 
 class A2AAgentService(BaseService):
@@ -3127,7 +3113,7 @@ class A2AAgentService(BaseService):
             db: Database session.
             agent_id: Agent ID.
             activate: True to activate, False to deactivate.
-            reachable: Optional reachability status.
+            reachable: Reachability to record on activation, with ``last_seen`` set to now. Ignored on deactivation, which clears ``reachable`` and ``last_seen``.
             user_email: Optional[str] The email of the user to check if the user has permission to modify.
             token_teams: Teams from the caller's token. None means no token narrowing.
 
@@ -3164,8 +3150,11 @@ class A2AAgentService(BaseService):
                         raise PermissionError("Only the owner can activate the Agent" if activate else "Only the owner can deactivate the Agent")
 
                 agent.enabled = activate
-                if reachable is not None:
-                    agent.reachable = reachable
+                if not activate:
+                    agent.reachable = None
+                    agent.last_seen = None
+                else:
+                    apply_observation(agent, reachable)
 
                 db.commit()
                 db.refresh(agent)
@@ -3741,6 +3730,8 @@ class A2AAgentService(BaseService):
         start_time = datetime.now(timezone.utc)
         success = False
         error_message = None
+        reachable_observation: Optional[bool] = None
+        observed_at: Optional[datetime] = None
         response = None
 
         # ═══════════════════════════════════════════════════════════════════════════
@@ -3950,8 +3941,15 @@ class A2AAgentService(BaseService):
                     raise A2AAgentError(error_message) from validation_error
 
                 # Make HTTP request to the agent endpoint using an isolated SSRF-sensitive client.
-                async with get_isolated_http_client(follow_redirects=False) as client:
-                    http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                try:
+                    async with get_isolated_http_client(follow_redirects=False) as client:
+                        http_response = await client.post(pinned.endpoint_url, json=prepared.request_data, headers=pinned.headers, extensions=pinned.extensions)
+                except Exception as post_error:
+                    reachable_observation = observation_for(post_error)
+                    observed_at = datetime.now(timezone.utc)
+                    raise
+                reachable_observation = observation_for()
+                observed_at = datetime.now(timezone.utc)
                 status_code = http_response.status_code
                 response_json = http_response.json() if status_code == 200 else None
                 response_text = http_response.text
@@ -3960,7 +3958,7 @@ class A2AAgentService(BaseService):
 
                 if status_code == 200:
                     response = response_json if response_json is not None else {"response": response_text}
-                    jsonrpc_error = _jsonrpc_error_message(response)
+                    jsonrpc_error = jsonrpc_error_message(response)
                     if jsonrpc_error is not None:
                         success = False
                         error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
@@ -4118,6 +4116,7 @@ class A2AAgentService(BaseService):
                         db_agent = get_for_update(ts_db, DbA2AAgent, agent_id)
                         if db_agent and getattr(db_agent, "enabled", False):
                             db_agent.last_interaction = end_time
+                            apply_observation(db_agent, reachable_observation, observed_at)
                             ts_db.commit()
                 except Exception as ts_error:
                     logger.warning("Failed to update last_interaction for '%s': %s", agent_name, ts_error)
@@ -4847,12 +4846,24 @@ class A2AAgentService(BaseService):
         The wire format uses ``id`` (not ``task_id``), ``status.state``
         (not a top-level ``state``), and optional ``history``/``artifacts``.
         ``include_details=False`` omits ``history`` and ``artifacts``.
+        ``status.timestamp`` holds the state change time. ``metadata`` holds the
+        ``severity``, ``createdAt`` and, for a terminal task, ``completedAt``.
         """
         wire: Dict[str, Any] = {
             "id": task.task_id,
             "contextId": task.context_id,
             "status": {"state": task.state},
+            "metadata": {"severity": task_state_severity(task.state)},
         }
+        updated_at = getattr(task, "updated_at", None)
+        if isinstance(updated_at, datetime):
+            wire["status"]["timestamp"] = _utc_isoformat(updated_at)
+        created_at = getattr(task, "created_at", None)
+        if isinstance(created_at, datetime):
+            wire["metadata"]["createdAt"] = _utc_isoformat(created_at)
+        completed_at = getattr(task, "completed_at", None)
+        if isinstance(completed_at, datetime) and is_terminal_task_state(task.state):
+            wire["metadata"]["completedAt"] = _utc_isoformat(completed_at)
         if task.latest_message:
             wire["status"]["message"] = task.latest_message
         if task.last_error and task.state == "failed":

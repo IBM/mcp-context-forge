@@ -35,6 +35,7 @@ from tests.helpers.auth import make_auth_headers, make_test_jwt
 pytestmark = pytest.mark.e2e
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 TASK_COUNT = 3
+SEEDED_TASK_IDS = [f"task-{i}" for i in range(TASK_COUNT)] + ["task-sev", "task-wait"]
 WEBHOOK = {"webhook_url": "https://example.com/hook", "auth_token": "webhook-secret"}  # pragma: allowlist secret
 
 
@@ -172,6 +173,14 @@ def task_gateway(tmp_path_factory, stub_agent):
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES (?, ?, ?, 'working', '{\"history\": [\"private\"]}', ?, ?)",
                             (f"row-{i}", agent_id, f"task-{i}", stamp, stamp),
                         )
+                    conn.execute(
+                        "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-sev', ?, 'task-sev', 'working', NULL, ?, ?)",
+                        (agent_id, stamp, stamp),
+                    )
+                    conn.execute(
+                        "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-wait', ?, 'task-wait', 'input-required', NULL, ?, ?)",
+                        (agent_id, stamp, stamp),
+                    )
                     for row_id, task_id, state in (("stub-row-0", "ask-1", "input-required"), ("stub-row-1", "ask-2", "input-required"), ("stub-row-2", "ask-3", "input-required"), ("stub-row-3", "done-1", "completed")):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
@@ -193,7 +202,7 @@ def test_list_paginates_without_history(task_gateway):
     """Pages of two cover all tasks once and omit history."""
     admin, _other, agent_id = task_gateway
     seen, token = [], None
-    for _ in range(TASK_COUNT):
+    for _ in range(len(SEEDED_TASK_IDS)):
         params = {"pageSize": 2, **({"pageToken": token} if token else {})}
         response = admin.get(f"/v1/a2a/{agent_id}/tasks", params=params)
         assert response.status_code == 200, response.text
@@ -203,7 +212,7 @@ def test_list_paginates_without_history(task_gateway):
         token = body["nextPageToken"]
         if not token:
             break
-    assert sorted(seen) == [f"task-{i}" for i in range(TASK_COUNT)]
+    assert sorted(seen) == sorted(SEEDED_TASK_IDS)
 
 
 def test_bad_page_token_is_400(task_gateway):
@@ -219,6 +228,41 @@ def test_get_includes_history_and_cancel(task_gateway):
     canceled = admin.post(f"/v1/a2a/{agent_id}/tasks/task-0/cancel")
     assert canceled.status_code == 200, canceled.text
     assert canceled.json()["status"]["state"] == "canceled"
+
+
+def test_task_responses_carry_times_and_severity(task_gateway):
+    """List, get and cancel return the state change time, create and complete times, and severity."""
+    admin, _other, agent_id = task_gateway
+    base = f"/v1/a2a/{agent_id}/tasks"
+
+    working = admin.get(f"{base}/task-sev").json()
+    assert working["metadata"]["severity"] == "info"
+    assert working["metadata"]["createdAt"] and working["status"]["timestamp"]
+    assert "completedAt" not in working["metadata"]
+    assert admin.get(f"{base}/task-wait").json()["metadata"]["severity"] == "warning"
+
+    listed = {task["id"]: task for task in admin.get(base, params={"pageSize": 100}).json()["tasks"]}
+    assert listed["task-wait"]["metadata"]["severity"] == "warning"
+    assert all(task["metadata"]["severity"] and task["status"]["timestamp"] for task in listed.values())
+
+    canceled = admin.post(f"{base}/task-sev/cancel").json()
+    assert canceled["status"]["state"] == "canceled"
+    assert canceled["metadata"]["severity"] == "info"
+    assert canceled["metadata"]["completedAt"]
+    assert canceled["metadata"]["createdAt"] == working["metadata"]["createdAt"]
+
+
+def test_openapi_types_task_routes(task_gateway):
+    """OpenAPI describes a typed response for the task routes."""
+    admin, _other, _agent_id = task_gateway
+    document = admin.get("/openapi.json").json()
+    schemas = document["components"]["schemas"]
+    assert {"A2ATaskResponse", "A2ATaskListResponse", "A2APushNotificationConfigListResponse"} <= set(schemas)
+    assert schemas["A2ATaskResponse"]["properties"]["metadata"]["$ref"].endswith("A2ATaskResponseMetadata")
+
+    register = document["paths"]["/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs"]["post"]["responses"]
+    for status in ("200", "201"):
+        assert register[status]["content"]["application/json"]["schema"]["$ref"].endswith("A2APushNotificationConfigRead")
 
 
 def test_push_config_crud(task_gateway):

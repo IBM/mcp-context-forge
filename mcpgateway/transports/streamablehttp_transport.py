@@ -965,10 +965,8 @@ def _should_enforce_streamable_rbac(user_context: Optional[dict[str, Any]]) -> b
 def _build_public_base_url(scope: Scope) -> str:
     """Derive the public-facing base URL (``scheme://host[/root_path]``) from an ASGI scope.
 
-    Inspects ``x-forwarded-proto`` and ``host`` headers first (reverse-proxy
-    scenario), then falls back to ``scope["scheme"]`` and ``scope["server"]``.
-    Includes ``scope["root_path"]`` so that deployments behind a reverse proxy
-    with a path prefix emit the correct public URL.
+    Uses the normalized scheme and host, with a server tuple fallback.
+    Includes the application root path for deployments with a public prefix.
 
     Args:
         scope: ASGI connection scope.
@@ -979,11 +977,7 @@ def _build_public_base_url(scope: Scope) -> str:
     """
     try:
         headers = Headers(scope=scope)
-        forwarded_proto = headers.get("x-forwarded-proto")
-        if forwarded_proto:
-            proto = forwarded_proto.split(",")[0].strip().lower()
-        else:
-            proto = scope.get("scheme", "https")
+        proto = scope.get("scheme", "https")
         if proto not in ("http", "https"):
             proto = "https"
 
@@ -1000,7 +994,7 @@ def _build_public_base_url(scope: Scope) -> str:
             else:
                 return ""
 
-        root_path = (scope.get("root_path") or settings.app_root_path or "").rstrip("/")
+        root_path = scope.get("app_root_path", scope.get("root_path") or settings.app_root_path or "").rstrip("/")
         return f"{proto}://{host}{root_path}"
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         # Malformed ASGI scope (missing keys, wrong types, unparseable

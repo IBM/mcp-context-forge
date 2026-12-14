@@ -72,7 +72,7 @@ def test_explicit_listener_options_override_invalid_environment(isolated_config,
     """Explicit CLI values override invalid environment values, including equals syntax."""
     monkeypatch.setenv("PORT", "invalid")
     args = ["--host=127.0.0.2", "--port=8765"]
-    assert cli._insert_defaults(args) == [cli.DEFAULT_APP, *args]
+    assert cli._insert_defaults(args) == [cli.DEFAULT_APP, *args, "--no-proxy-headers"]
 
 
 @pytest.mark.parametrize("name", ["HOST", "MCG_HOST"])
@@ -133,7 +133,7 @@ def test_listener_schema_preserves_existing_property_names():
 def test_socket_options_do_not_initialize_listener_settings(isolated_config, monkeypatch, option):
     """Socket listeners and help do not require valid TCP configuration."""
     monkeypatch.setenv("PORT", "invalid")
-    assert cli._insert_defaults([option]) == [cli.DEFAULT_APP, option]
+    assert cli._insert_defaults([option]) == [cli.DEFAULT_APP, option, "--no-proxy-headers"]
 
 
 @pytest.mark.parametrize("value", ["invalid", "0", "65536"])

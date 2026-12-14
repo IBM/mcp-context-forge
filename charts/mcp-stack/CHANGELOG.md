@@ -10,7 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Breaking Changes
 
-- **Forwarded headers are trusted only from `FORWARDED_ALLOW_IPS`** - The gateway now honors `X-Forwarded-For` and `X-Forwarded-Proto` only from listed proxy addresses. The chart default `mcpContextForge.config.FORWARDED_ALLOW_IPS` is now `127.0.0.1,::1`. Behind an in-cluster ingress or the bundled nginx, set it to the CIDR of that proxy. Otherwise all clients show the proxy address and share one per-IP rate-limit bucket.
+- **Forwarded headers use the direct proxy allowlist.** The gateway accepts `X-Forwarded-For`,
+  `X-Forwarded-Proto`, and `X-Forwarded-Host` from peers in `mcpContextForge.config.FORWARDED_ALLOW_IPS`.
+  The chart default is loopback-only. For HTTP, the gateway ignores invalid, repeated, or list protocol values.
+  Send one lowercase `http` or `https` value. Bundled nginx sends its incoming scheme and clears inbound forwarded host.
+  If an external TLS terminator sends HTTP to bundled nginx, use HTTPS to nginx where available.
+  On OpenShift, use a re-encrypt Route. To keep the HTTP hop, configure custom nginx to accept origin headers
+  only from identified ingress peers that replace incoming values. See [the chart README](README.md#forwarded-origin-and-tls).
 
 - **Root URI policy now defaults to deny** (GHSA-x39c-q2jx-f325) - Before `helm upgrade`, add matching root policy to `mcpContextForge.config`: set `ROOT_ALLOWED_SCHEMES` for network `DEFAULT_ROOTS`, or set both `ROOT_ALLOW_FILE_SCHEME: "true"` and `ROOT_ALLOWED_FILE_PREFIXES` for `file://` roots. Invalid `DEFAULT_ROOTS` abort gateway startup.
 - **Scoped backup exports must exclude roots** - Unfiltered exports include roots and require unrestricted platform-admin credentials. Configure scoped backup jobs with an explicit roots exclusion, or use unrestricted platform-admin credentials.

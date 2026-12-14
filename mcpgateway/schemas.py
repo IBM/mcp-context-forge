@@ -20,6 +20,7 @@ gateway-specific extensions for federation support.
 
 # Standard
 import base64
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 import logging
@@ -875,6 +876,10 @@ _DEFAULT_INPUT_SCHEMA: dict = {"type": "object", "properties": {}}
 
 _GATEWAY_ID_ALIAS = AliasChoices("gateway_id", "mcp_server_id")
 _GATEWAY_ID_CAMEL_ALIAS = AliasChoices("gatewayId", "gateway_id", "mcpServerId", "mcp_server_id")
+# ``serverId`` comes first: pydantic names the OpenAPI property after the first choice, and the
+# camel-case name is the property name this request body has always had.
+_SERVER_ID_SPELLINGS = ("serverId", "server_id", "virtualServerId", "virtual_server_id")
+_SERVER_ID_ALIAS = AliasChoices(*_SERVER_ID_SPELLINGS)
 
 
 class McpServerIdResponseMixin(BaseModelWithConfigDict):
@@ -2700,7 +2705,22 @@ class ToolPreviewRequest(BaseModelWithConfigDict):
     """
 
     arguments: Dict[str, Any] = Field(default_factory=dict, description="Arguments to validate against the tool's input schema")
-    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(None, description="Optional virtual server ID for server-scoped tool resolution")
+    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(
+        None, description="Optional virtual server ID for server-scoped tool resolution; also accepted as virtual_server_id", validation_alias=_SERVER_ID_ALIAS
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_conflicting_server_id(cls, data: Any) -> Any:
+        """Reject a body that sends several spellings of the virtual server ID with different values.
+
+        Args:
+            data: Raw request body before field validation.
+
+        Returns:
+            Any: ``data`` unchanged.
+        """
+        return _reject_conflicting_aliases(data, *_SERVER_ID_SPELLINGS)
 
     @field_validator("arguments", mode="before")
     @classmethod
@@ -5542,6 +5562,16 @@ class ServerInterfaceRead(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @computed_field(description="Product-terminology alias of server_id")  # type: ignore[prop-decorator]
+    @property
+    def virtual_server_id(self) -> str:
+        """Return the value of ``server_id`` under its product-terminology name.
+
+        Returns:
+            str: The virtual server ID.
+        """
+        return self.server_id
+
 
 class ServerOAuthApprovalRequest(BaseModel):
     """Identify the server version reviewed for OAuth approval."""
@@ -7370,7 +7400,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Database ID
     - Slug
     - Creation/update timestamps
-    - Enabled/reachable status
+    - Enabled status, last observed reachability and the time of that observation (``last_seen``)
     - Metrics
     - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
@@ -7405,7 +7435,8 @@ class A2AAgentRead(BaseModelWithConfigDict):
     )
     config: Dict[str, Any]
     enabled: bool
-    reachable: bool
+    reachable: Optional[bool] = Field(default=None, description="Last observed reachability. None means the gateway has made no observation.")
+    last_seen: Optional[datetime] = Field(default=None, description="When the gateway last observed the agent's reachability")
     drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
     unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
@@ -7900,6 +7931,58 @@ class A2ATaskRead(BaseModel):
     completed_at: Optional[datetime] = None
 
 
+A2ATaskSeverity = Literal["success", "info", "warning", "error"]
+
+
+class A2ATaskStatus(BaseModel):
+    """Status of an A2A task in the v1 wire format.
+
+    ``timestamp`` holds the time of the last state change.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    state: str
+    message: Optional[Dict[str, Any]] = None
+    timestamp: Optional[datetime] = None
+
+
+class A2ATaskResponseMetadata(BaseModel):
+    """Gateway metadata on an A2A task in the v1 wire format.
+
+    ``severity`` follows the app status vocabulary. ``completedAt`` is absent until the task reaches a terminal state.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    severity: A2ATaskSeverity
+    createdAt: Optional[datetime] = None
+    completedAt: Optional[datetime] = None
+
+
+class A2ATaskResponse(BaseModel):
+    """A2A task in the v1 wire format, as the task routes return it.
+
+    ``history`` and ``artifacts`` appear on a single task read and not on a list summary.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    contextId: Optional[str] = None
+    status: A2ATaskStatus
+    metadata: A2ATaskResponseMetadata
+    history: Optional[List[Any]] = None
+    artifacts: Optional[List[Any]] = None
+
+
+class A2ATaskListResponse(BaseModel):
+    """Page of A2A task summaries. An empty ``nextPageToken`` marks the last page."""
+
+    tasks: List[A2ATaskResponse]
+    nextPageToken: str = ""
+
+
 class A2ATaskUpdate(BaseModel):
     """Schema for updating A2A task state.
 
@@ -8033,6 +8116,18 @@ class A2APushNotificationConfigRead(BaseModel):
     enabled: bool
     created_at: datetime
     updated_at: datetime
+
+
+class A2APushNotificationConfigListResponse(BaseModel):
+    """List of push notification configs for a task."""
+
+    configs: List[A2APushNotificationConfigRead]
+
+
+class A2APushNotificationConfigDeleteResponse(BaseModel):
+    """Result of deleting a push notification config."""
+
+    deleted: bool
 
 
 class A2ATaskEventCreate(BaseModel):
@@ -8342,9 +8437,11 @@ class FeatureFlags(BaseModel):
 
     Attributes:
         a2a: Whether A2A is enabled on this gateway.
+        query_param_auth: Whether the deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.
     """
 
     a2a: bool = Field(description="Whether A2A is enabled on this gateway")
+    query_param_auth: bool = Field(description="The deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.")
 
 
 class CurrentUserResponse(EmailUserResponse):
@@ -9908,7 +10005,7 @@ class GrpcServiceCreate(BaseModel):
 
     # Team scoping fields
     team_id: Optional[str] = Field(None, description="ID of the team that owns this resource")
-    owner_email: Optional[str] = Field(None, description="Email of the user who owns this resource")
+    owner_email: Optional[str] = Field(None, deprecated=True, description="Ignored. Ownership comes from the authenticated caller.")
     visibility: Literal["private", "team", "public"] = Field(default="public", description="Visibility level: private, team, or public")
 
     @field_validator("name")
@@ -9972,7 +10069,7 @@ class GrpcServiceUpdate(BaseModel):
     tls_enabled: Optional[bool] = Field(None, description="Enable TLS")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="gRPC metadata headers")
+    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="Metadata replacement. Omit to preserve. An existing masked value preserves its stored value. An empty object clears metadata.")
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="Service tags")
     visibility: Optional[Literal["private", "team", "public"]] = Field(None, description="Visibility level: private, team, or public")
 
@@ -10047,7 +10144,24 @@ class GrpcServiceRead(BaseModel):
     tls_enabled: bool = Field(..., description="TLS enabled")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="gRPC metadata")
+    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="Metadata header names with every value replaced by the configured masked_auth_value.")
+
+    @field_validator("grpc_metadata", mode="before")
+    @classmethod
+    def mask_grpc_metadata(cls, value: Optional[Mapping[str, str]]) -> Dict[str, str]:
+        """Mask every metadata value because header names cannot reliably identify credentials.
+
+        The configured mask is a reserved update marker for existing headers. Unknown masked headers are rejected.
+
+        Args:
+            value: Stored metadata headers.
+
+        Returns:
+            Header names with masked values.
+        """
+        if value is not None and not isinstance(value, Mapping):
+            raise ValueError("gRPC metadata must be an object")
+        return {key: settings.masked_auth_value for key in (value or {})}
 
     # Status
     enabled: bool = Field(..., description="Service enabled")

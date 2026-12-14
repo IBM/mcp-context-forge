@@ -157,6 +157,11 @@ jobs:
           uv run --extra plugins --extra llmchat rstest -n 0 \
             tests/live_gateway/e2e/test_rest_non_json_output_schema_e2e.py
 
+      - name: 🧪  Run isolated gRPC gateway regressions
+        run: |
+          uv run --extra plugins --extra llmchat --extra grpc rstest -n 0 \
+            tests/live_gateway/e2e/test_grpc_team_isolation.py
+
       # -----------------------------------------------------------
       # 4️⃣  Run doctests (fail under 30% coverage)
       # -----------------------------------------------------------

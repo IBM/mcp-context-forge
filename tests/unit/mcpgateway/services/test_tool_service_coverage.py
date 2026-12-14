@@ -21,6 +21,7 @@ from unittest.mock import ANY, AsyncMock, call, MagicMock, patch
 from urllib.parse import urlparse
 
 # Third-Party
+import httpx
 import jsonschema
 import orjson
 import pytest
@@ -3050,6 +3051,57 @@ class TestCallA2AAgent:
                 await tool_service._call_a2a_agent(agent, {"query": "hello"})
 
         assert prepare.call_args.kwargs["protocol_binding"] == "http_json"
+
+    @staticmethod
+    def _agent():
+        """Return an agent double that the helper can call."""
+        agent = MagicMock()
+        agent.id = "agent-1"
+        agent.name = "observed-agent"
+        agent.endpoint_url = "http://agent.example.com/"
+        agent.agent_type = "jsonrpc"
+        agent.protocol_version = "1.0"
+        agent.auth_type = None
+        agent.auth_value = None
+        agent.auth_query_params = None
+        return agent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("post_effect", "expected"),
+        [
+            (MagicMock(status_code=200, json=MagicMock(return_value={"result": "ok"})), True),
+            (MagicMock(status_code=500, text="boom"), True),
+            (httpx.ConnectError("refused"), False),
+            (asyncio.TimeoutError(), False),
+            (ValueError("Out of range float values are not JSON compliant"), None),
+            (httpx.RemoteProtocolError("Server disconnected"), None),
+        ],
+        ids=["success", "http-500", "connect-failure", "timeout", "local-error", "remote-protocol-error"],
+    )
+    async def test_call_a2a_agent_records_reachability(self, tool_service, post_effect, expected):
+        """A tool call records an observation, and a local failure records none (the writer receives None)."""
+        mock_client = AsyncMock()
+        if isinstance(post_effect, Exception):
+            mock_client.post.side_effect = post_effect
+        else:
+            mock_client.post.return_value = post_effect
+
+        with (
+            patch("mcpgateway.services.tool_service.get_isolated_http_client") as get_client,
+            patch("mcpgateway.services.tool_service.record_a2a_reachability") as record,
+        ):
+            get_client.return_value.__aenter__.return_value = mock_client
+            if isinstance(post_effect, Exception):
+                with pytest.raises(type(post_effect)):
+                    await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
+            elif post_effect.status_code != 200:
+                with pytest.raises(Exception, match="HTTP 500"):
+                    await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
+            else:
+                await tool_service._call_a2a_agent(self._agent(), {"query": "hello"})
+
+        record.assert_called_once_with("agent-1", expected)
 
     @pytest.mark.asyncio
     async def test_call_a2a_jsonrpc_agent_with_query(self, tool_service):
@@ -8162,8 +8214,11 @@ class TestInvokeToolA2A:
         assert post_kwargs["headers"] == {"Host": "agent.example.com"}
         assert post_kwargs["extensions"] == {"sni_hostname": "agent.example.com"}
 
-    async def _invoke_a2a_tool_via_invoke_tool(self, tool_service, response_json):
-        """Helper: invoke an A2A tool through invoke_tool with a given HTTP 200 JSON response."""
+    async def _invoke_a2a_tool_via_invoke_tool(self, tool_service, response_json, *, status_code=200, response_text="", metrics_buffer=None):
+        """Helper: invoke an A2A tool through invoke_tool with a given HTTP status and JSON body.
+
+        Pass a MagicMock as ``metrics_buffer`` to capture the recorded tool metric.
+        """
         tp = _make_tool_payload(
             integration_type="A2A",
             request_type="POST",
@@ -8174,8 +8229,9 @@ class TestInvokeToolA2A:
         db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=a2a_agent)))
 
         mock_http_response = MagicMock()
-        mock_http_response.status_code = 200
+        mock_http_response.status_code = status_code
         mock_http_response.json = MagicMock(return_value=response_json)
+        mock_http_response.text = response_text
 
         async def fake_post(url, json=None, headers=None):
             return mock_http_response
@@ -8186,14 +8242,13 @@ class TestInvokeToolA2A:
             patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
             patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
             patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
-            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as mock_mbuf,
+            patch("mcpgateway.services.tool_service.metrics_buffer", metrics_buffer if metrics_buffer is not None else MagicMock()),
             patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
         ):
             mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
             mock_trace.get = MagicMock(return_value=None)
             mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
             mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
-            mock_mbuf.return_value = MagicMock()
 
             tool_service._http_client = AsyncMock()
             tool_service._http_client.post = fake_post
@@ -8227,6 +8282,59 @@ class TestInvokeToolA2A:
         assert parsed[1]["active"] is False
         assert "True" not in result.content[0].text
         assert "False" not in result.content[0].text
+
+    @pytest.mark.asyncio
+    async def test_a2a_invoke_tool_success_records_success_metric(self, tool_service):
+        """invoke_tool A2A path: an HTTP 200 without a JSON-RPC error records a successful metric."""
+        metrics_buffer = MagicMock()
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, {"jsonrpc": "2.0", "id": "1", "result": "ok"}, metrics_buffer=metrics_buffer)
+
+        assert result.is_error is False
+        metrics_buffer.record_tool_metric.assert_called_once()
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is True
+        assert kwargs["error_message"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [400, 500])
+    async def test_a2a_invoke_tool_http_error_records_failure_metric(self, tool_service, status_code):
+        """invoke_tool A2A path: a non-200 response records a failed metric with the status code."""
+        metrics_buffer = MagicMock()
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, {}, status_code=status_code, response_text="agent down", metrics_buffer=metrics_buffer)
+
+        assert result.is_error is True
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is False
+        assert f"HTTP {status_code}" in kwargs["error_message"]
+
+    @pytest.mark.asyncio
+    async def test_a2a_invoke_tool_jsonrpc_error_marks_failure(self, tool_service):
+        """invoke_tool A2A path: an HTTP 200 with a JSON-RPC error records a failed metric."""
+        metrics_buffer = MagicMock()
+        body = {"jsonrpc": "2.0", "id": "1", "error": {"code": -32601, "message": "Method not found"}}
+        result = await self._invoke_a2a_tool_via_invoke_tool(tool_service, body, response_text=json.dumps(body), metrics_buffer=metrics_buffer)
+
+        assert result.is_error is True
+        assert "Method not found" in result.content[0].text
+        metrics_buffer.record_tool_metric.assert_called_once()
+        kwargs = metrics_buffer.record_tool_metric.call_args.kwargs
+        assert kwargs["success"] is False
+        assert "Method not found" in kwargs["error_message"]
+
+    @pytest.mark.asyncio
+    async def test_a2a_invoke_tool_jsonrpc_error_is_sanitized_and_truncated(self, tool_service):
+        """invoke_tool A2A path: a JSON-RPC error message is redacted and truncated before it is recorded."""
+        # First-Party
+        from mcpgateway.config import settings
+
+        long_tail = "x" * (settings.rest_response_text_max_length + 200)
+        body = {"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": f"Failed contacting https://api.example.com/endpoint?api_key=supersecret123&data={long_tail}"}}  # pragma: allowlist secret
+        metrics_buffer = MagicMock()
+        await self._invoke_a2a_tool_via_invoke_tool(tool_service, body, response_text=json.dumps(body), metrics_buffer=metrics_buffer)
+
+        recorded = metrics_buffer.record_tool_metric.call_args.kwargs["error_message"]
+        assert len(recorded) <= settings.rest_response_text_max_length
+        assert "supersecret123" not in recorded
 
     @pytest.mark.asyncio
     async def test_a2a_jsonrpc_success_no_query(self, tool_service):
@@ -8942,6 +9050,66 @@ class TestInvokeToolA2A:
 
             with pytest.raises(ToolTimeoutError, match="timed out"):
                 await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("post_effect", "expected_reachable", "raises"),
+        [
+            (MagicMock(status_code=200, json=MagicMock(return_value={"response": "ok"}), text="ok"), True, None),
+            (MagicMock(status_code=500, json=MagicMock(return_value=None), text="boom"), True, None),
+            (httpx.ConnectError("refused"), False, ToolInvocationError),
+            (httpx.ReadTimeout("slow"), False, ToolTimeoutError),
+            (asyncio.TimeoutError(), False, ToolTimeoutError),
+            (httpx.LocalProtocolError("Illegal header value"), None, ToolInvocationError),
+        ],
+        ids=["success", "http-500", "connect-failure", "httpx-timeout", "asyncio-timeout", "local-protocol-error"],
+    )
+    async def test_a2a_tool_call_records_reachability(self, tool_service, monkeypatch, post_effect, expected_reachable, raises):
+        """An A2A tool call records what the call shows about the agent."""
+        tp = _make_tool_payload(integration_type="A2A", request_type="POST", annotations={"a2a_agent_id": "agent-uuid-1"})
+        db = MagicMock()
+        db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=_make_a2a_agent())))
+        pinned = SimpleNamespace(endpoint_url="https://203.0.113.10/a2a", headers={}, extensions={})
+        monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", AsyncMock(return_value=pinned))
+
+        class Client:
+            async def post(self, url, **kwargs):
+                if isinstance(post_effect, Exception):
+                    raise post_effect
+                return post_effect
+
+        class ClientCtx:
+            async def __aenter__(self):
+                return Client()
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", lambda **_kwargs: ClientCtx())
+
+        with (
+            _setup_cache_for_invoke(tp),
+            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
+            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
+            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as mock_mbuf,
+            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
+            patch("mcpgateway.services.tool_service.record_a2a_reachability") as record,
+        ):
+            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
+            mock_trace.get = MagicMock(return_value=None)
+            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
+            mock_mbuf.return_value = MagicMock()
+
+            if raises:
+                with pytest.raises(raises):
+                    await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
+            else:
+                await tool_service.invoke_tool(db, "test_tool", {"query": "test"})
+
+        record.assert_called_once_with("agent-uuid-1", expected_reachable)
 
     @pytest.mark.asyncio
     async def test_a2a_agent_not_found(self, tool_service):

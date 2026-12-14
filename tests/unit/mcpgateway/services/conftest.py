@@ -25,3 +25,18 @@ def stub_a2a_tool_sync():
         patch("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(return_value=None)),
     ):
         yield
+
+
+@pytest.fixture
+def stub_grpc_management_permission(monkeypatch):
+    """Isolate a persistence test from authorization covered by real-database regressions.
+
+    Returns:
+        The mock management check for call assertions.
+    """
+    # First-Party
+    from mcpgateway.services.grpc_service import GrpcService
+
+    check = AsyncMock()
+    monkeypatch.setattr(GrpcService, "_require_management_permission", check)
+    return check

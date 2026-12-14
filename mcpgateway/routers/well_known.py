@@ -14,7 +14,6 @@ import base64
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Optional
-from urllib.parse import urlparse, urlunparse
 
 # Third-Party
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -56,10 +55,7 @@ WELL_KNOWN_REGISTRY = {
 
 def get_base_url_with_protocol(request: Request) -> str:
     """
-    Build base URL with correct protocol based on proxy headers.
-
-    Uses X-Forwarded-Proto header if present (proxy scenario),
-    otherwise falls back to request.url.scheme.
+    Build the base URL from the normalized request origin.
 
     Note: request.base_url already includes root_path in FastAPI.
 
@@ -74,15 +70,7 @@ def get_base_url_with_protocol(request: Request) -> str:
         >>> callable(get_base_url_with_protocol)
         True
     """
-    forwarded_proto = request.headers.get("x-forwarded-proto")
-    if forwarded_proto:
-        proto = forwarded_proto.split(",")[0].strip()
-    else:
-        proto = request.url.scheme
-
-    parsed = urlparse(str(request.base_url))
-    new_parsed = parsed._replace(scheme=proto)
-    return str(urlunparse(new_parsed)).rstrip("/")
+    return str(request.base_url).rstrip("/")
 
 
 def validate_security_txt(content: str) -> Optional[str]:

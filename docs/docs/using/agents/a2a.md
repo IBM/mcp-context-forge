@@ -40,8 +40,16 @@ Clients branch on `detail.error`. The check runs after authentication, so unauth
 Any authenticated user can discover the flag with `GET /auth/email/me`, which returns `features`:
 
 ```json
-{"email": "user@example.com", "features": {"a2a": false}}
+{
+  "email": "user@example.com",
+  "features": {
+    "a2a": false,
+    "query_param_auth": false
+  }
+}
 ```
+
+`features.query_param_auth` reports whether the deployment allows query parameter authentication (`INSECURE_ALLOW_QUERYPARAM_AUTH`); an allowed-host list can still reject a specific URL.
 
 The admin state, edit, and delete form routes still redirect to the A2A tab, which is hidden when A2A is off.
 
@@ -684,6 +692,22 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 | 422 | The body is invalid, has unsupported `message` fields, or exceeds the size limits |
 
 ## Lifecycle Management
+
+### Reachability
+
+An agent record reports `reachable` and `lastSeen` (`last_seen` in the database). The gateway sets them from the calls it makes. It does not probe agents on a schedule.
+
+| Value | Meaning |
+|-------|---------|
+| `reachable: null`, `lastSeen: null` | The gateway made no observation. The Admin UI shows "Not checked". |
+| `reachable: true` | The agent answered the last observed call. Any HTTP response counts, including a non-200 and a JSON-RPC error. |
+| `reachable: false` | The last observed call failed to connect or timed out. |
+
+- An invocation through the A2A API or an MCP tool call records an observation. Agent Card fetches, refreshes, and extended-card calls do not.
+- A request that the outbound URL policy blocks, one that fails before the gateway sends it, and one that fails after the agent began to answer record nothing.
+- An older observation never replaces a newer one.
+- The MCP tool call path skips the write when the stored state already matches and is under 30 seconds old. It waits at most 250 ms for the row lock, so a tool call never stalls on an agent record that an edit holds.
+- Deactivating an agent clears both fields. Activating it does not set them, so the agent reports no observation until the next call.
 
 ### Agent-Tool State Cascade
 
