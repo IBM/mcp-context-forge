@@ -18,6 +18,7 @@ import binascii
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
@@ -454,6 +455,46 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
         return
     if any(is_sensitive_oauth_key(key) and value == settings.masked_auth_value for key, value in new_config.items()):
         raise PublicValidationError("Send the OAuth client secret again when you change the token URL or the discovery URL.")
+
+
+_TASK_CREATING_METHODS = frozenset({"messagesend", "messagestream", "sendmessage", "sendstreamingmessage"})
+
+
+def _request_may_create_task(parameters: Any) -> bool:
+    """Return True when a request can create a task, so the gateway may store the task of the reply and set its owner.
+
+    A raw JSON-RPC request creates a task only through a send method. A request that names a task, in the
+    message or beside it, continues or reads a task and never creates one. Every other shape, such as ``{"query": ...}``
+    or ``{"message": ...}`` without a task ID, sends a new message.
+
+    Args:
+        parameters: Invoke parameters in any shape the gateway accepts.
+
+    Returns:
+        bool: Whether the gateway may create the task row for the reply.
+
+    Examples:
+        >>> _request_may_create_task({"query": "hi"})
+        True
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"parts": []}}})
+        True
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "t1"}})
+        False
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "SendMessage", "params": {"message": {"taskId": "t1"}}})
+        False
+        >>> _request_may_create_task({"message": {"parts": []}, "taskId": "t1"})
+        False
+    """
+    if not isinstance(parameters, dict):
+        return True
+    method = parameters.get("method")
+    if isinstance(method, str) and method and re.sub(r"[^a-z]", "", method.lower()) not in _TASK_CREATING_METHODS:
+        return False
+    params = parameters.get("params") if isinstance(parameters.get("params"), dict) else {}
+    for holder in (parameters, params):
+        if holder.get("taskId") or (isinstance(holder.get("message"), dict) and holder["message"].get("taskId")):
+            return False
+    return True
 
 
 def _credential_changed(current: Optional[str], original: Optional[str]) -> bool:
@@ -3987,16 +4028,16 @@ class A2AAgentService(BaseService):
                             elif isinstance(task_data.get("state"), str):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
-                                caller_manages = await self._caller_manages_task_owner(db, agent_id, str(resp_task_id), user_email, token_teams)
-                                self.upsert_task(
+                                await self.upsert_task(
                                     db,
                                     agent_id,
                                     str(resp_task_id),
                                     resp_state,
-                                    caller_manages=caller_manages,
                                     context_id=task_data.get("contextId"),
                                     latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
                                     owner_email=user_email,
+                                    token_teams=token_teams,
+                                    create=_request_may_create_task(parameters),
                                     payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
                                 )
                             else:
@@ -4005,8 +4046,11 @@ class A2AAgentService(BaseService):
                                     agent_name,
                                     list(task_data.keys()),
                                 )
-                    except A2ATaskOwnerError:
+                    except A2ATaskOwnerError as owner_error:
                         db.rollback()
+                        # The agent ran, but the gateway refuses the reply. Record the call as a failure.
+                        success = False
+                        error_message = str(owner_error)
                         raise
                     except Exception:
                         # Rollback the failed persistence attempt; if rollback
@@ -4886,18 +4930,7 @@ class A2AAgentService(BaseService):
                 wire["artifacts"] = task.payload["artifacts"]
         return wire
 
-    async def _caller_manages_task_owner(self, db: Session, agent_id: str, task_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
-        """Return True when the caller may update a task row that another caller created.
-
-        A caller who created the task, or a task that has no row yet, needs no manage check.
-        A row without an owner needs the check, so only a manager updates it.
-        """
-        existing = db.query(A2ATask.owner_email).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
-        if existing is None or existing[0] == user_email:
-            return False
-        return await self.check_agent_manage_access(db, agent_id, user_email, token_teams)
-
-    def upsert_task(
+    async def upsert_task(
         self,
         db: Session,
         agent_id: str,
@@ -4909,27 +4942,50 @@ class A2AAgentService(BaseService):
         payload: Optional[Dict[str, Any]] = None,
         last_error: Optional[str] = None,
         owner_email: Optional[str] = None,
-        caller_manages: bool = False,
-    ) -> Dict[str, Any]:
+        token_teams: Optional[List[str]] = None,
+        create: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Create or update a task row and return the wire-format dict.
-
-        ``owner_email`` is the caller whose call creates the row. A later update never changes the owner.
-        An update from a caller who is not the task owner and does not manage the agent
-        (``caller_manages`` is false) raises ``A2ATaskOwnerError`` and leaves the row unchanged.
-        A row without an owner, stored before the owner column existed, counts as owned by nobody.
-        Only a manager updates it.
-
-        Raises:
-            A2ATaskOwnerError: If the row has a different owner and the caller does not manage the agent.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
+
+        The method reads the row once. ``owner_email`` is the caller whose call creates the row, and a later update never changes
+        the owner. An update from a caller who is not the owner needs the manage check of the agent. A row without an owner,
+        stored before the owner column existed, and a caller without an email both count as "no owner", so only a manager updates
+        such a row.
+
+        Two callers whose first replies name the same new task can both find no row. The unique constraint on the agent and the
+        task rejects the second insert, so the first owner stays and the second caller's reply is not saved.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent that owns the task.
+            task_id: Agent-side task ID.
+            state: New task state.
+            context_id: Context ID to store. The stored ID stays when this is ``None``.
+            latest_message: Status message to store.
+            payload: History and artifacts to store.
+            last_error: Error text to store.
+            owner_email: Email of the caller whose call produced the reply.
+            token_teams: Teams of the caller, for the manage check.
+            create: Create the row when none exists. A request that only reads or changes a task passes ``False``,
+                so a caller cannot take a task ID that the gateway never stored.
+
+        Returns:
+            The task in wire format, or ``None`` when no row exists and ``create`` is false.
+
+        Raises:
+            A2ATaskOwnerError: If the row has another owner, or none, and the caller does not manage the agent.
         """
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
         if task is None:
+            if not create:
+                logger.info("A2A task not stored: the request does not create a task, task_id=%s agent=%s", task_id, agent_id)
+                return None
             task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
             db.add(task)
-        elif task.owner_email != owner_email and not caller_manages:
+        elif (not task.owner_email or task.owner_email != owner_email) and not await self.check_agent_manage_access(db, agent_id, owner_email, token_teams):
             logger.warning("A2A task update refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
             raise A2ATaskOwnerError(f"The agent returned task '{task_id}', which another caller created")
         task.state = state

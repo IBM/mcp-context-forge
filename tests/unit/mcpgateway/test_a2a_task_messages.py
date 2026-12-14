@@ -49,6 +49,18 @@ class TestTaskMessages:
         service.continue_task = AsyncMock(return_value={"result": {"id": "t1"}})
         return service.continue_task
 
+    def test_task_owner_refusal_is_a_400(self, continue_task, client):
+        """A reply that names another caller's task fails the follow-up with 400 (#7790)."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2ATaskOwnerError
+
+        continue_task.side_effect = A2ATaskOwnerError("The agent returned task 't1', which another caller created")
+
+        resp = client.post(self.URL, json={"text": "yes"}, headers=HEADERS)
+
+        assert resp.status_code == 400
+        assert "another caller created" in resp.json()["detail"]
+
     def test_text_shorthand_becomes_text_part(self, continue_task, client):
         """A ``text`` body is expanded to a single text part and bound to the path IDs."""
         resp = client.post(self.URL, json={"text": "yes, proceed"}, headers=HEADERS)

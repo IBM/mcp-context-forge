@@ -29,6 +29,9 @@ import time
 import httpx
 import pytest
 
+# First-Party
+from mcpgateway.services.password_policy_service import PasswordPolicyService
+
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
 
@@ -49,11 +52,12 @@ def _free_port():
 def _test_password():
     """Return a random password that the gateway password policy accepts.
 
-    The policy rejects runs of sequential characters, which a random string sometimes contains.
+    The policy rejects runs of sequential characters, such as ``abc`` in any letter case, which a random string
+    sometimes contains. The check below is the policy's own, so the two cannot drift apart.
     """
     while True:
         candidate = f"Aa1!{secrets.token_urlsafe(24)}"
-        if not any(abs(ord(a) - ord(b)) == 1 and abs(ord(b) - ord(c)) == 1 and (ord(a) - ord(b)) == (ord(b) - ord(c)) for a, b, c in zip(candidate, candidate[1:], candidate[2:])):
+        if not PasswordPolicyService._has_sequential_chars(candidate):  # pylint: disable=protected-access
             return candidate
 
 
@@ -437,13 +441,26 @@ def test_follow_up_does_not_change_the_task_creator(task_gateway):
         assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = 'creator-manager'").fetchone()[0] == "creator@example.com"
 
 
+def test_reader_cannot_read_or_list_the_creators_tasks(task_gateway):
+    """A second non-manager with a2a.read sees the public agent, gets an empty list, and gets 404 for a task another caller created."""
+    reader, stub_agent_id = task_gateway.reader, task_gateway.stub_agent_id
+    base = f"/v1/a2a/{stub_agent_id}/tasks"
+
+    listed = reader.get(base, params={"pageSize": 100})
+
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"tasks": [], "nextPageToken": ""}
+    assert reader.get(f"{base}/creator-task").status_code == 404
+    assert reader.get(f"{base}/ask-3").status_code == 404
+
+
 def test_a_call_records_its_caller_as_the_task_creator(task_gateway):
-    """A task that a caller's own call creates is readable by that caller and by no other non-manager."""
-    creator, other, stub_agent_id = task_gateway.creator, task_gateway[1], task_gateway.stub_agent_id
+    """A task that a caller's own call creates is readable by that caller, and a second non-manager gets exactly 404 for it."""
+    creator, reader, stub_agent_id = task_gateway.creator, task_gateway.reader, task_gateway.stub_agent_id
     called = creator.post("/a2a/task-stub/invoke", json={"parameters": {"message": {"role": "user", "parts": [{"text": "hello"}]}}})
     assert called.status_code == 200, called.text
+    task_id = called.json()["result"]["id"]
     with sqlite3.connect(task_gateway.db_path) as conn:
-        [(task_id, owner)] = conn.execute("SELECT task_id, owner_email FROM a2a_tasks WHERE task_id LIKE 'created-%'").fetchall()
-    assert owner == "creator@example.com"
+        assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = ?", (task_id,)).fetchone()[0] == "creator@example.com"
     assert creator.get(f"/v1/a2a/{stub_agent_id}/tasks/{task_id}").status_code == 200
-    assert other.get(f"/v1/a2a/{stub_agent_id}/tasks/{task_id}").status_code in (401, 403, 404)
+    assert reader.get(f"/v1/a2a/{stub_agent_id}/tasks/{task_id}").status_code == 404

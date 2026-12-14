@@ -226,14 +226,22 @@ class TestPushConfigs:
         assert client.delete(f"{self.URL}/cfg-1", headers=HEADERS).status_code == 404
         service.delete_push_config.assert_not_called()
 
-    def test_writes_blocked_for_a_task_the_caller_did_not_create(self, service, client):
-        """Config create and delete return 404 when the caller neither manages the agent nor created the task."""
+    def test_config_writes_return_404_for_a_caller_who_does_not_manage_the_agent(self, service, client):
+        """Config create and delete return 404 before the task is read when the caller does not manage the agent, even for their own task."""
         service.check_agent_manage_access.return_value = False
-        service.get_task.return_value = None
         assert client.post(self.URL, json={"webhook_url": "https://example.com/hook"}, headers=HEADERS).status_code == 404
         assert client.delete(f"{self.URL}/cfg-1", headers=HEADERS).status_code == 404
+        service.get_task.assert_not_awaited()
         service.create_push_config.assert_not_called()
         service.delete_push_config.assert_not_called()
+
+    def test_config_writes_return_404_when_a_manager_names_a_task_that_is_not_stored(self, service, client):
+        """A manager gets 404 for a task the gateway does not hold, and no config is written."""
+        service.check_agent_manage_access.return_value = True
+        service.get_task.return_value = None
+        assert client.post(self.URL, json={"webhook_url": "https://example.com/hook"}, headers=HEADERS).status_code == 404
+        service.get_task.assert_awaited_once()
+        service.create_push_config.assert_not_called()
 
 
 class TestTokenScopeMapping:
@@ -390,6 +398,62 @@ class TestOwnershipDenyPaths:
         other = f"{BASE}/t1/pushNotificationConfigs/cfg-1"
         assert c.get(other, headers=HEADERS).status_code == 404
         assert c.delete(other, headers=HEADERS).status_code == 404
+
+
+class TestCallerWithoutEmail:
+    """A caller whose scope has no email reads only through the manager rule (#7790)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_email(self, service, client):
+        service.check_agent_visible = AsyncMock(return_value=True)
+        service.check_agent_manage_access.return_value = False
+        service.continue_task = AsyncMock()
+        with patch("mcpgateway.main.get_scoped_resource_access_context", return_value=(None, [])):
+            yield
+
+    def test_every_task_route_returns_404_and_reaches_no_task_method(self, service, client):
+        """The list, read, cancel and follow-up routes return 404 for a visible public agent, and the service reads no task."""
+        assert client.get(BASE, headers=HEADERS).status_code == 404
+        assert client.get(f"{BASE}/t1", headers=HEADERS).status_code == 404
+        assert client.post(f"{BASE}/t1/cancel", headers=HEADERS).status_code == 404
+        assert client.post(f"{BASE}/t1/messages", json={"text": "hi"}, headers=HEADERS).status_code == 404
+        service.check_agent_visible.assert_not_awaited()
+        service.list_tasks_page.assert_not_called()
+        service.get_task.assert_not_awaited()
+        service.cancel_task.assert_not_awaited()
+        service.continue_task.assert_not_awaited()
+
+
+class TestOwnerScopeIsPassedToTheService:
+    """A caller who only created tasks gets the owner filter on every route."""
+
+    @pytest.fixture(autouse=True)
+    def _creator(self, service, client):
+        service.check_agent_visible = AsyncMock(return_value=True)
+        service.check_agent_manage_access.return_value = False
+        service.continue_task = AsyncMock(return_value={"ok": True})
+        with patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("creator@example.com", ["team-1"])):
+            yield
+
+    def test_list_read_cancel_and_follow_up_carry_the_owner(self, service, client):
+        client.get(BASE, headers=HEADERS)
+        client.get(f"{BASE}/t1", headers=HEADERS)
+        client.post(f"{BASE}/t1/cancel", headers=HEADERS)
+        client.post(f"{BASE}/t1/messages", json={"text": "hi"}, headers=HEADERS)
+
+        assert service.list_tasks_page.call_args.kwargs["owner_email"] == "creator@example.com"
+        assert service.get_task.call_args.kwargs["owner_email"] == "creator@example.com"
+        assert service.cancel_task.call_args.kwargs["owner_email"] == "creator@example.com"
+        assert service.continue_task.call_args.kwargs["owner_email"] == "creator@example.com"
+
+    def test_a_manager_gets_no_owner_filter(self, service, client):
+        service.check_agent_manage_access.return_value = True
+
+        client.get(BASE, headers=HEADERS)
+        client.get(f"{BASE}/t1", headers=HEADERS)
+
+        assert service.list_tasks_page.call_args.kwargs["owner_email"] is None
+        assert service.get_task.call_args.kwargs["owner_email"] is None
 
 
 @pytest.mark.usefixtures("real_db", "allow_rbac")

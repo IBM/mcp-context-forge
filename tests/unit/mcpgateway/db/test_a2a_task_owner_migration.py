@@ -19,7 +19,7 @@ import sqlalchemy as sa
 
 MODULE_NAME = "mcpgateway.alembic.versions.d7a3c5e9b1f4_add_owner_email_to_a2a_tasks"
 REVISION = "d7a3c5e9b1f4"  # pragma: allowlist secret
-DOWN_REVISION = "8edbbca3e19d"  # pragma: allowlist secret
+DOWN_REVISION = "c3d4e5f6a7b8"  # pragma: allowlist secret
 ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
 INDEX = "ix_a2a_tasks_owner_email"
 
@@ -94,3 +94,43 @@ def test_downgrade_drops_the_column_and_keeps_the_rows():
         assert INDEX not in _indexes(conn)
         assert conn.execute(sa.text("SELECT COUNT(*) FROM a2a_tasks")).scalar() == 1
         _run(conn, "downgrade")
+
+
+def test_upgrade_finishes_a_partial_run_that_added_the_column_but_not_the_index():
+    """A rerun after a failure between the two steps creates the missing index and keeps the stored owners."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        _create_table(conn)
+        conn.execute(sa.text("ALTER TABLE a2a_tasks ADD COLUMN owner_email VARCHAR(255)"))
+        conn.execute(sa.text("UPDATE a2a_tasks SET owner_email = 'creator@example.com'"))
+        assert INDEX not in _indexes(conn)
+
+        _run(conn, "upgrade")
+
+        assert INDEX in _indexes(conn)
+        assert conn.execute(sa.text("SELECT owner_email FROM a2a_tasks")).scalar() == "creator@example.com"
+
+
+def test_upgrade_does_not_recreate_an_existing_index():
+    """A rerun leaves the index and the column as they are, so it cannot fail on a duplicate index name."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        _create_table(conn)
+        _run(conn, "upgrade")
+
+        _run(conn, "upgrade")
+
+        assert INDEX in _indexes(conn)
+        assert "owner_email" in _columns(conn)
+
+
+def test_downgrade_finishes_a_partial_run_that_dropped_the_index_but_not_the_column():
+    """A rerun after a failure between the two steps drops the column without trying to drop the missing index."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        _create_table(conn)
+        _run(conn, "upgrade")
+        conn.execute(sa.text(f"DROP INDEX {INDEX}"))
+        assert "owner_email" in _columns(conn) and INDEX not in _indexes(conn)
+
+        _run(conn, "downgrade")
+
+        assert "owner_email" not in _columns(conn)
+        assert conn.execute(sa.text("SELECT COUNT(*) FROM a2a_tasks")).scalar() == 1

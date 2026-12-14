@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 Add the creating caller to the A2A tasks.
 
 Revision ID: d7a3c5e9b1f4
-Revises: 8edbbca3e19d
+Revises: c3d4e5f6a7b8
 
 ``a2a_tasks.owner_email`` holds the caller whose call created the task. A task row from before
 the column has no owner, so only the agent owner, a team owner and a platform admin read it.
@@ -21,7 +21,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "d7a3c5e9b1f4"  # pragma: allowlist secret
-down_revision: Union[str, Sequence[str], None] = "8edbbca3e19d"  # pragma: allowlist secret
+down_revision: Union[str, Sequence[str], None] = "c3d4e5f6a7b8"  # pragma: allowlist secret
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
