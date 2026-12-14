@@ -221,3 +221,16 @@ class TestJsonRpcPassthrough:
 
         assert response.status_code == status.HTTP_200_OK
         assert response.json() == {"jsonrpc": "2.0", "result": {"taskId": "t8"}}
+
+
+def test_test_route_models_carry_the_input_required_fields():
+    """The test route accepts requestState and reply, and returns inputRequired under its camelCase name (#7785)."""
+    # First-Party
+    from mcpgateway.schemas import A2ATestRequest, A2ATestResponse
+
+    request = A2ATestRequest.model_validate({"requestState": "sealed", "reply": "Paris"})
+    assert (request.request_state, request.reply) == ("sealed", "Paris")
+
+    response = A2ATestResponse.model_validate({"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0, "inputRequired": {"resultType": "input_required"}})
+    assert response.model_dump(by_alias=True)["inputRequired"] == {"resultType": "input_required"}
+    assert A2ATestResponse(success=True, result={}, agent_name="a", test_timestamp=1.0).model_dump(by_alias=True, exclude_none=True).get("inputRequired") is None

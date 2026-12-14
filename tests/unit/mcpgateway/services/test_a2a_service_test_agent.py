@@ -243,3 +243,69 @@ async def test_owner_refusal_is_a_502_agent_error_without_the_task_id():
     assert outcome.status_code == 502
     assert outcome.body["error_type"] == "agent_error"
     assert "secret-task" not in json.dumps(outcome.body)
+
+
+def _waiting_task(state="input-required"):
+    return {"jsonrpc": "2.0", "id": 1, "result": {"id": "t1", "contextId": "ctx-1", "status": {"state": state, "message": {"role": "agent", "parts": [{"text": "Which city?"}]}}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["input-required", "auth-required"])
+async def test_waiting_task_adds_the_input_required_result_for_the_caller(state):
+    """The test route returns the same MCP result as a tool call, with a state bound to the caller."""
+    # First-Party
+    from mcpgateway.services.a2a_input_required import verify_request_state
+
+    service = _service("generic", invoke=AsyncMock(return_value=_waiting_task(state)))
+
+    outcome = await service.test_agent(MagicMock(), "a1", user_email="u@x.com")
+
+    required = outcome.body["inputRequired"]
+    assert required["resultType"] == "input_required"
+    assert required["inputRequests"]["reply"]["params"]["message"] == "Which city?"
+    assert verify_request_state(required["requestState"], "a1", "u@x.com")["task_id"] == "t1"
+    assert outcome.body["result"] == _waiting_task(state), "the agent reply stays unchanged"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [{"ok": True}, {"result": {"id": "t1", "status": {"state": "completed"}}}])
+async def test_other_replies_have_no_input_required_result(reply):
+    outcome = await _service("generic", invoke=AsyncMock(return_value=reply)).test_agent(MagicMock(), "a1")
+
+    assert "inputRequired" not in outcome.body
+
+
+@pytest.mark.asyncio
+async def test_reply_with_a_valid_state_continues_the_task():
+    """The follow-up message goes into the open task, and the final reply is an ordinary result."""
+    # First-Party
+    from mcpgateway.services.a2a_input_required import build_input_required, TaskWait
+
+    state = build_input_required("a1", TaskWait("t1", "input-required", "ctx-1", ""), "u@x.com").request_state
+    service = _service("generic", invoke=AsyncMock(return_value={"result": {"id": "t1", "status": {"state": "completed"}}}))
+
+    outcome = await service.test_agent(MagicMock(), "a1", user_email="u@x.com", request_state=state, reply="Paris")
+
+    message = service.invoke_agent.call_args.args[2]["message"]
+    assert (message["taskId"], message["contextId"], message["role"], message["parts"]) == ("t1", "ctx-1", "user", [{"text": "Paris"}])
+    assert outcome.status_code == 200 and "inputRequired" not in outcome.body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller,reply,message",
+    [("other@x.com", "Paris", "not issued to this caller"), ("u@x.com", None, "A reply is required"), ("u@x.com", "   ", "A reply is required")],
+    ids=["other-caller", "no-reply", "blank-reply"],
+)
+async def test_continuation_that_is_not_valid_is_422_and_does_not_reach_the_agent(caller, reply, message):
+    # First-Party
+    from mcpgateway.services.a2a_input_required import build_input_required, TaskWait
+
+    state = build_input_required("a1", TaskWait("t1", "input-required", None, ""), "u@x.com").request_state
+    service = _service("generic")
+
+    outcome = await service.test_agent(MagicMock(), "a1", user_email=caller, request_state=state, reply=reply)
+
+    assert outcome.status_code == 422
+    assert outcome.body["error_type"] == "validation_error" and message in outcome.body["error"]
+    service.invoke_agent.assert_not_awaited()

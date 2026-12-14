@@ -1832,6 +1832,29 @@ def _mrtr_intake(ctx: Any) -> tuple[bool, Optional[Dict[str, Any]], Optional[str
     return mrtr_allowed, input_responses, request_state, client_capabilities
 
 
+def _declares_form_elicitation(declared: Optional[types.ClientCapabilities]) -> bool:
+    """Return True when the caller declared that it can answer a form question.
+
+    A bare ``elicitation: {}`` counts as form support. A url-only declaration does not.
+
+    Args:
+        declared: The capabilities the caller declared, if any.
+
+    Returns:
+        bool: Whether the caller can answer a form elicitation.
+
+    Examples:
+        >>> _declares_form_elicitation(None)
+        False
+        >>> _declares_form_elicitation(types.ClientCapabilities(elicitation=types.ElicitationCapability()))
+        True
+        >>> _declares_form_elicitation(types.ClientCapabilities(elicitation=types.ElicitationCapability(url=types.UrlElicitationCapability())))
+        False
+    """
+    elicitation = declared.elicitation if declared is not None else None
+    return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
+
+
 def _undeclared_input_capability(result: types.InputRequiredResult, declared: Optional[types.ClientCapabilities]) -> Optional[tuple[str, types.ClientCapabilities]]:
     """Find a question in ``result`` that the caller never declared support for.
 
@@ -2544,6 +2567,7 @@ async def call_tool(
                     allow_input_required=mrtr_allowed,
                     input_responses=inbound_input_responses,
                     request_state=inbound_request_state,
+                    client_can_elicit=_declares_form_elicitation(client_capabilities),
                     plugin_global_context=plugin_global_context,
                     plugin_context_table=plugin_context_table,
                 )

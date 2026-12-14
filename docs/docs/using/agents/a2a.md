@@ -695,6 +695,23 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 | 409 | The task is in a terminal state |
 | 422 | The body is invalid, has unsupported `message` fields, or exceeds the size limits |
 
+### Tasks That Wait for Input Through MCP
+
+An agent can answer a tool call with a task in the `input-required` or `auth-required` state. A client that speaks MCP `2026-07-28` and declares form elicitation receives an `input_required` result instead of the agent reply:
+
+- `inputRequests.reply` is a form question. Its `message` holds the text of the agent message. The answer goes in the `reply` field.
+- `requestState` is an opaque string. The gateway signs it for the agent, the task and the caller, and it expires after 15 minutes. Send it back unchanged.
+
+To continue the task, repeat the `tools/call` with `inputResponses.reply` (`{"action": "accept", "content": {"reply": "..."}}`) and the `requestState`. The agent receives the reply as a message in the open task. A task that completes returns the agent reply as an ordinary tool result. A task that waits again returns a new `input_required` result.
+
+- The caller needs the permission to call the tool. The caller does not need to own the agent.
+- The gateway refuses a `requestState` from another caller, for another agent, expired or changed. The call never reaches the agent.
+- The gateway saves a task row with the task ID, the state and the context ID. It never saves the agent message or the caller reply, because a reply can carry a credential.
+- A caller on an earlier protocol version, or a caller that did not declare form elicitation, receives the agent reply as an ordinary result. The task stays open on the agent.
+- `POST /v1/a2a/{agent_id}/test` returns the same result as `inputRequired` in its response. To continue, send `requestState` and `reply` in the request body.
+- Form elicitation is for information that is not secret. For an `auth-required` task, answer in a way the agent supports and avoid sending a password or a token through the form.
+- Cancel changes the task state in the gateway only. It sends nothing to the agent, so the task stays open on the agent.
+
 ## Lifecycle Management
 
 ### Reachability

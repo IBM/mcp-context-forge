@@ -20653,6 +20653,34 @@ class TestMrtrElicitation:
         assert answer.content == {"color": "blue"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "declared,expected",
+        [
+            (types.ClientCapabilities(elicitation=types.ElicitationCapability()), True),
+            (types.ClientCapabilities(elicitation=types.ElicitationCapability(form=types.FormElicitationCapability())), True),
+            (types.ClientCapabilities(elicitation=types.ElicitationCapability(url=types.UrlElicitationCapability())), False),
+            (types.ClientCapabilities(), False),
+            (None, False),
+        ],
+        ids=["bare-elicitation", "form", "url-only", "no-elicitation", "none-declared"],
+    )
+    async def test_call_tool_tells_invoke_tool_whether_the_caller_can_answer_a_form(self, monkeypatch, declared, expected):
+        """The transport passes the declared form-elicitation capability, which A2A tasks that wait for input need."""
+        TestProgressRelay._patch_db(monkeypatch)
+        captured = TestProgressRelay._patch_invoke_tool(monkeypatch)
+
+        downstream_ctx = MagicMock()
+        downstream_ctx.meta = None
+        downstream_ctx.protocol_version = "2026-07-28"
+        downstream_ctx.params = {"name": "asking_tool"}
+        downstream_ctx.session.client_capabilities = declared
+
+        with patch.object(type(tr.mcp_app), "request_context", new_callable=PropertyMock, return_value=downstream_ctx):
+            await call_tool("asking_tool", {})
+
+        assert captured["client_can_elicit"] is expected
+
+    @pytest.mark.asyncio
     async def test_legacy_request_does_not_allow_mrtr(self, monkeypatch):
         """A handshake-era request leaves MRTR disallowed (scoping: legacy clients keep no-elicitation)."""
         TestProgressRelay._patch_db(monkeypatch)
