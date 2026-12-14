@@ -11,6 +11,7 @@
 
 ### Added
 
+- **MCP clients can continue an A2A task that waits for input** ([#7785](https://github.com/IBM/mcp-context-forge/issues/7785)) - A tool call to an A2A agent whose task is in the `input-required` or `auth-required` state returns an MCP `input_required` result to a client on `2026-07-28` that declared form elicitation. The result holds the agent message and a signed `requestState`. The client repeats the call with `inputResponses` and `requestState`, and the agent receives the reply in the open task. The gateway binds `requestState` to the agent, the task and the caller, and refuses it for another caller or after 15 minutes. The tool path now saves a task row with the state only, and never the agent message or the reply. Other callers keep the current result. `POST /v1/a2a/{agent_id}/test` returns the same result as `inputRequired` and accepts `requestState` and `reply`.
 - **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
 
 ### Security

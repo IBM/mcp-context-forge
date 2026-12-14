@@ -6303,6 +6303,7 @@ async def invoke_a2a_agent(
 @a2a_router.post(
     "/{agent_id}/test",
     response_model=A2ATestResponse,
+    response_model_exclude_unset=True,
     responses={
         404: {"model": A2ATestErrorResponse, "description": "Agent not found or not accessible"},
         422: {"model": A2ATestErrorResponse, "description": "Invalid test parameters. Request body validation failures return the default FastAPI 422 with a list in detail"},
@@ -6330,7 +6331,8 @@ async def test_a2a_agent(
         user: Authenticated user.
 
     Returns:
-        Dict[str, Any]: ``success``, ``result``, ``agent_name`` and ``test_timestamp``.
+        Dict[str, Any]: ``success``, ``result``, ``agent_name`` and ``test_timestamp``. ``inputRequired`` holds the MCP ``input_required`` result
+        when the agent answers with a task that waits for input or authentication.
 
     Raises:
         HTTPException: 503 when A2A is unavailable. Otherwise 404, 502, 422 or 500 with a
@@ -6339,7 +6341,14 @@ async def test_a2a_agent(
     if a2a_service is None:
         raise HTTPException(status_code=503, detail="A2A service not available")
 
-    outcome = await a2a_service.test_agent(db, agent_id, query=payload.query if payload else None, **_extract_a2a_request_context(request, user))
+    outcome = await a2a_service.test_agent(
+        db,
+        agent_id,
+        query=payload.query if payload else None,
+        request_state=payload.request_state if payload else None,
+        reply=payload.reply if payload else None,
+        **_extract_a2a_request_context(request, user),
+    )
     if outcome.status_code != 200:
         raise HTTPException(status_code=outcome.status_code, detail=outcome.body)
     return outcome.body

@@ -64,6 +64,7 @@ from mcpgateway.schemas import (
 )
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_parameters, verify_request_state
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
     dump_agent_skills,
@@ -3432,6 +3433,8 @@ class A2AAgentService(BaseService):
         agent_id: str,
         *,
         query: Optional[str] = None,
+        request_state: Optional[str] = None,
+        reply: Optional[str] = None,
         interaction_type: str = DEFAULT_A2A_TEST_INTERACTION_TYPE,
         user_email: Optional[str] = None,
         user_id: Optional[str] = None,
@@ -3451,6 +3454,8 @@ class A2AAgentService(BaseService):
             db: Database session.
             agent_id: Agent ID.
             query: Test message. Falls back to ``DEFAULT_A2A_TEST_MESSAGE`` when empty.
+            request_state: ``requestState`` of an earlier ``inputRequired`` result. With ``reply``, the call continues that task.
+            reply: Answer to the agent question of an earlier ``inputRequired`` result.
             interaction_type: Interaction source recorded for the invocation.
             user_email: Email used for visibility checks. None with ``token_teams`` None means admin bypass.
             user_id: Identity recorded for the invocation.
@@ -3468,8 +3473,13 @@ class A2AAgentService(BaseService):
         try:
             agent = await self._load_accessible_agent(db, agent_id, user_email, token_teams)
             message = query or DEFAULT_A2A_TEST_MESSAGE
-            if agent.agent_type in ["generic", "jsonrpc"] or agent.endpoint_url.endswith("/"):
-                test_params: Dict[str, Any] = {"query": message}
+            if request_state:
+                waiting_task = verify_request_state(request_state, agent.id, user_email)
+                if not reply or not reply.strip():
+                    raise A2ARequestStateError("A reply is required with requestState")
+                test_params: Dict[str, Any] = follow_up_parameters(waiting_task, reply)
+            elif agent.agent_type in ["generic", "jsonrpc"] or agent.endpoint_url.endswith("/"):
+                test_params = {"query": message}
             else:
                 test_params = {"query": message, "message": message, "test": True, "timestamp": int(time.time())}
 
@@ -3487,7 +3497,13 @@ class A2AAgentService(BaseService):
                 content_type=content_type,
                 request_headers=request_headers,
             )
-            return A2ATestOutcome(200, {"success": True, "result": result, "agent_name": agent.name, "test_timestamp": time.time()})
+            body: Dict[str, Any] = {"success": True, "result": result, "agent_name": agent.name, "test_timestamp": time.time()}
+            waiting_task_wait = find_task_wait(result)
+            if waiting_task_wait is not None:
+                body["inputRequired"] = build_input_required(agent.id, waiting_task_wait, user_email).model_dump(by_alias=True, mode="json", exclude_none=True)
+            return A2ATestOutcome(200, body)
+        except A2ARequestStateError as e:
+            return self._test_failure(422, str(e), "validation_error", agent_id)
         except A2AAgentNotFoundError as e:
             logger.warning("A2A agent not found or access denied for %s: %s", log_agent_id, SecurityValidator.sanitize_log_message(str(e)))
             return self._test_failure(404, str(e) if include_agent_error_detail else A2A_TEST_NOT_FOUND_MESSAGE, "not_found", agent_id)

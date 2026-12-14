@@ -92,6 +92,7 @@ from mcpgateway.schemas import (
     TopPerformer,
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_parameters, record_task_state, reply_text, verify_request_state
 from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
 from mcpgateway.services.a2a_reachability import observation_for, record_a2a_reachability
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
@@ -5546,6 +5547,7 @@ class ToolService(BaseService):
         allow_input_required: bool = False,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        client_can_elicit: bool = False,
     ) -> "ToolResult":
         """Sleep for the plugin-requested delay, then recursively re-invoke the tool.
 
@@ -5575,6 +5577,7 @@ class ToolService(BaseService):
             allow_input_required: Whether the retried invocation may return an InputRequiredResult (MRTR).
             input_responses: Client responses to a prior InputRequiredResult, forwarded on retry.
             request_state: Opaque server state echoed back with input_responses on retry.
+            client_can_elicit: Whether the caller declared form elicitation, forwarded to the retried invocation.
 
         Returns:
             ToolResult from the retried invocation.
@@ -5610,6 +5613,7 @@ class ToolService(BaseService):
                 allow_input_required=allow_input_required,
                 input_responses=input_responses,
                 request_state=request_state,
+                client_can_elicit=client_can_elicit,
             )
 
     async def _resolve_tool_for_invocation(
@@ -5893,6 +5897,7 @@ class ToolService(BaseService):
         allow_input_required: bool = False,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        client_can_elicit: bool = False,
     ) -> ToolResult:
         """
         Invoke a registered tool and record execution metrics, except for a call cancelled before a failure is known.
@@ -5928,6 +5933,8 @@ class ToolService(BaseService):
                 is surfaced via ToolInputRequired instead of failing the call.
             input_responses: Client answers to a prior InputRequiredResult, forwarded upstream.
             request_state: Opaque state echoed from a prior InputRequiredResult, forwarded upstream.
+            client_can_elicit: When True, the caller declared form elicitation. An A2A task that waits for input then returns an InputRequiredResult
+                (with ``allow_input_required``). Without it, the call returns the agent reply as an ordinary result.
 
         Returns:
             Tool invocation result.
@@ -7498,11 +7505,23 @@ class ToolService(BaseService):
 
                     a2a_oauth_headers = await resolve_a2a_agent_oauth_headers(a2a_agent_id_value, a2a_agent_name, a2a_agent_endpoint_url, a2a_agent_auth_type, a2a_agent_oauth_config)
 
+                    a2a_parameters = arguments if isinstance(arguments, dict) else {}
+                    if request_state:
+                        # The retry of a task that waited for the caller: the signed state fixes the task, the agent and the caller.
+                        try:
+                            waiting_task = verify_request_state(request_state, a2a_agent_id_value, user_email)
+                        except A2ARequestStateError as state_error:
+                            raise ToolInvocationError(str(state_error)) from state_error
+                        task_reply = reply_text(input_responses)
+                        if task_reply is None:
+                            raise ToolInvocationError("The retry needs the reply to the agent question")
+                        a2a_parameters = follow_up_parameters(waiting_task, task_reply)
+
                     prepared = prepare_a2a_invocation(
                         agent_type=a2a_agent_type,
                         endpoint_url=a2a_agent_endpoint_url,
                         protocol_version=a2a_agent_protocol_version,
-                        parameters=arguments if isinstance(arguments, dict) else {},
+                        parameters=a2a_parameters,
                         interaction_type=str(arguments.get("interaction_type", "query")) if isinstance(arguments, dict) else "query",
                         auth_type=a2a_agent_auth_type,
                         auth_value=a2a_agent_auth_value,
@@ -7595,6 +7614,12 @@ class ToolService(BaseService):
                                 error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
                             tool_result = ToolResult(content=content, is_error=is_error)
                             success = not is_error
+                            if not is_error:
+                                # The task row holds the state only. The agent message and the caller reply stay out of it, because a reply can carry a credential.
+                                record_task_state(a2a_agent_id_value, response_data)
+                                waiting_task_wait = find_task_wait(response_data)
+                                if waiting_task_wait is not None and allow_input_required and client_can_elicit:
+                                    raise ToolInputRequired(build_input_required(a2a_agent_id_value, waiting_task_wait, user_email))
                         else:
                             error_message = f"HTTP {status_code}: {response_text}"
                             content = [TextContent(type="text", text=f"A2A agent error: {error_message}")]
@@ -7702,6 +7727,7 @@ class ToolService(BaseService):
                             allow_input_required=allow_input_required,
                             input_responses=input_responses,
                             request_state=request_state,
+                            client_can_elicit=client_can_elicit,
                         )
 
                 # Emit CPEX control-execution telemetry for this invocation (best-effort).
@@ -7761,6 +7787,7 @@ class ToolService(BaseService):
                         allow_input_required=allow_input_required,
                         input_responses=input_responses,
                         request_state=request_state,
+                        client_can_elicit=client_can_elicit,
                     )
                 raise
             except asyncio.CancelledError:
@@ -7842,6 +7869,7 @@ class ToolService(BaseService):
                         allow_input_required=allow_input_required,
                         input_responses=input_responses,
                         request_state=request_state,
+                        client_can_elicit=client_can_elicit,
                     )
 
                 raise ToolInvocationError(f"Tool invocation failed: {error_message}")
