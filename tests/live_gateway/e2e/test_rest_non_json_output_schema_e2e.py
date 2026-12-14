@@ -24,6 +24,7 @@ server's MCP transport or public RPC endpoint. It covers these scenarios:
 from __future__ import annotations
 
 # Standard
+import base64
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -65,6 +66,10 @@ _TRUNCATED_BODY = ('{"results": ["' + "x" * 6000).encode()
 _LARGE_VALID_BODY = json.dumps({"results": ["x" * 6000]}).encode()
 
 
+# Not valid UTF-8, so a lossy text decode would destroy it.
+_BINARY_BODY = bytes(range(256))
+
+
 class _RecordingHandler(BaseHTTPRequestHandler):
     """Serve a fixed body, recording each request before responding.
 
@@ -75,12 +80,13 @@ class _RecordingHandler(BaseHTTPRequestHandler):
 
     requests: list = []
     body: bytes = b""
+    content_type: str = "application/json"
 
     def do_GET(self):
         """Record the request, then return 200 with the configured body."""
         self.requests.append((self.command, self.path))
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", self.content_type)
         self.end_headers()
         self.wfile.write(self.body)
 
@@ -213,7 +219,7 @@ def isolated_gateway(tmp_path, request):
 
 
 @contextlib.contextmanager
-def _registered_schema_tool(client, handler_cls, *, tool_name, auth_type=None, team_id=None):
+def _registered_schema_tool(client, handler_cls, *, tool_name, auth_type=None, team_id=None, with_output_schema=True, response_filter=None):
     """Register a REST tool backed by the local HTTP handler.
 
     Yield the registered tool. Delete the tool and stop the upstream on exit.
@@ -237,11 +243,18 @@ def _registered_schema_tool(client, handler_cls, *, tool_name, auth_type=None, t
                     "request_type": "GET",
                     "visibility": "team" if team_id else "public",
                     **({"auth": {"auth_type": auth_type}} if auth_type is not None else {}),
-                    "outputSchema": {
-                        "type": "object",
-                        "properties": {"results": {"type": "array"}},
-                        "required": ["results"],
-                    },
+                    **({"jsonpath_filter": response_filter} if response_filter else {}),
+                    **(
+                        {
+                            "outputSchema": {
+                                "type": "object",
+                                "properties": {"results": {"type": "array"}},
+                                "required": ["results"],
+                            }
+                        }
+                        if with_output_schema
+                        else {}
+                    ),
                 },
                 "team_id": team_id,
             },
@@ -266,9 +279,9 @@ def _tool_call_payload(tool_name):
 
 
 @contextlib.contextmanager
-def _call_schema_tool(client, token, handler_cls, *, tool_name, auth_type=None, call_headers=None):
+def _call_schema_tool(client, token, handler_cls, *, tool_name, auth_type=None, call_headers=None, with_output_schema=True, response_filter=None):
     """Invoke a registered REST tool through a temporary virtual server."""
-    with _registered_schema_tool(client, handler_cls, tool_name=tool_name, auth_type=auth_type) as tool:
+    with _registered_schema_tool(client, handler_cls, tool_name=tool_name, auth_type=auth_type, with_output_schema=with_output_schema, response_filter=response_filter) as tool:
         server_id = create_virtual_server(client, name=f"{tool_name}_server", tool_ids=[tool["id"]])
         try:
             session_id = initialize_session(client, server_id=server_id, token=token)
@@ -296,6 +309,30 @@ def test_non_json_body_with_output_schema_reports_parse_error(isolated_gateway):
         # The echoed body is exactly the configured limit, not the full 6000-x body.
         assert text.endswith(expected_echo)
         assert "x" * 6000 not in text
+
+
+@pytest.mark.parametrize("content_type", ["image/jpeg", "audio/mpeg", "application/pdf", "application/octet-stream"])
+def test_binary_body_without_output_schema_returns_mcp_content(isolated_gateway, content_type):
+    """A binary body reaches the caller byte for byte, as a blob with its declared type."""
+    client, token, _ = isolated_gateway
+    handler_cls = type("_BinaryHandler", (_RecordingHandler,), {"requests": [], "body": _BINARY_BODY, "content_type": content_type})
+    tool_name = f"rest_binary_{content_type.replace('/', '_').replace('-', '_')}_probe"
+    with _call_schema_tool(client, token, handler_cls, tool_name=tool_name, with_output_schema=False) as (call_response, result, _):
+        assert result.get("isError") is not True, call_response.text
+        (block,) = result["content"]
+        assert block["type"] == "resource"
+        assert block["resource"]["mimeType"] == content_type
+        assert base64.b64decode(block["resource"]["blob"]) == _BINARY_BODY
+
+
+def test_binary_body_with_response_filter_returns_error(isolated_gateway):
+    """A response filter cannot apply to a binary body, so the call returns an error and no bytes."""
+    client, token, _ = isolated_gateway
+    handler_cls = type("_BinaryHandler", (_RecordingHandler,), {"requests": [], "body": _BINARY_BODY, "content_type": "image/png"})
+    with _call_schema_tool(client, token, handler_cls, tool_name="rest_binary_filter_probe", with_output_schema=False, response_filter="response.id") as (call_response, result, _):
+        assert result["isError"] is True, call_response.text
+        assert all(block["type"] == "text" for block in result["content"])
+        assert "cannot apply to a binary response" in result_text(result)
 
 
 def test_large_valid_json_with_output_schema_succeeds(isolated_gateway):
