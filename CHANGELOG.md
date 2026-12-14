@@ -55,6 +55,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Fixed
+
+- **REST tools lost binary response bodies** ([#7938](https://github.com/IBM/mcp-context-forge/issues/7938)) - A REST tool turned a binary body (image, audio, PDF) into lossy text. Now a body with a known binary `Content-Type` (`image/*`, `audio/*`, `video/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`) passes through as an embedded resource with a base64 `blob` and that MIME type. Any other type, or no type, keeps the text path. A tool with a response filter returns an error for a binary body.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
