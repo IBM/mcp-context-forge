@@ -5264,6 +5264,24 @@ class TestA2AAgentEndpoints:
         assert "interaction_type" not in kwargs
 
     @patch("mcpgateway.main.a2a_service")
+    def test_test_a2a_agent_input_required_is_camel_case_and_absent_otherwise(self, mock_service, test_client, auth_headers):
+        """inputRequired appears under its camelCase name for a waiting task, and is left out of every other reply."""
+        required = {"resultType": "input_required", "requestState": "sealed"}
+        mock_service.test_agent = AsyncMock(
+            side_effect=[
+                A2ATestOutcome(200, {"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0, "inputRequired": required}),
+                A2ATestOutcome(200, {"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0}),
+            ]
+        )
+        waiting = test_client.post("/a2a/agent-1/test", json={"requestState": "sealed", "reply": "Paris"}, headers=auth_headers)
+        other = test_client.post("/a2a/agent-1/test", headers=auth_headers)
+
+        assert waiting.json()["inputRequired"] == required
+        assert "inputRequired" not in other.json()
+        kwargs = mock_service.test_agent.call_args_list[0].kwargs
+        assert (kwargs["request_state"], kwargs["reply"]) == ("sealed", "Paris")
+
+    @patch("mcpgateway.main.a2a_service")
     def test_test_a2a_agent_no_body_uses_service_default(self, mock_service, test_client, auth_headers):
         """An empty body leaves the message to the service default."""
         mock_service.test_agent = AsyncMock(return_value=A2ATestOutcome(200, {"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0}))
