@@ -8925,6 +8925,36 @@ class ToolService(BaseService):
         metrics_cache.invalidate("tools")
         metrics_cache.invalidate_prefix("top_tools:")
 
+    @staticmethod
+    def _a2a_tool_name_holder(db: Session, agent: DbA2AAgent, stored_name: str) -> Optional[DbTool]:
+        """Return a tool that already holds the stored tool name in the visibility scope of an agent.
+
+        A public agent conflicts with any public tool. A team agent conflicts with a team tool of the same team.
+        The stored tool name is slugified, so ``a2a_router`` and ``a2a-router`` are the same name.
+        Only the agent's own visibility scope is checked, the same rule as ``register_tool`` and ``update_tool``:
+        a team or private agent does not conflict with a public tool of the same name.
+
+        Args:
+            db: Database session.
+            agent: A2A agent that needs a tool.
+            stored_name: Slugified tool name of the agent.
+
+        Returns:
+            The tool that holds the name, or ``None`` when the name is free.
+
+        Examples:
+            >>> from unittest.mock import MagicMock
+            >>> ToolService._a2a_tool_name_holder(MagicMock(), MagicMock(visibility="private"), "a2a-router") is None
+            True
+        """
+        if agent.visibility == "public":
+            query = select(DbTool).where(DbTool.name == stored_name, DbTool.visibility == "public")  # pylint: disable=comparison-with-callable
+        elif agent.visibility == "team" and agent.team_id:
+            query = select(DbTool).where(DbTool.name == stored_name, DbTool.visibility == "team", DbTool.team_id == agent.team_id)  # pylint: disable=comparison-with-callable
+        else:
+            return None
+        return db.execute(query.limit(1)).scalar_one_or_none()
+
     async def create_tool_from_a2a_agent(
         self,
         db: Session,
@@ -8953,7 +8983,7 @@ class ToolService(BaseService):
             The created tool database object.
 
         Raises:
-            ToolNameConflictError: If a tool with the same name already exists.
+            ToolNameConflictError: If another tool holds the tool name in the team and owner of the agent, or in its visibility scope.
             ToolError: If the caller cannot see the agent.
         """
         persisted_agent = db.get(DbA2AAgent, agent.id, populate_existing=True, with_for_update=True)
@@ -8962,10 +8992,23 @@ class ToolService(BaseService):
             raise ToolError("A2A tools must be created from an accessible agent")
         agent = persisted_agent
 
-        # Check if tool already exists for this agent
         tool_name = f"a2a_{agent.slug}"
-        existing_query = select(DbTool).where(DbTool.original_name == tool_name, DbTool.gateway_id.is_(None))
-        existing_tool = db.execute(existing_query).scalar_one_or_none()
+        stored_name = slugify(tool_name)
+        # Agent names are unique per team and owner only. Look up the agent's own tool in that scope,
+        # so an agent never binds to the tool, endpoint and credentials of another team or owner.
+        # original_name also finds the agent's tool after a rename of its custom_name, which changes DbTool.name.
+        existing_query = select(DbTool).where(
+            or_(DbTool.name == stored_name, DbTool.original_name == tool_name),  # pylint: disable=comparison-with-callable
+            DbTool.gateway_id.is_(None),
+            DbTool.team_id == agent.team_id,
+            DbTool.owner_email == agent.owner_email,
+        )
+        # The name is not unique in this scope when team_id is NULL, so several rows can match.
+        scoped_tools = db.execute(existing_query).scalars().all()
+        own_tool = next((tool for tool in scoped_tools if a2a_tool_references_agent(tool, agent.id)), None)
+        # A renamed tool that is not this agent's only matches on original_name and no longer holds the name, so it is no conflict.
+        # Any conflicting row will do: only the generic error uses it.
+        existing_tool = own_tool or next((tool for tool in scoped_tools if tool.name == stored_name), None)
 
         if existing_tool:
             if (
@@ -8979,6 +9022,10 @@ class ToolService(BaseService):
             agent.tool = existing_tool
             db.commit()
             return existing_tool
+
+        name_holder = self._a2a_tool_name_holder(db, agent, stored_name)
+        if name_holder:
+            raise ToolNameConflictError(name_holder.name, enabled=name_holder.enabled, tool_id=name_holder.id, visibility=name_holder.visibility)
 
         # Create tool entry for the A2A agent
         logger.debug("agent.tags: %s for agent: %s (ID: %s)", agent.tags, agent.name, agent.id)
