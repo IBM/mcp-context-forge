@@ -5042,6 +5042,236 @@ class TestSetAgentStateToolCascade:
 # ---------------------------------------------------------------------------
 
 
+class TestInvokeTaskIsolation:
+    """Unit tests for the invoke-route task isolation check (#7912).
+
+    A raw JSON-RPC call that names a stored task is refused before it is
+    forwarded when the caller neither created the task nor manages the agent.
+    """
+
+    @pytest.fixture
+    def service(self):
+        return A2AAgentService()
+
+    @pytest.fixture
+    def mock_db(self):
+        return MagicMock(spec=Session)
+
+    @pytest.fixture
+    def sample_db_agent(self):
+        """Sample database A2A agent."""
+        return DbA2AAgent(
+            id=uuid.uuid4().hex,
+            name="test-agent",
+            slug="test-agent",
+            description="Test agent for unit tests",
+            endpoint_url="https://api.example.com/agent",
+            agent_type="custom",
+            protocol_version="1.0",
+            capabilities={"chat": True, "tools": False},
+            config={"max_tokens": 1000},
+            auth_type="basic",
+            auth_value="encoded-auth-value",
+            enabled=True,
+            reachable=True,
+            tags=[{"id": "test", "label": "test"}],
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+            version=1,
+            metrics=[],
+        )
+
+    @staticmethod
+    def _mock_task_owner_row(mock_db, owner_email):
+        """Make ``db.query(A2ATask.owner_email)...first()`` return one row, or None."""
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.first.return_value = None if owner_email is ... else (owner_email,)
+        mock_db.query.return_value = mock_query
+
+    @staticmethod
+    def _mock_agent_lookup(mock_db, mock_get_for_update, sample_db_agent):
+        """Wire the name lookup and the locked agent row, as in the invoke tests."""
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent.id
+        mock_agent = MagicMock(
+            id=sample_db_agent.id,
+            enabled=True,
+            endpoint_url=sample_db_agent.endpoint_url,
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            protocol_version=sample_db_agent.protocol_version,
+            agent_type="generic",
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+        )
+        mock_agent.name = sample_db_agent.name
+        mock_get_for_update.return_value = mock_agent
+
+    @staticmethod
+    def _mock_http_success(mock_get_client, mock_fresh_db, sample_db_agent):
+        """Wire a 200 reply without a task, plus the post-invoke session."""
+        mock_client = AsyncMock()
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"response": "ok"}
+        mock_response.text = '{"response": "ok"}'
+        mock_client.post.return_value = mock_response
+        mock_get_client.return_value = mock_client
+        mock_ts_db = MagicMock()
+        mock_ts_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_fresh_db.return_value.__enter__.return_value = mock_ts_db
+        mock_fresh_db.return_value.__exit__.return_value = None
+        return mock_client
+
+    @pytest.mark.parametrize(
+        "payload,expected",
+        [
+            ({"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "t-1"}, "id": 1}, "t-1"),
+            ({"method": "tasks/cancel", "params": {"id": "t-1"}}, "t-1"),
+            ({"method": "GetTask", "params": {"id": "t-1"}}, "t-1"),
+            ({"method": "CancelTask", "params": {"taskId": "t-1"}}, "t-1"),
+            ({"method": "tasks/get", "id": "t-1"}, "t-1"),
+            ({"jsonrpc": "2.0", "method": "tasks/get", "id": "req-1"}, None),
+            ({"method": "message/send", "params": {"message": {"taskId": "t-1"}}}, "t-1"),
+            ({"method": "message/stream", "params": {"message": {"taskId": "t-1"}}}, "t-1"),
+            ({"method": "SendMessage", "params": {"message": {"taskId": "t-1"}}}, "t-1"),
+            ({"method": "SendStreamingMessage", "params": {"taskId": "t-1"}}, "t-1"),
+            ({"message": {"taskId": "t-1"}, "taskId": "t-1"}, "t-1"),
+            ({"method": "message/send", "params": {"message": {"parts": [{"text": "hi"}]}}}, None),
+            ({"method": "SendMessage", "params": {"message": {"parts": [{"text": "hi"}]}}}, None),
+            ({"method": "tasks/list", "params": {}}, None),
+            ({"query": "hello"}, None),
+        ],
+    )
+    def test_invoked_task_id_extraction(self, service, payload, expected):
+        """The referenced task ID is read from both protocol spellings, and only from them."""
+        assert service._invoked_task_id(payload) == expected
+
+    @pytest.mark.asyncio
+    async def test_enforce_allows_when_no_task_row(self, service, mock_db):
+        """A task the gateway has not stored names no local owner, so the call passes."""
+        self._mock_task_owner_row(mock_db, ...)
+        await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "other@test.com", [])
+
+    @pytest.mark.asyncio
+    async def test_enforce_allows_the_creator(self, service, mock_db):
+        """The caller who created the task passes without a manage check."""
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+        await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "creator@test.com", [])
+
+    @pytest.mark.asyncio
+    async def test_enforce_allows_a_manager(self, service, mock_db):
+        """A caller who manages the agent passes for another caller's task."""
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=True)):
+            await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "manager@test.com", [])
+
+    @pytest.mark.asyncio
+    async def test_enforce_refuses_a_non_owner(self, service, mock_db):
+        """A caller who neither created the task nor manages the agent is refused."""
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=False)):
+            with pytest.raises(A2ATaskOwnerError, match="created by another caller"):
+                await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "other@test.com", [])
+
+    @pytest.mark.asyncio
+    async def test_enforce_ownerless_row_is_manager_only(self, service, mock_db):
+        """A stored row without an owner passes for a manager and for nobody else."""
+        self._mock_task_owner_row(mock_db, None)
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=True)):
+            await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "manager@test.com", [])
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=False)):
+            with pytest.raises(A2ATaskOwnerError):
+                await service._enforce_invoke_task_access(mock_db, "agent-1", {"method": "tasks/get", "params": {"id": "t-1"}}, "other@test.com", [])
+
+    @pytest.mark.asyncio
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}, "id": 1},
+            {"method": "tasks/cancel", "params": {"id": "task-1"}},
+            {"method": "GetTask", "params": {"id": "task-1"}},
+            {"method": "CancelTask", "params": {"id": "task-1"}},
+            {"method": "message/send", "params": {"message": {"taskId": "task-1", "parts": [{"text": "hi"}]}}},
+            {"method": "message/stream", "params": {"message": {"taskId": "task-1"}}},
+            {"method": "SendMessage", "params": {"message": {"taskId": "task-1"}}},
+            {"method": "SendStreamingMessage", "params": {"message": {"taskId": "task-1"}}},
+        ],
+    )
+    async def test_invoke_refuses_task_methods_from_a_non_owner(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent, payload):
+        """Each task-referencing method is refused for a non-owner, and the call is never forwarded."""
+        mock_client = self._mock_http_success(mock_get_client, mock_fresh_db, sample_db_agent)
+        self._mock_agent_lookup(mock_db, mock_get_for_update, sample_db_agent)
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=False)):
+            with pytest.raises(A2ATaskOwnerError, match="created by another caller"):
+                await service.invoke_agent(mock_db, sample_db_agent.name, payload, user_email="other@test.com", token_teams=[])
+
+        mock_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    async def test_invoke_allows_the_task_creator(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent):
+        """The caller who created the task still reads it through the invoke route."""
+        mock_client = self._mock_http_success(mock_get_client, mock_fresh_db, sample_db_agent)
+        self._mock_agent_lookup(mock_db, mock_get_for_update, sample_db_agent)
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+
+        result = await service.invoke_agent(mock_db, sample_db_agent.name, {"method": "tasks/get", "params": {"id": "task-1"}}, user_email="creator@test.com", token_teams=[])
+
+        assert result["response"] == "ok"
+        mock_client.post.assert_called_once()
+
+    @pytest.mark.asyncio
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    async def test_invoke_allows_a_manager(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent):
+        """A caller who manages the agent still cancels another caller's task."""
+        mock_client = self._mock_http_success(mock_get_client, mock_fresh_db, sample_db_agent)
+        self._mock_agent_lookup(mock_db, mock_get_for_update, sample_db_agent)
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=True)):
+            result = await service.invoke_agent(mock_db, sample_db_agent.name, {"method": "CancelTask", "params": {"id": "task-1"}}, user_email="manager@test.com", token_teams=[])
+
+        assert result["response"] == "ok"
+        mock_client.post.assert_called_once()
+
+    @pytest.mark.asyncio
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    async def test_invoke_allows_a_send_without_a_task_id(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent):
+        """A message/send without a taskId creates a new task and stays open to any caller with a2a.invoke."""
+        mock_client = self._mock_http_success(mock_get_client, mock_fresh_db, sample_db_agent)
+        self._mock_agent_lookup(mock_db, mock_get_for_update, sample_db_agent)
+        self._mock_task_owner_row(mock_db, "creator@test.com")
+
+        result = await service.invoke_agent(
+            mock_db,
+            sample_db_agent.name,
+            {"method": "message/send", "params": {"message": {"parts": [{"text": "hi"}]}}},
+            user_email="other@test.com",
+            token_teams=[],
+        )
+
+        assert result["response"] == "ok"
+        mock_client.post.assert_called_once()
+
+
 class TestCancelTask:
     """Unit tests for A2AAgentService.cancel_task."""
 
