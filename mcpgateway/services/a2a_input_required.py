@@ -130,7 +130,9 @@ def find_task_wait(response: Any) -> Optional[TaskWait]:
 
 def _signing_key() -> bytes:
     """Return the key that signs ``requestState``, derived from the JWT secret and used for this purpose only."""
-    return hashlib.sha256(b"a2a-request-state:" + settings.jwt_secret_key.get_secret_value().encode()).digest()
+    secret = settings.jwt_secret_key
+    secret_text = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+    return hashlib.sha256(b"a2a-request-state:" + secret_text.encode()).digest()
 
 
 def _b64(data: bytes) -> str:

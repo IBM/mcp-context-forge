@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 # Third-Party
 from mcp import types
+from pydantic import SecretStr
 import pytest
 
 # First-Party
@@ -117,6 +118,22 @@ class TestRequestState:
     def test_malformed_state_is_refused(self, token):
         with pytest.raises(A2ARequestStateError):
             verify_request_state(token, "agent-1", CALLER)
+
+
+class TestSigningKey:
+    @pytest.mark.parametrize("secret", [SecretStr("fixture-signing-secret-for-tests-32b"), "fixture-signing-secret-for-tests-32b"], ids=["secret-str", "plain-str"])  # pragma: allowlist secret
+    def test_key_comes_from_the_jwt_secret_in_either_type(self, secret):
+        """Some deployments and tests hold the JWT secret as a plain string, so both types sign and verify."""
+        with patch.object(module.settings, "jwt_secret_key", secret):
+            token = sign_request_state("agent-1", WAIT, CALLER)
+            assert verify_request_state(token, "agent-1", CALLER)["task_id"] == "t1"
+
+    def test_a_different_secret_gives_a_different_key(self):
+        with patch.object(module.settings, "jwt_secret_key", "first-secret-for-the-signing-key-test"):  # pragma: allowlist secret
+            token = sign_request_state("agent-1", WAIT, CALLER)
+        with patch.object(module.settings, "jwt_secret_key", "second-secret-for-the-signing-key-test"):  # pragma: allowlist secret
+            with pytest.raises(A2ARequestStateError, match="not valid"):
+                verify_request_state(token, "agent-1", CALLER)
 
 
 class TestBuildInputRequired:
