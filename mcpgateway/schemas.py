@@ -8041,6 +8041,23 @@ class A2ATaskListResponse(BaseModel):
     )
 
 
+class A2ATaskEventResponse(BaseModel):
+    """One entry of the event log of an A2A task, in the v1 wire format."""
+
+    eventId: str
+    sequence: int
+    eventType: str
+    payload: Optional[Dict[str, Any]] = None
+    createdAt: datetime
+
+
+class A2ATaskEventListResponse(BaseModel):
+    """Page of task events in ``sequence`` order. An empty ``nextPageToken`` marks the last page."""
+
+    events: List[A2ATaskEventResponse]
+    nextPageToken: str = ""
+
+
 class A2ATaskUpdate(BaseModel):
     """Schema for updating A2A task state.
 

@@ -204,6 +204,7 @@ def task_gateway(tmp_path_factory, stub_agent):
                         ("stub-row-1", "ask-2", "input-required"),
                         ("stub-row-2", "ask-3", "input-required"),
                         ("stub-row-3", "done-1", "completed"),
+                        ("stub-row-4", "events-1", "input-required"),
                     ):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
@@ -217,6 +218,11 @@ def task_gateway(tmp_path_factory, stub_agent):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, owner_email, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-2', 'creator@example.com', ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
+                        )
+                    for sequence in (3, 1, 5, 2, 4):
+                        conn.execute(
+                            "INSERT INTO a2a_task_events (id, a2a_agent_id, task_id, event_id, sequence, event_type, payload, created_at) VALUES (?, ?, 'task-1', ?, ?, 'task_continued', ?, ?)",
+                            (f"ev-row-{sequence}", agent_id, f"ev-{sequence}", sequence, json.dumps({"n": sequence}), stamp),
                         )
                 gateway = _Gateway((admin, other, agent_id))
                 gateway.db_path, gateway.invoker, gateway.reader, gateway.creator, gateway.stub_agent_id = db_path, invoker, reader, creator, stub_agent_id
@@ -285,6 +291,45 @@ def test_bad_page_token_is_400(task_gateway):
     """A malformed pageToken returns 400, not 500."""
     admin, _other, agent_id = task_gateway
     assert admin.get(f"/v1/a2a/{agent_id}/tasks", params={"pageToken": "!!"}).status_code == 400
+
+
+def test_events_are_ordered_and_paged_on_sequence(task_gateway):
+    """The events of a task come back in sequence order, and pages of two cover them once."""
+    admin, _other, agent_id = task_gateway
+    url = f"/v1/a2a/{agent_id}/tasks/task-1/events"
+    seen, token = [], None
+    for _ in range(5):
+        response = admin.get(url, params={"pageSize": 2, **({"pageToken": token} if token else {})})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        seen += [(event["sequence"], event["eventId"], event["payload"]) for event in body["events"]]
+        token = body["nextPageToken"]
+        if not token:
+            break
+    assert seen == [(n, f"ev-{n}", {"n": n}) for n in (1, 2, 3, 4, 5)]
+
+
+def test_events_errors(task_gateway):
+    """An unknown task is 404, a malformed pageToken is 400, and a caller without access is denied."""
+    admin, other, agent_id = task_gateway
+    assert admin.get(f"/v1/a2a/{agent_id}/tasks/missing/events").status_code == 404
+    assert admin.get(f"/v1/a2a/{agent_id}/tasks/task-1/events", params={"pageToken": "!!"}).status_code == 400
+    assert other.get(f"/v1/a2a/{agent_id}/tasks/task-1/events").status_code in {401, 403, 404}
+
+
+def test_follow_up_message_appears_in_the_events_without_its_content(task_gateway):
+    """A follow-up through the messages route adds one task_continued event that holds the kind and size of each part."""
+    admin = task_gateway[0]
+    stub_agent_id = task_gateway.stub_agent_id
+    answer = "my-password-is-hunter2"  # pragma: allowlist secret
+    assert admin.post(_messages_url(stub_agent_id, "events-1"), json={"text": answer}).status_code == 200
+
+    response = admin.get(f"/v1/a2a/{stub_agent_id}/tasks/events-1/events")
+    assert response.status_code == 200, response.text
+    events = response.json()["events"]
+    assert [event["eventType"] for event in events] == ["task_continued"]
+    assert events[0]["payload"]["parts"] == [{"kind": "text", "length": len(answer)}]
+    assert answer not in response.text
 
 
 def test_get_includes_history_and_cancel(task_gateway):

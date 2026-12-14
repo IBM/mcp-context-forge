@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Read the event log of an A2A task** ([#7788](https://github.com/IBM/mcp-context-forge/issues/7788)) - `GET /v1/a2a/{agent_id}/tasks/{task_id}/events` returns the events of one task in `sequence` order with `pageSize` and `pageToken` paging. The route needs `a2a.read` and the same access as the single-task route. The internal event routes are unchanged.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview
