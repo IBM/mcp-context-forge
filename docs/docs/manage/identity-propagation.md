@@ -116,7 +116,7 @@ Each gateway registration can override the global identity propagation settings 
 }
 ```
 
-Per-gateway settings take precedence over global defaults. If a gateway sets `"enabled": false`, identity will not be propagated to that upstream regardless of the global setting.
+Per-gateway settings take precedence when the call can use the gateway credentials. In that case, `"enabled": false` disables propagation even when the global setting enables it.
 
 ## Claim Signing
 
@@ -163,7 +163,7 @@ claims = jwt.decode(
 if claims["is_admin"]: ...
 ```
 
-For a REST tool whose owner may not use its gateway, the audience is the tool id. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
+For a REST tool whose owner cannot use the gateway, the global identity settings apply. When those settings enable identity propagation, the audience is the tool ID. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 To reject replays inside the 60-second window, cache seen `jti` values until their `exp`.
 

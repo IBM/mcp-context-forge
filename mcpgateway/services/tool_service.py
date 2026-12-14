@@ -17,6 +17,7 @@ It handles:
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ import os
 import re
 import time
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, Collection, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import uuid
 
@@ -64,23 +65,20 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import Gateway as PydanticGateway
-from mcpgateway.common.models import TextContent
+from mcpgateway.common.models import TextContent, ToolAnnotations, ToolResult
 from mcpgateway.common.models import Tool as PydanticTool
-from mcpgateway.common.models import ToolAnnotations, ToolResult
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import fresh_db_session
+from mcpgateway.db import fresh_db_session, get_for_update, Permissions, server_tool_association, ToolMetric, ToolMetricsHourly
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update, Permissions, server_tool_association
 from mcpgateway.db import Tool as DbTool
-from mcpgateway.db import ToolMetric, ToolMetricsHourly
 from mcpgateway.observability import create_child_span, create_span, inject_trace_context_headers, set_span_attribute, set_span_error, set_span_ok, upstream_request_context
 from mcpgateway.plugins.control_telemetry import ControlTelemetryAccumulator, record_control_telemetry
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
 from mcpgateway.schemas import (
-    mask_sigv4_config,
     AuthenticationValues,
+    mask_sigv4_config,
     RESPONSE_FILTER_VARIABLE,
     ToolCreate,
     ToolMetrics,
@@ -119,6 +117,7 @@ from mcpgateway.services.tool_validation_policy import admit_stored_tool, admit_
 from mcpgateway.services.upstream_session_registry import downstream_session_id_from_request_context, get_upstream_session_registry, RegistryNotInitializedError, TransportType
 from mcpgateway.transports.context import UserContext
 from mcpgateway.utils.admin_check import a2a_tool_references_agent, agent_visible_to, is_admin_bypass_granted, is_user_admin
+from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
 from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slugify
 from mcpgateway.utils.display_name import generate_display_name
@@ -126,7 +125,6 @@ from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_e
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers, GatewayAccessTarget
 from mcpgateway.utils.header_filtering import filter_sensitive_headers, is_sensitive_tool_header_name, is_tool_credential_header_name
 from mcpgateway.utils.identity_propagation import build_identity_headers, build_identity_meta, IdentitySigningError
-from mcpgateway.utils.cel_runner import CelBusy, CelError, CelSyntaxError, CelTimeout, evaluate_value
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
@@ -420,6 +418,11 @@ def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type:
     return (url is not None and str(url) != tool.url) or auth is not None or (integration_type is not None and integration_type != tool.integration_type)
 
 
+def _inherits_gateway_sigv4(tool_auth_type: Optional[str], tool_sigv4_config: Any, gateway_auth_type: Optional[str]) -> bool:
+    """Return whether the tool uses the gateway's SigV4 configuration."""
+    return tool_auth_type == "sigv4" and not tool_sigv4_config and gateway_auth_type == "sigv4"
+
+
 def _gateway_credential_at_stake(gateway_auth_type: Optional[str], gateway_oauth_config: Optional[Dict[str, Any]], inherits_gateway_sigv4: bool, identity_propagation: Any) -> bool:
     """Return True when a REST tool would receive a gateway credential at its own URL.
 
@@ -452,20 +455,26 @@ def _gateway_credential_at_stake(gateway_auth_type: Optional[str], gateway_oauth
     return token_exchange or inherits_gateway_sigv4 or bool(identity_enabled)
 
 
-_withheld_credential_logged: set[Tuple[str, str]] = set()
+_WITHHELD_CACHE_CAPACITY = 1024
+_DENIAL_CACHE_TTL = 5.0
+_withheld_credential_logged: OrderedDict[Tuple[str, str], None] = OrderedDict()
+_credential_denials: OrderedDict[Tuple[str, str], Tuple[float, Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]]] = OrderedDict()
 
 
 def _log_gateway_credential_withheld(tool_id: str, gateway_id: str) -> None:
-    """Log once per process that a REST tool gets no gateway credential.
+    """Log a withheld credential; eviction permits a later log for the same pair.
 
     Args:
         tool_id: Tool id.
         gateway_id: Gateway id.
     """
-    # ponytail: unbounded per-process set, bounded in practice by the number of tools.
-    if (tool_id, gateway_id) in _withheld_credential_logged:
+    key = (tool_id, gateway_id)
+    if key in _withheld_credential_logged:
+        _withheld_credential_logged.move_to_end(key)
         return
-    _withheld_credential_logged.add((tool_id, gateway_id))
+    _withheld_credential_logged[key] = None
+    if len(_withheld_credential_logged) > _WITHHELD_CACHE_CAPACITY:
+        _withheld_credential_logged.popitem(last=False)
     logger.info(
         "Gateway credential withheld from REST tool %s: its owner may not use gateway %s",
         SecurityValidator.sanitize_log_message(tool_id),
@@ -1480,6 +1489,86 @@ async def _call_upstream_tool(
         )
 
 
+async def tool_visible_to(
+    db: Session,
+    tool_payload: Dict[str, Any],
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    resolve_team_ids: Callable[[], Collection[str]] | None = None,
+) -> bool:
+    """Check if user has access to a tool based on visibility rules.
+
+    Implements the same access control logic as list_tools() for consistency.
+
+    Access Rules:
+    - Public tools: Accessible by all authenticated users
+    - Team tools: Accessible by team members (team_id in user's teams)
+    - Private tools: Accessible only by owner (owner_email matches)
+
+    Args:
+        db: Database session for team membership lookup if needed.
+        tool_payload: Tool data dict with visibility, team_id, owner_email.
+        user_email: Email of the requesting user (None = unauthenticated).
+        token_teams: List of team IDs from token.
+            - None = unrestricted admin access
+            - [] = public-only token
+            - [...] = team-scoped token
+
+        resolve_team_ids: Optional caller-local lookup that does not commit the write transaction.
+
+    Returns:
+        True if access is allowed, False otherwise.
+    """
+    visibility = tool_payload.get("visibility", "public")
+    tool_team_id = tool_payload.get("team_id")
+    tool_owner_email = tool_payload.get("owner_email")
+
+    # Public tools are accessible by everyone
+    if visibility == "public":
+        return True
+
+    # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
+    # Anonymous bypass sees public + team only; a DB-resolved admin session
+    # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
+    if token_teams is None and user_email is None:
+        return visibility != "private"
+    if token_teams is None and user_email and is_user_admin(db, user_email):
+        return visibility != "private" or tool_owner_email == user_email
+
+    # No user context (but not admin) = deny access to non-public tools
+    if not user_email:
+        return False
+
+    # Public-only tokens (empty teams array) can ONLY access public tools
+    is_public_only_token = token_teams is not None and len(token_teams) == 0
+    if is_public_only_token:
+        return False  # Already checked public above
+
+    # Owner can access their own private tools
+    if visibility == "private" and tool_owner_email and tool_owner_email == user_email:
+        return True
+
+    # Team tools: check team membership (matches list_tools behavior)
+    if tool_team_id:
+        # Use token_teams if provided, otherwise look up from DB
+        team_ids: Collection[str]
+        if token_teams is not None:
+            team_ids = token_teams
+        elif resolve_team_ids is not None:
+            team_ids = resolve_team_ids()
+        else:
+            team_service = TeamManagementService(db)
+            user_teams = await team_service.get_user_teams(user_email)
+            team_ids = [team.id for team in user_teams]
+
+        # Team/public visibility allows access if user is in the team
+        if visibility in ["team", "public"] and tool_team_id in team_ids:
+            return True
+
+    return False
+
+
 class ToolService(BaseService):
     """Service for managing and invoking tools.
 
@@ -1699,71 +1788,8 @@ class ToolService(BaseService):
         user_email: Optional[str],
         token_teams: Optional[List[str]],
     ) -> bool:
-        """Check if user has access to a tool based on visibility rules.
-
-        Implements the same access control logic as list_tools() for consistency.
-
-        Access Rules:
-        - Public tools: Accessible by all authenticated users
-        - Team tools: Accessible by team members (team_id in user's teams)
-        - Private tools: Accessible only by owner (owner_email matches)
-
-        Args:
-            db: Database session for team membership lookup if needed.
-            tool_payload: Tool data dict with visibility, team_id, owner_email.
-            user_email: Email of the requesting user (None = unauthenticated).
-            token_teams: List of team IDs from token.
-                - None = unrestricted admin access
-                - [] = public-only token
-                - [...] = team-scoped token
-
-        Returns:
-            True if access is allowed, False otherwise.
-        """
-        visibility = tool_payload.get("visibility", "public")
-        tool_team_id = tool_payload.get("team_id")
-        tool_owner_email = tool_payload.get("owner_email")
-
-        # Public tools are accessible by everyone
-        if visibility == "public":
-            return True
-
-        # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
-        # Anonymous bypass sees public + team only; a DB-resolved admin session
-        # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
-        if token_teams is None and user_email is None:
-            return visibility != "private"
-        if token_teams is None and user_email and is_user_admin(db, user_email):
-            return visibility != "private" or tool_owner_email == user_email
-
-        # No user context (but not admin) = deny access to non-public tools
-        if not user_email:
-            return False
-
-        # Public-only tokens (empty teams array) can ONLY access public tools
-        is_public_only_token = token_teams is not None and len(token_teams) == 0
-        if is_public_only_token:
-            return False  # Already checked public above
-
-        # Owner can access their own private tools
-        if visibility == "private" and tool_owner_email and tool_owner_email == user_email:
-            return True
-
-        # Team tools: check team membership (matches list_tools behavior)
-        if tool_team_id:
-            # Use token_teams if provided, otherwise look up from DB
-            if token_teams is not None:
-                team_ids = token_teams
-            else:
-                team_service = TeamManagementService(db)
-                user_teams = await team_service.get_user_teams(user_email)
-                team_ids = [team.id for team in user_teams]
-
-            # Team/public visibility allows access if user is in the team
-            if visibility in ["team", "public"] and tool_team_id in team_ids:
-                return True
-
-        return False
+        """Apply the shared tool read-side visibility rule."""
+        return await tool_visible_to(db, tool_payload, user_email, token_teams)
 
     async def _cached_tool_is_usable(
         self,
@@ -2580,7 +2606,7 @@ class ToolService(BaseService):
         if not await PermissionService(db).check_resource_ownership(requester_email, gateway):
             raise PermissionError("Only the owner of the gateway can bind tools to it")
 
-    async def _owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
+    async def owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
         """Decide whether the owner of a tool may use the credentials of its gateway.
 
         Security: gateway credentials follow ownership, not ``gateway_id``. A tool that a non-owner
@@ -2602,6 +2628,65 @@ class ToolService(BaseService):
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
         return await PermissionService(db).check_resource_ownership(owner_email, gateway)
+
+    async def _invocation_owner_may_use_gateway_credential(self, db: Session, tool_id: str, gateway_id: Optional[str], owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
+        """Cache denied invocation decisions for a short time.
+
+        Args:
+            db: Database session.
+            tool_id: Tool ID.
+            gateway_id: Gateway ID, if available.
+            owner_email: Tool owner.
+            gateway: Gateway ownership snapshot.
+
+        Returns:
+            True when the owner may use the credential.
+        """
+        if gateway_id is None:
+            return await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+        key = (tool_id, gateway_id)
+        snapshot = (owner_email, gateway.owner_email, gateway.team_id, gateway.visibility)
+        now = time.monotonic()
+        entry = _credential_denials.get(key)
+        if entry and entry[0] > now and entry[1] == snapshot:
+            _credential_denials.move_to_end(key)
+            return False
+        _credential_denials.pop(key, None)
+        allowed = await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+        if not allowed:
+            _credential_denials[key] = (time.monotonic() + _DENIAL_CACHE_TTL, snapshot)
+            _credential_denials.move_to_end(key)
+            if len(_credential_denials) > _WITHHELD_CACHE_CAPACITY:
+                _credential_denials.popitem(last=False)
+        return allowed
+
+    async def find_tools_without_gateway_credential(self, db: Session) -> List[str]:
+        """Find REST tools whose owners cannot use gateway credentials.
+
+        Args:
+            db: Database session.
+
+        Returns:
+            Tool IDs in deterministic order.
+        """
+        candidate_query = (
+            select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
+            .join(DbGateway, DbGateway.id == DbTool.gateway_id)
+            .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
+            .order_by(DbTool.id)
+        )
+        decisions: dict[tuple[Optional[str], str], bool] = {}
+        tool_ids = []
+        for tool_id, owner_email, auth_type, sigv4_config, gateway in db.execute(candidate_query).all():
+            inherits_sigv4 = _inherits_gateway_sigv4(auth_type, sigv4_config, gateway.auth_type)
+            if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
+                continue
+            key = (owner_email, gateway.id)
+            if key not in decisions:
+                decisions[key] = await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+            if not decisions[key]:
+                tool_ids.append(tool_id)
+        return tool_ids
 
     @staticmethod
     def _update_inherits_sigv4(tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> bool:
@@ -3108,7 +3193,7 @@ class ToolService(BaseService):
 
         A tool with a ``gateway_id`` needs the gateway bind check. A tool with ``auth_type`` sigv4,
         a ``gateway_id`` and no ``sigv4_config`` inherits the gateway credential and also needs a SigV4 gateway.
-        Each gateway is checked once per chunk.
+        Each gateway and SigV4 requirement pair is checked once per chunk.
 
         Args:
             db: Database session.
@@ -5270,7 +5355,7 @@ class ToolService(BaseService):
             return None
         try:
             # First-Party
-            from mcpgateway.services.token_storage_service import TokenStorageService, build_token_user_context  # pylint: disable=import-outside-toplevel
+            from mcpgateway.services.token_storage_service import build_token_user_context, TokenStorageService  # pylint: disable=import-outside-toplevel
 
             with fresh_db_session() as token_db:
                 token_storage_context = build_token_user_context(token_db, app_user_email, token_teams, jwt_teams_claim)
@@ -6137,13 +6222,15 @@ class ToolService(BaseService):
             if gateway_sigv4_auth is None:
                 raise ToolInvocationError("SigV4 gateway has no stored credentials")
 
-        inherits_gateway_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway_auth_type == "sigv4"
+        inherits_gateway_sigv4 = _inherits_gateway_sigv4(tool_auth_type, tool_sigv4_config, gateway_auth_type)
         rest_gateway_credentials_allowed = has_gateway and (
             tool_integration_type != "REST"
             or not _gateway_credential_at_stake(gateway_auth_type, gateway_oauth_config, inherits_gateway_sigv4, gateway_identity_propagation)
             or bool(tool_payload.get("owner_email") and tool_payload.get("owner_email") == gateway_payload.get("owner_email"))
-            or await self._owner_may_use_gateway_credential(
+            or await self._invocation_owner_may_use_gateway_credential(
                 db,
+                tool_id,
+                gateway_id_str,
                 tool_payload.get("owner_email"),
                 SimpleNamespace(owner_email=gateway_payload.get("owner_email"), team_id=gateway_payload.get("team_id"), visibility=gateway_payload.get("visibility")),
             )
@@ -6790,7 +6877,7 @@ class ToolService(BaseService):
 
                                 with fresh_db_session() as token_db:
                                     # First-Party
-                                    from mcpgateway.services.token_storage_service import TokenStorageService, build_token_user_context  # pylint: disable=import-outside-toplevel
+                                    from mcpgateway.services.token_storage_service import build_token_user_context, TokenStorageService  # pylint: disable=import-outside-toplevel
 
                                     # build_token_user_context uses token_teams as-is (JWT sole authority)
                                     # and only queries DB for the non-scoped is_admin flag.
@@ -8925,6 +9012,36 @@ class ToolService(BaseService):
         metrics_cache.invalidate("tools")
         metrics_cache.invalidate_prefix("top_tools:")
 
+    @staticmethod
+    def _a2a_tool_name_holder(db: Session, agent: DbA2AAgent, stored_name: str) -> Optional[DbTool]:
+        """Return a tool that already holds the stored tool name in the visibility scope of an agent.
+
+        A public agent conflicts with any public tool. A team agent conflicts with a team tool of the same team.
+        The stored tool name is slugified, so ``a2a_router`` and ``a2a-router`` are the same name.
+        Only the agent's own visibility scope is checked, the same rule as ``register_tool`` and ``update_tool``:
+        a team or private agent does not conflict with a public tool of the same name.
+
+        Args:
+            db: Database session.
+            agent: A2A agent that needs a tool.
+            stored_name: Slugified tool name of the agent.
+
+        Returns:
+            The tool that holds the name, or ``None`` when the name is free.
+
+        Examples:
+            >>> from unittest.mock import MagicMock
+            >>> ToolService._a2a_tool_name_holder(MagicMock(), MagicMock(visibility="private"), "a2a-router") is None
+            True
+        """
+        if agent.visibility == "public":
+            query = select(DbTool).where(DbTool.name == stored_name, DbTool.visibility == "public")  # pylint: disable=comparison-with-callable
+        elif agent.visibility == "team" and agent.team_id:
+            query = select(DbTool).where(DbTool.name == stored_name, DbTool.visibility == "team", DbTool.team_id == agent.team_id)  # pylint: disable=comparison-with-callable
+        else:
+            return None
+        return db.execute(query.limit(1)).scalar_one_or_none()
+
     async def create_tool_from_a2a_agent(
         self,
         db: Session,
@@ -8953,7 +9070,7 @@ class ToolService(BaseService):
             The created tool database object.
 
         Raises:
-            ToolNameConflictError: If a tool with the same name already exists.
+            ToolNameConflictError: If another tool holds the tool name in the team and owner of the agent, or in its visibility scope.
             ToolError: If the caller cannot see the agent.
         """
         persisted_agent = db.get(DbA2AAgent, agent.id, populate_existing=True, with_for_update=True)
@@ -8962,10 +9079,23 @@ class ToolService(BaseService):
             raise ToolError("A2A tools must be created from an accessible agent")
         agent = persisted_agent
 
-        # Check if tool already exists for this agent
         tool_name = f"a2a_{agent.slug}"
-        existing_query = select(DbTool).where(DbTool.original_name == tool_name, DbTool.gateway_id.is_(None))
-        existing_tool = db.execute(existing_query).scalar_one_or_none()
+        stored_name = slugify(tool_name)
+        # Agent names are unique per team and owner only. Look up the agent's own tool in that scope,
+        # so an agent never binds to the tool, endpoint and credentials of another team or owner.
+        # original_name also finds the agent's tool after a rename of its custom_name, which changes DbTool.name.
+        existing_query = select(DbTool).where(
+            or_(DbTool.name == stored_name, DbTool.original_name == tool_name),  # pylint: disable=comparison-with-callable
+            DbTool.gateway_id.is_(None),
+            DbTool.team_id == agent.team_id,
+            DbTool.owner_email == agent.owner_email,
+        )
+        # The name is not unique in this scope when team_id is NULL, so several rows can match.
+        scoped_tools = db.execute(existing_query).scalars().all()
+        own_tool = next((tool for tool in scoped_tools if a2a_tool_references_agent(tool, agent.id)), None)
+        # A renamed tool that is not this agent's only matches on original_name and no longer holds the name, so it is no conflict.
+        # Any conflicting row will do: only the generic error uses it.
+        existing_tool = own_tool or next((tool for tool in scoped_tools if tool.name == stored_name), None)
 
         if existing_tool:
             if (
@@ -8979,6 +9109,10 @@ class ToolService(BaseService):
             agent.tool = existing_tool
             db.commit()
             return existing_tool
+
+        name_holder = self._a2a_tool_name_holder(db, agent, stored_name)
+        if name_holder:
+            raise ToolNameConflictError(name_holder.name, enabled=name_holder.enabled, tool_id=name_holder.id, visibility=name_holder.visibility)
 
         # Create tool entry for the A2A agent
         logger.debug("agent.tags: %s for agent: %s (ID: %s)", agent.tags, agent.name, agent.id)

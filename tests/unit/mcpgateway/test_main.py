@@ -5080,6 +5080,18 @@ class TestA2AAgentEndpoints:
         assert response.status_code == 201
         mock_service.register_agent.assert_called_once()
 
+    @patch("mcpgateway.main.a2a_service")
+    def test_create_a2a_agent_rejects_endpoint_url_above_the_limit(self, mock_service, test_client, auth_headers):
+        """A URL longer than the validator allows is a 422 and never reaches the service or the database."""
+        mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
+        payload = _a2a_create_payload()
+        payload["agent"]["endpoint_url"] = "https://example.com/" + "a" * 2048
+
+        response = test_client.post("/a2a", json=payload, headers=auth_headers)
+
+        assert response.status_code == 422
+        mock_service.register_agent.assert_not_called()
+
     @pytest.mark.parametrize(
         "exc,status_code",
         [
@@ -7395,6 +7407,40 @@ async def test_lifespan_starts_sandbox_pools_in_order_and_shuts_them_down(monkey
         assert calls == ["start_validation_pool", "start_cel_pool", "bootstrap_db"]
 
     assert calls[3:] == ["shutdown_validation_pool", "shutdown_cel_pool"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_worker", [True, False])
+async def test_lifespan_checks_gateway_credentials_on_primary_worker(monkeypatch, primary_worker):
+    """Run the gateway credential check in the primary worker."""
+    # First-Party
+    import mcpgateway.main as main_mod
+
+    _stub_lifespan_dependencies(monkeypatch, main_mod)
+    diagnostic = AsyncMock()
+    monkeypatch.setattr(main_mod, "_warn_tools_without_gateway_credentials", diagnostic)
+    monkeypatch.setattr(main_mod, "is_primary_worker", lambda: primary_worker)
+
+    async with main_mod.lifespan(main_mod.app):
+        assert diagnostic.await_count == int(primary_worker)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_continues_after_gateway_credential_diagnostic_failure(monkeypatch, caplog):
+    """Keep serving if the gateway credential check raises an error."""
+    # First-Party
+    import mcpgateway.main as main_mod
+
+    _stub_lifespan_dependencies(monkeypatch, main_mod)
+    monkeypatch.setattr(main_mod, "is_primary_worker", lambda: True)
+    diagnostic = AsyncMock(side_effect=RuntimeError("test-only diagnostic details"))
+    monkeypatch.setattr(main_mod.tool_service, "find_tools_without_gateway_credential", diagnostic)
+    monkeypatch.setattr(main_mod, "SessionLocal", MagicMock())
+
+    async with main_mod.lifespan(main_mod.app):
+        diagnostic.assert_awaited_once()
+        assert "Gateway credential check skipped: diagnostic failed (RuntimeError)" in caplog.text
+        assert "test-only diagnostic details" not in caplog.text
 
 
 @pytest.mark.asyncio

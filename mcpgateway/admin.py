@@ -227,7 +227,7 @@ from mcpgateway.services.plugin_service import get_plugin_service, sync_plugin_s
 from mcpgateway.services.prompt_service import PromptArgumentsJSONError, PromptNameConflictError, PromptNotFoundError, PromptService
 from mcpgateway.services.resource_service import ResourceError, ResourceNotFoundError, ResourceService, ResourceURIConflictError, ResourceValidationError
 from mcpgateway.services.root_service import get_root_service, RootServiceError, RootServiceNotFoundError, RootServiceValidationError
-from mcpgateway.services.server_service import ServerError, ServerLockConflictError, ServerNameConflictError, ServerNotFoundError, ServerService
+from mcpgateway.services.server_service import ServerAssociationVisibilityError, ServerError, ServerLockConflictError, ServerNameConflictError, ServerNotFoundError, ServerService
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.tag_service import TagService
 from mcpgateway.services.team_management_service import JoinRequestNotFoundError, TeamManagementService, UNSET
@@ -3706,16 +3706,19 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
 
         # Ensure default visibility is private and assign to personal team when available
         team_id_cast = typing_cast(Optional[str], team_id)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await server_service.register_server(
             db,
             server,
-            created_by=user_email,  # Use the consistent user_email
+            created_by=user_email,
+            owner_email=user_email,
             created_from_ip=creation_metadata["created_from_ip"],
             created_via=creation_metadata["created_via"],
             created_user_agent=creation_metadata["created_user_agent"],
             team_id=team_id_cast,
             visibility=visibility,
             oauth_authorized=oauth_authorized,
+            token_teams=token_teams,
         )
         return ORJSONResponse(
             content={"message": "Server created successfully!", "success": True},
@@ -3726,6 +3729,8 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
     except ServerNameConflictError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ServerAssociationVisibilityError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ServerError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     # NOTE: Pydantic validation errors subclass ValueError; CoreValidationError must be handled first.
@@ -3902,6 +3907,7 @@ async def admin_edit_server(
             server_kwargs["instructions"] = _form_instructions(form)
         server = ServerUpdate(**server_kwargs)
 
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await server_service.update_server(
             db,
             server_id,
@@ -3912,6 +3918,7 @@ async def admin_edit_server(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             oauth_authorized=oauth_authorized,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse(
@@ -3923,6 +3930,8 @@ async def admin_edit_server(
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
     except ServerNameConflictError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ServerAssociationVisibilityError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ServerError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     except ValueError as ex:
