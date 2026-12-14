@@ -5540,6 +5540,49 @@ class TestUtilityFunctions:
         remove_session.assert_awaited_once_with("session-1")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("jwt_payload", "expected_server_id"),
+        [
+            ({"scopes": {"server_id": "server-s", "permissions": ["tools.read"]}}, "server-s"),
+            ({"scopes": {"permissions": ["tools.read"]}}, None),
+            ({"scopes": {"server_id": ""}}, None),
+            ({"scopes": {"server_id": 123}}, None),
+            ({}, None),
+        ],
+    )
+    async def test_utility_sse_applies_token_server_scope(self, monkeypatch, allow_permission, jwt_payload, expected_server_id):
+        """Root /sse passes the token's scopes.server_id to the session responder."""
+        # First-Party
+        import mcpgateway.main as main_mod
+
+        request = MagicMock(spec=Request)
+        request.headers = {"authorization": "Bearer token"}
+        request.cookies = {}
+        request.scope = {"root_path": ""}
+        request.state = SimpleNamespace(_jwt_verified_payload=("token", jwt_payload))
+
+        monkeypatch.setattr(main_mod, "update_url_protocol", lambda _req: "http://example.com")
+        monkeypatch.setattr(main_mod, "get_token_teams_from_request", lambda _req: None)
+        monkeypatch.setattr(main_mod.session_registry, "add_session", AsyncMock())
+        monkeypatch.setattr(main_mod.session_registry, "set_session_owner", AsyncMock())
+        monkeypatch.setattr(main_mod.session_registry, "remove_session", AsyncMock())
+        respond = MagicMock(return_value=None)
+        monkeypatch.setattr(main_mod.session_registry, "respond", respond)
+        monkeypatch.setattr(main_mod.session_registry, "register_respond_task", MagicMock())
+        monkeypatch.setattr(main_mod.asyncio, "create_task", MagicMock(return_value=MagicMock()))
+
+        transport = SimpleNamespace(session_id="session-scoped", connect=AsyncMock())
+        transport.create_sse_response = AsyncMock(return_value=StarletteResponse("ok"))
+        monkeypatch.setattr(main_mod, "SSETransport", MagicMock(return_value=transport))
+
+        user = SimpleNamespace(email="user@example.com", is_admin=False)
+        response = await main_mod.utility_sse_endpoint.__wrapped__(request, user=user)
+
+        assert response.status_code == 200
+        respond.assert_called_once()
+        assert respond.call_args.args[0] == expected_server_id
+
+    @pytest.mark.asyncio
     async def test_utility_sse_cookie_token_and_cleanup_warning(self, monkeypatch, allow_permission):
         """Cover cookie token extraction + cleanup exception branch."""
         # First-Party

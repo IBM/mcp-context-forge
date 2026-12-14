@@ -563,8 +563,7 @@ def _build_internal_mcp_auth_context_for_rpc(request: Request, user: Any) -> Dic
 
     cached = getattr(request.state, "_jwt_verified_payload", None)
     payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
-    scopes = payload.get("scopes") if isinstance(payload.get("scopes"), dict) else {}
-    scoped_server_id = scopes.get("server_id")
+    scoped_server_id = _extract_scoped_server_id(request)
 
     context: Dict[str, Any] = {
         "user_id": email,
@@ -672,6 +671,22 @@ def _extract_scoped_permissions(request: Request) -> set[str] | None:
     if not permissions:  # Empty list or None = defer to RBAC
         return None
     return set(permissions)
+
+
+def _extract_scoped_server_id(request: Request) -> Optional[str]:
+    """Extract token scopes.server_id from the cached JWT payload.
+
+    Args:
+        request: Incoming request context.
+
+    Returns:
+        The server id the token is restricted to, or None when the token is not server-scoped.
+    """
+    cached = getattr(request.state, "_jwt_verified_payload", None)
+    payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
+    scopes = payload.get("scopes")
+    scoped_server_id = scopes.get("server_id") if isinstance(scopes, dict) else None
+    return scoped_server_id if isinstance(scoped_server_id, str) and scoped_server_id else None
 
 
 def _is_permission_admin_user(user) -> bool:
@@ -10614,14 +10629,8 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
 
         user_with_token["_passthrough_headers"] = safe_extract_headers_for_loopback(dict(request.headers), "SSE")
 
-        # Check for server-scoped token
-        cached = getattr(request.state, "_jwt_verified_payload", None)
-        jwt_payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
-        token_scopes = jwt_payload.get("scopes", {}) if isinstance(jwt_payload, dict) else {}
-        scoped_server_id = token_scopes.get("server_id") if isinstance(token_scopes, dict) else None
-
         # Create respond task and register for cancellation on disconnect
-        respond_task = asyncio.create_task(session_registry.respond(scoped_server_id, user_with_token, session_id=transport.session_id))
+        respond_task = asyncio.create_task(session_registry.respond(_extract_scoped_server_id(request), user_with_token, session_id=transport.session_id))
         session_registry.register_respond_task(transport.session_id, respond_task)
 
         try:
