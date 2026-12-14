@@ -64,7 +64,7 @@ from mcpgateway.common.oauth import (
     SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
     SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
 )
-from mcpgateway.common.validators import SecurityValidator, validate_core_url
+from mcpgateway.common.validators import SecurityValidator, validate_core_redirect_url, validate_core_url
 from mcpgateway.config import settings
 from mcpgateway.utils.base_models import BaseModelWithConfigDict
 from mcpgateway.utils.cel_runner import CelError, check_expression, evaluate_expression, MAX_EXPRESSION_LENGTH
@@ -427,7 +427,9 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
             continue
         if not isinstance(raw_value, str):
             raise ValueError(f"oauth_config.{field_name} must be a string URL")
-        validate_core_url(raw_value, f"OAuth config {field_name}")
+        # redirect_uri is never fetched by the gateway, so it skips the DNS/IP-range checks.
+        validate_url = validate_core_redirect_url if field_name == "redirect_uri" else validate_core_url
+        validate_url(raw_value, f"OAuth config {field_name}")
     raw_token_issuer = v.get("token_issuer")
     if raw_token_issuer not in (None, ""):
         token_issuers = raw_token_issuer if isinstance(raw_token_issuer, list) else [raw_token_issuer]
