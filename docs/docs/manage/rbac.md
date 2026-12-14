@@ -391,7 +391,9 @@ Token scoping is enforced consistently across all access paths:
 
 ### Binding Tools to a Gateway
 
-A REST tool bound to a gateway (`gateway_id`) receives the gateway's credentials at its own URL. Visibility of the gateway and `tools.create` are not enough to bind a tool to it: the caller must also own the gateway, be an owner of the team of a team-visibility gateway, or be a platform administrator. A platform administrator cannot bind to the private gateway of another user. The same rule applies when a bound tool's `url`, `auth`, or `integration_type` changes, and again at invocation against the tool owner. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
+The service checks gateway bind access for every integration type on creation and on changes to URL, auth, or integration type. The caller must see the gateway and own it, own the team of a team-visibility gateway, or be a platform administrator. A private gateway remains restricted to its owner. `PUT /tools/{id}` returns HTTP 403 for an unauthorized change to any of these fields on a gateway-bound tool, including a discovered MCP tool.
+
+Public create schemas reject manual MCP creation and require trusted context for A2A creation. The invocation check applies only to REST tools and uses the tool owner's access. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 ### Method-Level RBAC Examples
 

@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from dataclasses import dataclass, field
 import sys
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
 
 # Third-Party
 from fastapi.testclient import TestClient
@@ -37,8 +38,10 @@ from sqlalchemy.pool import StaticPool
 
 # First-Party
 import mcpgateway.db as db_mod
-from mcpgateway.schemas import ToolCreate
+from mcpgateway.schemas import ToolCreate, ToolUpdate
+from mcpgateway.services.tool_service import ToolError, ToolInvocationError, ToolService
 from mcpgateway.services.permission_service import PermissionService as RealPermissionService
+from mcpgateway.utils.services_auth import encode_auth
 
 P = "root@example.com"  # platform admin, owner of every gateway
 A = "alice@example.com"  # victim, member of team T
@@ -177,7 +180,8 @@ def env(monkeypatch, tmp_path):
         getattr(auth_cache, attr).clear()
     auth_cache._revoked_jtis.clear()  # pylint: disable=protected-access
     tool_lookup_cache.invalidate_all_local()
-    monkeypatch.setattr(ts_mod, "_withheld_credential_logged", set())
+    monkeypatch.setattr(ts_mod, "_withheld_credential_logged", ts_mod.OrderedDict())
+    monkeypatch.setattr(ts_mod, "_credential_denials", ts_mod.OrderedDict())
 
     async def seed():
         with factory() as db:
@@ -294,13 +298,60 @@ def test_mcp_tool_with_gateway_id_cannot_be_created_through_the_api(env):
     assert env.tools_bound_to("G3") == []
 
 
-def test_bind_check_applies_to_every_integration_type(env):
-    """Defense in depth: the schemas refuse API-created MCP and A2A tools, and the bind check takes no type."""
-    # First-Party
-    from mcpgateway.services.tool_service import ToolService
+def _internal_mcp_tool(env, gateway_id):
+    """Build the service input for a discovered MCP tool."""
+    return ToolCreate(**env.tool_body(gateway_id)).model_copy(update={"integration_type": "MCP", "request_type": "STREAMABLEHTTP"})
 
-    with env.factory() as db, pytest.raises(PermissionError, match="Only the owner of the gateway"):
-        asyncio.run(ToolService()._require_gateway_bind_access(db, env.gateways["G3"], MAL, None))  # pylint: disable=protected-access
+
+def test_bind_check_applies_to_mcp_tools_at_service_entry_points(env):
+    service = ToolService()
+    gateway_id = env.gateways["G3"]
+    tool = _internal_mcp_tool(env, gateway_id)
+    with env.factory() as db:
+        with pytest.raises(PermissionError, match="Only the owner of the gateway"):
+            asyncio.run(service.register_tool(db, tool, created_by=MAL))
+        stats = asyncio.run(service.register_tools_bulk(db, [tool], created_by=MAL, user_email=MAL))
+        assert stats["failed"] == 1 and stats["created"] == 0
+        assert "Only the owner of the gateway" in stats["errors"][0]
+        discovered = asyncio.run(service.register_tool(db, tool, created_by=P, owner_email=P))
+        row = db.get(db_mod.Tool, discovered.id)
+        row.owner_email = MAL
+        db.commit()
+        update = ToolUpdate(url="http://93.184.215.16/other")
+        with pytest.raises(PermissionError, match="Only the owner of the gateway"):
+            asyncio.run(service.update_tool(db, discovered.id, update, user_email=MAL))
+        edited = asyncio.run(service.update_tool(db, discovered.id, update, user_email=P))
+    assert edited.integration_type == "MCP"
+    assert str(edited.url) == str(update.url)
+
+
+def _legacy_mcp_tool(env):
+    tool = env.legacy_bind(MAL, gateway="G3")
+    with env.factory() as db:
+        db.get(db_mod.Tool, tool["id"]).integration_type = "MCP"
+        db.commit()
+    return tool
+
+
+def test_tool_owner_cannot_change_integration_type_of_tool_bound_to_foreign_gateway(env):
+    tool = _legacy_mcp_tool(env)
+    denied = env.client.put(f"/tools/{tool['id']}", headers=env.h(env.session(MAL)), json={"integration_type": "REST"})
+    assert denied.status_code == 403
+    assert "owner of the gateway" in denied.text
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, tool["id"]).integration_type == "MCP"
+
+
+def test_bulk_type_change_requires_gateway_bind_access(env):
+    tool = _legacy_mcp_tool(env)
+    incoming = ToolCreate(**(env.tool_body(None) | {"name": env.tool_name(tool["id"])}))
+    with env.factory() as db:
+        stats = asyncio.run(ToolService().register_tools_bulk(
+            db, [incoming], created_by=MAL, owner_email=MAL, team_id=env.mal_team, visibility="public", conflict_strategy="update", user_email=MAL,
+        ))
+    assert stats["failed"] == 1 and stats["updated"] == 0
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, tool["id"]).integration_type == "MCP"
 
 
 def test_bind_check_without_requester_fails_closed(env):
@@ -320,6 +371,72 @@ def test_bulk_register_drops_foreign_gateway_binds(env):
         stats = asyncio.run(ToolService().register_tools_bulk(db, tools, created_by=MAL, owner_email=MAL, team_id=env.mal_team, user_email=MAL, token_teams=None))
     assert stats["failed"] == 1 and stats["created"] == 1, stats
     assert env.tools_bound_to("G") == []
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_bulk_register_memoizes_gateway_and_sigv4_requirement(env, monkeypatch, mixed):
+    gateway_id = env.gateways["G3"]
+    with env.factory() as db:
+        db.get(db_mod.Gateway, gateway_id).auth_type = "sigv4"
+        db.commit()
+    first = env.tool_body(gateway_id)
+    second = env.tool_body(gateway_id)
+    if mixed:
+        second["auth_type"] = "sigv4"
+    tools = [ToolCreate(**first), ToolCreate(**second)]
+    service = ToolService()
+    check = AsyncMock(wraps=service._require_gateway_bind_access)
+    monkeypatch.setattr(service, "_require_gateway_bind_access", check)
+    with env.factory() as db:
+        stats = asyncio.run(service.register_tools_bulk(db, tools, created_by=MAL, owner_email=MAL, user_email=MAL))
+    assert stats["failed"] == 2 and stats["created"] == 0
+    assert len(stats["errors"]) == 2
+    for tool, error in zip(tools, stats["errors"]):
+        assert tool.name in error and "owner of the gateway" in error
+    assert [call.kwargs["require_sigv4"] for call in check.await_args_list] == ([False, True] if mixed else [False])
+
+
+@pytest.mark.parametrize(
+    ("caller", "gateway", "allowed"),
+    [(A, "G3", True), (P, "G3", True), (P, "G2", False)],
+    ids=["gateway-owner", "platform-admin-public-gateway", "platform-admin-private-gateway"],
+)
+def test_bulk_url_update_honors_gateway_ownership_and_visibility(env, caller, gateway, allowed):
+    tool = env.legacy_bind(A, gateway=gateway)
+    with env.factory() as db:
+        db.get(db_mod.Gateway, env.gateways[gateway]).owner_email = A
+        db.commit()
+    new_url = "http://93.184.215.16/other"
+    incoming = ToolCreate(**(env.tool_body(None) | {"name": env.tool_name(tool["id"]), "url": new_url}))
+    with env.factory() as db:
+        stats = asyncio.run(ToolService().register_tools_bulk(
+            db, [incoming], created_by=caller, owner_email=caller, visibility="public", conflict_strategy="update", user_email=caller,
+        ))
+    assert (stats["updated"], stats["failed"]) == (int(allowed), int(not allowed))
+    if not allowed:
+        assert len(stats["errors"]) == 1
+        assert tool["name"] in stats["errors"][0]
+    with env.factory() as db:
+        assert db.get(db_mod.Tool, tool["id"]).url == (new_url if allowed else TOOL_URL)
+
+
+def test_bulk_update_memoizes_denial_for_two_tools(env, monkeypatch):
+    tools = [env.legacy_bind(MAL, gateway="G3"), env.legacy_bind(MAL, gateway="G3")]
+    incoming = [ToolCreate(**(env.tool_body(None) | {"name": env.tool_name(tool["id"]), "url": "http://93.184.215.16/other"})) for tool in tools]
+    service = ToolService()
+    check = AsyncMock(wraps=service._require_gateway_bind_access)
+    monkeypatch.setattr(service, "_require_gateway_bind_access", check)
+    with env.factory() as db:
+        stats = asyncio.run(service.register_tools_bulk(
+            db, incoming, created_by=MAL, owner_email=MAL, visibility="public", conflict_strategy="update", user_email=MAL,
+        ))
+    assert stats["failed"] == 2 and stats["updated"] == 0
+    check.assert_awaited_once()
+    assert len(stats["errors"]) == 2
+    for tool in tools:
+        assert any(tool["name"] in error for error in stats["errors"])
+    with env.factory() as db:
+        assert all(db.get(db_mod.Tool, tool["id"]).url == TOOL_URL for tool in tools)
 
 
 def test_bulk_register_public_only_token_drops_team_gateway_tool(env):
@@ -443,7 +560,7 @@ def _owner_may_use(env, owner, visibility="team", team_id="T"):
 
     gateway = SimpleNamespace(owner_email=P, team_id=env.team if team_id == "T" else team_id, visibility=visibility)
     with env.factory() as db:
-        return asyncio.run(ToolService()._owner_may_use_gateway_credential(db, owner, gateway))  # pylint: disable=protected-access
+        return asyncio.run(ToolService().owner_may_use_gateway_credential(db, owner, gateway))  # pylint: disable=protected-access
 
 
 def test_owner_may_use_gateway_credential(env):
@@ -469,35 +586,55 @@ def test_owner_bound_tool_still_gets_exchanged_token(env):
 
 @pytest.mark.parametrize("caller", [A, MAL])
 @pytest.mark.parametrize("gateway", ["G", "G3"])
-def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller, gateway, caplog):
+def test_legacy_foreign_bind_gets_no_exchanged_token(env, caller, gateway, caplog, monkeypatch):
+    import mcpgateway.main as main_mod
+
     tool = env.legacy_bind(MAL, gateway=gateway)
+    check = AsyncMock(wraps=main_mod.tool_service.owner_may_use_gateway_credential)
+    monkeypatch.setattr(main_mod.tool_service, "owner_may_use_gateway_credential", check)
     with caplog.at_level(logging.INFO, logger="mcpgateway.services.tool_service"):
         for _ in range(2):  # the second call runs from the cached tool lookup
             c = env.call(caller, tool["name"])
             assert c.status_code == 200, f"{c.status_code} {c.text[:200]}"
             assert env.sent, f"stub never reached: {c.status_code} {c.text[:200]}"
             assert not env.exchanged_sends() and not env.exchanges, env.exchanged_sends()
+    check.assert_awaited_once()
     assert sum("Gateway credential withheld from REST tool" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_credential_check_skipped_for_gateway_owner_and_bearer_gateway(env, monkeypatch):
-    # First-Party
-    import mcpgateway.services.tool_service as ts_mod
-
-    calls = []
-
-    async def spy(*args):
-        calls.append(args[1])
-        return False
-
-    monkeypatch.setattr(ts_mod.tool_service, "_owner_may_use_gateway_credential", spy)
-    owned = env.bind(P, env.gateways["G3"]).json()
-    env.call(A, owned["name"])
-    assert env.exchanged_sends(), "gateway owner tool lost its credential"
+def test_bearer_gateway_tool_preserves_its_own_auth(env):
     bearer = env.legacy_bind(MAL, gateway="G4")
+    with env.factory() as db:
+        row = db.get(db_mod.Tool, bearer["id"])
+        row.auth_type = "bearer"
+        row.auth_value = encode_auth({"Authorization": "Bearer tool-test-value"})  # pragma: allowlist secret
+        db.commit()
     c = env.call(A, bearer["name"])
-    assert c.status_code == 200, f"{c.status_code} {c.text[:200]}"
-    assert calls == []
+    assert c.status_code == 200
+    assert env.sent
+    assert all(send["headers"].get("Authorization") == "Bearer tool-test-value" for send in env.sent)  # pragma: allowlist secret
+    assert not env.exchanged_sends() and not env.exchanges
+
+
+def test_legacy_sigv4_tool_owner_denied_before_upstream_send(env):
+    tool = env.legacy_bind(MAL, gateway="G3")
+    with env.factory() as db:
+        row = db.get(db_mod.Tool, tool["id"])
+        row.auth_type = "sigv4"
+        row.gateway.auth_type = "sigv4"
+        db.commit()
+        with pytest.raises(ToolInvocationError, match="SigV4 gateway credential withheld"):
+            asyncio.run(ToolService().invoke_tool(db, row.name, {}, user_email=MAL))
+    assert not env.sent
+
+
+def test_gateway_owner_cannot_inherit_sigv4_from_non_sigv4_gateway(env):
+    tool = env.bind(P, env.gateways["G3"]).json()
+    with env.factory() as db, pytest.raises(ToolError, match="does not use SigV4"):
+        asyncio.run(ToolService().update_tool(db, tool["id"], ToolUpdate(auth_type="sigv4"), user_email=P))
+    with env.factory() as db:
+        row = db.get(db_mod.Tool, tool["id"])
+        assert row.auth_type is None and row.sigv4_config is None
 
 
 def test_tool_without_owner_gets_no_exchanged_token(env):
@@ -559,3 +696,85 @@ def test_identity_audience_falls_back_to_tool_id_for_foreign_bind(env, monkeypat
     env.call(A, foreign["name"])
     env.call(A, owned["name"])
     assert calls == [(None, foreign["id"]), (gateway_config, env.gateways["G4"])]
+
+
+@pytest.mark.asyncio
+async def test_invocation_denial_cache_rechecks_expired_and_changed_entries(env, monkeypatch):
+    import mcpgateway.services.tool_service as ts_mod
+
+    service = ToolService()
+    check = AsyncMock(side_effect=[False, False, False, False, True, True])
+    monkeypatch.setattr(service, "owner_may_use_gateway_credential", check)
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(ts_mod, "time", clock)
+    gateway = SimpleNamespace(owner_email=P, team_id=env.team, visibility="team")
+    with env.factory() as db:
+        decide = service._invocation_owner_may_use_gateway_credential
+        assert not await decide(db, "tool", "gateway", MAL, gateway)
+        assert not await decide(db, "tool", "gateway", MAL, gateway)
+        check.assert_awaited_once()
+        clock.monotonic = lambda: ts_mod._DENIAL_CACHE_TTL
+        assert not await decide(db, "tool", "gateway", MAL, gateway)
+        assert not await decide(db, "tool", "gateway", A, gateway)
+        assert not await decide(db, "tool", "another-gateway", A, gateway)
+        gateway.owner_email = A
+        assert await decide(db, "tool", "another-gateway", A, gateway)
+        assert await decide(db, "tool", "another-gateway", A, gateway)
+    assert check.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_invocation_denial_cache_respects_role_changes(env, monkeypatch):
+    import mcpgateway.services.tool_service as ts_mod
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(ts_mod, "time", clock)
+    service = ToolService()
+    gateway = SimpleNamespace(owner_email=P, team_id=env.team, visibility="team")
+    with env.factory() as db:
+        decide = service._invocation_owner_may_use_gateway_credential
+        member = db.execute(select(db_mod.EmailTeamMember).filter_by(team_id=env.team, user_email=A)).scalar_one()
+        assert not await decide(db, "tool", "gateway", A, gateway)
+        member.role = "owner"
+        db.commit()
+        assert not await decide(db, "tool", "gateway", A, gateway)
+        clock.monotonic = lambda: ts_mod._DENIAL_CACHE_TTL
+        assert await decide(db, "tool", "gateway", A, gateway)
+        member.role = "member"
+        db.commit()
+        assert not await decide(db, "tool", "gateway", A, gateway)
+
+
+@pytest.mark.asyncio
+async def test_invocation_credential_check_does_not_cache_an_error(env, monkeypatch):
+    service = ToolService()
+    check = AsyncMock(side_effect=[RuntimeError("test check failure"), True])
+    monkeypatch.setattr(service, "owner_may_use_gateway_credential", check)
+    gateway = SimpleNamespace(owner_email=P, team_id=None, visibility="public")
+
+    with env.factory() as db:
+        decide = service._invocation_owner_may_use_gateway_credential
+        with pytest.raises(RuntimeError, match="test check failure"):
+            await decide(db, "tool", "gateway", A, gateway)
+        assert await decide(db, "tool", "gateway", A, gateway)
+
+    assert check.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_invocation_credential_caches_evict_oldest_entries(env, monkeypatch):
+    import mcpgateway.services.tool_service as ts_mod
+
+    service = ToolService()
+    check = AsyncMock(return_value=False)
+    monkeypatch.setattr(service, "owner_may_use_gateway_credential", check)
+    monkeypatch.setattr(ts_mod, "_WITHHELD_CACHE_CAPACITY", 2)
+    gateway = SimpleNamespace(owner_email=P, team_id=None, visibility="public")
+    with env.factory() as db:
+        for tool_id in ("first", "second", "first", "third"):
+            assert not await service._invocation_owner_may_use_gateway_credential(db, tool_id, "gateway", MAL, gateway)
+            ts_mod._log_gateway_credential_withheld(tool_id, "gateway")
+
+    assert list(ts_mod._credential_denials) == [("first", "gateway"), ("third", "gateway")]
+    assert list(ts_mod._withheld_credential_logged) == list(ts_mod._credential_denials)
+    assert check.await_count == 3

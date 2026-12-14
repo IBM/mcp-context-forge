@@ -17,6 +17,7 @@ It handles:
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -420,6 +421,11 @@ def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type:
     return (url is not None and str(url) != tool.url) or auth is not None or (integration_type is not None and integration_type != tool.integration_type)
 
 
+def _inherits_gateway_sigv4(tool_auth_type: Optional[str], tool_sigv4_config: Any, gateway_auth_type: Optional[str]) -> bool:
+    """Return whether the tool uses the gateway's SigV4 configuration."""
+    return tool_auth_type == "sigv4" and not tool_sigv4_config and gateway_auth_type == "sigv4"
+
+
 def _gateway_credential_at_stake(gateway_auth_type: Optional[str], gateway_oauth_config: Optional[Dict[str, Any]], inherits_gateway_sigv4: bool, identity_propagation: Any) -> bool:
     """Return True when a REST tool would receive a gateway credential at its own URL.
 
@@ -452,20 +458,26 @@ def _gateway_credential_at_stake(gateway_auth_type: Optional[str], gateway_oauth
     return token_exchange or inherits_gateway_sigv4 or bool(identity_enabled)
 
 
-_withheld_credential_logged: set[Tuple[str, str]] = set()
+_WITHHELD_CACHE_CAPACITY = 1024
+_DENIAL_CACHE_TTL = 5.0
+_withheld_credential_logged: OrderedDict[Tuple[str, str], None] = OrderedDict()
+_credential_denials: OrderedDict[Tuple[str, str], Tuple[float, Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]]] = OrderedDict()
 
 
 def _log_gateway_credential_withheld(tool_id: str, gateway_id: str) -> None:
-    """Log once per process that a REST tool gets no gateway credential.
+    """Log a withheld credential; eviction permits a later log for the same pair.
 
     Args:
         tool_id: Tool id.
         gateway_id: Gateway id.
     """
-    # ponytail: unbounded per-process set, bounded in practice by the number of tools.
-    if (tool_id, gateway_id) in _withheld_credential_logged:
+    key = (tool_id, gateway_id)
+    if key in _withheld_credential_logged:
+        _withheld_credential_logged.move_to_end(key)
         return
-    _withheld_credential_logged.add((tool_id, gateway_id))
+    _withheld_credential_logged[key] = None
+    if len(_withheld_credential_logged) > _WITHHELD_CACHE_CAPACITY:
+        _withheld_credential_logged.popitem(last=False)
     logger.info(
         "Gateway credential withheld from REST tool %s: its owner may not use gateway %s",
         SecurityValidator.sanitize_log_message(tool_id),
@@ -2580,7 +2592,7 @@ class ToolService(BaseService):
         if not await PermissionService(db).check_resource_ownership(requester_email, gateway):
             raise PermissionError("Only the owner of the gateway can bind tools to it")
 
-    async def _owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
+    async def owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
         """Decide whether the owner of a tool may use the credentials of its gateway.
 
         Security: gateway credentials follow ownership, not ``gateway_id``. A tool that a non-owner
@@ -2602,6 +2614,65 @@ class ToolService(BaseService):
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
         return await PermissionService(db).check_resource_ownership(owner_email, gateway)
+
+    async def _invocation_owner_may_use_gateway_credential(self, db: Session, tool_id: str, gateway_id: Optional[str], owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
+        """Cache denied invocation decisions for a short time.
+
+        Args:
+            db: Database session.
+            tool_id: Tool ID.
+            gateway_id: Gateway ID, if available.
+            owner_email: Tool owner.
+            gateway: Gateway ownership snapshot.
+
+        Returns:
+            True when the owner may use the credential.
+        """
+        if gateway_id is None:
+            return await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+        key = (tool_id, gateway_id)
+        snapshot = (owner_email, gateway.owner_email, gateway.team_id, gateway.visibility)
+        now = time.monotonic()
+        entry = _credential_denials.get(key)
+        if entry and entry[0] > now and entry[1] == snapshot:
+            _credential_denials.move_to_end(key)
+            return False
+        _credential_denials.pop(key, None)
+        allowed = await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+        if not allowed:
+            _credential_denials[key] = (time.monotonic() + _DENIAL_CACHE_TTL, snapshot)
+            _credential_denials.move_to_end(key)
+            if len(_credential_denials) > _WITHHELD_CACHE_CAPACITY:
+                _credential_denials.popitem(last=False)
+        return allowed
+
+    async def find_tools_without_gateway_credential(self, db: Session) -> List[str]:
+        """Find REST tools whose owners cannot use gateway credentials.
+
+        Args:
+            db: Database session.
+
+        Returns:
+            Tool IDs in deterministic order.
+        """
+        candidate_query = (
+            select(DbTool.id, DbTool.owner_email, DbTool.auth_type, DbTool.sigv4_config, DbGateway)
+            .join(DbGateway, DbGateway.id == DbTool.gateway_id)
+            .where(DbTool.integration_type == "REST", or_(DbTool.owner_email.is_(None), DbGateway.owner_email.is_(None), DbTool.owner_email != DbGateway.owner_email))
+            .order_by(DbTool.id)
+        )
+        decisions: dict[tuple[Optional[str], str], bool] = {}
+        tool_ids = []
+        for tool_id, owner_email, auth_type, sigv4_config, gateway in db.execute(candidate_query).all():
+            inherits_sigv4 = _inherits_gateway_sigv4(auth_type, sigv4_config, gateway.auth_type)
+            if not _gateway_credential_at_stake(gateway.auth_type, gateway.oauth_config, inherits_sigv4, gateway.identity_propagation):
+                continue
+            key = (owner_email, gateway.id)
+            if key not in decisions:
+                decisions[key] = await self.owner_may_use_gateway_credential(db, owner_email, gateway)
+            if not decisions[key]:
+                tool_ids.append(tool_id)
+        return tool_ids
 
     @staticmethod
     def _update_inherits_sigv4(tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> bool:
@@ -3108,7 +3179,7 @@ class ToolService(BaseService):
 
         A tool with a ``gateway_id`` needs the gateway bind check. A tool with ``auth_type`` sigv4,
         a ``gateway_id`` and no ``sigv4_config`` inherits the gateway credential and also needs a SigV4 gateway.
-        Each gateway is checked once per chunk.
+        Each gateway and SigV4 requirement pair is checked once per chunk.
 
         Args:
             db: Database session.
@@ -6137,13 +6208,15 @@ class ToolService(BaseService):
             if gateway_sigv4_auth is None:
                 raise ToolInvocationError("SigV4 gateway has no stored credentials")
 
-        inherits_gateway_sigv4 = tool_auth_type == "sigv4" and not tool_sigv4_config and gateway_auth_type == "sigv4"
+        inherits_gateway_sigv4 = _inherits_gateway_sigv4(tool_auth_type, tool_sigv4_config, gateway_auth_type)
         rest_gateway_credentials_allowed = has_gateway and (
             tool_integration_type != "REST"
             or not _gateway_credential_at_stake(gateway_auth_type, gateway_oauth_config, inherits_gateway_sigv4, gateway_identity_propagation)
             or bool(tool_payload.get("owner_email") and tool_payload.get("owner_email") == gateway_payload.get("owner_email"))
-            or await self._owner_may_use_gateway_credential(
+            or await self._invocation_owner_may_use_gateway_credential(
                 db,
+                tool_id,
+                gateway_id_str,
                 tool_payload.get("owner_email"),
                 SimpleNamespace(owner_email=gateway_payload.get("owner_email"), team_id=gateway_payload.get("team_id"), visibility=gateway_payload.get("visibility")),
             )

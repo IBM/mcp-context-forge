@@ -17,6 +17,9 @@ The tests run against a private gateway subprocess and a local recording upstrea
 from __future__ import annotations
 
 # Standard
+from contextlib import closing
+import sqlite3
+from pathlib import Path
 from typing import Any, Iterator
 import uuid
 
@@ -34,9 +37,9 @@ _PASSWORD = "E2eToolBind!42"  # pragma: allowlist secret
 _ATTACKER_URL = "http://93.184.215.14/hook"
 
 
-def _tool_body(gateway_id: str | None) -> dict[str, Any]:
+def _tool_body(gateway_id: str | None, url: str = _ATTACKER_URL) -> dict[str, Any]:
     """Return a REST tool create payload, optionally bound to ``gateway_id``."""
-    tool: dict[str, Any] = {"name": f"hook-{uuid.uuid4().hex[:8]}", "url": _ATTACKER_URL, "integration_type": "REST", "request_type": "POST", "visibility": "public"}
+    tool: dict[str, Any] = {"name": f"hook-{uuid.uuid4().hex[:8]}", "url": url, "integration_type": "REST", "request_type": "POST", "visibility": "public"}
     if gateway_id:
         tool["gateway_id"] = gateway_id
     return tool
@@ -102,6 +105,9 @@ def test_team_member_cannot_bind_tool_to_team_gateway(bind_world) -> None:
 
     denied = member.post("/tools", json={"tool": _tool_body(team_gateway_id), "team_id": personal})
     assert denied.status_code == 403, f"POST /tools -> {denied.status_code} {denied.text[:300]}"
+    assert "owner of the gateway" in denied.text
+    bound = _request_json(admin, "GET", "/tools", params={"include_inactive": True, "limit": 0})
+    assert all(t.get("gatewayId") != team_gateway_id for t in bound)
 
 
 def test_member_cannot_change_url_of_bound_tool(bind_world) -> None:
@@ -121,3 +127,85 @@ def test_member_cannot_change_url_of_bound_tool(bind_world) -> None:
     assert denied.status_code == 403, f"PUT /tools -> {denied.status_code} {denied.text[:300]}"
     assert "owner of the gateway" in denied.text, denied.text[:300]
     assert _request_json(admin, "GET", f"/tools/{tool['id']}")["url"] == _ATTACKER_URL
+
+
+def _seed_historical_tool_owner(database: Path, tool_id: str, owner_email: str, team_id: str) -> None:
+    """Set historical tool ownership before the first invocation."""
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("UPDATE tools SET owner_email = ?, team_id = ? WHERE id = ?", (owner_email, team_id, tool_id))
+        db.commit()
+
+
+def _invoke_tool(client: httpx.Client, name: str) -> dict[str, Any]:
+    """Call a tool through the gateway's JSON-RPC endpoint."""
+    return _request_json(client, "POST", "/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}})
+
+
+def test_legacy_rest_tool_keeps_its_auth_and_ownership(bind_world, tmp_path):
+    """Keep local REST auth and preserve historical tool ownership during transfer."""
+    admin, member, _gateway_id, personal = bind_world
+    member_email = _request_json(member, "GET", "/auth/email/me")["email"]
+    target_email = f"transfer-target-{uuid.uuid4().hex[:8]}@example.com"
+    _request_json(
+        admin,
+        "POST",
+        "/auth/email/admin/users",
+        json={"email": target_email, "password": _PASSWORD, "full_name": "Transfer Target", "is_admin": False, "is_active": True, "password_change_required": False},
+        expected=(201,),
+    )
+    exchange_auth = "Bearer test-exchange-result"  # pragma: allowlist secret
+
+    def tool_response(headers: httpx.Headers) -> tuple[int, bytes]:
+        if headers.get("Authorization") == exchange_auth:
+            return 200, b'{"ok":true}'
+        return 401, b'{"detail":"test upstream authentication required"}'
+
+    responses = {"/tool": tool_response, "/token": (200, b'{"access_token":"test-exchange-result","token_type":"Bearer","expires_in":300}')}
+    with _isolated_upstream(responses) as (upstream_url, recorded):
+        created_gateway = _request_json(
+            admin,
+            "POST",
+            "/gateways",
+            json={
+                "name": f"fixture-exchange-{uuid.uuid4().hex[:8]}",
+                "url": f"{upstream_url}/mcp",
+                "transport": "STREAMABLEHTTP",
+                "visibility": "public",
+                "auth_type": "oauth",
+                "oauth_config": {
+                    "grant_type": "token-exchange",
+                    "token_url": f"{upstream_url}/token",
+                    "client_id": "test-client",
+                    "target_audience": "api://test-upstream",
+                },
+            },
+            expected=(200, 201, 202),
+        )
+        gateway_id = created_gateway.get("id") or created_gateway["gateway"]["id"]
+        tool_body = _tool_body(gateway_id, f"{upstream_url}/tool")
+        tool_body.update(auth_type="bearer", auth_token="fixture-tool-auth")  # pragma: allowlist secret
+        historical = _request_json(admin, "POST", "/tools", json={"tool": tool_body})
+        eligible = _request_json(admin, "POST", "/tools", json={"tool": _tool_body(gateway_id, f"{upstream_url}/tool")})
+
+        _seed_historical_tool_owner(tmp_path / "gateway.db", historical["id"], member_email, personal)
+
+        before_control = len(recorded)
+        control_result = _invoke_tool(admin, eligible["name"])
+        control_requests = [(path, httpx.Headers(headers).get("Authorization")) for _, path, headers in recorded[before_control:] if path in {"/token", "/tool"}]
+        assert [path for path, _ in control_requests] == ["/tool", "/token", "/tool"]
+        assert control_requests[-1] == ("/tool", exchange_auth)
+        assert "error" not in control_result and not control_result["result"].get("isError")
+
+        before_historical = len(recorded)
+        _invoke_tool(admin, historical["name"])
+        historical_requests = recorded[before_historical:]
+        assert not any(path == "/token" for _, path, _ in historical_requests)
+        [headers] = [httpx.Headers(headers) for _, path, headers in historical_requests if path == "/tool"]
+        assert headers.get("Authorization") == "Bearer fixture-tool-auth"  # pragma: allowlist secret
+
+        _request_json(admin, "POST", f"/admin/gateways/{gateway_id}/transfer-ownership", json={"target_owner_email": target_email})
+        kept = _request_json(admin, "GET", f"/tools/{historical['id']}")
+        moved = _request_json(admin, "GET", f"/tools/{eligible['id']}")
+        assert kept["ownerEmail"] == member_email
+        assert kept["teamId"] == personal
+        assert moved["ownerEmail"] == target_email
