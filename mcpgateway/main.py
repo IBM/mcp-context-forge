@@ -77,6 +77,7 @@ from mcpgateway.auth_context import (
     configuration_export_includes_roots,
     decode_internal_mcp_auth_context,
     encode_internal_mcp_auth_context,
+    extract_scoped_server_id,
     get_import_request_scope,
     get_internal_mcp_auth_context,
     get_request_identity,
@@ -85,6 +86,7 @@ from mcpgateway.auth_context import (
     get_token_teams_from_request,
     get_user_email,
     get_user_id,
+    get_verified_jwt_payload,
     import_envelope_includes_roots,
     is_trusted_internal_mcp_request,
     is_unrestricted_platform_admin,
@@ -561,8 +563,7 @@ def _build_internal_mcp_auth_context_for_rpc(request: Request, user: Any) -> Dic
     scoped = _extract_scoped_permissions(request)
     scoped_permissions = sorted(scoped) if scoped else None
 
-    cached = getattr(request.state, "_jwt_verified_payload", None)
-    payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
+    payload = get_verified_jwt_payload(request) or {}
     scoped_server_id = _extract_scoped_server_id(request)
 
     context: Dict[str, Any] = {
@@ -658,11 +659,8 @@ def _extract_scoped_permissions(request: Request) -> set[str] | None:
             return None
         return set(permissions)
 
-    cached = getattr(request.state, "_jwt_verified_payload", None)
-    if not cached or not isinstance(cached, tuple) or len(cached) != 2:
-        return None
-    _, payload = cached
-    if not payload or not isinstance(payload, dict):
+    payload = get_verified_jwt_payload(request)
+    if not payload:
         return None
     scopes = payload.get("scopes")
     if not scopes or not isinstance(scopes, dict):
@@ -674,7 +672,7 @@ def _extract_scoped_permissions(request: Request) -> set[str] | None:
 
 
 def _extract_scoped_server_id(request: Request) -> Optional[str]:
-    """Extract token scopes.server_id from the cached JWT payload.
+    """Extract token scopes.server_id from the cached JWT payload or internal context.
 
     Args:
         request: Incoming request context.
@@ -682,11 +680,7 @@ def _extract_scoped_server_id(request: Request) -> Optional[str]:
     Returns:
         The server id the token is restricted to, or None when the token is not server-scoped.
     """
-    cached = getattr(request.state, "_jwt_verified_payload", None)
-    payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
-    scopes = payload.get("scopes")
-    scoped_server_id = scopes.get("server_id") if isinstance(scopes, dict) else None
-    return scoped_server_id if isinstance(scoped_server_id, str) and scoped_server_id else None
+    return extract_scoped_server_id(request)
 
 
 def _is_permission_admin_user(user) -> bool:

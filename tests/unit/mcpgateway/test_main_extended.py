@@ -5545,8 +5545,8 @@ class TestUtilityFunctions:
         [
             ({"scopes": {"server_id": "server-s", "permissions": ["tools.read"]}}, "server-s"),
             ({"scopes": {"permissions": ["tools.read"]}}, None),
-            ({"scopes": {"server_id": ""}}, None),
-            ({"scopes": {"server_id": 123}}, None),
+            ({"scopes": {"server_id": ""}}, "__INVALID_SERVER_SCOPE_DENIED__"),
+            ({"scopes": {"server_id": 123}}, "__INVALID_SERVER_SCOPE_DENIED__"),
             ({}, None),
         ],
     )

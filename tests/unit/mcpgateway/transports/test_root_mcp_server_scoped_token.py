@@ -14,6 +14,7 @@ from __future__ import annotations
 
 # Standard
 from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
@@ -82,7 +83,8 @@ def stub_services(monkeypatch):
     return mocks
 
 
-def _user_context(**extra):
+def _user_context(**extra: Any) -> dict[str, Any]:
+    """Return a mock authenticated user context with optional extra claims."""
     return {"is_authenticated": True, "email": "user@example.com", "teams": ["team-a"], **extra}
 
 
@@ -147,13 +149,21 @@ async def test_request_context_resolves_scoped_server_for_every_handler():
 
 
 @pytest.mark.asyncio
+async def test_request_context_denies_invalid_server_scope():
+    """An invalid or malformed server_id scope causes request context resolution to fail closed."""
+    with request_context(None, _user_context(scoped_server_id="__INVALID_SERVER_SCOPE_DENIED__")):
+        with pytest.raises(PermissionError):
+            await tr._get_request_context_or_default()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scopes", "expected"),
     [
         ({"server_id": SCOPED_SERVER, "permissions": ["tools.read"]}, SCOPED_SERVER),
         ({"permissions": ["tools.read"]}, None),
-        ({"server_id": ""}, None),
-        ({"server_id": 123}, None),
+        ({"server_id": ""}, "__INVALID_SERVER_SCOPE_DENIED__"),
+        ({"server_id": 123}, "__INVALID_SERVER_SCOPE_DENIED__"),
         ("not-a-dict", None),
     ],
 )

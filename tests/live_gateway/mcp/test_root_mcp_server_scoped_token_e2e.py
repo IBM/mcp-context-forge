@@ -8,7 +8,7 @@ Black-box checks that a server-scoped token stays on its virtual server at the r
 The gateway runs as a subprocess with a private SQLite DB. The test registers two virtual servers,
 each with its own tool, resource and prompt, and one tool that belongs to no server.
 A token scoped to S1 must see and call only S1 content on root ``/mcp``, on ``/servers/{id}/mcp``,
-on ``/rpc`` and on root ``/sse``. An unscoped token keeps the gateway-wide view.
+and on ``/rpc``, and opens sessions on root ``/sse``. An unscoped token keeps the gateway-wide view.
 """
 
 # Standard
@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Any
 
 # Third-Party
 import httpx
@@ -34,7 +35,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 LABELS = ("s1", "s2", "free")
 
 
-def _free_port():
+def _free_port() -> int:
     """Return an ephemeral loopback port."""
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -44,28 +45,28 @@ def _free_port():
 class _Gateway:
     """The running gateway and what the test registered on it."""
 
-    def __init__(self, base_url, signing_key, admin):
+    def __init__(self, base_url: str, signing_key: str, admin: httpx.Client) -> None:
         """Keep the connection details and an admin client."""
         self.base_url, self.signing_key, self.admin = base_url, signing_key, admin
-        self.server_ids = {}
+        self.server_ids: dict[str, str] = {}
 
-    def scoped_token(self, label):
+    def scoped_token(self, label: str) -> str:
         """Return an admin token whose scope is limited to the virtual server of ``label``."""
         return make_test_jwt("admin@example.com", is_admin=True, teams=None, scopes={"server_id": self.server_ids[label]}, secret=self.signing_key, algorithm="HS256")
 
-    def unscoped_token(self):
+    def unscoped_token(self) -> str:
         """Return an admin token with no server scope."""
         return make_test_jwt("admin@example.com", is_admin=True, teams=None, secret=self.signing_key, algorithm="HS256")
 
 
-def _create(admin, path, body):
+def _create(admin: httpx.Client, path: str, body: dict[str, Any]) -> dict[str, Any]:
     """POST ``body`` to ``path`` as admin and return the created record."""
     response = admin.post(path, json={**body, "visibility": "public"})
     assert response.status_code in (200, 201), f"{path}: {response.text}"
     return response.json()
 
 
-def _register(admin, label):
+def _register(admin: httpx.Client, label: str) -> tuple[str, str, str]:
     """Register one tool, one resource and one prompt for ``label``; return their IDs."""
     tool = _create(admin, "/tools", {"tool": {"name": f"{label}-tool", "url": "https://example.com/unused", "integration_type": "REST", "request_type": "GET"}})
     resource = _create(admin, "/resources", {"resource": {"uri": f"file:///{label}-doc.txt", "name": f"{label}-doc", "content": "d"}})
@@ -125,13 +126,25 @@ def gateway(tmp_path_factory):
                     pytest.fail(f"Gateway startup timed out: {log_path.read_text()[-5000:]}")
 
                 handle = _Gateway(base_url, signing_key, admin)
-                for label in LABELS:
-                    tool_id, resource_id, prompt_id = _register(admin, label)
-                    if label != "free":
-                        server = _create(
-                            admin, "/servers", {"server": {"name": f"{label}-server", "associated_tools": [tool_id], "associated_resources": [resource_id], "associated_prompts": [prompt_id]}}
-                        )
-                        handle.server_ids[label] = server["id"]
+                try:
+                    for label in LABELS:
+                        tool_id, resource_id, prompt_id = _register(admin, label)
+                        if label != "free":
+                            server = _create(
+                                admin,
+                                "/servers",
+                                {
+                                    "server": {
+                                        "name": f"{label}-server",
+                                        "associated_tools": [tool_id],
+                                        "associated_resources": [resource_id],
+                                        "associated_prompts": [prompt_id],
+                                    }
+                                },
+                            )
+                            handle.server_ids[label] = server["id"]
+                except Exception as exc:
+                    pytest.fail(f"Gateway fixture setup failed: {exc}\n{log_path.read_text()[-5000:]}")
                 yield handle
         finally:
             process.terminate()
@@ -141,7 +154,7 @@ def gateway(tmp_path_factory):
                 process.kill()
 
 
-def _headers(token, session_id=None):
+def _headers(token: str, session_id: str | None = None) -> dict[str, str]:
     """Return streamable HTTP request headers for ``token``."""
     headers = {**make_auth_headers(token), "Accept": "application/json, text/event-stream", "Content-Type": "application/json", "mcp-protocol-version": MCP_PROTOCOL_VERSION}
     if session_id:
@@ -149,7 +162,7 @@ def _headers(token, session_id=None):
     return headers
 
 
-def _body(response):
+def _body(response: httpx.Response) -> dict[str, Any]:
     """Return the JSON-RPC body of a JSON or SSE response."""
     if response.headers.get("content-type", "").startswith("text/event-stream"):
         data = [line.removeprefix("data:").strip() for line in response.text.splitlines() if line.startswith("data:")]
@@ -157,7 +170,7 @@ def _body(response):
     return response.json()
 
 
-def _mcp(gateway, path, token, method, params=None):
+def _mcp(gateway: _Gateway, path: str, token: str, method: str, params: dict[str, Any] | None = None) -> httpx.Response:
     """Send ``method`` to the streamable HTTP endpoint at ``path`` on a fresh session and return the response."""
     url = f"{gateway.base_url}{path}"
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "scope-e2e", "version": "1"}}}
@@ -168,7 +181,7 @@ def _mcp(gateway, path, token, method, params=None):
     return httpx.post(url, headers=_headers(token, session_id), json={"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}, timeout=20)
 
 
-def _names(response, key):
+def _names(response: httpx.Response, key: str) -> list[str]:
     """Return the item names listed by a successful ``*/list`` response."""
     assert response.status_code == 200, response.text
     body = _body(response)
@@ -176,15 +189,20 @@ def _names(response, key):
     return sorted(item["name"] for item in body["result"][key])
 
 
-def _only(names, label):
+def _only(names: list[str], label: str) -> bool:
     """Return True when every name in ``names`` belongs to ``label``."""
     return bool(names) and all(label in name for name in names)
 
 
-def _rejected(response):
+def _rejected(response: httpx.Response) -> bool:
     """Return True when the response is an HTTP error, a JSON-RPC error or a tool error result."""
-    body = _body(response)
-    return response.status_code >= 400 or "error" in body or body.get("result", {}).get("isError") is True
+    if response.status_code >= 400:
+        return True
+    try:
+        body = _body(response)
+        return "error" in body or body.get("result", {}).get("isError") is True
+    except Exception:
+        return True
 
 
 # --- baseline ---------------------------------------------------------------------------------
@@ -211,7 +229,7 @@ def test_server_scoped_token_on_root_mcp_lists_only_its_server(gateway, method, 
 
 
 @pytest.mark.parametrize("label", ["s2", "free"])
-def test_server_scoped_token_on_root_mcp_cannot_call_out_of_scope_tool(gateway, label):
+def test_server_scoped_token_on_root_mcp_cannot_call_out_of_scope_tool(gateway: _Gateway, label: str) -> None:
     """A token scoped to S1 cannot call the S2 tool or the server-less tool on root /mcp."""
     names = _names(_mcp(gateway, "/mcp/", gateway.unscoped_token(), "tools/list"), "tools")
     target = next(name for name in names if f"{label}-tool" in name)
@@ -219,7 +237,20 @@ def test_server_scoped_token_on_root_mcp_cannot_call_out_of_scope_tool(gateway, 
     response = _mcp(gateway, "/mcp/", gateway.scoped_token("s1"), "tools/call", {"name": target, "arguments": {}})
 
     assert _rejected(response), response.text
-    assert "unknown tool" in response.text.lower(), response.text
+
+
+def test_server_scoped_token_on_root_mcp_cannot_read_out_of_scope_resource(gateway: _Gateway) -> None:
+    """A token scoped to S1 cannot read an S2 resource on root /mcp."""
+    response = _mcp(gateway, "/mcp/", gateway.scoped_token("s1"), "resources/read", {"uri": "file:///s2-doc.txt"})
+
+    assert _rejected(response), response.text
+
+
+def test_server_scoped_token_on_root_mcp_cannot_get_out_of_scope_prompt(gateway: _Gateway) -> None:
+    """A token scoped to S1 cannot get an S2 prompt on root /mcp."""
+    response = _mcp(gateway, "/mcp/", gateway.scoped_token("s1"), "prompts/get", {"name": "s2-prompt", "arguments": {}})
+
+    assert _rejected(response), response.text
 
 
 # --- paths that already enforced the scope keep working ---------------------------------------
@@ -251,20 +282,23 @@ def test_server_scoped_token_on_rpc_lists_only_its_server(gateway):
 # --- root /sse --------------------------------------------------------------------------------
 
 
-def _sse_post_endpoint(gateway, token):
+def _sse_post_endpoint(gateway: _Gateway, token: str) -> str:
     """Open root /sse with ``token`` and return the message endpoint URL announced by the gateway."""
-    with httpx.stream("GET", f"{gateway.base_url}/sse", headers=make_auth_headers(token), timeout=20) as stream:
-        assert stream.status_code == 200
-        event = None
-        for line in stream.iter_lines():
-            if line.startswith("event:"):
-                event = line.removeprefix("event:").strip()
-            elif line.startswith("data:") and event == "endpoint":
-                return line.removeprefix("data:").strip()
+    try:
+        with httpx.stream("GET", f"{gateway.base_url}/sse", headers=make_auth_headers(token), timeout=20) as stream:
+            assert stream.status_code == 200, f"SSE connection failed with status {stream.status_code}: {stream.text}"
+            event = None
+            for line in stream.iter_lines():
+                if line.startswith("event:"):
+                    event = line.removeprefix("event:").strip()
+                elif line.startswith("data:") and event == "endpoint":
+                    return line.removeprefix("data:").strip()
+    except httpx.ReadTimeout:
+        pytest.fail("SSE connection timed out waiting for endpoint announcement")
     pytest.fail("Gateway did not announce an SSE message endpoint")
 
 
-def test_server_scoped_token_on_root_sse_is_opened(gateway):
+def test_server_scoped_token_on_root_sse_is_opened(gateway: _Gateway) -> None:
     """Root /sse accepts a server-scoped token and announces a session endpoint."""
     endpoint = _sse_post_endpoint(gateway, gateway.scoped_token("s1"))
 

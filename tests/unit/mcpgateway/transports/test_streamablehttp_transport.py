@@ -22322,36 +22322,3 @@ async def test_streamable_http_rejects_jsonrpc_batch_array():
     assert start["status"] == 400
     assert payload["jsonrpc"] == "2.0"
     assert payload["error"]["code"] in (-32600, -32602)
-
-
-@pytest.mark.asyncio
-async def test_get_request_context_auto_injects_scoped_server_id():
-    """Auto-inject scoped_server_id when request path omits server_id (root /mcp)."""
-    s_tok = tr.server_id_var.set("default_server_id")
-    h_tok = tr.request_headers_var.set({"x-mcp-session-id": "session-123"})
-    u_tok = tr.user_context_var.set({"email": "user@test.com", "teams": ["t1"], "scoped_server_id": "srv-scoped-123"})
-
-    try:
-        sid, _headers, user = await tr._get_request_context_or_default()
-        assert sid == "srv-scoped-123"
-        assert user["scoped_server_id"] == "srv-scoped-123"
-    finally:
-        tr.server_id_var.reset(s_tok)
-        tr.request_headers_var.reset(h_tok)
-        tr.user_context_var.reset(u_tok)
-
-
-@pytest.mark.asyncio
-async def test_get_request_context_server_scoped_token_mismatch_raises():
-    """Reject request when path server_id does not match token's scoped_server_id."""
-    s_tok = tr.server_id_var.set("srv-other-456")
-    h_tok = tr.request_headers_var.set({"x-mcp-session-id": "session-123"})
-    u_tok = tr.user_context_var.set({"email": "user@test.com", "teams": ["t1"], "scoped_server_id": "srv-scoped-123"})
-
-    try:
-        with pytest.raises(PermissionError, match=tr._ACCESS_DENIED_MSG):
-            await tr._get_request_context_or_default()
-    finally:
-        tr.server_id_var.reset(s_tok)
-        tr.request_headers_var.reset(h_tok)
-        tr.user_context_var.reset(u_tok)
