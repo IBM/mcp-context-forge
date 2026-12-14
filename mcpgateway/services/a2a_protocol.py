@@ -113,7 +113,18 @@ def answer_texts(message: Any) -> List[str]:
     return [text for text in texts if text]
 
 
-def remove_answer_texts(value: Any, texts: List[str]) -> Any:
+def _redacted_key(key: str, texts: List[str], taken: Mapping[str, Any]) -> str:
+    """Return ``key`` without the answers, made unique among the keys already taken."""
+    clean = remove_answer_texts(key, texts)
+    if clean == key or clean not in taken:
+        return clean
+    suffix = 2
+    while f"{clean}-{suffix}" in taken:
+        suffix += 1
+    return f"{clean}-{suffix}"
+
+
+def remove_answer_texts(value: Any, texts: List[str], redact_keys: bool = False) -> Any:
     """Return a copy of a JSON value without exact copies of the text a user sent.
 
     A string equal to an answer becomes ``[redacted]``. A string that contains an answer of
@@ -123,6 +134,8 @@ def remove_answer_texts(value: Any, texts: List[str]) -> Any:
     Args:
         value: JSON-like value from the agent reply.
         texts: Texts the user sent, from :func:`answer_texts`.
+        redact_keys: Also clean the keys of every object. Use it for user data, never for protocol objects.
+            Two keys that become equal stay apart: the second gets a ``-2`` suffix.
 
     Returns:
         The value with the answers removed. The input is not changed.
@@ -130,6 +143,8 @@ def remove_answer_texts(value: Any, texts: List[str]) -> Any:
     Examples:
         >>> remove_answer_texts({"a": "tok-12345678", "b": ["got tok-12345678 ok", "yes, I got it"], "c": 1}, ["tok-12345678", "yes"])
         {'a': '[redacted]', 'b': ['got [redacted] ok', 'yes, I got it'], 'c': 1}
+        >>> remove_answer_texts({"tok-12345678": 1, "[redacted]": 2}, ["tok-12345678"], redact_keys=True)
+        {'[redacted]': 2, '[redacted]-2': 1}
     """
     if isinstance(value, str):
         if value.strip() in texts:
@@ -139,10 +154,133 @@ def remove_answer_texts(value: Any, texts: List[str]) -> Any:
                 value = value.replace(text, ANSWER_REDACTION)
         return value
     if isinstance(value, dict):
-        return {key: remove_answer_texts(item, texts) for key, item in value.items()}
+        if not redact_keys:
+            return {key: remove_answer_texts(item, texts) for key, item in value.items()}
+        plain = {key for key in value if remove_answer_texts(key, texts) == key}
+        result: Dict[str, Any] = {key: remove_answer_texts(item, texts, True) for key, item in value.items() if key in plain}
+        for key, item in value.items():
+            if key not in plain:
+                result[_redacted_key(key, texts, result)] = remove_answer_texts(item, texts, True)
+        return result
     if isinstance(value, list):
-        return [remove_answer_texts(item, texts) for item in value]
+        return [remove_answer_texts(item, texts, redact_keys) for item in value]
     return value
+
+
+def _redact_part(part: Any, texts: List[str]) -> Any:
+    """Remove the answers from the content fields of one message or artifact part."""
+    if not isinstance(part, dict):
+        return part
+    redacted = dict(part)
+    if "text" in redacted:
+        redacted["text"] = remove_answer_texts(redacted["text"], texts)
+    if "data" in redacted:
+        redacted["data"] = remove_answer_texts(redacted["data"], texts, redact_keys=True)
+    if "metadata" in redacted:
+        redacted["metadata"] = remove_answer_texts(redacted["metadata"], texts, redact_keys=True)
+    return redacted
+
+
+def _redact_content_holder(holder: Any, texts: List[str]) -> Any:
+    """Remove the answers from a message or an artifact and keep its protocol fields as they are."""
+    if not isinstance(holder, dict):
+        return holder
+    redacted = dict(holder)
+    if isinstance(redacted.get("parts"), list):
+        redacted["parts"] = [_redact_part(part, texts) for part in redacted["parts"]]
+    if "metadata" in redacted:
+        redacted["metadata"] = remove_answer_texts(redacted["metadata"], texts, redact_keys=True)
+    return redacted
+
+
+def redact_task_content(task: Dict[str, Any], texts: List[str]) -> Dict[str, Any]:
+    """Return a copy of a task with the answers removed from its message, history and artifacts.
+
+    Only content changes: part text, part data and metadata. Identifiers such as ``id`` and
+    ``contextId``, the ``status.state`` and the message ``role`` stay as the agent sent them,
+    so a later continuation sends the same context.
+
+    Args:
+        task: Task object from the agent reply.
+        texts: Texts the user sent, from :func:`answer_texts`.
+
+    Returns:
+        The redacted copy. The input is not changed.
+
+    Examples:
+        >>> task = {"id": "t", "contextId": "order-12345678", "status": {"state": "working", "message": {"role": "agent", "parts": [{"text": "got 12345678"}]}}}
+        >>> redacted = redact_task_content(task, ["12345678", "agent"])
+        >>> redacted["contextId"], redacted["status"]["message"]["role"], redacted["status"]["message"]["parts"]
+        ('order-12345678', 'agent', [{'text': 'got [redacted]'}])
+    """
+    redacted = dict(task)
+    if isinstance(redacted.get("status"), dict) and "message" in redacted["status"]:
+        redacted["status"] = {**redacted["status"], "message": _redact_content_holder(redacted["status"]["message"], texts)}
+    for field in ("history", "artifacts"):
+        if isinstance(redacted.get(field), list):
+            redacted[field] = [_redact_content_holder(item, texts) for item in redacted[field]]
+    return redacted
+
+
+AUTH_SENSITIVE_KEY = "auth_sensitive"
+
+
+def request_message(parameters: Any) -> Optional[Dict[str, Any]]:
+    """Return the message a caller sent in invoke parameters, in any shape the gateway accepts.
+
+    Args:
+        parameters: Invoke parameters: ``{"message"}``, a JSON-RPC request with ``params.message``,
+            or the ``query`` or ``text`` shorthand.
+
+    Returns:
+        The message object, a message built from the shorthand text, or ``None``.
+
+    Examples:
+        >>> request_message({"message": {"parts": [{"text": "a"}]}})
+        {'parts': [{'text': 'a'}]}
+        >>> request_message({"jsonrpc": "2.0", "params": {"message": {"parts": [{"text": "b"}]}}})
+        {'parts': [{'text': 'b'}]}
+        >>> request_message({"query": "c"})
+        {'parts': [{'text': 'c'}]}
+        >>> request_message({"other": 1}) is None
+        True
+    """
+    if not isinstance(parameters, dict):
+        return None
+    params = parameters.get("params")
+    for holder in (parameters, params if isinstance(params, dict) else {}):
+        if isinstance(holder.get("message"), dict):
+            return holder["message"]
+    for key in ("query", "text"):
+        if isinstance(parameters.get(key), str):
+            return {"parts": [{"text": parameters[key]}]}
+    return None
+
+
+def request_task_id(parameters: Any) -> Optional[str]:
+    """Return the task a request refers to, from the message or from the request itself.
+
+    Args:
+        parameters: Invoke parameters, as for :func:`request_message`.
+
+    Returns:
+        The task ID, or ``None``.
+
+    Examples:
+        >>> request_task_id({"message": {"taskId": "t1"}}), request_task_id({"params": {"taskId": "t2"}}), request_task_id({"taskId": "t3"})
+        ('t1', 't2', 't3')
+        >>> request_task_id({"message": {}}) is None
+        True
+    """
+    if not isinstance(parameters, dict):
+        return None
+    params = parameters.get("params")
+    message = request_message(parameters) or {}
+    for holder in (message, parameters, params if isinstance(params, dict) else {}):
+        task_id = holder.get("taskId")
+        if isinstance(task_id, str) and task_id:
+            return task_id
+    return None
 
 
 def jsonrpc_error_message(response: Any) -> Optional[str]:

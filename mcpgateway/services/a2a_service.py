@@ -69,6 +69,7 @@ from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
     answer_texts,
+    AUTH_SENSITIVE_KEY,
     dump_agent_skills,
     get_agent_skills,
     is_auth_required_state,
@@ -77,7 +78,10 @@ from mcpgateway.services.a2a_protocol import (
     jsonrpc_error_message,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
+    redact_task_content,
     remove_answer_texts,
+    request_message,
+    request_task_id,
     resolve_a2a_headers,
     task_state_severity,
 )
@@ -3576,8 +3580,6 @@ class A2AAgentService(BaseService):
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
-        answer_to_auth_required: bool = False,
-        answer_texts_sent: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Invoke an A2A agent by name or ID (UUID/UAID).
 
@@ -3600,13 +3602,11 @@ class A2AAgentService(BaseService):
             bearer_token: Bearer token to forward for RBAC enforcement in cross-gateway calls.
             content_type: Content-Type of the inbound request (for plugin context).
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
-            answer_to_auth_required: True when the call answers an ``auth-required`` task. The gateway then saves only the
-                new task state, and keeps the message of the call out of trace attributes.
-            answer_texts_sent: Texts the user sent in a reply to a task. The gateway removes exact copies of them from the
-                task data it saves and from the output trace attribute.
 
         Returns:
-            Agent response. The caller receives the reply as the agent sent it. Only the saved copy changes.
+            Agent response. The caller receives the reply as the agent sent it. Only the saved copy and the telemetry change.
+            A call that refers to a task in the ``auth-required`` state, or to a task that was in it, saves only the new state.
+            Its traces, logs and metrics carry no message content and no agent error text.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
@@ -3928,6 +3928,8 @@ class A2AAgentService(BaseService):
         for existing_key in [hk for hk in prepared.headers if hk.lower() == "x-vault-tokens"]:
             del prepared.headers[existing_key]
 
+        protect_answer, answer_texts_sent = self._answer_protection(db, agent_id, parameters)
+
         span_attributes = {
             "a2a.agent.name": agent_name,
             "a2a.agent.id": str(agent_id),
@@ -3936,9 +3938,10 @@ class A2AAgentService(BaseService):
             "a2a.interaction_type": interaction_type,
         }
         if is_input_capture_enabled("a2a.invoke"):
-            traced_parameters = parameters or {}
-            if answer_to_auth_required and isinstance(traced_parameters.get("message"), dict):
-                traced_parameters = {**traced_parameters, "message": {**traced_parameters["message"], "parts": self._summarize_message_parts(traced_parameters["message"])}}
+            if protect_answer:
+                traced_parameters = {"taskId": request_task_id(parameters), "message": {"parts": self._summarize_message_parts(request_message(parameters) or {})}}
+            else:
+                traced_parameters = parameters or {}
             span_attributes["langfuse.observation.input"] = serialize_trace_payload(traced_parameters)
 
         # Stamp the outbound hop counter when the target is a known CF
@@ -4026,11 +4029,16 @@ class A2AAgentService(BaseService):
                     jsonrpc_error = jsonrpc_error_message(response)
                     if jsonrpc_error is not None:
                         success = False
-                        error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
+                        error_message = (
+                            "The agent returned a JSON-RPC error"
+                            if protect_answer
+                            else sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
+                        )
                     else:
                         success = True
                     if span and is_output_capture_enabled("a2a.invoke"):
-                        set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(remove_answer_texts(response, answer_texts_sent or [])))
+                        traced_output = {"redacted": "reply to an authentication request"} if protect_answer else remove_answer_texts(response, answer_texts_sent)
+                        set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(traced_output))
 
                     # Persist task state so GetTask/ListTasks/CancelTask have data.
                     # The response may contain a task object (with id/status) or a
@@ -4048,10 +4056,10 @@ class A2AAgentService(BaseService):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
                                 owner_scope = {"owner_email": user_email, "token_teams": token_teams, "create": _request_may_create_task(parameters)}
-                                if answer_to_auth_required:
-                                    await self.upsert_task(db, agent_id, str(resp_task_id), resp_state, **owner_scope)
+                                if protect_answer:
+                                    await self.upsert_task(db, agent_id, str(resp_task_id), resp_state, state_only=True, **owner_scope)
                                 else:
-                                    task_data = remove_answer_texts(task_data, answer_texts_sent or [])
+                                    task_data = redact_task_content(task_data, answer_texts_sent)
                                     await self.upsert_task(
                                         db,
                                         agent_id,
@@ -4061,6 +4069,7 @@ class A2AAgentService(BaseService):
                                         latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
                                         payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
                                         **owner_scope,
+                                        sensitive=is_auth_required_state(resp_state),
                                     )
                             else:
                                 logger.info(
@@ -4105,7 +4114,7 @@ class A2AAgentService(BaseService):
                 else:
                     # Sanitize error message to prevent URL secrets from leaking in logs
                     raw_error = f"HTTP {status_code}: {response_text}"
-                    error_message = sanitize_exception_message(raw_error, prepared.sensitive_query_param_names)
+                    error_message = f"HTTP {status_code}" if protect_answer else sanitize_exception_message(raw_error, prepared.sensitive_query_param_names)
 
                     # Log failed A2A call
                     structured_logger.log(
@@ -4128,7 +4137,7 @@ class A2AAgentService(BaseService):
                 raise
             except Exception as e:
                 # Sanitize error message to prevent URL secrets from leaking in logs
-                error_message = sanitize_exception_message(str(e), prepared.sensitive_query_param_names)
+                error_message = type(e).__name__ if protect_answer else sanitize_exception_message(str(e), prepared.sensitive_query_param_names)
                 logger.error("Failed to invoke A2A agent '%s': %s", agent_name, error_message)
                 if span:
                     set_span_error(span, error_message)
@@ -4966,6 +4975,8 @@ class A2AAgentService(BaseService):
         owner_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         create: bool = True,
+        state_only: bool = False,
+        sensitive: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Create or update a task row and return the wire-format dict.
 
@@ -4980,6 +4991,8 @@ class A2AAgentService(BaseService):
         Two callers whose first replies name the same new task can both find no row. The unique constraint on the agent and the
         task rejects the second insert, so the first owner stays and the second caller's reply is not saved.
 
+        A value that is ``None`` leaves the stored value as it is.
+
         Args:
             db: Database session.
             agent_id: ID of the agent that owns the task.
@@ -4993,6 +5006,10 @@ class A2AAgentService(BaseService):
             token_teams: Teams of the caller, for the manage check.
             create: Create the row when none exists. A request that only reads or changes a task passes ``False``,
                 so a caller cannot take a task ID that the gateway never stored.
+            state_only: Clear the stored message, history, artifacts and error, and keep the context ID.
+                The new state then does not show an older prompt or answer.
+            sensitive: Mark the task as one that carried an authentication exchange. The mark is permanent
+                and makes ``invoke_agent`` save only state for every later reply.
 
         Returns:
             The task in wire format, or ``None`` when no row exists and ``create`` is false.
@@ -5010,15 +5027,23 @@ class A2AAgentService(BaseService):
         elif (not task.owner_email or task.owner_email != owner_email) and not await self.check_agent_manage_access(db, agent_id, owner_email, token_teams):
             logger.warning("A2A task update refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
             raise A2ATaskOwnerError(f"The agent returned task '{task_id}', which another caller created")
+        was_sensitive = isinstance(task.payload, dict) and bool(task.payload.get(AUTH_SENSITIVE_KEY))
         task.state = state
         if context_id is not None:
             task.context_id = context_id
+        if state_only:
+            latest_message, payload, last_error = None, None, None
+            task.latest_message = None
+            task.payload = None
+            task.last_error = None
         if latest_message is not None:
             task.latest_message = latest_message
         if payload is not None:
             task.payload = payload
         if last_error is not None:
             task.last_error = last_error
+        if sensitive or was_sensitive or state_only:
+            task.payload = {**(task.payload if isinstance(task.payload, dict) else {}), AUTH_SENSITIVE_KEY: True}
         if is_terminal_task_state(state):
             task.completed_at = datetime.now(timezone.utc)
         db.commit()
@@ -5123,9 +5148,10 @@ class A2AAgentService(BaseService):
         continuation. The event keeps the message ID and the kind and size of each part, never the
         content, because a reply to an ``auth-required`` task can carry credentials.
 
-        The agent reply returns to the caller unchanged. The gateway saves a different copy. For a reply to an
-        ``auth-required`` task, it saves only the new state, with no message, history or artifacts. For any other
-        task, it removes exact copies of the text the user sent before it saves the reply.
+        The agent reply returns to the caller unchanged. The gateway saves a different copy. For a task that is in,
+        or was in, the ``auth-required`` state, it saves only the new state, with no message, history or artifacts.
+        For any other task, it removes exact copies of the text the user sent from the content of the reply before
+        it saves the reply. Identifiers such as ``contextId`` stay as the agent sent them.
 
         Two concurrent follow-ups to one task can both pass the state check, and
         ``_record_task_event`` can then assign the same sequence number to both events.
@@ -5174,8 +5200,6 @@ class A2AAgentService(BaseService):
             bearer_token=bearer_token,
             content_type=content_type,
             request_headers=request_headers,
-            answer_to_auth_required=is_auth_required_state(previous_state),
-            answer_texts_sent=answer_texts(follow_up),
         )
 
         try:
@@ -5191,6 +5215,31 @@ class A2AAgentService(BaseService):
             db.rollback()
             logger.warning("Failed to record task_continued event for task_id=%s", task_id, exc_info=True)
         return response
+
+    def _answer_protection(self, db: Session, agent_id: str, parameters: Any) -> Tuple[bool, List[str]]:
+        """Decide whether a call answers an authentication exchange, and list the text the user sent.
+
+        A call is protected when it refers to a stored task that is in the ``auth-required`` state or carries
+        the permanent sensitivity mark. The task comes from ``message.taskId``, ``params.taskId`` or ``taskId``.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent that owns the task.
+            parameters: Invoke parameters in any shape the gateway accepts.
+
+        Returns:
+            ``(protected, texts)``: whether to save only state and keep content out of telemetry, and the texts
+            the user sent in the message.
+        """
+        texts = answer_texts(request_message(parameters))
+        task_id = request_task_id(parameters)
+        if not task_id:
+            return False, texts
+        task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
+        if task is None:
+            return False, texts
+        payload = task.payload if isinstance(task.payload, dict) else {}
+        return is_auth_required_state(task.state) or bool(payload.get(AUTH_SENSITIVE_KEY)), texts
 
     @staticmethod
     def _summarize_message_parts(message: Dict[str, Any]) -> List[Dict[str, Any]]:

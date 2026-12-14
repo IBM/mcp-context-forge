@@ -30,6 +30,7 @@ from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import A2ATask, Base
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
+from mcpgateway.services.a2a_protocol import AUTH_SENSITIVE_KEY
 from mcpgateway.services.a2a_service import (
     A2AAgentError,
     A2AAgentNameConflictError,
@@ -1336,13 +1337,21 @@ class TestA2AAgentService:
 
         assert not isinstance(outcome, Exception) and stored.state == "completed"
 
-    async def _invoke_capturing_task_save(self, service, mock_db, sample_db_agent, reply, **invoke_kwargs):
-        """Invoke an agent whose HTTP 200 reply is ``reply``. Return the result, the ``upsert_task`` mock and the span attributes."""
+    async def _invoke_capturing_task_save(self, service, mock_db, sample_db_agent, reply, *, stored_task=None, parameters=None, status_code=200, text=None, fail_with=None):
+        """Invoke an agent whose HTTP reply is ``reply``.
+
+        ``stored_task`` is the task row the gateway finds for ``taskId``. Return the result or the raised error,
+        and a ``Seen`` object with the ``upsert_task`` mock, the span attributes and every telemetry call.
+        """
         mock_client = AsyncMock()
-        mock_response = MagicMock(status_code=200, text=json.dumps(reply))
+        mock_response = MagicMock(status_code=status_code, text=text if text is not None else json.dumps(reply))
         mock_response.json.return_value = reply
-        mock_client.post.return_value = mock_response
+        if fail_with is not None:
+            mock_client.post.side_effect = fail_with
+        else:
+            mock_client.post.return_value = mock_response
         mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent.id
+        mock_db.query.return_value.filter.return_value.first.return_value = stored_task
 
         mock_agent = MagicMock(
             id=sample_db_agent.id,
@@ -1356,6 +1365,7 @@ class TestA2AAgentService:
             visibility="public",
             team_id=None,
             owner_email=None,
+            last_seen=None,
         )
         mock_agent.name = sample_db_agent.name
         mock_ts_db = MagicMock()
@@ -1366,8 +1376,10 @@ class TestA2AAgentService:
             span_attributes.update(attributes or {})
             return MagicMock()
 
+        seen = SimpleNamespace(span_attributes=span_attributes)
+        parameters = parameters if parameters is not None else {"message": {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1"}}
         with (
-            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service"),
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as metrics_buffer,
             patch("mcpgateway.services.a2a_service.fresh_db_session") as mock_fresh_db,
             patch("mcpgateway.services.http_client_service.get_http_client", return_value=mock_client),
             patch("mcpgateway.services.a2a_service.get_for_update", return_value=mock_agent),
@@ -1375,58 +1387,168 @@ class TestA2AAgentService:
             patch("mcpgateway.services.a2a_service.is_input_capture_enabled", return_value=True),
             patch("mcpgateway.services.a2a_service.is_output_capture_enabled", return_value=True),
             patch("mcpgateway.services.a2a_service.set_span_attribute", side_effect=lambda _span, key, value: span_attributes.__setitem__(key, value)),
+            patch("mcpgateway.services.a2a_service.set_span_error") as span_error,
+            patch("mcpgateway.services.a2a_service.structured_logger") as structured_logger,
+            patch("mcpgateway.services.a2a_service.logger") as logger,
             patch.object(service, "upsert_task") as upsert_task,
         ):
             mock_fresh_db.return_value.__enter__.return_value = mock_ts_db
             mock_fresh_db.return_value.__exit__.return_value = None
-            result = await service.invoke_agent(mock_db, sample_db_agent.name, {"message": {"parts": [{"text": SECRET_ANSWER}]}, "taskId": "t1"}, **invoke_kwargs)
-        return result, upsert_task, span_attributes
+            try:
+                outcome = await service.invoke_agent(mock_db, sample_db_agent.name, parameters)
+            except A2AAgentError as error:
+                outcome = error
+            seen.upsert_task = upsert_task
+            seen.telemetry = repr([span_error.mock_calls, structured_logger.mock_calls, logger.mock_calls, metrics_buffer.mock_calls, span_attributes])
+        return outcome, seen
 
     async def test_auth_required_answer_saves_only_the_state(self, service, mock_db, sample_db_agent):
         """An agent that repeats the answer in status.message, an artifact and history leaves no copy in the saved task."""
         reply = _task_reply_echoing(SECRET_ANSWER)
 
-        result, upsert_task, _ = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, answer_to_auth_required=True, answer_texts_sent=[SECRET_ANSWER])
+        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None))
 
-        upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", owner_email=None, token_teams=None, create=False)
+        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
         assert result == reply, "the caller still receives the full reply"
         assert SECRET_ANSWER in json.dumps(result)
 
+    @pytest.mark.parametrize(
+        "parameters",
+        [
+            {"message": {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1"}},
+            {"message": {"parts": [{"text": SECRET_ANSWER}]}, "taskId": "t1"},
+            {"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1"}}},
+            {"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"parts": [{"text": SECRET_ANSWER}]}, "taskId": "t1"}},
+            {"query": SECRET_ANSWER, "taskId": "t1"},
+        ],
+        ids=["message.taskId", "taskId", "jsonrpc-message.taskId", "jsonrpc-params.taskId", "query-shorthand"],
+    )
+    async def test_every_request_shape_that_names_an_auth_task_is_protected(self, service, mock_db, sample_db_agent, parameters):
+        """/invoke and /jsonrpc callers get the same protection as continue_task, with no flag from the caller."""
+        reply = _task_reply_echoing(SECRET_ANSWER)
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None), parameters=parameters)
+
+        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
+        assert SECRET_ANSWER not in repr(seen.span_attributes)
+
+    async def test_task_keeps_its_protection_after_it_leaves_auth_required(self, service, mock_db, sample_db_agent):
+        """A later reply to the task still saves only state, because the task carries the permanent mark."""
+        reply = _task_reply_echoing(SECRET_ANSWER)
+        marked = SimpleNamespace(state="input-required", payload={AUTH_SENSITIVE_KEY: True})
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=marked)
+
+        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
+        assert SECRET_ANSWER not in seen.telemetry
+
     async def test_auth_required_answer_stays_out_of_the_trace(self, service, mock_db, sample_db_agent):
-        """The input and output trace attributes carry neither the answer nor the text of the reply that repeats it."""
-        _, _, span_attributes = await self._invoke_capturing_task_save(
-            service, mock_db, sample_db_agent, _task_reply_echoing(SECRET_ANSWER), answer_to_auth_required=True, answer_texts_sent=[SECRET_ANSWER]
+        """The trace holds the kind and size of each part, never message fields such as metadata, and no reply text."""
+        message = {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1", "metadata": {"otp": "482915"}, "extensions": ["urn:otp:482915"]}
+        reply = _task_reply_echoing("Code 482913 accepted")
+
+        _, seen = await self._invoke_capturing_task_save(
+            service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None), parameters={"message": message}
         )
 
-        assert SECRET_ANSWER not in span_attributes["langfuse.observation.input"]
-        assert SECRET_ANSWER not in span_attributes["langfuse.observation.output"]
-        assert '"kind":"text"' in span_attributes["langfuse.observation.input"], "the trace keeps the kind and size of each part"
+        attributes = seen.span_attributes
+        for secret in (SECRET_ANSWER, "482915", "482913"):
+            assert secret not in attributes["langfuse.observation.input"] + attributes["langfuse.observation.output"]
+        assert '"kind":"text"' in attributes["langfuse.observation.input"], "the trace keeps the kind and size of each part"
+
+    @pytest.mark.parametrize(
+        "kind,kwargs",
+        [
+            ("http-error", {"status_code": 500, "text": f"bad token {SECRET_ANSWER}"}),
+            ("jsonrpc-error", {"reply": {"jsonrpc": "2.0", "id": "1", "error": {"code": -32000, "message": f"bad token {SECRET_ANSWER}"}}}),
+            ("exception", {"fail_with": RuntimeError(f"bad token {SECRET_ANSWER}")}),
+        ],
+    )
+    async def test_agent_error_that_repeats_the_answer_reaches_no_telemetry_sink(self, service, mock_db, sample_db_agent, kind, kwargs):
+        """The span, structured logs, logs, metrics and the raised error carry no error text from the agent."""
+        kwargs = {"reply": {}, **kwargs}
+
+        outcome, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, kwargs.pop("reply"), stored_task=SimpleNamespace(state="auth-required", payload=None), **kwargs)
+
+        assert SECRET_ANSWER not in seen.telemetry, kind
+        if isinstance(outcome, A2AAgentError):
+            assert SECRET_ANSWER not in str(outcome)
+        else:
+            assert SECRET_ANSWER in json.dumps(outcome), "a JSON-RPC error still reaches the caller in full"
 
     async def test_input_required_reply_is_saved_without_a_copy_of_the_answer(self, service, mock_db, sample_db_agent):
         """A reply to another task saves in full, except exact copies of the text the user sent."""
         reply = _task_reply_echoing(SECRET_ANSWER)
 
-        result, upsert_task, _ = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, answer_texts_sent=[SECRET_ANSWER])
+        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="input-required", payload=None))
 
-        saved = upsert_task.call_args
+        saved = seen.upsert_task.call_args
         assert SECRET_ANSWER not in repr(saved)
         assert saved.kwargs["latest_message"]["parts"][0]["text"] == "[redacted]"
         assert saved.kwargs["payload"]["artifacts"][0]["parts"][0]["text"] == "[redacted]"
         assert saved.kwargs["payload"]["history"][0]["parts"][0]["text"] == "Thanks, the agent kept the rest of the text."
         assert saved.kwargs["latest_message"]["parts"][1]["text"] == "Done."
         assert saved.kwargs["payload"]["history"][0]["parts"][1]["text"] == "Stored [redacted] for you"
+        assert saved.kwargs["sensitive"] is False
         assert result == reply
+
+    async def test_redaction_keeps_protocol_fields_and_cleans_data_part_keys(self, service, mock_db, sample_db_agent):
+        """An answer that matches a context ID, a role or a key changes message content only."""
+        reply = _task_reply_echoing(SECRET_ANSWER)
+        task = reply["result"]
+        task["contextId"] = f"order-{SECRET_ANSWER}"
+        task["history"][0]["parts"].append({"data": {SECRET_ANSWER: 1, "agent": "ok"}})
+        parameters = {"message": {"parts": [{"text": SECRET_ANSWER}, {"text": "agent"}], "taskId": "t1"}}
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="input-required", payload=None), parameters=parameters)
+
+        saved = seen.upsert_task.call_args
+        assert saved.kwargs["context_id"] == f"order-{SECRET_ANSWER}"
+        assert saved.kwargs["latest_message"]["role"] == "agent"
+        assert saved.kwargs["payload"]["history"][0]["role"] == "agent"
+        assert SECRET_ANSWER not in repr(saved.kwargs["payload"]["history"][0]["parts"][2])
+
+    async def test_new_auth_required_state_marks_the_task(self, service, mock_db, sample_db_agent):
+        """The reply that asks for authentication is saved with the permanent mark for the answers that follow."""
+        reply = {"jsonrpc": "2.0", "id": "1", "result": {"id": "t1", "status": {"state": "auth-required", "message": {"role": "agent", "parts": [{"text": "Send your token"}]}}}}
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=None, parameters={"message": {"parts": [{"text": "hi"}]}})
+
+        assert seen.upsert_task.call_args.kwargs["sensitive"] is True
 
     async def test_reply_without_an_answer_copy_is_saved_in_full(self, service, mock_db, sample_db_agent):
         """With no answer texts, the saved task equals the reply."""
         reply = _task_reply_echoing("unrelated-value-0001")
 
-        _, upsert_task, _ = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply)
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=None, parameters={"message": {"parts": [{"text": "hi"}]}})
 
-        saved = upsert_task.call_args
+        saved = seen.upsert_task.call_args
         assert saved.kwargs["latest_message"] == reply["result"]["status"]["message"]
         assert saved.kwargs["payload"]["artifacts"] == reply["result"]["artifacts"]
         assert saved.kwargs["payload"]["history"] == reply["result"]["history"]
+
+    async def test_upsert_state_only_clears_stale_details_and_keeps_the_context(self, service, mock_db):
+        """A state-only save leaves no older prompt, history, artifacts or error, and marks the task."""
+        task = SimpleNamespace(
+            a2a_agent_id="a1", task_id="t1", state="auth-required", context_id="ctx", latest_message={"parts": [{"text": "Send token"}]}, payload={"history": [1], "artifacts": [2]}, last_error="old", completed_at=None, owner_email="creator@test.com"
+        )
+        mock_db.query.return_value.filter.return_value.first.return_value = task
+
+        wire = await service.upsert_task(mock_db, "a1", "t1", "completed", state_only=True, owner_email="creator@test.com")
+
+        assert (task.latest_message, task.last_error, task.context_id) == (None, None, "ctx")
+        assert task.payload == {AUTH_SENSITIVE_KEY: True}
+        assert "message" not in wire["status"] and "history" not in wire and "artifacts" not in wire
+        assert AUTH_SENSITIVE_KEY not in json.dumps(wire)
+
+    async def test_upsert_keeps_the_mark_on_a_later_save(self, service, mock_db):
+        """A save without the flag does not remove the permanent mark."""
+        task = SimpleNamespace(a2a_agent_id="a1", task_id="t1", state="input-required", context_id=None, latest_message=None, payload={AUTH_SENSITIVE_KEY: True}, last_error=None, completed_at=None, owner_email="creator@test.com")
+        mock_db.query.return_value.filter.return_value.first.return_value = task
+
+        await service.upsert_task(mock_db, "a1", "t1", "working", payload={"history": [1]}, owner_email="creator@test.com")
+
+        assert task.payload == {"history": [1], AUTH_SENSITIVE_KEY: True}
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")

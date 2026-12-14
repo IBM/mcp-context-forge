@@ -75,14 +75,13 @@ class TestContinueTask:
         assert kwargs["agent_id"] == "agent-1" and kwargs["token_teams"] == ["team"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("state", "auth_required"), [("auth-required", True), ("TASK_STATE_AUTH_REQUIRED", True), ("input-required", False), ("working", False)])
-    async def test_marks_an_answer_to_an_auth_required_task(self, service, state, auth_required):
-        """The invocation learns whether the task was auth-required and which texts the user sent."""
-        service.get_task = AsyncMock(return_value=_wire(state))
-        await service.continue_task(MagicMock(), "agent-1", "t1", {"parts": [{"text": "s3cret"}, {"kind": "data", "data": {}}]})
+    async def test_invocation_gets_no_protection_flags(self, service):
+        """invoke_agent derives the protection from the stored task, so continue_task passes no flags."""
+        service.get_task = AsyncMock(return_value=_wire("auth-required"))
+        await service.continue_task(MagicMock(), "agent-1", "t1", {"parts": [{"text": "s3cret"}]})
         kwargs = service.invoke_agent.call_args.kwargs
-        assert kwargs["answer_to_auth_required"] is auth_required
-        assert kwargs["answer_texts_sent"] == ["s3cret"]
+        assert "answer_to_auth_required" not in kwargs and "answer_texts_sent" not in kwargs
+        assert service.invoke_agent.call_args.args[2]["message"]["taskId"] == "t1"
 
     @pytest.mark.asyncio
     async def test_gateway_replaces_caller_message_id(self, service):

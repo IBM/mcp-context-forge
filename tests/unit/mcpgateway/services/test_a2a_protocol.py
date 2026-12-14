@@ -15,6 +15,9 @@ import pytest
 # First-Party
 from mcpgateway.services.a2a_protocol import (
     answer_texts,
+    redact_task_content,
+    request_message,
+    request_task_id,
     _build_default_message,
     _normalize_message,
     _normalize_part,
@@ -1228,6 +1231,38 @@ class TestAnswerHelpers:
     def test_remove_answer_texts_redacts_whole_strings_and_long_substrings(self):
         value = {"a": "token-12345678", "b": ["got token-12345678 ok"], "c": 1, "d": None}
         assert remove_answer_texts(value, ["token-12345678"]) == {"a": "[redacted]", "b": ["got [redacted] ok"], "c": 1, "d": None}
+
+    def test_remove_answer_texts_cleans_keys_only_on_request_and_keeps_colliding_entries(self):
+        value = {"token-12345678": 1, "[redacted]": 2, "n": {"token-12345678": 3}}
+        assert remove_answer_texts(value, ["token-12345678"]) == value
+        assert remove_answer_texts(value, ["token-12345678"], redact_keys=True) == {"[redacted]": 2, "n": {"[redacted]": 3}, "[redacted]-2": 1}
+
+    def test_redact_task_content_keeps_protocol_fields(self):
+        task = {
+            "id": "t",
+            "contextId": "order-12345678",
+            "status": {"state": "agent", "message": {"role": "agent", "messageId": "agent", "parts": [{"text": "12345678", "metadata": {"k": "12345678"}}]}},
+            "history": [{"role": "agent", "parts": [{"data": {"12345678": "agent"}}, {"text": "agent"}]}],
+            "artifacts": [{"artifactId": "agent", "parts": [{"text": "x 12345678 y"}], "metadata": {"otp": "12345678"}}],
+        }
+        redacted = redact_task_content(task, ["12345678", "agent"])
+        assert redacted["contextId"] == "order-12345678" and redacted["status"]["state"] == "agent"
+        assert redacted["status"]["message"]["role"] == "agent" and redacted["status"]["message"]["messageId"] == "agent"
+        assert redacted["status"]["message"]["parts"] == [{"text": "[redacted]", "metadata": {"k": "[redacted]"}}]
+        assert redacted["history"][0]["role"] == "agent"
+        assert redacted["history"][0]["parts"] == [{"data": {"[redacted]": "[redacted]"}}, {"text": "[redacted]"}]
+        assert redacted["artifacts"][0]["artifactId"] == "agent"
+        assert redacted["artifacts"][0]["parts"] == [{"text": "x [redacted] y"}] and redacted["artifacts"][0]["metadata"] == {"otp": "[redacted]"}
+        assert task["contextId"] == "order-12345678" and task["status"]["message"]["parts"][0]["text"] == "12345678", "the input stays as it was"
+
+    def test_request_message_and_task_id_read_every_accepted_shape(self):
+        assert request_message({"message": {"a": 1}}) == {"a": 1}
+        assert request_message({"params": {"message": {"b": 2}}}) == {"b": 2}
+        assert request_message({"text": "t"}) == {"parts": [{"text": "t"}]}
+        assert request_message("odd") is None and request_message({"params": "odd"}) is None
+        assert request_task_id({"message": {"taskId": "m"}, "taskId": "p"}) == "m"
+        assert request_task_id({"params": {"taskId": "q"}}) == "q"
+        assert request_task_id({"taskId": ""}) is None and request_task_id(None) is None
 
     def test_remove_answer_texts_keeps_a_short_answer_inside_longer_text(self):
         assert remove_answer_texts(["yes", "yes, done"], ["yes"]) == ["[redacted]", "yes, done"]
