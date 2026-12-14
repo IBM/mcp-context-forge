@@ -8,7 +8,7 @@ Black-box checks that a server-scoped token stays on its virtual server at the r
 The gateway runs as a subprocess with a private SQLite DB. The test registers two virtual servers,
 each with its own tool, resource and prompt, and one tool that belongs to no server.
 A token scoped to S1 must see and call only S1 content on root ``/mcp``, on ``/servers/{id}/mcp``,
-and on ``/rpc``, and opens sessions on root ``/sse``. An unscoped token keeps the gateway-wide view.
+on ``/rpc``, and through a root ``/sse`` session. An unscoped token keeps the gateway-wide view.
 """
 
 # Standard
@@ -83,8 +83,9 @@ def gateway(tmp_path_factory):
     env = {
         "PATH": os.environ["PATH"],
         "PYTHONPATH": os.pathsep.join([str(_REPO_ROOT), *[str(Path(path).resolve()) for path in os.getenv("PYTHONPATH", "").split(os.pathsep) if path]]),
+        "PORT": str(port),
         "DATABASE_URL": f"sqlite:///{tmp_path / 'gateway.db'}",
-        "CACHE_TYPE": "memory",
+        "CACHE_TYPE": "database",
         "REDIS_URL": "",
         "JWT_SECRET_KEY": signing_key,
         "AUTH_ENCRYPTION_SECRET": secrets.token_urlsafe(48),
@@ -303,3 +304,40 @@ def test_server_scoped_token_on_root_sse_is_opened(gateway: _Gateway) -> None:
     endpoint = _sse_post_endpoint(gateway, gateway.scoped_token("s1"))
 
     assert "session_id=" in endpoint
+
+
+def _sse_tool_names(gateway: _Gateway, token: str) -> list[str]:
+    """Open root /sse with ``token``, POST ``tools/list`` to the announced endpoint, and return the tool names streamed back."""
+    request_id = 7
+    event = None
+    sent = False
+    deadline = time.monotonic() + 30
+    try:
+        with httpx.stream("GET", f"{gateway.base_url}/sse", headers=make_auth_headers(token), timeout=20) as stream:
+            assert stream.status_code == 200, f"SSE connection failed with status {stream.status_code}: {stream.text}"
+            for line in stream.iter_lines():
+                if time.monotonic() > deadline:
+                    pytest.fail("Timed out waiting for the tools/list response on /sse")
+                if line.startswith("event:"):
+                    event = line.removeprefix("event:").strip()
+                elif line.startswith("data:"):
+                    data = line.removeprefix("data:").strip()
+                    if event == "endpoint" and not sent:
+                        endpoint = data if data.startswith("http") else f"{gateway.base_url}{data}"
+                        posted = httpx.post(endpoint, headers=make_auth_headers(token), json={"jsonrpc": "2.0", "id": request_id, "method": "tools/list", "params": {}}, timeout=20)
+                        assert posted.status_code in (200, 202), posted.text
+                        sent = True
+                    elif event == "message" and json.loads(data).get("id") == request_id:
+                        body = json.loads(data)
+                        assert "error" not in body, body
+                        return sorted(tool["name"] for tool in body["result"]["tools"])
+    except httpx.ReadTimeout:
+        pytest.fail("SSE connection timed out waiting for the tools/list response")
+    pytest.fail("Gateway closed the SSE stream without a tools/list response")
+
+
+def test_server_scoped_token_on_root_sse_lists_only_its_server(gateway: _Gateway) -> None:
+    """A token scoped to S1 lists only S1 tools through a root /sse session."""
+    names = _sse_tool_names(gateway, gateway.scoped_token("s1"))
+
+    assert _only(names, "s1"), names

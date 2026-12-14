@@ -24,6 +24,7 @@
   Team-scoped grants receive HTTP 403 on `/api/logs/search`, `/api/logs/trace/{correlation_id}`,
   `/api/logs/security-events`, and `/api/logs/audit-trails`. Grant the corresponding read permission globally to retain access.
 - **`completion/complete` honors the caller's virtual server** - The method searched every prompt and resource the caller could see, not only those attached to the caller's virtual server. On `/servers/{id}/mcp`, and on `/rpc` with a `server_id` (named in the request or set by a server-scoped token), completion now covers only the prompts and resources attached to that server. A prompt or resource template outside the server returns `Prompt not found` or `Resource template not found`, and the gateway sends no completion request to its upstream. The resource URI list contains only resources attached to the server. A client that relied on completing items of another server now receives these errors. Global `/mcp` and `POST /protocol/completion/complete` stay gateway-wide.
+- **Server-scoped tokens stay on their virtual server at root `/mcp` and `/sse`** - A token with `scopes.server_id` listed and called every tool, prompt, and resource the user could see on root `/mcp` and `/sse`. Both endpoints now limit the token to that server. Tools, prompts, and resources that belong to no server are unreachable with such a token. A `scopes.server_id` that is empty or not a string denies the request. A path server that differs from the token's server returns HTTP 403. Unscoped tokens keep the gateway-wide view.
 
 ### Changed
 

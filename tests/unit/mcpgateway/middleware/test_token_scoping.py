@@ -145,12 +145,12 @@ class TestTokenScopingMiddleware:
             assert result == True, f"Path {path} should remain whitelisted"
 
     def test_transport_endpoints_whitelisted_for_server_scoped_tokens(self, middleware):
-        """Transport endpoints (/rpc, /mcp, /sse) must be whitelisted for server-scoped tokens.
+        """Transport endpoints (/rpc, /mcp, /sse, /message) must be whitelisted for server-scoped tokens.
 
         These endpoints don't contain a server ID in the URL path, so they must
         appear in general_endpoints to avoid being denied by _check_server_restriction.
         """
-        for path in ["/rpc", "/mcp", "/sse"]:
+        for path in ["/rpc", "/mcp", "/sse", "/message"]:
             result = middleware._check_server_restriction(path, "server-123")
             assert result is True, f"{path} should be whitelisted for server-scoped tokens"
 

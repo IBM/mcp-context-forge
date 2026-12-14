@@ -309,6 +309,9 @@ python3 -m mcpgateway.utils.create_jwt_token \
 **Security Features:**
 
 - Server-scoped tokens **cannot access `/admin`** endpoints (security hardening)
+- On root `/mcp`, root `/sse`, and `/rpc`, a server-scoped token lists and calls only the tools, prompts, and resources of its server. Items that belong to no server are unreachable with such a token
+- A `server_id` in the token that is empty or not a string denies the request on root `/mcp` and `/sse`
+- On `/servers/{id}/mcp`, a token scoped to a different server receives HTTP 403
 - Only truly public endpoints (`/health`, `/ready`) bypass server restrictions
 - Documentation endpoints (`/docs`, `/redoc`, `/openapi.json`) are exempt from server scoping but still require auth by default
 - RBAC permission checks still apply to all endpoints

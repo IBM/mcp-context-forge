@@ -564,7 +564,7 @@ def _build_internal_mcp_auth_context_for_rpc(request: Request, user: Any) -> Dic
     scoped_permissions = sorted(scoped) if scoped else None
 
     payload = get_verified_jwt_payload(request) or {}
-    scoped_server_id = _extract_scoped_server_id(request)
+    scoped_server_id = extract_scoped_server_id(request)
 
     context: Dict[str, Any] = {
         "user_id": email,
@@ -669,18 +669,6 @@ def _extract_scoped_permissions(request: Request) -> set[str] | None:
     if not permissions:  # Empty list or None = defer to RBAC
         return None
     return set(permissions)
-
-
-def _extract_scoped_server_id(request: Request) -> Optional[str]:
-    """Extract token scopes.server_id from the cached JWT payload or internal context.
-
-    Args:
-        request: Incoming request context.
-
-    Returns:
-        The server id the token is restricted to, or None when the token is not server-scoped.
-    """
-    return extract_scoped_server_id(request)
 
 
 def _is_permission_admin_user(user) -> bool:
@@ -10624,7 +10612,7 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
         user_with_token["_passthrough_headers"] = safe_extract_headers_for_loopback(dict(request.headers), "SSE")
 
         # Create respond task and register for cancellation on disconnect
-        respond_task = asyncio.create_task(session_registry.respond(_extract_scoped_server_id(request), user_with_token, session_id=transport.session_id))
+        respond_task = asyncio.create_task(session_registry.respond(extract_scoped_server_id(request), user_with_token, session_id=transport.session_id))
         session_registry.register_respond_task(transport.session_id, respond_task)
 
         try:
