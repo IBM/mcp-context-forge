@@ -4327,6 +4327,65 @@ class TestA2ATaskWireAndUpsert:
         mock_db.refresh.assert_called_once()
 
 
+class TestTaskCallerPath:
+    """caller_path records the entry point at creation and never changes afterwards (#7809)."""
+
+    @pytest.fixture
+    def service(self):
+        """Create the service under test."""
+        return A2AAgentService()
+
+    @staticmethod
+    def _db(existing):
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = existing
+        return db
+
+    def test_new_row_records_the_entry_point(self, service):
+        db = self._db(None)
+
+        service.upsert_task(db, "agent-1", "task-1", "working", caller_path="tool")
+
+        assert db.add.call_args.args[0].caller_path == "tool"
+
+    def test_new_row_without_an_entry_point_stays_unset(self, service):
+        db = self._db(None)
+
+        service.upsert_task(db, "agent-1", "task-1", "working")
+
+        assert db.add.call_args.args[0].caller_path is None
+
+    @pytest.mark.parametrize("stored", ["test", None], ids=["recorded", "written-before-the-column"])
+    def test_a_later_call_does_not_change_the_value(self, service, stored):
+        row = SimpleNamespace(a2a_agent_id="agent-1", task_id="task-1", state="working", context_id=None, latest_message=None, payload=None, last_error=None, caller_path=stored, completed_at=None)
+        db = self._db(row)
+
+        service.upsert_task(db, "agent-1", "task-1", "completed", caller_path="tool")
+
+        assert row.caller_path == stored
+        assert row.state == "completed"
+
+    @pytest.mark.parametrize("value,present", [("invoke", True), ("", False), (None, False)])
+    def test_wire_metadata_carries_the_value_only_when_set(self, service, value, present):
+        row = SimpleNamespace(task_id="t", state="working", context_id=None, latest_message=None, last_error=None, payload=None, caller_path=value, created_at=None, updated_at=None, completed_at=None)
+
+        wire = service._task_to_wire(row)
+
+        assert ("callerPath" in wire["metadata"]) is present
+        assert wire["metadata"].get("callerPath") == (value if present else None)
+
+    def test_list_filter_adds_the_entry_point_condition(self, service):
+        db = MagicMock()
+        query = db.query.return_value.filter.return_value
+        query.filter.return_value = query
+        query.order_by.return_value.limit.return_value.all.return_value = []
+
+        service.list_tasks_page(db, "agent-1", caller_path="test")
+
+        assert query.filter.call_count == 1
+        assert "caller_path" in str(query.filter.call_args.args[0])
+
+
 class TestConvertAgentToRead:
     """Cover convert_agent_to_read branches: not found, team lookup, metrics."""
 

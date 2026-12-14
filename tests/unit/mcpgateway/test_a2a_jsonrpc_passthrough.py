@@ -507,6 +507,18 @@ class TestJSONRPCPassthroughErrorHandling:
         assert response_json["id"] == 1
 
 
+class TestJSONRPCEntryPoint:
+    """The JSON-RPC route records its own entry point on a new task row (#7809)."""
+
+    def test_jsonrpc_route_records_the_jsonrpc_entry_point(self, mock_a2a_service, mock_auth, auth_headers):
+        mock_a2a_service.invoke_agent = AsyncMock(return_value={"jsonrpc": "2.0", "result": {}, "id": 1})
+
+        response = TestClient(app).post("/a2a/test-agent/jsonrpc", json={"jsonrpc": "2.0", "method": "SendMessage", "params": {}, "id": 1}, headers=auth_headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert mock_a2a_service.invoke_agent.call_args.kwargs["caller_path"] == "jsonrpc"
+
+
 class TestJSONRPCPassthroughGovernance:
     """Test that governance features are applied."""
 

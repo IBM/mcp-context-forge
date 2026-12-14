@@ -162,6 +162,7 @@ from mcpgateway.schemas import (
     A2AStoredCardRead,
     A2ATaskListResponse,
     A2ATaskMessageRequest,
+    A2ATaskCallerPath,
     A2ATaskResponse,
     A2ATaskState,
     A2ATestErrorResponse,
@@ -5974,6 +5975,7 @@ async def list_a2a_tasks(
     agent_id: str,
     request: Request,
     state: Optional[A2ATaskState] = Query(None, description="Filter by task state"),
+    caller_path: Optional[A2ATaskCallerPath] = Query(None, alias="callerPath", description="Filter by the entry point of the call that created the task"),
     page_size: int = Query(A2A_TASKS_DEFAULT_PAGE_SIZE, alias="pageSize", ge=1, le=A2A_TASKS_MAX_PAGE_SIZE),
     page_token: Optional[str] = Query(None, alias="pageToken"),
     db: Session = Depends(get_db),
@@ -5987,6 +5989,7 @@ async def list_a2a_tasks(
         agent_id: Owning agent ID.
         request: The FastAPI request object.
         state: Optional task state filter.
+        caller_path: Optional filter on the entry point that created the task. A task saved before the gateway recorded it matches no value.
         page_size: Maximum tasks per page.
         page_token: Opaque token returned as ``nextPageToken`` by the previous page.
         db: Database session.
@@ -5998,7 +6001,7 @@ async def list_a2a_tasks(
     service = _require_a2a_service()
     await _require_manageable_a2a_agent(service, db, request, user, agent_id)
     cursor = _decode_a2a_page_token(page_token)
-    rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor)
+    rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor, caller_path=caller_path.value if caller_path else None)
     page = rows[:page_size]
     next_token = _encode_a2a_page_token(page[-1][1], page[-1][2]) if len(rows) > page_size else ""
     return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
@@ -6292,6 +6295,7 @@ async def invoke_a2a_agent(
             agent_name,
             parameters,
             interaction_type,
+            caller_path=A2ATaskCallerPath.INVOKE.value,
             **context,  # Unpack: user_id, user_email, token_teams, hop_count, bearer_token, content_type, request_headers
         )
     except A2AAgentNotFoundError as e:
@@ -6397,6 +6401,7 @@ async def invoke_a2a_agent_by_id(
             parameters=parameters,
             interaction_type=interaction_type,
             agent_id=agent_id,  # Pass agent_id for UUID/UAID lookup
+            caller_path=A2ATaskCallerPath.INVOKE.value,
             **context,  # Unpack: user_id, user_email, token_teams, hop_count, bearer_token, content_type, request_headers
         )
     except A2AAgentNotFoundError as e:
@@ -6576,6 +6581,7 @@ async def invoke_a2a_agent_jsonrpc(
             agent_name,
             parameters,
             interaction_type="query",  # Default for JSON-RPC requests
+            caller_path=A2ATaskCallerPath.JSONRPC.value,
             **context,  # Unpack: user_id, user_email, token_teams, hop_count, bearer_token, content_type, request_headers
         )
 

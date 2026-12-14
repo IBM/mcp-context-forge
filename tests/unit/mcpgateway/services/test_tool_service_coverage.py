@@ -11762,7 +11762,7 @@ class TestInvokeToolA2AInputRequired:
         pinned = SimpleNamespace(endpoint_url="http://a2a-agent:9000/", headers={}, extensions={})
         monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", AsyncMock(return_value=pinned))
         monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", lambda **_kwargs: ClientCtx())
-        monkeypatch.setattr("mcpgateway.services.tool_service.record_task_state", lambda agent_id, response: saved.append((agent_id, response)))
+        monkeypatch.setattr("mcpgateway.services.tool_service.record_task_state", lambda agent_id, response, caller_path=None: saved.append((agent_id, response)))
 
         with (
             _setup_cache_for_invoke(tp),
@@ -11792,6 +11792,48 @@ class TestInvokeToolA2AInputRequired:
         assert outcome.result.input_requests["reply"].params.message == "Which city?"
         assert verify_request_state(outcome.result.request_state, "agent-uuid-1", self.CALLER)["task_id"] == "task-1"
         assert saved == [("agent-uuid-1", self._task(state))], "the task row is saved"
+
+    @pytest.mark.asyncio
+    async def test_task_row_records_the_tool_entry_point(self, tool_service, monkeypatch):
+        """A task row that a tool call creates records ``tool`` as its entry point (#7809)."""
+        recorded = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.tool_service.record_task_state", recorded)
+        tp = _make_tool_payload(integration_type="A2A", request_type="POST", annotations={"a2a_agent_id": "agent-uuid-1"})
+        db = MagicMock()
+        db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=_make_a2a_agent())))
+        reply = self._task("working")
+        http_response = MagicMock(status_code=200, text=json.dumps(reply))
+        http_response.json.return_value = reply
+
+        class Client:
+            async def post(self, *_args, **_kwargs):
+                return http_response
+
+        class ClientCtx:
+            async def __aenter__(self):
+                return Client()
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", AsyncMock(return_value=SimpleNamespace(endpoint_url="http://a2a-agent:9000/", headers={}, extensions={})))
+        monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", lambda **_kwargs: ClientCtx())
+        with (
+            _setup_cache_for_invoke(tp),
+            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
+            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
+            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
+            patch("mcpgateway.services.tool_service.metrics_buffer", MagicMock()),
+            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
+        ):
+            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
+            mock_trace.get = MagicMock(return_value=None)
+            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
+            await tool_service.invoke_tool(db, "test_tool", {"query": "weather"}, user_email=self.CALLER)
+
+        recorded.assert_called_once_with("agent-uuid-1", reply, "tool")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

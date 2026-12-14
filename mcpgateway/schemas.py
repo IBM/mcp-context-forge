@@ -7945,6 +7945,19 @@ class A2ATaskRead(BaseModel):
 A2ATaskSeverity = Literal["success", "info", "warning", "error"]
 
 
+class A2ATaskCallerPath(str, Enum):
+    """Entry point of the call that created an A2A task row.
+
+    ``invoke`` is the REST invoke routes, ``jsonrpc`` the JSON-RPC route, ``test`` the agent test route
+    and ``tool`` an MCP tool call. A follow-up message never changes the value of an existing row.
+    """
+
+    INVOKE = "invoke"
+    JSONRPC = "jsonrpc"
+    TEST = "test"
+    TOOL = "tool"
+
+
 class A2ATaskStatus(BaseModel):
     """Status of an A2A task in the v1 wire format.
 
@@ -7962,6 +7975,7 @@ class A2ATaskResponseMetadata(BaseModel):
     """Gateway metadata on an A2A task in the v1 wire format.
 
     ``severity`` follows the app status vocabulary. ``completedAt`` is absent until the task reaches a terminal state.
+    ``callerPath`` is absent for a task saved before the gateway recorded the entry point.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -7969,6 +7983,7 @@ class A2ATaskResponseMetadata(BaseModel):
     severity: A2ATaskSeverity
     createdAt: Optional[datetime] = None
     completedAt: Optional[datetime] = None
+    callerPath: Optional[A2ATaskCallerPath] = Field(None, description="Entry point of the call that created the task. Absent for a task saved before the gateway recorded it.")
 
 
 class A2ATaskResponse(BaseModel):

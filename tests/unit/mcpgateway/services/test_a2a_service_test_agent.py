@@ -293,3 +293,13 @@ async def test_continuation_that_is_not_valid_is_422_and_does_not_reach_the_agen
     assert outcome.status_code == 422
     assert outcome.body["error_type"] == "validation_error" and message in outcome.body["error"]
     service.invoke_agent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_test_route_records_the_test_entry_point():
+    """A task row that the test route creates records ``test`` as its entry point (#7809)."""
+    service = _service("generic")
+
+    await service.test_agent(MagicMock(), "a1")
+
+    assert service.invoke_agent.call_args.kwargs["caller_path"] == "test"

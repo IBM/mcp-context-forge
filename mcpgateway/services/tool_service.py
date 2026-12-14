@@ -7616,7 +7616,7 @@ class ToolService(BaseService):
                             success = not is_error
                             if not is_error:
                                 # The task row holds the state only. The agent message and the caller reply stay out of it, because a reply can carry a credential.
-                                record_task_state(a2a_agent_id_value, response_data)
+                                record_task_state(a2a_agent_id_value, response_data, "tool")
                                 waiting_task_wait = find_task_wait(response_data)
                                 if waiting_task_wait is not None and allow_input_required and client_can_elicit:
                                     raise ToolInputRequired(build_input_required(a2a_agent_id_value, waiting_task_wait, user_email))
