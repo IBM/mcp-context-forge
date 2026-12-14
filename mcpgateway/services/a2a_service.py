@@ -62,6 +62,7 @@ from mcpgateway.schemas import (
     A2AFetchCardResponse,
     A2AStoredCardRead,
     A2ATestError,
+    first_missing_a2a_oauth_credential,
 )
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
@@ -2923,6 +2924,12 @@ class A2AAgentService(BaseService):
             # Clear auth_value when auth_type is explicitly set to empty string
             if agent_data.auth_type is not None and agent_data.auth_type == "":
                 agent.auth_value = ""
+
+            # An update that sets auth_type or oauth_config must leave an OAuth agent with the credentials its token method needs.
+            if agent.auth_type == "oauth" and ("auth_type" in update_data or "oauth_config" in update_data):
+                missing_credential = first_missing_a2a_oauth_credential(agent.oauth_config)
+                if missing_credential:
+                    raise PublicValidationError(f"oauth_config.{missing_credential} is required for an agent that uses OAuth. Send it with this update.")
 
             # Persist basic/bearer/legacy-single-header credential updates.
             # `auth_value` is built by A2AAgentUpdate.create_auth_value from the component

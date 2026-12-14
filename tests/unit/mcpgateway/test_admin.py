@@ -20953,6 +20953,7 @@ async def test_admin_add_a2a_agent_oauth_assembled_minimal_fields_covers_false_b
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
     # The assembled config has no client credentials, so create rejects it instead of registering an agent that cannot invoke.
     assert response.status_code == 422
+    assert "oauth_config.client_id is required" in response.body.decode()
     service.register_agent.assert_not_called()
 
 
@@ -20990,6 +20991,7 @@ async def test_admin_add_a2a_agent_oauth_scopes_parse_empty_and_missing_client_i
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
     # The assembled config has no client credentials, so create rejects it instead of registering an agent that cannot invoke.
     assert response.status_code == 422
+    assert "oauth_config.client_id is required" in response.body.decode()
     service.register_agent.assert_not_called()
 
 
@@ -21024,6 +21026,7 @@ async def test_admin_add_a2a_agent_oauth_config_without_client_secret(monkeypatc
 
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
     assert response.status_code == 422
+    assert "oauth_config.client_secret is required" in response.body.decode()
     service.register_agent.assert_not_called()
 
 
