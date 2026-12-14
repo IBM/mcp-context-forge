@@ -607,6 +607,14 @@ class A2ATaskStateError(A2AAgentError):
     """Raised when an A2A task is in a state that does not allow the requested operation."""
 
 
+# JSON-RPC methods that act on one existing task, in both protocol spellings.
+# The lookup methods carry the task ID in their params. The message methods
+# carry it in the message, or beside the message. A message call without a
+# task ID creates a new task and names nothing.
+_TASK_LOOKUP_METHODS = frozenset({"tasks/get", "tasks/cancel", "GetTask", "CancelTask"})
+_TASK_MESSAGE_METHODS = frozenset({"message/send", "message/stream", "SendMessage", "SendStreamingMessage"})
+
+
 class A2AAgentNameConflictError(A2AAgentError):
     """Raised when an A2A agent name conflicts with an existing one."""
 
@@ -3550,7 +3558,7 @@ class A2AAgentService(BaseService):
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
             A2AAgentError: If the agent is disabled or invocation fails.
-            A2ATaskOwnerError: If the agent reply names a task that another caller created and the caller does not manage the agent.
+            A2ATaskOwnerError: If the request or the agent reply names a task that another caller created and the caller does not manage the agent.
         """
         # Use agent_id if provided, otherwise use agent_name
         identifier = agent_id if agent_id else agent_name
@@ -3667,6 +3675,13 @@ class A2AAgentService(BaseService):
         agent_tags = getattr(agent, "tags", [])
         agent_oauth_config = getattr(agent, "oauth_config", None)
         agent_passthrough_headers = getattr(agent, "passthrough_headers", None)
+
+        # SECURITY: Task isolation for raw JSON-RPC calls (#7912). A payload
+        # that names a stored task must come from the caller who created the
+        # task or from a caller who manages the agent. The task routes enforce
+        # this scope (#7790); the invoke routes check here, before the call is
+        # forwarded, because the remote agent cannot be trusted to enforce it.
+        await self._enforce_invoke_task_access(db, agent_id, parameters, user_email, token_teams)
 
         # SECURITY: Split header flows for plugin hooks vs downstream agent
         # Plugin hooks ALWAYS receive sanitized headers (prevents credential leaks)
@@ -4871,6 +4886,103 @@ class A2AAgentService(BaseService):
             if "artifacts" in task.payload:
                 wire["artifacts"] = task.payload["artifacts"]
         return wire
+
+    @staticmethod
+    def _invoked_task_id(parameters: Dict[str, Any]) -> Optional[str]:
+        """Return the task ID that a raw JSON-RPC invoke payload references, or None.
+
+        Both protocol spellings are covered. The lookup methods (``tasks/get``,
+        ``tasks/cancel``, ``GetTask``, ``CancelTask``) carry the ID in their
+        params, as ``id`` or as ``taskId``. The message methods (``message/send``,
+        ``message/stream``, ``SendMessage``, ``SendStreamingMessage``) carry it
+        in the message, or beside the message. A payload with no method defaults
+        to a message send. A message call without a task ID creates a new task
+        and returns None.
+
+        Args:
+            parameters: The invoke payload, as passed to ``invoke_agent``.
+
+        Returns:
+            Optional[str]: The referenced task ID, or None when the payload names no task.
+
+        Examples:
+            >>> A2AAgentService._invoked_task_id({"method": "tasks/get", "params": {"id": "t-1"}})
+            't-1'
+            >>> A2AAgentService._invoked_task_id({"method": "GetTask", "params": {"id": "t-2"}})
+            't-2'
+            >>> A2AAgentService._invoked_task_id({"method": "message/send", "params": {"message": {"taskId": "t-3"}}})
+            't-3'
+            >>> A2AAgentService._invoked_task_id({"method": "SendMessage", "params": {"message": {"text": "hi"}}}) is None
+            True
+            >>> A2AAgentService._invoked_task_id({"query": "hello"}) is None
+            True
+        """
+        if not isinstance(parameters, dict):
+            return None
+        method = str(parameters.get("method") or "").strip()
+        raw_params = parameters.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
+
+        if method in _TASK_LOOKUP_METHODS:
+            sources = [params]
+            if "jsonrpc" not in parameters:
+                # A flattened payload puts the ID beside the method. In a raw
+                # JSON-RPC envelope the top-level ``id`` is the request ID, not
+                # a task ID, so the envelope itself is never a source.
+                sources.append(parameters)
+            for source in sources:
+                for key in ("id", "taskId"):
+                    value = source.get(key)
+                    if isinstance(value, str) and value:
+                        return value
+            return None
+
+        if method and method not in _TASK_MESSAGE_METHODS:
+            return None
+        message = params.get("message")
+        if not isinstance(message, dict):
+            message = parameters.get("message")
+        if isinstance(message, dict):
+            value = message.get("taskId")
+            if isinstance(value, str) and value:
+                return value
+        for source in (params, parameters):
+            value = source.get("taskId")
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    async def _enforce_invoke_task_access(self, db: Session, agent_id: str, parameters: Dict[str, Any], user_email: Optional[str], token_teams: Optional[List[str]]) -> None:
+        """Refuse an invoke that names a stored task the caller may not touch.
+
+        The task routes scope a task to its creator and to callers who manage
+        the agent. The raw invoke routes forward the call to the agent, so the
+        same scope is checked here, before the call leaves the gateway.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent being invoked.
+            parameters: The invoke payload, as passed to ``invoke_agent``.
+            user_email: Email of the user initiating the call.
+            token_teams: Teams from the caller's token, for the manage check.
+
+        Raises:
+            A2ATaskOwnerError: If the payload names a stored task that another
+                caller created and the caller does not manage the agent. A task
+                with no stored row, and a payload that names no task, pass. A
+                stored row without an owner counts as owned by nobody, so only
+                a manager passes.
+        """
+        task_id = self._invoked_task_id(parameters)
+        if task_id is None:
+            return
+        existing = db.query(A2ATask.owner_email).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
+        if existing is None or existing[0] == user_email:
+            return
+        if await self.check_agent_manage_access(db, agent_id, user_email, token_teams):
+            return
+        logger.warning("A2A invoke refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
+        raise A2ATaskOwnerError(f"Task '{task_id}' was created by another caller")
 
     async def _caller_manages_task_owner(self, db: Session, agent_id: str, task_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
         """Return True when the caller may update a task row that another caller created.
