@@ -290,7 +290,7 @@ def follow_up_parameters(state: Dict[str, Any], reply: str) -> Dict[str, Any]:
     return {"message": message}
 
 
-def record_task_state(agent_id: str, response: Any) -> None:
+def record_task_state(agent_id: str, response: Any, caller_path: Optional[str] = None) -> None:
     """Save the task of an agent reply as a state-only task row.
 
     The row holds the task ID, the state and the context ID. It never holds the agent message, the history,
@@ -300,6 +300,7 @@ def record_task_state(agent_id: str, response: Any) -> None:
     Args:
         agent_id: ID of the agent that owns the task.
         response: Agent reply, as a task or as a JSON-RPC response that wraps one.
+        caller_path: Entry point of the call. A row created by this call records it. An existing row keeps the value it has.
     """
     task = task_from_response(response)
     task_id = (task.get("id") or task.get("task_id")) if task else None
@@ -311,7 +312,7 @@ def record_task_state(agent_id: str, response: Any) -> None:
         with fresh_db_session() as db:
             row = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
             if row is None:
-                row = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id)
+                row = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, caller_path=caller_path)
                 db.add(row)
             row.state = state
             if context_id is not None:

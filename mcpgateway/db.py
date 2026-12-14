@@ -5213,6 +5213,7 @@ class A2ATask(Base):
     payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     latest_message: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    caller_path: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # entry point of the call that created the row; NULL for a row written before the column existed
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

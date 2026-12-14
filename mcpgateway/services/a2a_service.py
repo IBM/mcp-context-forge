@@ -3496,6 +3496,7 @@ class A2AAgentService(BaseService):
                 bearer_token=bearer_token,
                 content_type=content_type,
                 request_headers=request_headers,
+                caller_path="test",
             )
             body: Dict[str, Any] = {"success": True, "result": result, "agent_name": agent.name, "test_timestamp": time.time()}
             waiting_task_wait = find_task_wait(result)
@@ -3537,6 +3538,7 @@ class A2AAgentService(BaseService):
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
+        caller_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Invoke an A2A agent by name or ID (UUID/UAID).
 
@@ -3559,6 +3561,7 @@ class A2AAgentService(BaseService):
             bearer_token: Bearer token to forward for RBAC enforcement in cross-gateway calls.
             content_type: Content-Type of the inbound request (for plugin context).
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
+            caller_path: Entry point of the call (``invoke``, ``jsonrpc`` or ``test``). A task row created by this call records it.
 
         Returns:
             Agent response.
@@ -4006,6 +4009,7 @@ class A2AAgentService(BaseService):
                                     context_id=task_data.get("contextId"),
                                     latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
                                     payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
+                                    caller_path=caller_path,
                                 )
                             else:
                                 logger.info(
@@ -4863,7 +4867,7 @@ class A2AAgentService(BaseService):
         (not a top-level ``state``), and optional ``history``/``artifacts``.
         ``include_details=False`` omits ``history`` and ``artifacts``.
         ``status.timestamp`` holds the state change time. ``metadata`` holds the
-        ``severity``, ``createdAt`` and, for a terminal task, ``completedAt``.
+        ``severity``, ``createdAt``, ``callerPath`` when the row has one and, for a terminal task, ``completedAt``.
         """
         wire: Dict[str, Any] = {
             "id": task.task_id,
@@ -4880,6 +4884,9 @@ class A2AAgentService(BaseService):
         completed_at = getattr(task, "completed_at", None)
         if isinstance(completed_at, datetime) and is_terminal_task_state(task.state):
             wire["metadata"]["completedAt"] = _utc_isoformat(completed_at)
+        caller_path = getattr(task, "caller_path", None)
+        if isinstance(caller_path, str) and caller_path:
+            wire["metadata"]["callerPath"] = caller_path
         if task.latest_message:
             wire["status"]["message"] = task.latest_message
         if task.last_error and task.state == "failed":
@@ -4902,15 +4909,19 @@ class A2AAgentService(BaseService):
         latest_message: Optional[Dict[str, Any]] = None,
         payload: Optional[Dict[str, Any]] = None,
         last_error: Optional[str] = None,
+        caller_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update a task row and return the wire-format dict.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
+
+        ``caller_path`` names the entry point of the call. The row takes it when the row is created and keeps it
+        for its whole life, so a later call never changes it and a row without a value stays without one.
         """
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
         if task is None:
-            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id)
+            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, caller_path=caller_path)
             db.add(task)
         task.state = state
         if context_id is not None:
@@ -5215,6 +5226,7 @@ class A2AAgentService(BaseService):
         state: Optional[str] = None,
         limit: int = 50,
         after: Optional[Tuple[datetime, str]] = None,
+        caller_path: Optional[str] = None,
     ) -> List[Tuple[Dict[str, Any], datetime, str]]:
         """List one agent's tasks with keyset pagination, newest first.
 
@@ -5227,6 +5239,7 @@ class A2AAgentService(BaseService):
             state: Optional task state filter.
             limit: Maximum number of rows to return.
             after: ``(updated_at, id)`` of the last row of the previous page.
+            caller_path: Optional entry point filter. Rows saved before the gateway recorded the entry point match no value.
 
         Returns:
             Tuples of ``(summary wire dict, updated_at, row id)``. The wire dict omits ``history`` and ``artifacts``.
@@ -5234,6 +5247,8 @@ class A2AAgentService(BaseService):
         query = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id)
         if state is not None:
             query = query.filter(A2ATask.state == state)
+        if caller_path is not None:
+            query = query.filter(A2ATask.caller_path == caller_path)
         if after is not None:
             after_updated_at, after_id = after
             query = query.filter(or_(A2ATask.updated_at < after_updated_at, and_(A2ATask.updated_at == after_updated_at, A2ATask.id < after_id)))

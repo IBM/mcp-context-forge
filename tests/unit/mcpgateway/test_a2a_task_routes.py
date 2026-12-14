@@ -373,6 +373,81 @@ class TestKeysetPagination:
         assert len(first["tasks"]) + len(rest["tasks"]) == 5
 
 
+@pytest.fixture
+def path_db(real_db):
+    """Add one task per entry point, plus a second tool task, to the five tasks written without an entry point."""
+    base = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    for index, (task_id, path) in enumerate([("p-invoke", "invoke"), ("p-jsonrpc", "jsonrpc"), ("p-test", "test"), ("p-tool", "tool"), ("p-tool-2", "tool")]):
+        real_db.add(A2ATask(id=f"row-{task_id}", a2a_agent_id="agent-1", task_id=task_id, state="working", caller_path=path, updated_at=base + timedelta(seconds=index)))
+    real_db.commit()
+    return real_db
+
+
+@pytest.mark.usefixtures("path_db", "allow_rbac")
+class TestCallerPath:
+    """The entry point of the creating call is returned with the task and filters the list (issue #7809)."""
+
+    def _list(self, **params):
+        response = _as(OWNER, ["team-1"]).get(BASE, params={"pageSize": 100, **params}, headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return response.json()["tasks"]
+
+    def test_task_read_and_list_return_the_entry_point(self):
+        c = _as(OWNER, ["team-1"])
+        assert c.get(f"{BASE}/p-test", headers=HEADERS).json()["metadata"]["callerPath"] == "test"
+        listed = {task["id"]: task["metadata"].get("callerPath") for task in self._list()}
+        assert (listed["p-invoke"], listed["p-jsonrpc"], listed["p-test"], listed["p-tool"]) == ("invoke", "jsonrpc", "test", "tool")
+
+    def test_row_written_before_the_column_has_no_value_and_stays_in_the_list(self):
+        listed = {task["id"]: task for task in self._list()}
+        assert {f"t{i}" for i in range(5)} <= set(listed), "the unfiltered list includes the old rows"
+        assert all("callerPath" not in listed[f"t{i}"]["metadata"] for i in range(5))
+        assert "callerPath" not in _as(OWNER, ["team-1"]).get(f"{BASE}/t0", headers=HEADERS).json()["metadata"]
+
+    @pytest.mark.parametrize("path,expected", [("invoke", ["p-invoke"]), ("jsonrpc", ["p-jsonrpc"]), ("test", ["p-test"]), ("tool", ["p-tool", "p-tool-2"])])
+    def test_filter_returns_only_tasks_from_that_entry_point(self, path, expected):
+        assert sorted(task["id"] for task in self._list(callerPath=path)) == sorted(expected)
+
+    def test_filter_leaves_out_the_rows_with_no_value(self):
+        assert not {f"t{i}" for i in range(5)} & {task["id"] for task in self._list(callerPath="tool")}
+
+    def test_filter_combines_with_state_and_pages_without_gaps(self):
+        c = _as(OWNER, ["team-1"])
+        seen, token = [], None
+        for _ in range(3):
+            params = {"callerPath": "tool", "state": "working", "pageSize": 1, **({"pageToken": token} if token else {})}
+            body = c.get(BASE, params=params, headers=HEADERS).json()
+            seen += [task["id"] for task in body["tasks"]]
+            token = body["nextPageToken"]
+            if not token:
+                break
+        assert sorted(seen) == ["p-tool", "p-tool-2"]
+        assert self._list(callerPath="tool", state="completed") == []
+
+    @pytest.mark.parametrize("value", ["admin", "TOOL", "follow_up", ""])
+    def test_unknown_entry_point_is_422(self, value):
+        assert _as(OWNER, ["team-1"]).get(BASE, params={"callerPath": value}, headers=HEADERS).status_code == 422
+
+    def test_cancel_does_not_change_the_value(self):
+        c = _as(OWNER, ["team-1"])
+        assert c.post(f"{BASE}/p-test/cancel", headers=HEADERS).status_code == 200
+        assert c.get(f"{BASE}/p-test", headers=HEADERS).json()["metadata"]["callerPath"] == "test"
+
+    def test_non_manager_still_gets_404_with_the_filter(self):
+        assert _as(OTHER, []).get(BASE, params={"callerPath": "tool"}, headers=HEADERS).status_code == 404
+
+
+class TestCallerPathOpenApi:
+    def test_filter_and_metadata_are_typed(self):
+        schema = app.openapi()
+        parameters = {p["name"]: p for p in schema["paths"]["/v1/a2a/{agent_id}/tasks"]["get"]["parameters"]}
+        assert parameters["callerPath"]["required"] is False
+        ref = parameters["callerPath"]["schema"]
+        assert "A2ATaskCallerPath" in json.dumps(ref)
+        assert schema["components"]["schemas"]["A2ATaskCallerPath"]["enum"] == ["invoke", "jsonrpc", "test", "tool"]
+        assert "callerPath" in schema["components"]["schemas"]["A2ATaskResponseMetadata"]["properties"]
+
+
 class TestManageAccess:
     """check_agent_manage_access on the service."""
 

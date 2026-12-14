@@ -5381,6 +5381,16 @@ class TestA2AAgentEndpoints:
         mock_service.invoke_agent.assert_called_once()
 
     @patch("mcpgateway.main.a2a_service")
+    @pytest.mark.parametrize("path,body", [("/a2a/agent-1/invoke", {"parameters": {"query": "test"}, "interaction_type": "query"}), ("/a2a/invoke", {"agent_id": "agent-1", "parameters": {}})])
+    def test_invoke_routes_record_the_invoke_entry_point(self, mock_service, path, body, test_client, auth_headers):
+        """Both REST invoke routes tell the service which entry point a new task row records (#7809)."""
+        mock_service.invoke_agent = AsyncMock(return_value={"ok": True})
+
+        assert test_client.post(path, json=body, headers=auth_headers).status_code == 200
+
+        assert mock_service.invoke_agent.call_args.kwargs["caller_path"] == "invoke"
+
+    @patch("mcpgateway.main.a2a_service")
     def test_invoke_a2a_agent_parses_hop_header(self, mock_service, test_client, auth_headers):
         """The handler must read `X-Contextforge-UAID-Hop` and forward it as
         the `hop_count` kwarg to ``invoke_agent``.  This is the HTTP-edge
