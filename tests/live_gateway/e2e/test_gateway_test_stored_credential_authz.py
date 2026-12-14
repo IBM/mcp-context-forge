@@ -18,7 +18,7 @@ recording upstream and verify that:
 from __future__ import annotations
 
 # Standard
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -44,7 +44,6 @@ pytestmark = pytest.mark.e2e
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _RecordedRequest = tuple[str, str, dict[str, str]]
-_UpstreamResponse = tuple[int, bytes] | Callable[[httpx.Headers], tuple[int, bytes]]
 _GatewayFixture = tuple[httpx.Client, str, str, str]
 _STORED_AUTH = "Bearer live-stored"  # pragma: allowlist secret
 
@@ -79,13 +78,12 @@ class _DualStackThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def _make_recording_handler(responses: dict[str, _UpstreamResponse] | None = None) -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
+def _make_recording_handler() -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
     """Return a handler class that records every POST and a list holding the records."""
     recorded: list[_RecordedRequest] = []
-    response_by_path = responses or {}
 
     class _Handler(BaseHTTPRequestHandler):
-        """Answer each POST with its configured response or a discovery result."""
+        """Answer any POST with a valid server/discover result."""
 
         def do_POST(self):  # noqa: N802
             """Record the request and return a discover result."""
@@ -93,13 +91,11 @@ def _make_recording_handler(responses: dict[str, _UpstreamResponse] | None = Non
             if content_length:
                 self.rfile.read(content_length)
             recorded.append((self.command, self.path, dict(self.headers)))
-            response = response_by_path.get(self.path, (200, _DISCOVER_SUCCESS_BODY))
-            status, body = response(httpx.Headers(self.headers.items())) if callable(response) else response
-            self.send_response(status)
+            self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(_DISCOVER_SUCCESS_BODY)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(_DISCOVER_SUCCESS_BODY)
 
         def log_message(self, format, *args):  # noqa: A002
             """Suppress per-request log lines."""
@@ -208,9 +204,9 @@ def isolated_gateway(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator
 
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
-def _isolated_upstream(responses: dict[str, _UpstreamResponse] | None = None) -> Iterator[tuple[str, list[_RecordedRequest]]]:
+def _isolated_upstream() -> Iterator[tuple[str, list[_RecordedRequest]]]:
     """Start a recording upstream and yield its base URL and request list."""
-    handler_cls, recorded = _make_recording_handler(responses)
+    handler_cls, recorded = _make_recording_handler()
     upstream = _DualStackThreadingHTTPServer(("::", 0), handler_cls)
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
