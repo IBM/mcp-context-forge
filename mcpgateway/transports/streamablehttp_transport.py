@@ -2851,6 +2851,13 @@ async def _get_request_context_or_default() -> Tuple[str, dict[str, Any], dict[s
         Tuple[str, dict[str, Any], dict[str, Any]]: ``(server_id, request_headers, user_context)``.
     """
     server_id, request_headers, user_context = await _resolve_request_context()
+    scoped_server_id = user_context.get("scoped_server_id") if isinstance(user_context, dict) else None
+    if scoped_server_id:
+        if server_id and server_id != "default_server_id":
+            if server_id != scoped_server_id:
+                raise PermissionError(_ACCESS_DENIED_MSG)
+        else:
+            server_id = scoped_server_id
     await _validate_server_oauth_context(server_id, user_context)
     _request_server_id_var.set(server_id if server_id and server_id != "default_server_id" else None)
     return server_id, request_headers, user_context
@@ -3061,6 +3068,9 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     scoped_perms = scopes.get("permissions") or [] if isinstance(scopes, dict) else []
     if scoped_perms:
         user_ctx["scoped_permissions"] = scoped_perms
+    scoped_server = scopes.get("server_id") if isinstance(scopes, dict) else None
+    if isinstance(scoped_server, str) and scoped_server:
+        user_ctx["scoped_server_id"] = scoped_server
     return user_ctx
 
 

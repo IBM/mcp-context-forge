@@ -10614,8 +10614,14 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
 
         user_with_token["_passthrough_headers"] = safe_extract_headers_for_loopback(dict(request.headers), "SSE")
 
+        # Check for server-scoped token
+        cached = getattr(request.state, "_jwt_verified_payload", None)
+        jwt_payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
+        token_scopes = jwt_payload.get("scopes", {}) if isinstance(jwt_payload, dict) else {}
+        scoped_server_id = token_scopes.get("server_id") if isinstance(token_scopes, dict) else None
+
         # Create respond task and register for cancellation on disconnect
-        respond_task = asyncio.create_task(session_registry.respond(None, user_with_token, session_id=transport.session_id))
+        respond_task = asyncio.create_task(session_registry.respond(scoped_server_id, user_with_token, session_id=transport.session_id))
         session_registry.register_respond_task(transport.session_id, respond_task)
 
         try:
