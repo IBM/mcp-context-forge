@@ -655,6 +655,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 |--------|------|------------|
 | GET | `/v1/a2a/{agent_id}/tasks` | `a2a.read` |
 | GET | `/v1/a2a/{agent_id}/tasks/{task_id}` | `a2a.read` |
+| GET | `/v1/a2a/{agent_id}/tasks/{task_id}/events` | `a2a.read` |
 | POST | `/v1/a2a/{agent_id}/tasks/{task_id}/cancel` | `a2a.invoke` |
 | POST | `/v1/a2a/{agent_id}/tasks/{task_id}/messages` | `a2a.invoke` |
 | POST, GET | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs` | `a2a.update`, `a2a.read` |
@@ -667,6 +668,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
+- The events route returns the event log of one task in `sequence` order. Each event has `eventId`, `sequence`, `eventType`, `payload` and `createdAt`. It accepts `pageSize` (1-500, default 100) and `pageToken`. The token holds the last `sequence` of the page, so a later event never moves a page boundary. An unknown task returns `404`, and a malformed `pageToken` returns `400`. The caller needs the same access as for the single-task route. The task snapshot holds only the last reply, so the history of a task lives in these events.
 - The cancel route changes the task state in the gateway only. It does not signal the remote agent. A task in a terminal state is returned unchanged.
 - Creating a push notification config returns `201`. Posting the same `webhook_url` again updates the config and returns `200`. Responses never include `auth_token`.
 - Cancel, follow-up message, and push config writes create audit trail entries. The follow-up entry holds IDs only.

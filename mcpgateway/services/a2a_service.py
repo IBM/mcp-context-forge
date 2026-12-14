@@ -5743,6 +5743,34 @@ class A2AAgentService(BaseService):
         db.commit()
         return count
 
+    def list_task_events_page(self, db: Session, agent_id: str, task_id: str, *, after_sequence: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
+        """Return the events of one task of one agent in ``sequence`` order, in the v1 wire format.
+
+        Two agents can use the same ``task_id``, so the query filters on the agent as well.
+        The caller checks that the caller may see the task before it calls this method.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent that owns the task.
+            task_id: Agent-side task ID.
+            after_sequence: Return only events with a sequence greater than this value.
+            limit: Maximum number of events to return.
+
+        Returns:
+            One dict per event with ``eventId``, ``sequence``, ``eventType``, ``payload`` and ``createdAt``.
+        """
+        # First-Party
+        from mcpgateway.db import A2ATaskEvent  # pylint: disable=import-outside-toplevel
+
+        events = (
+            db.query(A2ATaskEvent)
+            .filter(A2ATaskEvent.a2a_agent_id == agent_id, A2ATaskEvent.task_id == task_id, A2ATaskEvent.sequence > after_sequence)
+            .order_by(A2ATaskEvent.sequence)
+            .limit(limit)
+            .all()
+        )
+        return [{"eventId": e.event_id, "sequence": e.sequence, "eventType": e.event_type, "payload": e.payload, "createdAt": e.created_at} for e in events]
+
     def replay_events(self, db: Session, task_id: str, after_sequence: int, limit: int = 1000) -> List[Dict[str, Any]]:
         """Return events for task_id with sequence > after_sequence.
 
