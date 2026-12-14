@@ -17,7 +17,7 @@ from sqlalchemy.schema import CreateTable
 
 # First-Party
 from mcpgateway.common.validators import A2A_ENDPOINT_URL_MAX_LENGTH, SecurityValidator
-from mcpgateway.db import A2AAgent
+from mcpgateway.db import A2AAgent, Tool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentUpdate
 
 URL_PREFIX = "https://example.com/"
@@ -32,6 +32,15 @@ def test_column_is_as_wide_as_the_validator_cap():
     """The column metadata and the PostgreSQL DDL both use the cap, so a validated URL fits."""
     assert A2AAgent.__table__.c.endpoint_url.type.length == A2A_ENDPOINT_URL_MAX_LENGTH == 2048
     assert "endpoint_url VARCHAR(2048) NOT NULL" in str(CreateTable(A2AAgent.__table__).compile(dialect=postgresql.dialect()))
+
+
+def test_tool_url_holds_the_endpoint_the_gateway_copies_into_it():
+    """The tool created for an agent gets the agent endpoint as its url, so that column is as wide as the cap.
+
+    A narrower tools.url made registration of an agent with a URL of 768 to 2048 characters fail on PostgreSQL.
+    """
+    assert Tool.__table__.c.url.type.length >= A2AAgent.__table__.c.endpoint_url.type.length == A2A_ENDPOINT_URL_MAX_LENGTH
+    assert "url VARCHAR(2048)" in str(CreateTable(Tool.__table__).compile(dialect=postgresql.dialect()))
 
 
 def test_url_at_cap_is_accepted():

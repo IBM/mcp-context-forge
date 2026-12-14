@@ -27,6 +27,7 @@
 
 ### Changed
 
+- **A2A agent endpoint URLs fit the database columns** ([#7606](https://github.com/IBM/mcp-context-forge/issues/7606), [#7655](https://github.com/IBM/mcp-context-forge/pull/7655)) - PostgreSQL rejected an agent endpoint of 768 to 2048 characters, because `a2a_agents.endpoint_url` and the `tools.url` of the agent tool held 767. A migration widens both columns to 2048. The A2A endpoint URL now has a fixed maximum of 2048 characters, even when `VALIDATION_MAX_URL_LENGTH` is higher. `POST /a2a` and `PUT /a2a/{agent_id}` return HTTP 422 for a longer URL. Downgrade fails on PostgreSQL when a row holds a URL longer than 767 characters.
 - Local prompt rendering requires Linux worker isolation by default. Native development can explicitly enable
   `PROMPT_RENDER_ALLOW_INPROCESS_DEV` with `ENVIRONMENT=development`. Production and staging reject this flag.
   `MAX_PROMPT_SIZE` now bounds rendered UTF-8 output. `PROMPT_CACHE_SIZE` applies per rendering process.

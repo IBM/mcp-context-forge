@@ -28,6 +28,8 @@ def _create_agents_table(conn: sa.engine.Connection) -> None:
     """Create the pre-migration a2a_agents table with one row holding a 767 character URL."""
     conn.execute(sa.text("CREATE TABLE a2a_agents (id VARCHAR(36) PRIMARY KEY, name VARCHAR(255) NOT NULL, slug VARCHAR(255) NOT NULL, endpoint_url VARCHAR(767) NOT NULL)"))
     conn.execute(sa.text("INSERT INTO a2a_agents (id, name, slug, endpoint_url) VALUES ('a1', 'agent', 'agent', :url)"), {"url": OLD_URL})
+    conn.execute(sa.text("CREATE TABLE tools (id VARCHAR(36) PRIMARY KEY, original_name VARCHAR(255) NOT NULL, url VARCHAR(767))"))
+    conn.execute(sa.text("INSERT INTO tools (id, original_name, url) VALUES ('t1', 'tool', :url), ('t2', 'no-url', NULL)"), {"url": OLD_URL})
 
 
 def _run(conn: sa.engine.Connection, function_name: str) -> None:
@@ -37,12 +39,12 @@ def _run(conn: sa.engine.Connection, function_name: str) -> None:
         getattr(module, function_name)()
 
 
-def _endpoint_url_length(conn: sa.engine.Connection) -> int:
-    """Return the endpoint_url column length."""
-    for column in sa.inspect(conn).get_columns("a2a_agents"):
-        if column["name"] == "endpoint_url":
+def _length(conn: sa.engine.Connection, table: str = "a2a_agents", name: str = "endpoint_url") -> int:
+    """Return the length of a column."""
+    for column in sa.inspect(conn).get_columns(table):
+        if column["name"] == name:
             return column["type"].length
-    raise AssertionError("endpoint_url column is missing")
+    raise AssertionError(f"{table}.{name} is missing")
 
 
 def test_alembic_has_a_single_head():
@@ -60,8 +62,17 @@ def test_upgrade_widens_the_column_and_keeps_existing_agents():
         _run(conn, "upgrade")
         _run(conn, "upgrade")
 
-        assert _endpoint_url_length(conn) == 2048
+        assert (_length(conn), _length(conn, "tools", "url")) == (2048, 2048)
         assert conn.execute(sa.text("SELECT endpoint_url FROM a2a_agents WHERE id = 'a1'")).scalar() == OLD_URL
+        assert conn.execute(sa.text("SELECT url FROM tools ORDER BY id")).scalars().all() == [OLD_URL, None]
+
+
+def test_upgrade_widens_the_tool_url_when_only_the_tools_table_exists():
+    """A table that is missing is skipped without blocking the other one."""
+    with sa.create_engine("sqlite://").begin() as conn:
+        conn.execute(sa.text("CREATE TABLE tools (id VARCHAR(36) PRIMARY KEY, original_name VARCHAR(255) NOT NULL, url VARCHAR(767))"))
+        _run(conn, "upgrade")
+        assert _length(conn, "tools", "url") == 2048
 
 
 def test_upgrade_skips_a_missing_table():
@@ -80,5 +91,5 @@ def test_downgrade_restores_the_old_length_and_is_idempotent():
         _run(conn, "downgrade")
         _run(conn, "downgrade")
 
-        assert _endpoint_url_length(conn) == 767
+        assert (_length(conn), _length(conn, "tools", "url")) == (767, 767)
         assert conn.execute(sa.text("SELECT endpoint_url FROM a2a_agents WHERE id = 'a1'")).scalar() == OLD_URL
