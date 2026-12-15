@@ -86,6 +86,93 @@ def is_terminal_task_state(state: Any) -> bool:
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
 
 
+def normalize_task_state(state: Any) -> str:
+    """Return a task state in the lower-case hyphenated spelling, whatever the protocol version.
+
+    Args:
+        state: A task state in the 0.3 or 1.0 spelling.
+
+    Returns:
+        The state, such as ``input-required``. An empty string when ``state`` is empty.
+
+    Examples:
+        >>> normalize_task_state("TASK_STATE_INPUT_REQUIRED")
+        'input-required'
+        >>> normalize_task_state("auth_required")
+        'auth-required'
+        >>> normalize_task_state(None)
+        ''
+    """
+    return str(state or "").strip().lower().removeprefix("task_state_").replace("_", "-")
+
+
+def task_from_response(response: Any) -> Optional[Dict[str, Any]]:
+    """Return the task object of an agent reply, or ``None``.
+
+    Args:
+        response: Agent reply, as a task, as a JSON-RPC response that wraps one, or as an A2A 1.0 result that wraps it in ``task``.
+
+    Returns:
+        The task dict, or ``None`` when the reply holds no task.
+
+    Examples:
+        >>> task_from_response({"jsonrpc": "2.0", "result": {"id": "t"}})
+        {'id': 't'}
+        >>> task_from_response({"result": {"task": {"id": "t"}}})
+        {'id': 't'}
+        >>> task_from_response({"id": "t"})
+        {'id': 't'}
+        >>> task_from_response("text") is None
+        True
+    """
+    task = response.get("result") if isinstance(response, dict) and "result" in response else response
+    if isinstance(task, dict) and isinstance(task.get("task"), dict):
+        task = task["task"]
+    return task if isinstance(task, dict) else None
+
+
+def task_state(task: Dict[str, Any]) -> Optional[str]:
+    """Return the raw state string of a task, or ``None``.
+
+    Args:
+        task: A task object.
+
+    Returns:
+        The state from ``status.state`` or ``state``, or ``None`` when the task has none.
+
+    Examples:
+        >>> task_state({"status": {"state": "working"}})
+        'working'
+        >>> task_state({"state": "completed"})
+        'completed'
+        >>> task_state({}) is None
+        True
+    """
+    status = task.get("status")
+    if isinstance(status, dict) and isinstance(status.get("state"), str):
+        return str(status["state"])
+    state = task.get("state")
+    return state if isinstance(state, str) else None
+
+
+def is_waiting_task_state(state: Any) -> bool:
+    """Return True when ``state`` is ``input-required`` or ``auth-required`` in either spelling.
+
+    Args:
+        state: A task state.
+
+    Returns:
+        Whether the task waits for the caller.
+
+    Examples:
+        >>> is_waiting_task_state("TASK_STATE_AUTH_REQUIRED")
+        True
+        >>> is_waiting_task_state("working")
+        False
+    """
+    return normalize_task_state(state) in {"input-required", "auth-required"}
+
+
 def jsonrpc_error_message(response: Any) -> Optional[str]:
     """Describe a JSON-RPC error carried in an A2A response.
 

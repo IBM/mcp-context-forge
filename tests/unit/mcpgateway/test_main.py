@@ -5009,7 +5009,9 @@ class TestMetricsEndpoints:
 # A2A Agent API Tests                                   #
 # ----------------------------------------------------- #
 def _a2a_metrics(**overrides):
-    values = dict(total_agents=0, active_agents=0, total_interactions=0, successful_interactions=0, failed_interactions=0, success_rate=0.0, avg_response_time=0.0, min_response_time=0.0, max_response_time=0.0)
+    values = dict(
+        total_agents=0, active_agents=0, total_interactions=0, successful_interactions=0, failed_interactions=0, success_rate=0.0, avg_response_time=0.0, min_response_time=0.0, max_response_time=0.0
+    )
     values.update(overrides)
     return A2AAgentAggregateMetrics(**values)
 
@@ -5277,7 +5279,7 @@ class TestA2AAgentEndpoints:
         other = test_client.post("/a2a/agent-1/test", headers=auth_headers)
 
         assert waiting.json()["inputRequired"] == required
-        assert "inputRequired" not in other.json()
+        assert set(other.json()) == {"success", "result", "agent_name", "test_timestamp"}
         kwargs = mock_service.test_agent.call_args_list[0].kwargs
         assert (kwargs["request_state"], kwargs["reply"]) == ("sealed", "Paris")
 
@@ -8323,7 +8325,9 @@ class TestTokenExchangeActorRestDenyPaths:
         """A platform admin sets the actor; the stored secret is ciphertext and the response masks it."""
         gateway_id = self._seed_gateway(owner_email="test_user@example.com", oauth_config=dict(self._STORED_CONFIG))
 
-        response = test_client.put(f"/gateways/{gateway_id}", json=self._update_body({"client_id": "contextforge", "client_secret": "actor-plain-secret"}), headers=auth_headers)  # pragma: allowlist secret
+        response = test_client.put(
+            f"/gateways/{gateway_id}", json=self._update_body({"client_id": "contextforge", "client_secret": "actor-plain-secret"}), headers=auth_headers  # pragma: allowlist secret
+        )  # pragma: allowlist secret
 
         assert response.status_code == 200, response.text
         assert "actor-plain-secret" not in response.text

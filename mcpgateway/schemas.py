@@ -7874,6 +7874,20 @@ class A2ATestRequest(BaseModel):
     )
     reply: Optional[str] = Field(None, max_length=4096, description="Answer to the agent question in ``inputRequired``. Needs ``requestState``.")
 
+    @model_validator(mode="after")
+    def _reply_needs_request_state(self) -> "A2ATestRequest":
+        """Reject a ``reply`` sent without the ``requestState`` that names the task it answers.
+
+        Returns:
+            A2ATestRequest: The validated request.
+
+        Raises:
+            ValueError: If ``reply`` is set and ``requestState`` is empty.
+        """
+        if self.reply and not self.request_state:
+            raise ValueError("requestState is required with reply")
+        return self
+
 
 class A2ATestResponse(BaseModel):
     """Schema for a successful ``POST /v1/a2a/{agent_id}/test`` response."""

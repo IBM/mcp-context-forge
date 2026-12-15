@@ -9,8 +9,7 @@ The MCP input_required result for A2A tasks that wait for the caller (#7785).
 # Standard
 import base64
 import json
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 # Third-Party
 from mcp import types
@@ -23,9 +22,10 @@ from mcpgateway.services.a2a_input_required import (
     A2ARequestStateError,
     build_input_required,
     find_task_wait,
+    follow_up_from_retry,
     follow_up_parameters,
-    record_task_state,
     reply_text,
+    request_state_available,
     REQUEST_STATE_TTL_SECONDS,
     sign_request_state,
     TaskWait,
@@ -53,7 +53,16 @@ class TestFindTaskWait:
 
     @pytest.mark.parametrize(
         "response",
-        [None, "text", ["list"], {"response": "plain"}, {"error": {"code": -1, "message": "x"}}, {"result": "string"}, {"result": {"status": {"state": "input-required"}}}, {"result": {"id": 7, "status": {"state": "input-required"}}}],
+        [
+            None,
+            "text",
+            ["list"],
+            {"response": "plain"},
+            {"error": {"code": -1, "message": "x"}},
+            {"result": "string"},
+            {"result": {"status": {"state": "input-required"}}},
+            {"result": {"id": 7, "status": {"state": "input-required"}}},
+        ],
         ids=["none", "string", "list", "plain-response", "jsonrpc-error", "string-result", "no-task-id", "non-string-task-id"],
     )
     def test_replies_without_a_task_are_not_waiting(self, response):
@@ -83,11 +92,11 @@ class TestRequestState:
         with pytest.raises(A2ARequestStateError, match="not issued to this caller"):
             verify_request_state(token, "agent-1", None)
 
-    def test_a_state_for_a_caller_without_an_email_works_for_that_caller_only(self):
-        token = sign_request_state("agent-1", WAIT, None)
-        assert verify_request_state(token, "agent-1", None)["task_id"] == "t1"
-        with pytest.raises(A2ARequestStateError):
-            verify_request_state(token, "agent-1", CALLER)
+    def test_a_state_signed_for_no_caller_is_refused_for_every_caller(self):
+        token = sign_request_state("agent-1", WAIT, "")
+        for caller in (None, "", CALLER):
+            with pytest.raises(A2ARequestStateError):
+                verify_request_state(token, "agent-1", caller)
 
     def test_another_agent_is_refused(self):
         token = sign_request_state("agent-1", WAIT, CALLER)
@@ -122,18 +131,45 @@ class TestRequestState:
 
 class TestSigningKey:
     @pytest.mark.parametrize("secret", [SecretStr("fixture-signing-secret-for-tests-32b"), "fixture-signing-secret-for-tests-32b"], ids=["secret-str", "plain-str"])  # pragma: allowlist secret
-    def test_key_comes_from_the_jwt_secret_in_either_type(self, secret):
-        """Some deployments and tests hold the JWT secret as a plain string, so both types sign and verify."""
-        with patch.object(module.settings, "jwt_secret_key", secret):
+    def test_key_comes_from_the_encryption_secret_in_either_type(self, secret):
+        """Some deployments and tests hold the secret as a plain string, so both types sign and verify."""
+        with patch.object(module.settings, "auth_encryption_secret", secret):
             token = sign_request_state("agent-1", WAIT, CALLER)
             assert verify_request_state(token, "agent-1", CALLER)["task_id"] == "t1"
 
     def test_a_different_secret_gives_a_different_key(self):
-        with patch.object(module.settings, "jwt_secret_key", "first-secret-for-the-signing-key-test"):  # pragma: allowlist secret
+        with patch.object(module.settings, "auth_encryption_secret", "first-secret-for-the-signing-key-test"):  # pragma: allowlist secret
             token = sign_request_state("agent-1", WAIT, CALLER)
-        with patch.object(module.settings, "jwt_secret_key", "second-secret-for-the-signing-key-test"):  # pragma: allowlist secret
+        with patch.object(module.settings, "auth_encryption_secret", "second-secret-for-the-signing-key-test"):  # pragma: allowlist secret
             with pytest.raises(A2ARequestStateError, match="not valid"):
                 verify_request_state(token, "agent-1", CALLER)
+
+    def test_the_jwt_secret_does_not_sign_the_state(self):
+        """The state key does not depend on the JWT secret, whose default can stay unset with RS256."""
+        token = sign_request_state("agent-1", WAIT, CALLER)
+        with patch.object(module.settings, "jwt_secret_key", "another-jwt-secret-that-changes-nothing"):  # pragma: allowlist secret
+            assert verify_request_state(token, "agent-1", CALLER)["task_id"] == "t1"
+
+    def test_a_missing_secret_is_a_server_error_and_not_a_client_error(self):
+        token = sign_request_state("agent-1", WAIT, CALLER)
+        with patch.object(module, "_signing_key", side_effect=RuntimeError("no secret")):
+            with pytest.raises(RuntimeError):
+                verify_request_state(token, "agent-1", CALLER)
+
+
+class TestRequestStateAvailable:
+    def test_a_caller_with_an_email_gets_a_state_when_the_secret_is_set(self):
+        with patch.object(module.settings, "auth_encryption_secret", SecretStr("a-real-secret-value-for-the-tests-0000")):  # pragma: allowlist secret
+            assert request_state_available(CALLER) is True
+
+    @pytest.mark.parametrize("caller", [None, ""])
+    def test_a_caller_without_an_email_gets_no_state(self, caller):
+        with patch.object(module.settings, "auth_encryption_secret", SecretStr("a-real-secret-value-for-the-tests-0000")):  # pragma: allowlist secret
+            assert request_state_available(caller) is False
+
+    def test_the_placeholder_secret_gets_no_state(self):
+        with patch.object(module.settings, "auth_encryption_secret", SecretStr("__REPLACE_ME__run_init-secrets_before_starting")):  # pragma: allowlist secret
+            assert request_state_available(CALLER) is False
 
 
 class TestBuildInputRequired:
@@ -178,52 +214,31 @@ class TestFollowUpParameters:
         assert "contextId" not in follow_up_parameters({"task_id": "t1", "context_id": None}, "x")["message"]
 
 
-class TestRecordTaskState:
-    def _record(self, response, existing=None, owner="creator@example.com"):
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = existing
-        with patch.object(module, "fresh_db_session") as session:
-            session.return_value.__enter__.return_value = db
-            record_task_state("agent-1", response, owner_email=owner)
-        return db
+class TestFollowUpFromRetry:
+    def test_a_valid_retry_returns_the_parameters_and_the_verified_state(self):
+        token = sign_request_state("agent-1", WAIT, CALLER)
 
-    def test_new_row_holds_only_the_state_and_the_context(self):
-        db = self._record(_task("input-required", history=[{"parts": [{"text": "secret"}]}], artifacts=[{"parts": [{"text": "secret"}]}]))
+        parameters, state = follow_up_from_retry(token, "agent-1", CALLER, "Paris")
 
-        row = db.add.call_args.args[0]
-        assert (row.a2a_agent_id, row.task_id, row.state, row.context_id, row.owner_email) == ("agent-1", "t1", "input-required", "ctx-1", "creator@example.com")
-        assert row.latest_message is None and row.payload is None and row.last_error is None
-        db.commit.assert_called_once()
+        assert parameters["message"]["taskId"] == "t1" and parameters["message"]["parts"] == [{"text": "Paris"}]
+        assert state["task_id"] == "t1"
 
-    def test_existing_row_gets_the_new_state_and_keeps_what_it_has(self):
-        existing = SimpleNamespace(state="input-required", context_id="ctx-1", latest_message={"kept": True}, payload={"kept": True}, completed_at=None, owner_email="creator@example.com")
+    @pytest.mark.parametrize("reply", [None, "", "   "])
+    def test_a_retry_without_a_reply_is_refused(self, reply):
+        token = sign_request_state("agent-1", WAIT, CALLER)
+        with pytest.raises(A2ARequestStateError, match="reply is required"):
+            follow_up_from_retry(token, "agent-1", CALLER, reply)
 
-        db = self._record(_task("completed"), existing)
+    def test_a_state_for_another_caller_is_refused(self):
+        token = sign_request_state("agent-1", WAIT, CALLER)
+        with pytest.raises(A2ARequestStateError, match="not issued to this caller"):
+            follow_up_from_retry(token, "agent-1", "other@example.com", "Paris")
 
-        db.add.assert_not_called()
-        assert existing.state == "completed" and existing.completed_at is not None
-        assert existing.latest_message == {"kept": True} and existing.payload == {"kept": True}
 
-    def test_a_waiting_state_does_not_stamp_a_completion_time(self):
-        existing = SimpleNamespace(state="working", context_id=None, completed_at=None, owner_email="creator@example.com")
+class TestWrappedTask:
+    def test_an_a2a_1_result_that_wraps_the_task_is_found(self):
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "t1", "contextId": "ctx-1", "status": {"state": "TASK_STATE_INPUT_REQUIRED", "message": {"parts": [{"text": "Which city?"}]}}}}}
 
-        self._record(_task("input-required"), existing)
+        wait = find_task_wait(reply)
 
-        assert existing.state == "input-required" and existing.context_id == "ctx-1" and existing.completed_at is None
-
-    @pytest.mark.parametrize("row_owner, caller", [("someone-else@example.com", "creator@example.com"), (None, "creator@example.com"), ("creator@example.com", None)], ids=["another-creator", "no-creator", "no-caller"])
-    def test_a_row_the_caller_did_not_create_stays_unchanged(self, row_owner, caller):
-        existing = SimpleNamespace(state="working", context_id="ctx-0", completed_at=None, owner_email=row_owner)
-
-        db = self._record(_task("completed"), existing, owner=caller)
-
-        assert existing.state == "working" and existing.context_id == "ctx-0" and existing.completed_at is None and existing.owner_email == row_owner
-        db.commit.assert_not_called()
-
-    @pytest.mark.parametrize("response", [{"response": "plain"}, None, {"result": {"status": {"state": "working"}}}, {"result": {"id": "t1"}}])
-    def test_reply_without_a_task_saves_nothing(self, response):
-        self._record(response).commit.assert_not_called()
-
-    def test_a_failure_to_save_does_not_fail_the_call(self):
-        with patch.object(module, "fresh_db_session", side_effect=RuntimeError("db down")):
-            record_task_state("agent-1", _task("working"))
+        assert (wait.task_id, wait.state, wait.context_id, wait.message) == ("t1", "input-required", "ctx-1", "Which city?")

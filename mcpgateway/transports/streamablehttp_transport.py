@@ -1870,7 +1870,7 @@ def _undeclared_input_capability(result: types.InputRequiredResult, declared: Op
         question is covered.
     """
     elicitation = declared.elicitation if declared is not None else None
-    form_ok = elicitation is not None and (elicitation.form is not None or elicitation.url is None)
+    form_ok = _declares_form_elicitation(declared)
     url_ok = elicitation is not None and elicitation.url is not None
     for request in (result.input_requests or {}).values():
         if isinstance(request, types.ElicitRequest):

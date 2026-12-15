@@ -4634,6 +4634,108 @@ class TestUpsertTaskOwner:
         assert (row.owner_email, real_task_db.query(A2ATask).count()) == ("first@test.com", 1)
 
 
+class TestRecordToolTaskState:
+    """The tool path saves the state of a task through upsert_task, so it follows the same owner rules as the agent routes (#7785)."""
+
+    @pytest.fixture
+    def service(self):
+        return A2AAgentService()
+
+    @staticmethod
+    def _reply(task_id="task-1", state="input-required", **extra):
+        return {"jsonrpc": "2.0", "id": 1, "result": {"id": task_id, "contextId": "ctx-1", "status": {"state": state, "message": {"parts": [{"text": "secret question"}]}}, **extra}}
+
+    async def _record(self, service, db, reply, parameters=None, owner="creator@test.com", manager=False):
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=manager)):
+            return await service.record_tool_task_state(db, "agent-1", reply, {"query": "hi"} if parameters is None else parameters, owner_email=owner, token_teams=[])
+
+    @pytest.mark.asyncio
+    async def test_a_new_task_is_saved_with_the_caller_as_owner_and_only_the_state_and_the_context(self, service, real_task_db):
+        owned = await self._record(service, real_task_db, self._reply(history=[{"parts": [{"text": "secret"}]}], artifacts=[{"parts": [{"text": "secret"}]}]))
+
+        row = real_task_db.query(A2ATask).one()
+        assert owned is True
+        assert (row.task_id, row.state, row.context_id, row.owner_email) == ("task-1", "input-required", "ctx-1", "creator@test.com")
+        assert row.latest_message is None and row.payload is None and row.last_error is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "parameters",
+        [{"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}}, {"message": {"taskId": "task-1", "parts": []}}, {"taskId": "task-1"}],
+        ids=["tasks-get", "message-with-task-id", "task-id-beside-message"],
+    )
+    async def test_a_request_that_names_a_task_never_creates_the_row_and_the_caller_does_not_own_it(self, service, real_task_db, parameters):
+        owned = await self._record(service, real_task_db, self._reply(), parameters)
+
+        assert owned is False
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_another_caller_created_stays_unchanged_and_the_caller_does_not_own_it(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="working", context_id="ctx-0", owner_email="someone-else@test.com")
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"))
+
+        real_task_db.refresh(row)
+        assert owned is False
+        assert (row.state, row.context_id, row.owner_email, row.completed_at) == ("working", "ctx-0", "someone-else@test.com", None)
+
+    @pytest.mark.asyncio
+    async def test_a_manager_who_continues_the_task_of_another_caller_owns_the_update_and_the_creator_stays(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="input-required", owner_email="creator@test.com")
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"), owner="manager@test.com", manager=True)
+
+        real_task_db.refresh(row)
+        assert owned is True
+        assert (row.state, row.owner_email, row.completed_at is not None) == ("completed", "creator@test.com", True)
+
+    @pytest.mark.asyncio
+    async def test_the_creator_updates_their_own_row_and_a_terminal_state_stamps_the_completion_time(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="input-required", context_id="ctx-1", owner_email="creator@test.com", latest_message={"kept": True}, payload={"kept": True})
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"))
+
+        real_task_db.refresh(row)
+        assert owned is True
+        assert row.state == "completed" and row.completed_at is not None
+        assert row.latest_message == {"kept": True} and row.payload == {"kept": True}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply", [None, "text", {"response": "plain"}, {"error": {"code": -1, "message": "x"}}, {"result": {"id": "t1"}}, {"result": {"status": {"state": "working"}}}])
+    async def test_a_reply_without_a_task_saves_nothing(self, service, real_task_db, reply):
+        assert await self._record(service, real_task_db, reply) is False
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_wrapped_a2a_1_task_is_saved(self, service, real_task_db):
+        reply = {"result": {"task": {"id": "task-9", "contextId": "ctx-9", "status": {"state": "TASK_STATE_AUTH_REQUIRED"}}}}
+
+        assert await self._record(service, real_task_db, reply) is True
+        assert real_task_db.query(A2ATask).one().task_id == "task-9"
+
+    @pytest.mark.asyncio
+    async def test_a_failure_to_save_does_not_fail_the_call_and_the_caller_does_not_own_the_task(self, service, real_task_db):
+        with patch.object(service, "upsert_task", AsyncMock(side_effect=RuntimeError("db down"))):
+            assert await service.record_tool_task_state(real_task_db, "agent-1", self._reply(), {"query": "hi"}, owner_email="creator@test.com", token_teams=[]) is False
+
+    @pytest.mark.parametrize(
+        "stored, accepts", [(None, True), ("input-required", True), ("TASK_STATE_AUTH_REQUIRED", True), ("working", False), ("completed", False), ("canceled", False), ("TASK_STATE_FAILED", False)]
+    )
+    def test_a_stored_task_takes_a_reply_only_while_it_waits(self, real_task_db, stored, accepts):
+        if stored is not None:
+            real_task_db.add(A2ATask(a2a_agent_id="agent-1", task_id="task-1", state=stored))
+            real_task_db.commit()
+
+        assert A2AAgentService.task_accepts_reply(real_task_db, "agent-1", "task-1") is accepts
+
+
 class TestTaskOwnerFilters:
     """The owner filter limits what a caller who only created tasks reads, cancels, continues and lists (#7790)."""
 

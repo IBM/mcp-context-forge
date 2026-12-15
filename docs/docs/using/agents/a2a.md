@@ -122,7 +122,7 @@ curl -X POST "http://localhost:4444/a2a/hello_world_agent/invoke" \
 
 **Via the test endpoint:**
 
-`POST /v1/a2a/{agent_id}/test` sends a test message and needs no payload. It requires `a2a.invoke`. The optional body field `query` sets the message.
+`POST /v1/a2a/{agent_id}/test` sends a test message and needs no payload. It requires `a2a.invoke`. The optional body field `query` sets the message. To continue a task that waits for input, send `requestState` and `reply` (see Tasks That Wait for Input Through MCP).
 
 ```bash
 curl -X POST "http://localhost:4444/v1/a2a/$AGENT_ID/test" \
@@ -131,14 +131,14 @@ curl -X POST "http://localhost:4444/v1/a2a/$AGENT_ID/test" \
   -d '{"query": "hello"}'
 ```
 
-Success returns 200 with `success`, `result`, `agent_name`, and `test_timestamp`. Failure returns an error status with a `detail` object holding `success`, `error`, `error_type`, and `agent_id`. Request body validation failures (an extra field, a `query` over 4096 characters, a non-JSON body) return the default FastAPI 422, where `detail` is a list of validation errors.
+Success returns 200 with `success`, `result`, `agent_name`, and `test_timestamp`. A task that waits for input adds `inputRequired`. Failure returns an error status with a `detail` object holding `success`, `error`, `error_type`, and `agent_id`. Request body validation failures (an extra field, a `query` over 4096 characters, a non-JSON body) return the default FastAPI 422, where `detail` is a list of validation errors.
 
 | Status | `error_type` | `error` | Cause |
 |--------|--------------|---------|-------|
 | 404 | `not_found` | `A2A agent not found` | Agent missing or not visible to the caller |
 | 502 | `agent_disabled` | `A2A agent is disabled` | Agent is disabled |
 | 502 | `agent_error` | `A2A agent invocation failed` | Agent unreachable or returned an error |
-| 422 | `validation_error` | Validation message | Invalid test parameters |
+| 422 | `validation_error` | Validation message | Invalid test parameters, a `requestState` that is not valid for this caller or agent or has expired, a task that no longer waits, or a `reply` without `requestState` |
 | 500 | `internal_error` | Sanitized message | Unexpected error |
 
 The 404 response is identical for a missing agent and an agent the caller cannot see. The 502 response never carries upstream error text; the gateway logs it. The `result` field relays the agent response unchanged. The gateway forwards the same passthrough headers as a normal invocation, and a test call counts in the agent metrics.
@@ -663,7 +663,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 - Each task records the caller whose call created it. The agent owner, a team owner for team agents, and a platform admin read every task on the agent. Any other caller who can see the agent reads, cancels, and sends follow-up messages to only the tasks they created, and the list route returns only those tasks. A caller who cannot see the agent, or who asks for another caller's task, receives `404`. A task stored before ContextForge recorded the creator has no creator, so only the agent owner, a team owner, and a platform admin read or update it.
 - The push notification config routes stay limited to the agent owner, a team owner for team agents, and a platform admin. Config rows store no creator, so a caller who only created the task receives `404` on them.
 - When an agent reply names a task that another caller created, or a task with no creator, and the caller does not manage the agent, the call fails and the stored task does not change. The status code is `400` on `POST /a2a/{agent_name}/invoke`, `POST /a2a/invoke` and the follow-up message route, `400` with JSON-RPC error `-32603` on `POST /a2a/{agent_name}/jsonrpc`, and `502` with error type `agent_error` on `POST /v1/a2a/{agent_id}/test`. The remote agent has already run when the gateway refuses, and the call counts as a failure in the agent metrics.
-- Task isolation applies to the `/v1/a2a/{agent_id}/tasks` routes. A caller with `a2a.invoke` who can see the agent can also send raw JSON-RPC `tasks/get`, `tasks/cancel` or `message/send` calls with any `taskId` through `/a2a/invoke` or `/a2a/{agent_name}/invoke`. The remote agent decides whose task it is, and the remote task can change. ContextForge creates a task row only for a send with no task ID. A read, a cancel, or a send that names a task never creates a row, and ContextForge never stores another caller's changes to a row it holds.
+- Task isolation applies to the `/v1/a2a/{agent_id}/tasks` routes. A caller with `a2a.invoke` who can see the agent can also send raw JSON-RPC `tasks/get`, `tasks/cancel` or `message/send` calls with any `taskId` through `/a2a/invoke` or `/a2a/{agent_name}/invoke`. The remote agent decides whose task it is, and the remote task can change. ContextForge creates a task row only for a send with no task ID. A read, a cancel, or a send that names a task never creates a row, and ContextForge never stores another caller's changes to a row it holds. A tool call to an A2A agent follows the same rule, and it saves the task state only (see Tasks That Wait for Input Through MCP).
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
 - The list response includes `stateCounts`: the number of the agent's tasks in each state across all pages. A caller who does not manage the agent gets the counts of only the tasks they created. The counts ignore `pageSize`, `pageToken` and the `state` filter. Keys are the stored state values, so a task saved as `TASK_STATE_INPUT_REQUIRED` appears under that key. A state without tasks has no key. The gateway reads the counts in a separate query from the page, so the counts can differ from the page if a task changes between the two reads.
@@ -700,16 +700,19 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 An agent can answer a tool call with a task in the `input-required` or `auth-required` state. A client that speaks MCP `2026-07-28` and declares form elicitation receives an `input_required` result instead of the agent reply:
 
 - `inputRequests.reply` is a form question. Its `message` holds the text of the agent message. The answer goes in the `reply` field.
-- `requestState` is an opaque string. The gateway signs it for the agent, the task and the caller, and it expires after 15 minutes. Send it back unchanged.
+- `requestState` is an opaque string. The gateway signs it with `AUTH_ENCRYPTION_SECRET` for the agent, the task and the caller, and it expires after 15 minutes. Send it back unchanged.
 
 To continue the task, repeat the `tools/call` with `inputResponses.reply` (`{"action": "accept", "content": {"reply": "..."}}`) and the `requestState`. The agent receives the reply as a message in the open task. A task that completes returns the agent reply as an ordinary tool result. A task that waits again returns a new `input_required` result.
 
 - The caller needs the permission to call the tool. The caller does not need to own the agent.
-- The gateway refuses a `requestState` from another caller, for another agent, expired or changed. The call never reaches the agent.
-- The gateway saves a task row with the task ID, the state and the context ID. It never saves the agent message or the caller reply, because a reply can carry a credential.
+- The gateway refuses a `requestState` from another caller, for another agent, expired or changed. The call never reaches the agent. A `requestState` for a task that is no longer in the `input-required` or `auth-required` state in the gateway is refused too, so a state cannot be replayed after the task finishes or is canceled.
+- The gateway issues a `requestState` only for a task it holds for the caller. A caller without an email address, such as an unauthenticated caller when `MCP_REQUIRE_AUTH` is `false`, receives the ordinary result. A deployment that keeps the placeholder value of `AUTH_ENCRYPTION_SECRET` also receives the ordinary result.
+- A tool call saves a task row for every reply that holds a task, in any state, with or without the opt-in. The row holds the task ID, the state, the context ID and the email address of the caller who created it. A terminal state also sets `completed_at`. The email address decides who can read, cancel or continue the task on `/v1/a2a/{agent_id}/tasks`. The gateway never saves the agent message, the history, the artifacts or the caller reply from a tool call, because a reply can carry a credential. No process deletes these rows yet.
+- A tool call that names a task the gateway does not hold never creates a row, and the caller receives no `requestState` for that task.
+- The retry runs after the `tool_pre_invoke` hooks, which see only the original arguments. The `reply` text and the question in the `input_required` result do not pass the `tool_pre_invoke` or `tool_post_invoke` hooks. A plugin that screens caller text, such as a DLP or a moderation plugin, does not see them.
 - A caller on an earlier protocol version, or a caller that did not declare form elicitation, receives the agent reply as an ordinary result. The task stays open on the agent.
-- `POST /v1/a2a/{agent_id}/test` returns the same result as `inputRequired` in its response. To continue, send `requestState` and `reply` in the request body.
-- Form elicitation is for information that is not secret. For an `auth-required` task, answer in a way the agent supports and avoid sending a password or a token through the form.
+- `POST /v1/a2a/{agent_id}/test` returns the same result as `inputRequired` in its response. To continue, send `requestState` and `reply` in the request body. A `reply` without `requestState` returns `422`. The test route saves the agent reply in the task row as the other agent routes do, so a reply that the agent echoes stays in the task. Only the Admin UI route `POST /admin/a2a/{agent_id}/test` returns `inputRequired` but cannot send `requestState` or `reply`.
+- Form elicitation is for information that is not secret. For an `auth-required` task, sign in in the way the agent message describes, outside the form. Then send a short reply such as `done` to resume the task. Do not send a password or a token through the form.
 - Cancel changes the task state in the gateway only. It sends nothing to the agent, so the task stays open on the agent.
 
 ## Lifecycle Management

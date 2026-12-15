@@ -15,6 +15,7 @@ It handles:
 
 # Standard
 import asyncio
+import importlib
 import base64
 import binascii
 from collections import OrderedDict
@@ -90,7 +91,7 @@ from mcpgateway.schemas import (
     TopPerformer,
 )
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_parameters, record_task_state, reply_text, verify_request_state
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_from_retry, reply_text, request_state_available
 from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
 from mcpgateway.services.a2a_reachability import observation_for, record_a2a_reachability
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
@@ -1411,6 +1412,18 @@ def _build_retry_policy_config(raw_cfg: Optional[Dict[str, Any]], tool_name: str
     effective_cfg["max_retries"] = min(effective_cfg["max_retries"], settings.max_tool_retries)
 
     return effective_cfg
+
+
+def _a2a_agent_service_class() -> Any:
+    """Return the ``A2AAgentService`` class, imported when first needed because that module imports this one."""
+    return importlib.import_module("mcpgateway.services.a2a_service").A2AAgentService
+
+
+class ToolRetryRejected(ToolInvocationError):
+    """A retry whose ``requestState`` or reply the gateway refuses before the agent runs.
+
+    This is a client error. The call skips the post-invoke hooks and the plugin retry handling.
+    """
 
 
 class ToolInputRequired(Exception):
@@ -7596,13 +7609,12 @@ class ToolService(BaseService):
                     if request_state:
                         # The retry of a task that waited for the caller: the signed state fixes the task, the agent and the caller.
                         try:
-                            waiting_task = verify_request_state(request_state, a2a_agent_id_value, user_email)
+                            a2a_parameters, verified_state = follow_up_from_retry(request_state, a2a_agent_id_value, user_email, reply_text(input_responses))
+                            with fresh_db_session() as state_db:
+                                if not _a2a_agent_service_class().task_accepts_reply(state_db, a2a_agent_id_value, verified_state["task_id"]):
+                                    raise A2ARequestStateError("The task no longer waits for a reply")
                         except A2ARequestStateError as state_error:
-                            raise ToolInvocationError(str(state_error)) from state_error
-                        task_reply = reply_text(input_responses)
-                        if task_reply is None:
-                            raise ToolInvocationError("The retry needs the reply to the agent question")
-                        a2a_parameters = follow_up_parameters(waiting_task, task_reply)
+                            raise ToolRetryRejected(str(state_error)) from state_error
 
                     prepared = prepare_a2a_invocation(
                         agent_type=a2a_agent_type,
@@ -7703,10 +7715,13 @@ class ToolService(BaseService):
                             success = not is_error
                             if not is_error:
                                 # The task row holds the state only. The agent message and the caller reply stay out of it, because a reply can carry a credential.
-                                record_task_state(a2a_agent_id_value, response_data, owner_email=user_email)
-                                waiting_task_wait = find_task_wait(response_data)
-                                if waiting_task_wait is not None and allow_input_required and client_can_elicit:
-                                    raise ToolInputRequired(build_input_required(a2a_agent_id_value, waiting_task_wait, user_email))
+                                with fresh_db_session() as task_db:
+                                    owns_task = await _a2a_agent_service_class()().record_tool_task_state(
+                                        task_db, a2a_agent_id_value, response_data, a2a_parameters, owner_email=user_email, token_teams=token_teams
+                                    )
+                                task_wait = find_task_wait(response_data)
+                                if task_wait is not None and owns_task and user_email and allow_input_required and client_can_elicit and request_state_available(user_email):
+                                    raise ToolInputRequired(build_input_required(a2a_agent_id_value, task_wait, user_email))
                         else:
                             error_message = f"HTTP {status_code}: {response_text}"
                             content = [TextContent(type="text", text=f"A2A agent error: {error_message}")]
@@ -7885,6 +7900,9 @@ class ToolService(BaseService):
                 raise
             except ToolInputRequired:
                 # 2026 MRTR control flow, not a failure - let the transport handle it.
+                raise
+            except ToolRetryRejected:
+                # The agent never ran: a client error that no plugin retry can fix.
                 raise
             except BaseException as e:
                 # Extract root cause from ExceptionGroup (Python 3.11+)
