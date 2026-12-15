@@ -240,11 +240,12 @@ class TestTerminalStatesAcrossVersions:
         assert task.state == state
         db.commit.assert_not_called()
 
-    def test_upsert_marks_v1_terminal_state_completed(self):
+    @pytest.mark.asyncio
+    async def test_upsert_marks_v1_terminal_state_completed(self):
         """A 1.0 terminal state sets completed_at."""
         svc = A2AAgentService()
-        task = MagicMock(task_id="t1", context_id=None, latest_message=None, last_error=None, payload=None, completed_at=None)
+        task = MagicMock(task_id="t1", context_id=None, latest_message=None, last_error=None, payload=None, completed_at=None, owner_email="caller@test.com")
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = task
-        svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED")
+        await svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED", owner_email="caller@test.com")
         assert task.completed_at is not None
