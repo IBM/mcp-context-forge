@@ -5743,33 +5743,43 @@ class A2AAgentService(BaseService):
         db.commit()
         return count
 
-    def list_task_events_page(self, db: Session, agent_id: str, task_id: str, *, after_sequence: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
-        """Return the events of one task of one agent in ``sequence`` order, in the v1 wire format.
+    def list_task_events_page(
+        self,
+        db: Session,
+        agent_id: str,
+        task_id: str,
+        *,
+        after: Optional[Tuple[int, str]] = None,
+        limit: int = 100,
+    ) -> List[Tuple[Dict[str, Any], int, str]]:
+        """Return the events of one task of one agent in ``(sequence, id)`` order, in the v1 wire format.
 
-        Two agents can use the same ``task_id``, so the query filters on the agent as well.
+        Two agents can use the same ``task_id``, so the query filters on the agent as well. An event row
+        with no ``a2a_agent_id`` belongs to no agent and never appears here, although ``replay_events`` returns it.
+        Two writers can store the same ``sequence``, so the row ID breaks ties and a page boundary between
+        two such rows loses neither row.
         The caller checks that the caller may see the task before it calls this method.
 
         Args:
             db: Database session.
             agent_id: ID of the agent that owns the task.
             task_id: Agent-side task ID.
-            after_sequence: Return only events with a sequence greater than this value.
+            after: ``(sequence, row id)`` of the last event of the previous page.
             limit: Maximum number of events to return.
 
         Returns:
-            One dict per event with ``eventId``, ``sequence``, ``eventType``, ``payload`` and ``createdAt``.
+            Tuples of ``(wire dict, sequence, row id)``. The wire dict holds ``eventId``, ``sequence``,
+            ``eventType``, ``payload`` and ``createdAt``. The ``payload`` is returned as stored.
         """
         # First-Party
         from mcpgateway.db import A2ATaskEvent  # pylint: disable=import-outside-toplevel
 
-        events = (
-            db.query(A2ATaskEvent)
-            .filter(A2ATaskEvent.a2a_agent_id == agent_id, A2ATaskEvent.task_id == task_id, A2ATaskEvent.sequence > after_sequence)
-            .order_by(A2ATaskEvent.sequence)
-            .limit(limit)
-            .all()
-        )
-        return [{"eventId": e.event_id, "sequence": e.sequence, "eventType": e.event_type, "payload": e.payload, "createdAt": e.created_at} for e in events]
+        query = db.query(A2ATaskEvent).filter(A2ATaskEvent.a2a_agent_id == agent_id, A2ATaskEvent.task_id == task_id)
+        if after is not None:
+            after_sequence, after_id = after
+            query = query.filter(or_(A2ATaskEvent.sequence > after_sequence, and_(A2ATaskEvent.sequence == after_sequence, A2ATaskEvent.id > after_id)))
+        events = query.order_by(A2ATaskEvent.sequence, A2ATaskEvent.id).limit(limit).all()
+        return [({"eventId": e.event_id, "sequence": e.sequence, "eventType": e.event_type, "payload": e.payload, "createdAt": e.created_at}, e.sequence, e.id) for e in events]
 
     def replay_events(self, db: Session, task_id: str, after_sequence: int, limit: int = 1000) -> List[Dict[str, Any]]:
         """Return events for task_id with sequence > after_sequence.

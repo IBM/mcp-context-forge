@@ -510,11 +510,15 @@ class TestEventPageToken:
     """Event pageToken round trip and validation."""
 
     def test_round_trip(self):
-        """An encoded sequence decodes to itself, and no token starts at 0."""
-        assert _decode_a2a_event_page_token(_encode_a2a_event_page_token(42)) == 42
-        assert _decode_a2a_event_page_token(None) == 0
+        """An encoded cursor decodes to itself, and no token starts at the first event."""
+        assert _decode_a2a_event_page_token(_encode_a2a_event_page_token(42, "row-1")) == (42, "row-1")
+        assert _decode_a2a_event_page_token(None) is None
 
-    @pytest.mark.parametrize("payload", [{"s": -1}, {"s": "3"}, {"s": True}, {"s": 2**63}, {"x": 1}, [1]], ids=["negative", "string", "bool", "overflow", "missing", "list"])
+    @pytest.mark.parametrize(
+        "payload",
+        [{"s": -1, "i": "x"}, {"s": "3", "i": "x"}, {"s": True, "i": "x"}, {"s": 2**63, "i": "x"}, {"s": 1}, {"s": 1, "i": 7}, {"s": 1, "i": ""}, {"s": 1, "i": "x" * 37}, {"x": 1}, [1]],
+        ids=["negative", "string", "bool", "overflow", "no-id", "int-id", "empty-id", "long-id", "missing", "list"],
+    )
     def test_malformed_token_is_400(self, payload):
         """A token outside the cursor shape is rejected."""
         with pytest.raises(HTTPException) as excinfo:
@@ -564,8 +568,33 @@ class TestTaskEvents:
         first = c.get(EVENTS, params={"pageSize": 5}, headers=HEADERS).json()
         events_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id="e6", sequence=6, event_type="task_continued", payload=None, created_at=datetime(2026, 1, 2, tzinfo=timezone.utc)))
         events_db.commit()
-        later = c.get(EVENTS, params={"pageToken": _encode_a2a_event_page_token(first["events"][-1]["sequence"])}, headers=HEADERS).json()
+        last = events_db.query(A2ATaskEvent).filter(A2ATaskEvent.task_id == "t0", A2ATaskEvent.a2a_agent_id == "agent-1", A2ATaskEvent.sequence == 5).one()
+        later = c.get(EVENTS, params={"pageToken": _encode_a2a_event_page_token(first["events"][-1]["sequence"], last.id)}, headers=HEADERS).json()
         assert [e["sequence"] for e in later["events"]] == [6]
+
+    def test_events_with_the_same_sequence_are_each_returned_once(self, events_db):
+        """Two writers can store the same sequence. A page that ends between them loses neither event."""
+        base = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        for event_id in ("dup-a", "dup-b", "dup-c"):
+            events_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id=event_id, sequence=9, event_type="task_continued", payload=None, created_at=base))
+        events_db.commit()
+        c = _as(OWNER, ["team-1"])
+        seen, token = [], None
+        for _ in range(10):
+            body = c.get(EVENTS, params={"pageSize": 1, **({"pageToken": token} if token else {})}, headers=HEADERS).json()
+            seen += [e["eventId"] for e in body["events"]]
+            token = body["nextPageToken"]
+            if not token:
+                break
+        assert sorted(seen) == ["dup-a", "dup-b", "dup-c", "e1", "e2", "e3", "e4", "e5"]
+        assert len(seen) == len(set(seen))
+
+    def test_an_event_stored_with_no_agent_id_is_not_returned(self, events_db):
+        """The route reads only the events of the agent in the path, so an event with no agent ID stays out."""
+        events_db.add(A2ATaskEvent(a2a_agent_id=None, task_id="t0", event_id="orphan", sequence=7, event_type="task_continued", payload=None, created_at=datetime(2026, 1, 3, tzinfo=timezone.utc)))
+        events_db.commit()
+        body = _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": 50}, headers=HEADERS).json()
+        assert "orphan" not in {e["eventId"] for e in body["events"]}
 
     def test_events_of_another_agent_with_the_same_task_id_are_not_returned(self):
         """Two agents can share a task_id. The route returns only the events of the agent in the path."""
