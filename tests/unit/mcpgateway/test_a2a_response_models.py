@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 # Third-Party
 from fastapi import status
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 import pytest
 
 # First-Party
@@ -233,4 +234,38 @@ def test_test_route_models_carry_the_input_required_fields():
 
     response = A2ATestResponse.model_validate({"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0, "inputRequired": {"resultType": "input_required"}})
     assert response.model_dump(by_alias=True)["inputRequired"] == {"resultType": "input_required"}
-    assert A2ATestResponse(success=True, result={}, agent_name="a", test_timestamp=1.0).model_dump(by_alias=True, exclude_none=True).get("inputRequired") is None
+    assert "inputRequired" not in A2ATestResponse(success=True, result={}, agent_name="a", test_timestamp=1.0).model_dump(by_alias=True, exclude_unset=True)
+    assert A2ATestRequest(request_state="sealed", reply="Paris").request_state == "sealed"
+    with pytest.raises(ValidationError):
+        A2ATestRequest.model_validate({"requestState": "sealed", "reply": "Paris", "unknown": 1})
+
+
+@pytest.mark.parametrize("body", [{"reply": "Paris"}, {"requestState": "", "reply": "Paris"}])
+def test_test_route_request_rejects_a_reply_without_a_request_state(body):
+    # First-Party
+    from mcpgateway.schemas import A2ATestRequest
+
+    with pytest.raises(ValidationError, match="requestState is required with reply"):
+        A2ATestRequest.model_validate(body)
+
+
+def test_test_route_request_limits_the_request_state_to_4096_characters():
+    # First-Party
+    from mcpgateway.schemas import A2ATestRequest
+
+    assert A2ATestRequest.model_validate({"requestState": "x" * 4096, "reply": "Paris"}).request_state == "x" * 4096
+    with pytest.raises(ValidationError):
+        A2ATestRequest.model_validate({"requestState": "x" * 4097, "reply": "Paris"})
+
+
+def test_a_state_for_a_very_long_task_id_is_refused_by_the_request_size_limit():
+    """The agent chooses the task ID, so a long ID can push the signed state past the 4096-character limit. The route returns 422 and not a silent cut."""
+    # First-Party
+    from mcpgateway.schemas import A2ATestRequest
+    from mcpgateway.services.a2a_input_required import sign_request_state, TaskWait
+
+    state = sign_request_state("agent-1", TaskWait("t" * 3500, "input-required", None, ""), "u@example.com")
+
+    assert len(state) > 4096
+    with pytest.raises(ValidationError):
+        A2ATestRequest.model_validate({"requestState": state, "reply": "Paris"})
