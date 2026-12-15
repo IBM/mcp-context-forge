@@ -3358,7 +3358,12 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     a2a_task_cleanup_interval_hours: int = Field(default=6, ge=1, le=168, description="Hours between A2A task and event cleanup passes, run on the primary worker (default: 6)")
 
-    a2a_task_cleanup_batch_size: int = Field(default=1000, ge=10, le=100000, description="Maximum A2A task rows (task pass) or event rows (event pass) to delete in one transaction. The task pass deletes the events of expired tasks in their own batches first (default: 1000)")
+    a2a_task_cleanup_batch_size: int = Field(
+        default=1000,
+        ge=10,
+        le=100000,
+        description="Maximum A2A task rows (task pass) or event rows (event pass) to delete in one transaction. The task pass deletes the events of expired tasks in their own batches first (default: 1000)",
+    )
 
     # Redis Parser Configuration (ADR-026)
     # hiredis C parser provides up to 83x faster response parsing for large responses
