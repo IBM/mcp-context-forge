@@ -100,6 +100,11 @@ def _delete_events_of_expired_tasks(cutoff: datetime, limit: int) -> Delete:
     """
 
     def expired_task() -> ColumnElement[bool]:
+        """Return the condition that the task of the event is terminal and finished before the cutoff.
+
+        Returns:
+            The correlated EXISTS condition.
+        """
         return exists().where(A2ATask.a2a_agent_id == A2ATaskEvent.a2a_agent_id, A2ATask.task_id == A2ATaskEvent.task_id, _expired_task(cutoff))
 
     batch = select(A2ATaskEvent.id).where(expired_task()).order_by(A2ATaskEvent.id).limit(limit)
@@ -133,6 +138,11 @@ def _delete_old_events_of_finished_tasks(cutoff: datetime, limit: int) -> Delete
     """
 
     def live_task() -> ColumnElement[bool]:
+        """Return the condition that the task of the event is not terminal.
+
+        Returns:
+            The correlated EXISTS condition.
+        """
         return exists().where(A2ATask.a2a_agent_id == A2ATaskEvent.a2a_agent_id, A2ATask.task_id == A2ATaskEvent.task_id, ~_is_terminal_task())
 
     batch = select(A2ATaskEvent.id).where(A2ATaskEvent.created_at < cutoff, ~live_task()).order_by(A2ATaskEvent.id).limit(limit)
