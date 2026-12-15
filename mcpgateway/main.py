@@ -6106,9 +6106,9 @@ async def list_a2a_task_events(
         HTTPException: 404 if the task does not exist or is not visible, 400 for a malformed ``pageToken``.
     """
     service = _require_a2a_service()
-    user_email, token_teams = await _require_manageable_a2a_agent(service, db, request, user, agent_id)
+    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
     after_sequence = _decode_a2a_event_page_token(page_token)
-    task = await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams)
+    task = await service.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     rows = service.list_task_events_page(db, agent_id, task_id, after_sequence=after_sequence, limit=page_size + 1)

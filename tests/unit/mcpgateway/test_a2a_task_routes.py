@@ -498,9 +498,10 @@ def events_db(real_db):
                 a2a_agent_id="agent-1", task_id="t0", event_id=f"e{sequence}", sequence=sequence, event_type="task_continued", payload={"n": sequence}, created_at=base + timedelta(seconds=sequence)
             )
         )
-    real_db.add(A2AAgent(id="agent-2", name="b", slug="b", endpoint_url="https://other.example.com", owner_email=OWNER, visibility="public", team_id="team-1"))
-    real_db.add(A2ATask(id="row-x", a2a_agent_id="agent-2", task_id="t0", state="working"))
-    real_db.add(A2ATaskEvent(a2a_agent_id="agent-2", task_id="t0", event_id="foreign", sequence=1, event_type="task_continued", payload={"agent": "two"}, created_at=base))
+    real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="mine", sequence=1, event_type="task_continued", payload={"n": 1}, created_at=base))
+    real_db.add(A2AAgent(id="agent-5", name="b5", slug="b5", endpoint_url="https://other.example.com", owner_email=OWNER, visibility="public", team_id="team-1"))
+    real_db.add(A2ATask(id="row-x", a2a_agent_id="agent-5", task_id="t0", state="working"))
+    real_db.add(A2ATaskEvent(a2a_agent_id="agent-5", task_id="t0", event_id="foreign", sequence=1, event_type="task_continued", payload={"agent": "two"}, created_at=base))
     real_db.commit()
     return real_db
 
@@ -570,7 +571,7 @@ class TestTaskEvents:
         """Two agents can share a task_id. The route returns only the events of the agent in the path."""
         body = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).json()
         assert "foreign" not in {e["eventId"] for e in body["events"]}
-        other = _as(OWNER, ["team-1"]).get("/v1/a2a/agent-2/tasks/t0/events", headers=HEADERS).json()
+        other = _as(OWNER, ["team-1"]).get("/v1/a2a/agent-5/tasks/t0/events", headers=HEADERS).json()
         assert [e["eventId"] for e in other["events"]] == ["foreign"]
 
     def test_unknown_task_is_404(self):
@@ -599,8 +600,18 @@ class TestTaskEvents:
 
     @pytest.mark.parametrize("teams", [[], ["team-1"]])
     def test_caller_who_does_not_manage_the_agent_gets_404(self, teams):
-        """A caller who sees the public agent but does not manage it gets 404, with a public-only token or a team token."""
+        """A caller who sees the public agent but did not create the task gets 404, with a public-only token or a team token."""
         assert _as(OTHER, teams).get(EVENTS, headers=HEADERS).status_code == 404
+
+    def test_creator_reads_the_events_of_their_own_task(self):
+        """A caller who does not manage the agent reads the events of the task they created."""
+        response = _as(OTHER, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS)
+        assert response.status_code == 200
+        assert [e["eventId"] for e in response.json()["events"]] == ["mine"]
+
+    def test_creator_cannot_read_the_events_of_a_task_another_caller_created(self):
+        """The events of a task follow the task: another non-manager gets 404, like the single-task route."""
+        assert _as(THIRD, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).status_code == 404
 
     def test_caller_outside_the_team_cannot_read_a_team_agent(self, events_db):
         """A caller who cannot see the agent gets 404 and learns nothing about its tasks."""
