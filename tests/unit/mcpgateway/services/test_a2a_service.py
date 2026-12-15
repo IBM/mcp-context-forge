@@ -571,6 +571,66 @@ class TestA2AAgentService:
         assert sample_db_agent.oauth_config["client_secret"] == existing_secret
         mock_db.commit.assert_not_called()
 
+    async def _update_oauth_agent(self, service, mock_db, agent, update_data):
+        """Run update_agent on ``agent`` with the row lookup and commit stubbed."""
+        agent.version = 1
+        with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent):
+            mock_db.commit = MagicMock()
+            mock_db.refresh = MagicMock()
+            with patch.object(service, "convert_agent_to_read", return_value=MagicMock()):
+                await service.update_agent(mock_db, agent.id, update_data)
+
+    @pytest.mark.parametrize(
+        "update_kwargs,stored_auth_type,missing",
+        [
+            ({"oauth_config": {"grant_type": "client_credentials", "client_id": "cid"}}, "oauth", "client_secret"),
+            ({"oauth_config": {"grant_type": "client_credentials", "client_secret": "s"}}, "oauth", "client_id"),  # pragma: allowlist secret
+            ({"auth_type": "oauth"}, "bearer", "client_id"),
+            ({"auth_type": "oauth", "oauth_config": {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token"}}, "bearer", "client_id"),
+        ],
+        ids=["drops-secret", "drops-client-id", "switch-without-config", "switch-with-partial-config"],
+    )
+    async def test_update_agent_refuses_oauth_state_without_credentials(self, service, mock_db, sample_db_agent, update_kwargs, stored_auth_type, missing):
+        """An update cannot leave an OAuth agent without the credentials its token method needs."""
+        sample_db_agent.auth_type = stored_auth_type
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials", "client_id": "cid", "client_secret": "enc"} if stored_auth_type == "oauth" else None  # pragma: allowlist secret
+
+        with pytest.raises(A2AAgentError, match=f"oauth_config.{missing} is required"):
+            await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(**update_kwargs))
+
+        mock_db.commit.assert_not_called()
+
+    async def test_update_agent_keeps_stored_secret_when_oauth_config_is_resent_masked(self, service, mock_db, sample_db_agent):
+        """A masked secret keeps the stored one, so the merged config still has both credentials."""
+        encryption = get_encryption_service(settings.auth_encryption_secret)
+        existing_secret = await encryption.encrypt_secret_async("existing-secret")
+        sample_db_agent.auth_type = "oauth"
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials", "client_id": "cid", "client_secret": existing_secret}
+
+        update_data = A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "client_id": "cid", "client_secret": settings.masked_auth_value})
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, update_data)
+
+        assert sample_db_agent.oauth_config["client_secret"] == existing_secret
+
+    async def test_update_agent_unrelated_edit_does_not_check_oauth_credentials(self, service, mock_db, sample_db_agent):
+        """An update that touches neither auth_type nor oauth_config leaves a legacy credential-less agent editable."""
+        sample_db_agent.auth_type = "oauth"
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials"}
+
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(description="new text"))
+
+        assert sample_db_agent.description == "new text"
+
+    async def test_update_agent_oauth_method_none_needs_no_credentials(self, service, mock_db, sample_db_agent):
+        """The none token method switches to OAuth without a client_id or client_secret."""
+        sample_db_agent.auth_type = "bearer"
+        sample_db_agent.oauth_config = None
+        config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "token_endpoint_auth_method": "none"}
+
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(auth_type="oauth", oauth_config=config))
+
+        assert sample_db_agent.auth_type == "oauth"
+
     @pytest.mark.parametrize(
         "stored_discovery,new_discovery",
         [

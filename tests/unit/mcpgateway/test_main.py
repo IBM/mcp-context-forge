@@ -5092,6 +5092,66 @@ class TestA2AAgentEndpoints:
         assert response.status_code == 422
         mock_service.register_agent.assert_not_called()
 
+    @pytest.mark.parametrize("missing", ["client_id", "client_secret"])
+    @pytest.mark.parametrize("blank", [None, "", "   "], ids=["absent", "empty", "blank"])
+    @patch("mcpgateway.main.a2a_service")
+    def test_create_a2a_agent_oauth_without_credentials_is_422(self, mock_service, missing, blank, test_client, auth_headers):
+        """An OAuth agent without client_id or client_secret is rejected at registration, and the secret is not echoed."""
+        mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
+        config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "client_id": "cid", "client_secret": "s3cret"}  # pragma: allowlist secret
+        if blank is None:
+            del config[missing]
+        else:
+            config[missing] = blank
+        payload = _a2a_create_payload()
+        payload["agent"].update(auth_type="oauth", oauth_config=config)
+        response = test_client.post("/a2a", json=payload, headers=auth_headers)
+        assert response.status_code == 422
+        assert f"oauth_config.{missing} is required" in response.text
+        assert "s3cret" not in response.text
+        mock_service.register_agent.assert_not_called()
+
+    @pytest.mark.parametrize("oauth_config", [None, {}], ids=["absent", "empty"])
+    @patch("mcpgateway.main.a2a_service")
+    def test_create_a2a_agent_oauth_without_config_is_422(self, mock_service, oauth_config, test_client, auth_headers):
+        """An OAuth agent with no oauth_config is rejected at registration."""
+        mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
+        payload = _a2a_create_payload()
+        payload["agent"].update(auth_type="oauth")
+        if oauth_config is not None:
+            payload["agent"]["oauth_config"] = oauth_config
+        response = test_client.post("/a2a", json=payload, headers=auth_headers)
+        assert response.status_code == 422
+        assert "oauth_config.client_id is required" in response.text
+        mock_service.register_agent.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "method,credentials",
+        [("none", {}), ("private_key_jwt", {"client_id": "cid", "private_key": "pem"})],  # pragma: allowlist secret
+    )
+    @patch("mcpgateway.main.a2a_service")
+    def test_create_a2a_agent_oauth_methods_without_secret_are_201(self, mock_service, method, credentials, test_client, auth_headers):
+        """Methods that send no client_secret register without one."""
+        mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
+        payload = _a2a_create_payload()
+        payload["agent"].update(auth_type="oauth", oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "token_endpoint_auth_method": method, **credentials})
+        response = test_client.post("/a2a", json=payload, headers=auth_headers)
+        assert response.status_code == 201
+        mock_service.register_agent.assert_called_once()
+
+    @patch("mcpgateway.main.a2a_service")
+    def test_create_a2a_agent_oauth_with_credentials_is_201(self, mock_service, test_client, auth_headers):
+        """An OAuth agent that carries client credentials still registers."""
+        mock_service.register_agent = AsyncMock(return_value=_make_a2a_agent_read())
+        payload = _a2a_create_payload()
+        payload["agent"].update(
+            auth_type="oauth",
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "client_id": "cid", "client_secret": "s3cret"},  # pragma: allowlist secret
+        )
+        response = test_client.post("/a2a", json=payload, headers=auth_headers)
+        assert response.status_code == 201
+        mock_service.register_agent.assert_called_once()
+
     @pytest.mark.parametrize(
         "exc,status_code",
         [

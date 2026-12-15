@@ -456,6 +456,39 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
 
 
 _A2A_OAUTH_GRANT_TYPE = "client_credentials"
+_A2A_REQUIRED_OAUTH_CREDENTIALS = {"none": (), "private_key_jwt": ("client_id",)}
+_A2A_DEFAULT_REQUIRED_OAUTH_CREDENTIALS = ("client_id", "client_secret")
+
+
+def first_missing_a2a_oauth_credential(config: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return the first client credential an A2A OAuth config lacks, or ``None``.
+
+    ``none`` sends no secret and needs no client_id. ``private_key_jwt`` signs with a key and needs a client_id only.
+    Every other method needs a client_id and a client_secret.
+
+    Args:
+        config: The ``oauth_config`` of an agent, or ``None``.
+
+    Returns:
+        The name of the first missing or blank credential, or ``None`` when all required ones are present.
+
+    Examples:
+        >>> first_missing_a2a_oauth_credential(None)
+        'client_id'
+        >>> first_missing_a2a_oauth_credential({"client_id": "c"})
+        'client_secret'
+        >>> first_missing_a2a_oauth_credential({"token_endpoint_auth_method": "none"}) is None
+        True
+        >>> first_missing_a2a_oauth_credential({"client_id": "c", "client_secret": "s"}) is None  # pragma: allowlist secret
+        True
+    """
+    config = config or {}
+    method = normalize_token_endpoint_auth_method(config.get("token_endpoint_auth_method"))
+    for field in _A2A_REQUIRED_OAUTH_CREDENTIALS.get(method, _A2A_DEFAULT_REQUIRED_OAUTH_CREDENTIALS):
+        value = config.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return field
+    return None
 
 
 def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -6731,6 +6764,27 @@ class A2AAgentCreate(BaseModel):
             The validated configuration.
         """
         return _validate_a2a_oauth_config(v)
+
+    @model_validator(mode="after")
+    def require_oauth_client_credentials(self) -> "A2AAgentCreate":
+        """Require client credentials for an OAuth agent, unless the token auth method sends none.
+
+        ``none`` sends no secret and needs no client_id; ``private_key_jwt`` signs with a key, so it needs a client_id only.
+        Runs only for ``auth_type == "oauth"`` so a partial ``oauth_config`` on another auth type is not rejected.
+        An absent or empty ``oauth_config`` fails like a config without credentials.
+
+        Returns:
+            The validated model.
+
+        Raises:
+            ValueError: If a required credential is missing or blank.
+        """
+        if self.auth_type != "oauth":
+            return self
+        missing = first_missing_a2a_oauth_credential(self.oauth_config)
+        if missing:
+            raise ValueError(f"oauth_config.{missing} is required for the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type")
+        return self
 
     @field_validator("passthrough_headers")
     @classmethod
