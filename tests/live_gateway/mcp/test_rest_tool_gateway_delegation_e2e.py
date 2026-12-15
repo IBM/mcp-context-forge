@@ -63,6 +63,8 @@ _SYNC_DEADLINE = float(os.getenv("MCP_E2E_GATEWAY_SYNC_DEADLINE", "30.0"))
 _UPSTREAM_HOST = os.getenv("MCP_DELEGATION_UPSTREAM_HOST", "host.docker.internal")
 _BIND_HOST = os.getenv("MCP_DELEGATION_STUB_BIND_HOST", "0.0.0.0")  # noqa: S104 - the compose gateway dials the host through host.docker.internal
 _GATEWAY_TOKEN = "gateway-bearer-token-for-delegation-e2e"  # pragma: allowlist secret - stub upstream fixture, not a real credential
+_SOURCE_TOKEN = "source-bearer-token-for-delegation-e2e"  # pragma: allowlist secret - stub upstream fixture, not a real credential
+_ROTATED_TOKEN = "rotated-bearer-token-for-delegation-e2e"  # pragma: allowlist secret - stub upstream fixture, not a real credential
 _REST_PREFIX = "/mcp/api"
 
 
@@ -120,11 +122,12 @@ class _RequestLog:
             self._records.clear()
 
 
-def _make_upstream_app(log: _RequestLog) -> Any:
+def _make_upstream_app(log: _RequestLog, gateway_token: str = _GATEWAY_TOKEN) -> Any:
     """Build a stub upstream that serves one MCP server and a set of REST paths.
 
     Args:
         log: Receives one record per REST request.
+        gateway_token: Bearer token that the secure REST paths accept.
 
     Returns:
         Any: ASGI application.
@@ -156,7 +159,7 @@ def _make_upstream_app(log: _RequestLog) -> Any:
         body = b"".join(chunks)
         headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope["headers"]}
         secure = scope["path"].startswith(f"{_REST_PREFIX}/secure")
-        accepted = not secure or headers.get("authorization") == f"Bearer {_GATEWAY_TOKEN}"
+        accepted = not secure or headers.get("authorization") == f"Bearer {gateway_token}"
         log.record(OrderedDict(method=scope["method"], path=scope["path"], query=scope.get("query_string", b"").decode(), headers=headers, body=body, accepted=accepted))
         if not accepted:
             await PlainTextResponse("unauthorized", status_code=401)(scope, receive, send)
@@ -187,6 +190,29 @@ def stub_upstream() -> Generator[dict[str, Any], None, None]:
         yield {"mcp_url": f"http://{_UPSTREAM_HOST}:{port}/mcp", "origin": f"http://{_UPSTREAM_HOST}:{port}", "log": log}
     finally:
         _stop_uvicorn(server, thread, "delegation-upstream")
+
+
+def _serve_stub_upstream(gateway_token: str, tag: str) -> Generator[dict[str, Any], None, None]:
+    """Serve a stub upstream whose secure REST paths accept ``gateway_token``."""
+    log = _RequestLog()
+    port = _free_port()
+    server, thread = _serve_uvicorn(_make_upstream_app(log, gateway_token=gateway_token), port, tag)
+    try:
+        yield {"mcp_url": f"http://{_UPSTREAM_HOST}:{port}/mcp", "origin": f"http://{_UPSTREAM_HOST}:{port}", "log": log}
+    finally:
+        _stop_uvicorn(server, thread, tag)
+
+
+@pytest.fixture(scope="module")
+def source_upstream() -> Generator[dict[str, Any], None, None]:
+    """Start a stub upstream that no shared gateway registers. Gateway-update tests register it themselves."""
+    yield from _serve_stub_upstream(_SOURCE_TOKEN, "delegation-source")
+
+
+@pytest.fixture(scope="module")
+def rotation_target() -> Generator[dict[str, Any], None, None]:
+    """Start a second stub upstream that accepts a different bearer token."""
+    yield from _serve_stub_upstream(_ROTATED_TOKEN, "delegation-rotation-target")
 
 
 def _register_gateway(admin_api: httpx.Client, url: str, visibility: str = "public", **auth: Any) -> dict[str, Any]:
@@ -593,3 +619,55 @@ class TestDelegationUpdateLive:
 
         assert hidden.status_code == unknown.status_code == 403, f"hidden {hidden.status_code} {hidden.text}, unknown {unknown.status_code} {unknown.text}"
         assert hidden.json() == unknown.json()
+
+
+@skip_no_gateway
+class TestGatewayUpdateKeepsToolsLive:
+    """Updating a gateway keeps the REST tools bound to it and moves their calls to the new URL and credential."""
+
+    async def test_rotating_the_gateway_url_and_token_redirects_a_delegating_tool(
+        self, admin_api: httpx.Client, hub_client, source_upstream: dict[str, Any], rotation_target: dict[str, Any], rest_tool_factory: Any
+    ) -> None:
+        """One tool with an endpoint and inherited credential follows the gateway to its new URL and token."""
+        gateway = _register_gateway(admin_api, source_upstream["mcp_url"], auth_type="bearer", auth_token=_SOURCE_TOKEN)
+        try:
+            created = rest_tool_factory("rotate", endpoint="/api/secure/orders", auth_type="inherit", gateway_id=gateway["id"])
+            assert created.status_code in (200, 201), created.text
+            tool_id, tool_name = created.json()["id"], created.json()["name"]
+            source_upstream["log"].clear()
+            before = await hub_client.call_tool(tool_name, {"message": "before"})
+            assert before.is_error is False, f"tool call failed before rotation: {before.content}"
+            assert source_upstream["log"].snapshot()[-1]["headers"]["authorization"] == f"Bearer {_SOURCE_TOKEN}"
+
+            rotated = admin_api.put(f"/gateways/{gateway['id']}", json={"url": rotation_target["mcp_url"], "auth_type": "bearer", "auth_token": _ROTATED_TOKEN})
+            assert rotated.status_code == 200, f"{rotated.status_code} {rotated.text}"
+
+            assert admin_api.get(f"/tools/{tool_id}").status_code == 200, "the gateway update deleted the REST tool bound to it"
+            source_upstream["log"].clear()
+            rotation_target["log"].clear()
+            after = await hub_client.call_tool(tool_name, {"message": "after"})
+            assert after.is_error is False, f"tool call failed after rotation: {after.content}"
+            assert source_upstream["log"].snapshot() == [], "the old upstream still receives calls"
+            record = rotation_target["log"].snapshot()[-1]
+            assert record["path"] == f"{_REST_PREFIX}/secure/orders"
+            assert record["headers"]["authorization"] == f"Bearer {_ROTATED_TOKEN}"
+            assert record["accepted"] is True
+        finally:
+            admin_api.delete(f"/gateways/{gateway['id']}")
+
+    def test_a_token_only_gateway_update_keeps_a_user_created_tool(self, admin_api: httpx.Client, source_upstream: dict[str, Any], rest_tool_factory: Any) -> None:
+        """A rediscovery that follows the update prunes synced tools only."""
+        gateway = _register_gateway(admin_api, source_upstream["mcp_url"], auth_type="bearer", auth_token=_SOURCE_TOKEN)
+        try:
+            created = rest_tool_factory("survivor", url=f"{source_upstream['origin']}{_REST_PREFIX}/orders", gateway_id=gateway["id"])
+            assert created.status_code in (200, 201), created.text
+            tool_id = created.json()["id"]
+
+            updated = admin_api.put(f"/gateways/{gateway['id']}", json={"auth_type": "bearer", "auth_token": _SOURCE_TOKEN})
+
+            assert updated.status_code == 200, f"{updated.status_code} {updated.text}"
+            assert admin_api.get(f"/tools/{tool_id}").status_code == 200, "the gateway update deleted the user-created REST tool"
+            names = [tool["name"] for tool in admin_api.get(f"/tools?limit=0&gateway_id={gateway['id']}").json()]
+            assert any("stub-echo" in name for name in names), f"the synced upstream tool is gone after the update: {names}"
+        finally:
+            admin_api.delete(f"/gateways/{gateway['id']}")
