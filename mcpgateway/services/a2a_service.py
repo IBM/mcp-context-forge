@@ -5345,7 +5345,7 @@ class A2AAgentService(BaseService):
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == agent_id).first()
         return agent is not None and await self._check_agent_access(db, agent, user_email, token_teams)
 
-    def count_tasks_by_state(self, db: Session, agent_id: str) -> Dict[str, int]:
+    def count_tasks_by_state(self, db: Session, agent_id: str, owner_email: Optional[str] = None) -> Dict[str, int]:
         """Count one agent's tasks per stored state across all pages.
 
         The caller must have authorized access to ``agent_id`` before calling.
@@ -5353,11 +5353,15 @@ class A2AAgentService(BaseService):
         Args:
             db: Database session.
             agent_id: Agent whose tasks are counted.
+            owner_email: When set, count only tasks that this caller created.
 
         Returns:
             Map from stored task state to task count. A state without tasks has no key.
         """
-        rows = db.query(A2ATask.state, func.count(A2ATask.id)).filter(A2ATask.a2a_agent_id == agent_id).group_by(A2ATask.state).all()  # pylint: disable=not-callable
+        query = db.query(A2ATask.state, func.count(A2ATask.id)).filter(A2ATask.a2a_agent_id == agent_id)  # pylint: disable=not-callable
+        if owner_email is not None:
+            query = query.filter(A2ATask.owner_email == owner_email)
+        rows = query.group_by(A2ATask.state).all()
         return dict(rows)
 
     async def check_agent_manage_access(

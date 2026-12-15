@@ -4434,6 +4434,21 @@ class TestA2ATaskWireAndUpsert:
             assert service.count_tasks_by_state(session, "agent-none") == {}
         engine.dispose()
 
+    def test_count_tasks_by_state_limits_to_the_owner(self, service):
+        """With an owner, the aggregate counts only the tasks that caller created."""
+        engine = create_engine("sqlite://")
+        A2ATask.__table__.create(engine)
+        stored = [("alice@example.com", "working"), ("alice@example.com", "completed"), ("bob@example.com", "working"), (None, "working")]
+        with Session(engine) as session:
+            session.add_all(A2ATask(a2a_agent_id="agent-1", task_id=f"t{i}", state=state, owner_email=owner) for i, (owner, state) in enumerate(stored))
+            session.commit()
+
+            assert service.count_tasks_by_state(session, "agent-1", owner_email="alice@example.com") == {"working": 1, "completed": 1}
+            assert service.count_tasks_by_state(session, "agent-1", owner_email="nobody@example.com") == {}
+            assert service.count_tasks_by_state(session, "agent-1") == {"working": 3, "completed": 1}
+        engine.dispose()
+
+
 @pytest.fixture
 def real_task_db():
     """A real in-memory SQLite session with one public agent, so the owner rules run against the real constraint."""

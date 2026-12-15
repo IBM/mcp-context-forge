@@ -139,6 +139,11 @@ class TestTasks:
             assert service.count_tasks_by_state.call_args.args[1] == "agent-1"
             assert "state" not in service.count_tasks_by_state.call_args.kwargs
 
+    def test_list_state_counts_use_the_same_owner_scope_as_the_page(self, service, client):
+        """The count and the page filter by the same owner, so a creator never sees counts of other tasks."""
+        client.get(BASE, headers=HEADERS)
+        assert service.count_tasks_by_state.call_args.kwargs["owner_email"] == service.list_tasks_page.call_args.kwargs["owner_email"]
+
     def test_list_bad_state_422(self, service, client):
         """An unknown state filter is rejected."""
         assert client.get(BASE, params={"state": "bogus"}, headers=HEADERS).status_code == 422
@@ -359,7 +364,7 @@ class TestOwnershipDenyPaths:
         assert [t["id"] for t in _as(OTHER, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t3"]
         assert [t["id"] for t in _as(THIRD, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t4"]
         stranger = _as("stranger@example.com", []).get(BASE, headers=HEADERS)
-        assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": ""}
+        assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": "", "stateCounts": {}}
 
     def test_creator_cannot_reach_webhooks_on_their_own_task(self, real_db):
         """Push config rows store no creator, so a caller who only created the task cannot create, list, read or delete configs."""

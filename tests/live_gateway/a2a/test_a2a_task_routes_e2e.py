@@ -466,7 +466,7 @@ def test_reader_cannot_read_or_list_the_creators_tasks(task_gateway):
     listed = reader.get(base, params={"pageSize": 100})
 
     assert listed.status_code == 200, listed.text
-    assert listed.json() == {"tasks": [], "nextPageToken": ""}
+    assert listed.json() == {"tasks": [], "nextPageToken": "", "stateCounts": {}}
     assert reader.get(f"{base}/creator-task").status_code == 404
     assert reader.get(f"{base}/ask-3").status_code == 404
 
