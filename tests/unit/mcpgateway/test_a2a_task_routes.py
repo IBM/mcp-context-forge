@@ -136,13 +136,19 @@ class TestTasks:
         for params in ({"pageSize": 1}, {"pageSize": 1, "state": "completed"}, {"pageToken": _encode_a2a_page_token(ts, "r9")}):
             body = client.get(BASE, params=params, headers=HEADERS).json()
             assert body["stateCounts"] == {"input-required": 3, "completed": 41}
-            assert service.count_tasks_by_state.call_args.args[1] == "agent-1"
-            assert "state" not in service.count_tasks_by_state.call_args.kwargs
+            assert service.count_tasks_by_state.call_args.kwargs == {"owner_email": None}
 
-    def test_list_state_counts_use_the_same_owner_scope_as_the_page(self, service, client):
-        """The count and the page filter by the same owner, so a creator never sees counts of other tasks."""
-        client.get(BASE, headers=HEADERS)
-        assert service.count_tasks_by_state.call_args.kwargs["owner_email"] == service.list_tasks_page.call_args.kwargs["owner_email"]
+    @pytest.mark.usefixtures("allow_rbac")
+    def test_list_state_counts_use_the_callers_email_when_the_caller_does_not_manage_the_agent(self, service):
+        """A caller who does not manage the agent gets counts and a page limited to their own email."""
+        service.check_agent_manage_access.return_value = False
+        try:
+            response = _as("creator@example.com", []).get(BASE, headers=HEADERS)
+        finally:
+            app.dependency_overrides.clear()
+        assert response.status_code == 200
+        assert service.count_tasks_by_state.call_args.kwargs == {"owner_email": "creator@example.com"}
+        assert service.list_tasks_page.call_args.kwargs["owner_email"] == "creator@example.com"
 
     def test_list_bad_state_422(self, service, client):
         """An unknown state filter is rejected."""
@@ -366,6 +372,18 @@ class TestOwnershipDenyPaths:
         stranger = _as("stranger@example.com", []).get(BASE, headers=HEADERS)
         assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": "", "stateCounts": {}}
 
+    def test_list_state_counts_only_count_the_callers_own_tasks(self, real_db):
+        """Each caller sees counts of the tasks they created, and the agent manager sees the counts of all tasks."""
+        real_db.query(A2ATask).filter(A2ATask.task_id == "t3").one().state = "input-required"
+        real_db.commit()
+
+        assert _as(OTHER, []).get(BASE, headers=HEADERS).json()["stateCounts"] == {"input-required": 1}
+        assert _as(THIRD, []).get(BASE, headers=HEADERS).json()["stateCounts"] == {"working": 1}
+        assert _as("stranger@example.com", []).get(BASE, headers=HEADERS).json()["stateCounts"] == {}
+        manager_counts = _as(OWNER, ["team-1"]).get(BASE, headers=HEADERS).json()["stateCounts"]
+        assert manager_counts == {"working": 4, "input-required": 1}
+        assert sum(manager_counts.values()) == 5
+
     def test_creator_cannot_reach_webhooks_on_their_own_task(self, real_db):
         """Push config rows store no creator, so a caller who only created the task cannot create, list, read or delete configs."""
         c = _as(OTHER, [])
@@ -535,6 +553,8 @@ class TestOpenApiTypes:
             return schema["paths"][route][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
 
         assert ref(path, "get").endswith("/A2ATaskListResponse")
+        counts = schema["components"]["schemas"]["A2ATaskListResponse"]["properties"]["stateCounts"]
+        assert counts["type"] == "object" and counts["additionalProperties"] == {"type": "integer"}
         assert ref(f"{path}/{{task_id}}", "get").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/cancel", "post").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs", "get").endswith("/A2APushNotificationConfigListResponse")
