@@ -69,7 +69,6 @@ from mcpgateway.services.a2a_errors import A2AAgentError
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
     answer_texts,
-    AUTH_SENSITIVE_KEY,
     dump_agent_skills,
     get_agent_skills,
     is_auth_required_state,
@@ -78,7 +77,8 @@ from mcpgateway.services.a2a_protocol import (
     jsonrpc_error_message,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
-    redact_task_content,
+    marked_sensitive,
+    redact_task_part_fields,
     remove_answer_texts,
     request_message,
     request_task_id,
@@ -3928,7 +3928,7 @@ class A2AAgentService(BaseService):
         for existing_key in [hk for hk in prepared.headers if hk.lower() == "x-vault-tokens"]:
             del prepared.headers[existing_key]
 
-        protect_answer, answer_texts_sent = self._answer_protection(db, agent_id, parameters)
+        credential_turn, answer_texts_sent = self._classify_turn(db, agent_id, parameters)
 
         span_attributes = {
             "a2a.agent.name": agent_name,
@@ -3938,7 +3938,7 @@ class A2AAgentService(BaseService):
             "a2a.interaction_type": interaction_type,
         }
         if is_input_capture_enabled("a2a.invoke"):
-            if protect_answer:
+            if credential_turn:
                 traced_parameters = {"taskId": request_task_id(parameters), "message": {"parts": self._summarize_message_parts(request_message(parameters) or {})}}
             else:
                 traced_parameters = parameters or {}
@@ -4031,13 +4031,13 @@ class A2AAgentService(BaseService):
                         success = False
                         error_message = (
                             "The agent returned a JSON-RPC error"
-                            if protect_answer
+                            if credential_turn
                             else sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
                         )
                     else:
                         success = True
                     if span and is_output_capture_enabled("a2a.invoke"):
-                        traced_output = {"redacted": "reply to an authentication request"} if protect_answer else remove_answer_texts(response, answer_texts_sent)
+                        traced_output = {"redacted": "reply to an authentication request"} if credential_turn else remove_answer_texts(response, answer_texts_sent)
                         set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(traced_output))
 
                     # Persist task state so GetTask/ListTasks/CancelTask have data.
@@ -4055,21 +4055,24 @@ class A2AAgentService(BaseService):
                             elif isinstance(task_data.get("state"), str):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
-                                owner_scope = {"owner_email": user_email, "token_teams": token_teams, "create": _request_may_create_task(parameters)}
-                                if protect_answer:
-                                    await self.upsert_task(db, agent_id, str(resp_task_id), resp_state, state_only=True, **owner_scope)
-                                else:
-                                    task_data = redact_task_content(task_data, answer_texts_sent)
-                                    await self.upsert_task(
-                                        db,
-                                        agent_id,
-                                        str(resp_task_id),
-                                        resp_state,
-                                        context_id=task_data.get("contextId"),
-                                        latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
-                                        payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
-                                        **owner_scope,
-                                        sensitive=is_auth_required_state(resp_state),
+                                content = {} if credential_turn else redact_task_part_fields(task_data)
+                                saved = await self.upsert_task(
+                                    db,
+                                    agent_id,
+                                    str(resp_task_id),
+                                    resp_state,
+                                    context_id=task_data.get("contextId"),
+                                    latest_message=content.get("status", {}).get("message") if isinstance(content.get("status"), dict) else None,
+                                    payload={"history": content.get("history"), "artifacts": content.get("artifacts")} if content.get("history") or content.get("artifacts") else None,
+                                    owner_email=user_email,
+                                    token_teams=token_teams,
+                                    create=_request_may_create_task(parameters),
+                                    credential_turn=credential_turn,
+                                )
+                                if credential_turn and saved is not None:
+                                    message = request_message(parameters) or {}
+                                    self._record_task_event(
+                                        db, agent_id, str(resp_task_id), "task_content_withheld", {"message_id": message.get("messageId"), "parts": self._summarize_message_parts(message)}
                                     )
                             else:
                                 logger.info(
@@ -4114,7 +4117,7 @@ class A2AAgentService(BaseService):
                 else:
                     # Sanitize error message to prevent URL secrets from leaking in logs
                     raw_error = f"HTTP {status_code}: {response_text}"
-                    error_message = f"HTTP {status_code}" if protect_answer else sanitize_exception_message(raw_error, prepared.sensitive_query_param_names)
+                    error_message = f"HTTP {status_code}" if credential_turn else sanitize_exception_message(raw_error, prepared.sensitive_query_param_names)
 
                     # Log failed A2A call
                     structured_logger.log(
@@ -4137,7 +4140,7 @@ class A2AAgentService(BaseService):
                 raise
             except Exception as e:
                 # Sanitize error message to prevent URL secrets from leaking in logs
-                error_message = type(e).__name__ if protect_answer else sanitize_exception_message(str(e), prepared.sensitive_query_param_names)
+                error_message = type(e).__name__ if credential_turn else sanitize_exception_message(str(e), prepared.sensitive_query_param_names)
                 logger.error("Failed to invoke A2A agent '%s': %s", agent_name, error_message)
                 if span:
                     set_span_error(span, error_message)
@@ -4975,8 +4978,7 @@ class A2AAgentService(BaseService):
         owner_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         create: bool = True,
-        state_only: bool = False,
-        sensitive: bool = False,
+        credential_turn: bool,
     ) -> Optional[Dict[str, Any]]:
         """Create or update a task row and return the wire-format dict.
 
@@ -5006,10 +5008,8 @@ class A2AAgentService(BaseService):
             token_teams: Teams of the caller, for the manage check.
             create: Create the row when none exists. A request that only reads or changes a task passes ``False``,
                 so a caller cannot take a task ID that the gateway never stored.
-            state_only: Clear the stored message, history, artifacts and error, and keep the context ID.
-                The new state then does not show an older prompt or answer.
-            sensitive: Mark the task as one that carried an authentication exchange. The mark is permanent
-                and makes ``invoke_agent`` save only state for every later reply.
+            credential_turn: True when the turn carries a credential. The gateway then saves the state and the context ID,
+                clears the stored message, history, artifacts and error, and sets ``auth_sensitive``. False saves the content.
 
         Returns:
             The task in wire format, or ``None`` when no row exists and ``create`` is false.
@@ -5027,23 +5027,21 @@ class A2AAgentService(BaseService):
         elif (not task.owner_email or task.owner_email != owner_email) and not await self.check_agent_manage_access(db, agent_id, owner_email, token_teams):
             logger.warning("A2A task update refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
             raise A2ATaskOwnerError(f"The agent returned task '{task_id}', which another caller created")
-        was_sensitive = isinstance(task.payload, dict) and bool(task.payload.get(AUTH_SENSITIVE_KEY))
         task.state = state
         if context_id is not None:
             task.context_id = context_id
-        if state_only:
+        if credential_turn:
             latest_message, payload, last_error = None, None, None
-            task.latest_message = None
-            task.payload = None
-            task.last_error = None
+            for column in ("latest_message", "payload", "last_error"):
+                if getattr(task, column) is not None:
+                    setattr(task, column, None)
+            task.auth_sensitive = True
         if latest_message is not None:
             task.latest_message = latest_message
         if payload is not None:
             task.payload = payload
         if last_error is not None:
             task.last_error = last_error
-        if sensitive or was_sensitive or state_only:
-            task.payload = {**(task.payload if isinstance(task.payload, dict) else {}), AUTH_SENSITIVE_KEY: True}
         if is_terminal_task_state(state):
             task.completed_at = datetime.now(timezone.utc)
         db.commit()
@@ -5216,11 +5214,12 @@ class A2AAgentService(BaseService):
             logger.warning("Failed to record task_continued event for task_id=%s", task_id, exc_info=True)
         return response
 
-    def _answer_protection(self, db: Session, agent_id: str, parameters: Any) -> Tuple[bool, List[str]]:
-        """Decide whether a call answers an authentication exchange, and list the text the user sent.
+    def _classify_turn(self, db: Session, agent_id: str, parameters: Any) -> Tuple[bool, List[str]]:
+        """Decide whether this call carries a credential, and list the text the user sent.
 
-        A call is protected when it refers to a stored task that is in the ``auth-required`` state or carries
-        the permanent sensitivity mark. The task comes from ``message.taskId``, ``params.taskId`` or ``taskId``.
+        The call carries a credential when the stored task is in the ``auth-required`` state, or when a part of
+        the message has ``metadata.contextforge.sensitive``. Only this turn counts. The ``auth_sensitive`` flag of
+        the task does not change the decision. The task comes from ``message.taskId``, ``params.taskId`` or ``taskId``.
 
         Args:
             db: Database session.
@@ -5228,18 +5227,18 @@ class A2AAgentService(BaseService):
             parameters: Invoke parameters in any shape the gateway accepts.
 
         Returns:
-            ``(protected, texts)``: whether to save only state and keep content out of telemetry, and the texts
+            ``(credential_turn, texts)``: whether to save only state and keep content out of telemetry, and the texts
             the user sent in the message.
         """
-        texts = answer_texts(request_message(parameters))
+        message = request_message(parameters)
+        texts = answer_texts(message)
+        if marked_sensitive(message):
+            return True, texts
         task_id = request_task_id(parameters)
         if not task_id:
             return False, texts
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
-        if task is None:
-            return False, texts
-        payload = task.payload if isinstance(task.payload, dict) else {}
-        return is_auth_required_state(task.state) or bool(payload.get(AUTH_SENSITIVE_KEY)), texts
+        return task is not None and is_auth_required_state(task.state), texts
 
     @staticmethod
     def _summarize_message_parts(message: Dict[str, Any]) -> List[Dict[str, Any]]:

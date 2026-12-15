@@ -5204,6 +5204,8 @@ class A2ATask(Base):
     """Persists task state snapshots from A2A agent interactions.
 
     ``owner_email`` is the caller whose call created the task. Rows from before the column have no owner.
+    ``auth_sensitive`` is true when the gateway withheld the content of at least one turn on the task. It never
+    changes how the gateway saves a later turn.
     """
 
     __tablename__ = "a2a_tasks"
@@ -5217,6 +5219,7 @@ class A2ATask(Base):
     payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     latest_message: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    auth_sensitive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

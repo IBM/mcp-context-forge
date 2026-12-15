@@ -24,6 +24,7 @@ import orjson
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.utils.services_auth import decode_auth
+from mcpgateway.utils.trace_redaction import redact_sensitive_fields
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_url_for_logging
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ def is_terminal_task_state(state: Any) -> bool:
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
 
 
-_MIN_SUBSTRING_ANSWER_LENGTH = 8
+_MIN_CREDENTIAL_ANSWER_LENGTH = 16
 ANSWER_REDACTION = "[redacted]"
 
 
@@ -113,116 +114,106 @@ def answer_texts(message: Any) -> List[str]:
     return [text for text in texts if text]
 
 
-def _redacted_key(key: str, texts: List[str], taken: Mapping[str, Any]) -> str:
-    """Return ``key`` without the answers, made unique among the keys already taken."""
-    clean = remove_answer_texts(key, texts)
-    if clean == key or clean not in taken:
-        return clean
-    suffix = 2
-    while f"{clean}-{suffix}" in taken:
-        suffix += 1
-    return f"{clean}-{suffix}"
+def _is_credential_like(text: str) -> bool:
+    """Return True for a text that looks like a credential: long, and without whitespace.
+
+    Examples:
+        >>> _is_credential_like("FAKE-TOKEN-not-a-real-secret-0000"), _is_credential_like("Summarize the Q3 revenue report"), _is_credential_like("482913")
+        (True, False, False)
+    """
+    return len(text) >= _MIN_CREDENTIAL_ANSWER_LENGTH and not any(char.isspace() for char in text)
 
 
-def remove_answer_texts(value: Any, texts: List[str], redact_keys: bool = False) -> Any:
-    """Return a copy of a JSON value without exact copies of the text a user sent.
+def remove_answer_texts(value: Any, texts: List[str]) -> Any:
+    """Return a copy of a JSON value without exact copies of a credential-like text the user sent.
 
-    A string equal to an answer becomes ``[redacted]``. A string that contains an answer of
-    eight or more characters has that answer replaced. A shorter answer inside a longer string
-    stays, because a word such as ``yes`` would otherwise change unrelated text.
+    A string equal to such a text becomes ``[redacted]``, and a string that contains it has it replaced.
+    A text with whitespace or fewer than 16 characters stays, because a sentence or a word such as
+    ``yes`` would otherwise change unrelated text. Object keys stay as they are.
 
     Args:
         value: JSON-like value from the agent reply.
         texts: Texts the user sent, from :func:`answer_texts`.
-        redact_keys: Also clean the keys of every object. Use it for user data, never for protocol objects.
-            Two keys that become equal stay apart: the second gets a ``-2`` suffix.
 
     Returns:
-        The value with the answers removed. The input is not changed.
+        The value with the credential-like texts removed. The input is not changed.
 
     Examples:
-        >>> remove_answer_texts({"a": "tok-12345678", "b": ["got tok-12345678 ok", "yes, I got it"], "c": 1}, ["tok-12345678", "yes"])
+        >>> remove_answer_texts({"a": "tok-1234567890abcdef", "b": ["got tok-1234567890abcdef ok", "yes, I got it"], "c": 1}, ["tok-1234567890abcdef", "yes"])
         {'a': '[redacted]', 'b': ['got [redacted] ok', 'yes, I got it'], 'c': 1}
-        >>> remove_answer_texts({"tok-12345678": 1, "[redacted]": 2}, ["tok-12345678"], redact_keys=True)
-        {'[redacted]': 2, '[redacted]-2': 1}
+        >>> remove_answer_texts("Summarize the Q3 revenue report", ["Summarize the Q3 revenue report"])
+        'Summarize the Q3 revenue report'
     """
+    credentials = [text for text in texts if _is_credential_like(text)]
+    if not credentials:
+        return value
     if isinstance(value, str):
-        if value.strip() in texts:
+        if value.strip() in credentials:
             return ANSWER_REDACTION
-        for text in texts:
-            if len(text) >= _MIN_SUBSTRING_ANSWER_LENGTH:
-                value = value.replace(text, ANSWER_REDACTION)
+        for text in credentials:
+            value = value.replace(text, ANSWER_REDACTION)
         return value
     if isinstance(value, dict):
-        if not redact_keys:
-            return {key: remove_answer_texts(item, texts) for key, item in value.items()}
-        plain = {key for key in value if remove_answer_texts(key, texts) == key}
-        result: Dict[str, Any] = {key: remove_answer_texts(item, texts, True) for key, item in value.items() if key in plain}
-        for key, item in value.items():
-            if key not in plain:
-                result[_redacted_key(key, texts, result)] = remove_answer_texts(item, texts, True)
-        return result
+        return {key: remove_answer_texts(item, credentials) for key, item in value.items()}
     if isinstance(value, list):
-        return [remove_answer_texts(item, texts, redact_keys) for item in value]
+        return [remove_answer_texts(item, credentials) for item in value]
     return value
 
 
-def _redact_part(part: Any, texts: List[str]) -> Any:
-    """Remove the answers from the content fields of one message or artifact part."""
-    if not isinstance(part, dict):
-        return part
-    redacted = dict(part)
-    if "text" in redacted:
-        redacted["text"] = remove_answer_texts(redacted["text"], texts)
-    if "data" in redacted:
-        redacted["data"] = remove_answer_texts(redacted["data"], texts, redact_keys=True)
-    if "metadata" in redacted:
-        redacted["metadata"] = remove_answer_texts(redacted["metadata"], texts, redact_keys=True)
-    return redacted
+def marked_sensitive(message: Any) -> bool:
+    """Return True when a message part carries ``metadata.contextforge.sensitive``.
 
-
-def _redact_content_holder(holder: Any, texts: List[str]) -> Any:
-    """Remove the answers from a message or an artifact and keep its protocol fields as they are."""
-    if not isinstance(holder, dict):
-        return holder
-    redacted = dict(holder)
-    if isinstance(redacted.get("parts"), list):
-        redacted["parts"] = [_redact_part(part, texts) for part in redacted["parts"]]
-    if "metadata" in redacted:
-        redacted["metadata"] = remove_answer_texts(redacted["metadata"], texts, redact_keys=True)
-    return redacted
-
-
-def redact_task_content(task: Dict[str, Any], texts: List[str]) -> Dict[str, Any]:
-    """Return a copy of a task with the answers removed from its message, history and artifacts.
-
-    Only content changes: part text, part data and metadata. Identifiers such as ``id`` and
-    ``contextId``, the ``status.state`` and the message ``role`` stay as the agent sent them,
-    so a later continuation sends the same context.
-
-    Args:
-        task: Task object from the agent reply.
-        texts: Texts the user sent, from :func:`answer_texts`.
-
-    Returns:
-        The redacted copy. The input is not changed.
+    The screen that collected a credential sets this mark, so the gateway withholds the turn
+    even when the task is not in the ``auth-required`` state.
 
     Examples:
-        >>> task = {"id": "t", "contextId": "order-12345678", "status": {"state": "working", "message": {"role": "agent", "parts": [{"text": "got 12345678"}]}}}
-        >>> redacted = redact_task_content(task, ["12345678", "agent"])
-        >>> redacted["contextId"], redacted["status"]["message"]["role"], redacted["status"]["message"]["parts"]
-        ('order-12345678', 'agent', [{'text': 'got [redacted]'}])
+        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": True}}}]})
+        True
+        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": False}}}, "odd", {"text": "y"}]})
+        False
+        >>> marked_sensitive(None)
+        False
+    """
+    parts = message.get("parts") if isinstance(message, dict) else None
+    for part in parts if isinstance(parts, list) else []:
+        metadata = part.get("metadata") if isinstance(part, dict) else None
+        marker = metadata.get("contextforge") if isinstance(metadata, dict) else None
+        if isinstance(marker, dict) and marker.get("sensitive") is True:
+            return True
+    return False
+
+
+def _redact_part_fields(holder: Any) -> Any:
+    """Return a message or an artifact with its part ``data`` and ``metadata`` redacted by field name and secret pattern."""
+    if not isinstance(holder, dict) or not isinstance(holder.get("parts"), list):
+        return holder
+    parts = []
+    for part in holder["parts"]:
+        if isinstance(part, dict):
+            part = {key: redact_sensitive_fields(value) if key in ("data", "metadata") else value for key, value in part.items()}
+        parts.append(part)
+    return {**holder, "parts": parts}
+
+
+def redact_task_part_fields(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a task whose part ``data`` and ``metadata`` hide secret fields before the gateway saves them.
+
+    A key such as ``api_key`` or ``password`` keeps its name and gets the value ``***``. Part ``text`` and every
+    protocol field stay as the agent sent them.
+
+    Examples:
+        >>> task = {"id": "t", "history": [{"role": "agent", "parts": [{"kind": "data", "data": {"api_key": "abc", "city": "Paris"}}, {"text": "hi"}]}]}
+        >>> redact_task_part_fields(task)["history"][0]["parts"]
+        [{'kind': 'data', 'data': {'api_key': '***', 'city': 'Paris'}}, {'text': 'hi'}]
     """
     redacted = dict(task)
-    if isinstance(redacted.get("status"), dict) and "message" in redacted["status"]:
-        redacted["status"] = {**redacted["status"], "message": _redact_content_holder(redacted["status"]["message"], texts)}
+    status = redacted.get("status")
+    if isinstance(status, dict) and "message" in status:
+        redacted["status"] = {**status, "message": _redact_part_fields(status["message"])}
     for field in ("history", "artifacts"):
         if isinstance(redacted.get(field), list):
-            redacted[field] = [_redact_content_holder(item, texts) for item in redacted[field]]
+            redacted[field] = [_redact_part_fields(item) for item in redacted[field]]
     return redacted
-
-
-AUTH_SENSITIVE_KEY = "auth_sensitive"
 
 
 def request_message(parameters: Any) -> Optional[Dict[str, Any]]:

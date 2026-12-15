@@ -685,11 +685,12 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 - `message` accepts only `parts`, `metadata`, `extensions`, `referenceTaskIds`, and the identity fields `messageId`, `role`, `taskId`, `contextId` and `kind`. A message holds at most 50 parts. A text part and `text` hold at most 65536 characters.
 - The `task_continued` event stores the message ID and the kind and length of each part. It never stores the content.
 - The agent reply returns to the caller unchanged. The gateway saves a different copy of the task.
-  - The gateway reads the stored task. It treats a task as protected when the task is in the `auth-required` state or was in it. This holds for `/invoke`, `/jsonrpc` and the task routes alike.
-  - A reply to a protected task saves only the new state. The gateway keeps no status message, history or artifacts for it, and the task stays protected for every later reply.
-  - A reply to any other task saves in full, except exact copies of the text you sent. The gateway changes only message, history and artifact content: part text, part data (values and keys) and metadata. Identifiers such as `contextId` and `role` stay as the agent sent them.
-  - A string equal to your text becomes `[redacted]`. A longer string that contains your text of eight or more characters has that text replaced. A shorter answer inside a longer string stays, so a word such as `yes` does not change other text.
-- For a protected task, traces carry only the kind and length of each message part and no output text. Structured logs, logs and metrics carry no agent error text. A failed call returns `HTTP <status>` without the agent body.
+  - The gateway withholds the content of a turn that carries a credential. A turn carries a credential when the stored task is in the `auth-required` state, or when a message part has `metadata.contextforge.sensitive: true`. The mark lets a screen that collects a credential protect a message that has no task state. This holds for `/invoke`, `/jsonrpc` and the task routes alike.
+  - A withheld turn saves only the new state and the `contextId`. The gateway clears the status message, history, artifacts and error of the task, sets `auth_sensitive` on the row, and writes a `task_content_withheld` event with the message ID and the kind and length of each part.
+  - The decision covers one turn. The next turn on the same task saves in full. `auth_sensitive` records that a turn was withheld and never changes how the gateway saves a later turn.
+  - Every other turn saves in full, with one change: in part `data` and `metadata`, the value of a secret field such as `api_key` or `password` becomes `***`, and a secret pattern in a string value is hidden. Keys, part text and identifiers such as `contextId` and `role` stay as the agent sent them.
+- For a withheld turn, traces carry only the kind and length of each message part and no output text. Structured logs, logs and metrics carry no agent error text. A failed call returns `HTTP <status>` without the agent body.
+- For every other turn, trace output replaces a text you sent when it is 16 or more characters long and has no whitespace. A shorter text or a text with whitespace stays, so a prompt such as `Summarize the Q3 revenue report` is not changed.
 - Tasks saved before this change keep the data they have. Delete such a task to remove it.
 - Two follow-ups sent at the same moment can both pass the state check.
 

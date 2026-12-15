@@ -256,5 +256,5 @@ class TestTerminalStatesAcrossVersions:
         task = MagicMock(task_id="t1", context_id=None, latest_message=None, last_error=None, payload=None, completed_at=None, owner_email="caller@test.com")
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = task
-        await svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED", owner_email="caller@test.com")
+        await svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED", owner_email="caller@test.com", credential_turn=False)
         assert task.completed_at is not None

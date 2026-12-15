@@ -30,7 +30,6 @@ from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import A2ATask, Base
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
-from mcpgateway.services.a2a_protocol import AUTH_SENSITIVE_KEY
 from mcpgateway.services.a2a_service import (
     A2AAgentError,
     A2AAgentNameConflictError,
@@ -1337,7 +1336,7 @@ class TestA2AAgentService:
 
         assert not isinstance(outcome, Exception) and stored.state == "completed"
 
-    async def _invoke_capturing_task_save(self, service, mock_db, sample_db_agent, reply, *, stored_task=None, parameters=None, status_code=200, text=None, fail_with=None):
+    async def _invoke_capturing_task_save(self, service, mock_db, sample_db_agent, reply, *, stored_task=None, parameters=None, status_code=200, text=None, fail_with=None, saved_task=True):
         """Invoke an agent whose HTTP reply is ``reply``.
 
         ``stored_task`` is the task row the gateway finds for ``taskId``. Return the result or the raised error,
@@ -1390,7 +1389,8 @@ class TestA2AAgentService:
             patch("mcpgateway.services.a2a_service.set_span_error") as span_error,
             patch("mcpgateway.services.a2a_service.structured_logger") as structured_logger,
             patch("mcpgateway.services.a2a_service.logger") as logger,
-            patch.object(service, "upsert_task") as upsert_task,
+            patch.object(service, "upsert_task", **({} if saved_task else {"new": AsyncMock(return_value=None)})) as upsert_task,
+            patch.object(service, "_record_task_event") as record_event,
         ):
             mock_fresh_db.return_value.__enter__.return_value = mock_ts_db
             mock_fresh_db.return_value.__exit__.return_value = None
@@ -1399,16 +1399,24 @@ class TestA2AAgentService:
             except A2AAgentError as error:
                 outcome = error
             seen.upsert_task = upsert_task
+            seen.record_event = record_event
             seen.telemetry = repr([span_error.mock_calls, structured_logger.mock_calls, logger.mock_calls, metrics_buffer.mock_calls, span_attributes])
         return outcome, seen
 
-    async def test_auth_required_answer_saves_only_the_state(self, service, mock_db, sample_db_agent):
-        """An agent that repeats the answer in status.message, an artifact and history leaves no copy in the saved task."""
+    @staticmethod
+    def _waiting(state="auth-required", auth_sensitive=False):
+        """Return the stored task row for a task in ``state``."""
+        return SimpleNamespace(state=state, auth_sensitive=auth_sensitive, payload=None, owner_email=None)
+
+    async def test_auth_required_answer_saves_only_the_state_and_the_context(self, service, mock_db, sample_db_agent):
+        """An answer to an auth-required task is a credential turn: no message, history or artifacts go to the save, and the context ID does."""
         reply = _task_reply_echoing(SECRET_ANSWER)
 
-        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None))
+        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting())
 
-        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
+        seen.upsert_task.assert_called_once_with(
+            mock_db, sample_db_agent.id, "t1", "completed", context_id="ctx-1", latest_message=None, payload=None, owner_email=None, token_teams=None, create=False, credential_turn=True
+        )
         assert result == reply, "the caller still receives the full reply"
         assert SECRET_ANSWER in json.dumps(result)
 
@@ -1423,33 +1431,72 @@ class TestA2AAgentService:
         ],
         ids=["message.taskId", "taskId", "jsonrpc-message.taskId", "jsonrpc-params.taskId", "query-shorthand"],
     )
-    async def test_every_request_shape_that_names_an_auth_task_is_protected(self, service, mock_db, sample_db_agent, parameters):
+    async def test_every_request_shape_that_names_an_auth_task_is_a_credential_turn(self, service, mock_db, sample_db_agent, parameters):
         """/invoke and /jsonrpc callers get the same protection as continue_task, with no flag from the caller."""
         reply = _task_reply_echoing(SECRET_ANSWER)
 
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None), parameters=parameters)
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting(), parameters=parameters)
 
-        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
+        assert seen.upsert_task.call_args.kwargs["credential_turn"] is True
         assert SECRET_ANSWER not in repr(seen.span_attributes)
 
-    async def test_task_keeps_its_protection_after_it_leaves_auth_required(self, service, mock_db, sample_db_agent):
-        """A later reply to the task still saves only state, because the task carries the permanent mark."""
+    async def test_a_turn_after_authentication_on_the_same_task_saves_normally(self, service, mock_db, sample_db_agent):
+        """The auth_sensitive flag records a withheld turn. It does not withhold the next turn."""
+        reply = _task_reply_echoing("The report is ready")
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required", auth_sensitive=True))
+
+        saved = seen.upsert_task.call_args.kwargs
+        assert saved["credential_turn"] is False
+        assert saved["latest_message"] == reply["result"]["status"]["message"]
+        assert saved["payload"]["history"] == reply["result"]["history"] and saved["payload"]["artifacts"] == reply["result"]["artifacts"]
+        seen.record_event.assert_not_called()
+
+    @pytest.mark.parametrize("stored", [None, "working"], ids=["no-task", "task-not-auth-required"])
+    async def test_a_part_marked_sensitive_is_a_credential_turn_without_the_auth_required_state(self, service, mock_db, sample_db_agent, stored):
+        """The Try it screen has no task state. A part with metadata.contextforge.sensitive withholds the turn."""
+        message = {"messageId": "m-1", "parts": [{"text": SECRET_ANSWER, "metadata": {"contextforge": {"sensitive": True}}}]}
         reply = _task_reply_echoing(SECRET_ANSWER)
-        marked = SimpleNamespace(state="input-required", payload={AUTH_SENSITIVE_KEY: True})
 
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=marked)
+        _, seen = await self._invoke_capturing_task_save(
+            service, mock_db, sample_db_agent, reply, stored_task=self._waiting(stored) if stored else None, parameters={"message": message}
+        )
 
-        seen.upsert_task.assert_called_once_with(mock_db, sample_db_agent.id, "t1", "completed", state_only=True, owner_email=None, token_teams=None, create=False)
+        assert seen.upsert_task.call_args.kwargs["credential_turn"] is True
+        assert seen.upsert_task.call_args.kwargs["latest_message"] is None and seen.upsert_task.call_args.kwargs["payload"] is None
         assert SECRET_ANSWER not in seen.telemetry
+
+    async def test_a_message_without_the_mark_or_the_state_is_not_a_credential_turn(self, service, mock_db, sample_db_agent):
+        """A mark set to false or in another namespace does not withhold the turn."""
+        message = {"parts": [{"text": SECRET_ANSWER, "metadata": {"contextforge": {"sensitive": False}, "other": {"sensitive": True}}}]}
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=None, parameters={"message": message})
+
+        assert seen.upsert_task.call_args.kwargs["credential_turn"] is False
+
+    async def test_a_withheld_turn_is_written_to_the_event_log_without_its_content(self, service, mock_db, sample_db_agent):
+        """The log gets the message ID and the kind and size of each part, so a reader sees the gap in order."""
+        message = {"messageId": "m-9", "taskId": "t1", "parts": [{"text": SECRET_ANSWER}, {"kind": "data", "data": {"otp": "482915"}}]}
+
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=self._waiting(), parameters={"message": message})
+
+        seen.record_event.assert_called_once_with(
+            mock_db, sample_db_agent.id, "t1", "task_content_withheld", {"message_id": "m-9", "parts": [{"kind": "text", "length": len(SECRET_ANSWER)}, {"kind": "data", "length": len("{'otp': '482915'}")}]}
+        )
+        assert SECRET_ANSWER not in repr(seen.record_event.call_args) and "482915" not in repr(seen.record_event.call_args)
+
+    async def test_no_event_is_written_when_the_gateway_stores_no_task(self, service, mock_db, sample_db_agent):
+        """A credential turn that creates no row has no task to attach an event to."""
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=self._waiting(), saved_task=False)
+
+        seen.record_event.assert_not_called()
 
     async def test_auth_required_answer_stays_out_of_the_trace(self, service, mock_db, sample_db_agent):
         """The trace holds the kind and size of each part, never message fields such as metadata, and no reply text."""
         message = {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1", "metadata": {"otp": "482915"}, "extensions": ["urn:otp:482915"]}
         reply = _task_reply_echoing("Code 482913 accepted")
 
-        _, seen = await self._invoke_capturing_task_save(
-            service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="auth-required", payload=None), parameters={"message": message}
-        )
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting(), parameters={"message": message})
 
         attributes = seen.span_attributes
         for secret in (SECRET_ANSWER, "482915", "482913"):
@@ -1468,7 +1515,7 @@ class TestA2AAgentService:
         """The span, structured logs, logs, metrics and the raised error carry no error text from the agent."""
         kwargs = {"reply": {}, **kwargs}
 
-        outcome, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, kwargs.pop("reply"), stored_task=SimpleNamespace(state="auth-required", payload=None), **kwargs)
+        outcome, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, kwargs.pop("reply"), stored_task=self._waiting(), **kwargs)
 
         assert SECRET_ANSWER not in seen.telemetry, kind
         if isinstance(outcome, A2AAgentError):
@@ -1476,79 +1523,83 @@ class TestA2AAgentService:
         else:
             assert SECRET_ANSWER in json.dumps(outcome), "a JSON-RPC error still reaches the caller in full"
 
-    async def test_input_required_reply_is_saved_without_a_copy_of_the_answer(self, service, mock_db, sample_db_agent):
-        """A reply to another task saves in full, except exact copies of the text the user sent."""
-        reply = _task_reply_echoing(SECRET_ANSWER)
+    async def test_an_echoed_multi_word_prompt_is_kept_in_the_saved_task(self, service, mock_db, sample_db_agent):
+        """The agent echo is the only record of what the user sent, so a reply to an input-required task saves it in full."""
+        prompt = "Summarize the Q3 revenue report"
+        reply = _task_reply_echoing(prompt)
 
-        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="input-required", payload=None))
+        result, seen = await self._invoke_capturing_task_save(
+            service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required"), parameters={"message": {"taskId": "t1", "parts": [{"text": prompt}]}}
+        )
 
-        saved = seen.upsert_task.call_args
-        assert SECRET_ANSWER not in repr(saved)
-        assert saved.kwargs["latest_message"]["parts"][0]["text"] == "[redacted]"
-        assert saved.kwargs["payload"]["artifacts"][0]["parts"][0]["text"] == "[redacted]"
-        assert saved.kwargs["payload"]["history"][0]["parts"][0]["text"] == "Thanks, the agent kept the rest of the text."
-        assert saved.kwargs["latest_message"]["parts"][1]["text"] == "Done."
-        assert saved.kwargs["payload"]["history"][0]["parts"][1]["text"] == "Stored [redacted] for you"
-        assert saved.kwargs["sensitive"] is False
+        saved = seen.upsert_task.call_args.kwargs
+        assert saved["credential_turn"] is False
+        assert saved["latest_message"]["parts"][0]["text"] == prompt
+        assert saved["payload"]["artifacts"][0]["parts"][0]["text"] == prompt
+        assert saved["payload"]["history"][0]["parts"][1]["text"] == f"Stored {prompt} for you"
         assert result == reply
 
-    async def test_redaction_keeps_protocol_fields_and_cleans_data_part_keys(self, service, mock_db, sample_db_agent):
-        """An answer that matches a context ID, a role or a key changes message content only."""
-        reply = _task_reply_echoing(SECRET_ANSWER)
+    async def test_saved_data_and_metadata_hide_secret_fields_and_keep_their_keys(self, service, mock_db, sample_db_agent):
+        """A data part with api_key or password is saved with the value replaced. Keys, text and protocol fields stay."""
+        reply = _task_reply_echoing("ok")
         task = reply["result"]
-        task["contextId"] = f"order-{SECRET_ANSWER}"
-        task["history"][0]["parts"].append({"data": {SECRET_ANSWER: 1, "agent": "ok"}})
-        parameters = {"message": {"parts": [{"text": SECRET_ANSWER}, {"text": "agent"}], "taskId": "t1"}}
+        task["history"][0]["parts"].append({"kind": "data", "data": {"api_key": "abc123", "city": "Paris"}, "metadata": {"password": "hunter2"}})
+        task["contextId"] = "order-1"
 
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=SimpleNamespace(state="input-required", payload=None), parameters=parameters)
+        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required"), parameters={"message": {"taskId": "t1", "parts": [{"text": "hi"}]}})
 
-        saved = seen.upsert_task.call_args
-        assert saved.kwargs["context_id"] == f"order-{SECRET_ANSWER}"
-        assert saved.kwargs["latest_message"]["role"] == "agent"
-        assert saved.kwargs["payload"]["history"][0]["role"] == "agent"
-        assert SECRET_ANSWER not in repr(saved.kwargs["payload"]["history"][0]["parts"][2])
+        saved = seen.upsert_task.call_args.kwargs
+        assert saved["payload"]["history"][0]["parts"][2] == {"kind": "data", "data": {"api_key": "***", "city": "Paris"}, "metadata": {"password": "***"}}
+        assert saved["context_id"] == "order-1" and saved["payload"]["history"][0]["role"] == "agent"
+        assert "abc123" in json.dumps(result), "the caller still receives the full reply"
 
-    async def test_new_auth_required_state_marks_the_task(self, service, mock_db, sample_db_agent):
-        """The reply that asks for authentication is saved with the permanent mark for the answers that follow."""
+    async def test_a_reply_that_asks_for_authentication_is_saved_with_its_prompt(self, service, mock_db, sample_db_agent):
+        """The turn that asks for the credential carries no credential, so the prompt is saved and the flag stays unset."""
         reply = {"jsonrpc": "2.0", "id": "1", "result": {"id": "t1", "status": {"state": "auth-required", "message": {"role": "agent", "parts": [{"text": "Send your token"}]}}}}
 
         _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=None, parameters={"message": {"parts": [{"text": "hi"}]}})
 
-        assert seen.upsert_task.call_args.kwargs["sensitive"] is True
+        saved = seen.upsert_task.call_args.kwargs
+        assert saved["credential_turn"] is False and saved["latest_message"]["parts"][0]["text"] == "Send your token"
 
-    async def test_reply_without_an_answer_copy_is_saved_in_full(self, service, mock_db, sample_db_agent):
-        """With no answer texts, the saved task equals the reply."""
-        reply = _task_reply_echoing("unrelated-value-0001")
-
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=None, parameters={"message": {"parts": [{"text": "hi"}]}})
-
-        saved = seen.upsert_task.call_args
-        assert saved.kwargs["latest_message"] == reply["result"]["status"]["message"]
-        assert saved.kwargs["payload"]["artifacts"] == reply["result"]["artifacts"]
-        assert saved.kwargs["payload"]["history"] == reply["result"]["history"]
-
-    async def test_upsert_state_only_clears_stale_details_and_keeps_the_context(self, service, mock_db):
-        """A state-only save leaves no older prompt, history, artifacts or error, and marks the task."""
+    async def test_upsert_credential_turn_clears_stale_details_keeps_the_context_and_sets_the_flag(self, service, mock_db):
+        """A credential turn leaves no older prompt, history, artifacts or error, and sets auth_sensitive."""
         task = SimpleNamespace(
-            a2a_agent_id="a1", task_id="t1", state="auth-required", context_id="ctx", latest_message={"parts": [{"text": "Send token"}]}, payload={"history": [1], "artifacts": [2]}, last_error="old", completed_at=None, owner_email="creator@test.com"
+            a2a_agent_id="a1",
+            task_id="t1",
+            state="auth-required",
+            context_id="ctx",
+            latest_message={"parts": [{"text": "Send token"}]},
+            payload={"history": [1], "artifacts": [2]},
+            last_error="old",
+            completed_at=None,
+            owner_email="creator@test.com",
+            auth_sensitive=False,
         )
         mock_db.query.return_value.filter.return_value.first.return_value = task
 
-        wire = await service.upsert_task(mock_db, "a1", "t1", "completed", state_only=True, owner_email="creator@test.com")
+        wire = await service.upsert_task(mock_db, "a1", "t1", "completed", context_id="ctx-2", latest_message={"parts": [{"text": "leak"}]}, payload={"history": ["leak"]}, owner_email="creator@test.com", credential_turn=True)
 
-        assert (task.latest_message, task.last_error, task.context_id) == (None, None, "ctx")
-        assert task.payload == {AUTH_SENSITIVE_KEY: True}
+        assert (task.latest_message, task.payload, task.last_error, task.context_id, task.auth_sensitive) == (None, None, None, "ctx-2", True)
         assert "message" not in wire["status"] and "history" not in wire and "artifacts" not in wire
-        assert AUTH_SENSITIVE_KEY not in json.dumps(wire)
+        assert "auth_sensitive" not in json.dumps(wire)
 
-    async def test_upsert_keeps_the_mark_on_a_later_save(self, service, mock_db):
-        """A save without the flag does not remove the permanent mark."""
-        task = SimpleNamespace(a2a_agent_id="a1", task_id="t1", state="input-required", context_id=None, latest_message=None, payload={AUTH_SENSITIVE_KEY: True}, last_error=None, completed_at=None, owner_email="creator@test.com")
+    async def test_upsert_normal_turn_saves_the_content_and_keeps_the_flag(self, service, mock_db):
+        """A turn after a withheld turn saves its content. Assigning payload does not drop the flag, because it is a column."""
+        task = SimpleNamespace(
+            a2a_agent_id="a1", task_id="t1", state="input-required", context_id=None, latest_message=None, payload=None, last_error=None, completed_at=None, owner_email="creator@test.com", auth_sensitive=True
+        )
         mock_db.query.return_value.filter.return_value.first.return_value = task
 
-        await service.upsert_task(mock_db, "a1", "t1", "working", payload={"history": [1]}, owner_email="creator@test.com")
+        await service.upsert_task(mock_db, "a1", "t1", "working", payload={"history": [1]}, latest_message={"parts": [{"text": "ok"}]}, owner_email="creator@test.com", credential_turn=False)
 
-        assert task.payload == {"history": [1], AUTH_SENSITIVE_KEY: True}
+        assert task.payload == {"history": [1]} and task.latest_message == {"parts": [{"text": "ok"}]}
+        assert task.auth_sensitive is True
+
+    async def test_upsert_requires_the_credential_turn_argument(self, service, mock_db):
+        """No default: a new call site cannot omit the classification."""
+        with pytest.raises(TypeError, match="credential_turn"):
+            await service.upsert_task(mock_db, "a1", "t1", "working")
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -4748,7 +4799,7 @@ class TestUpsertTaskOwner:
     async def test_creates_the_row_with_the_caller_as_owner_and_marks_a_terminal_task_completed(self, service, real_task_db):
         manage = AsyncMock(return_value=False)
         with patch.object(service, "check_agent_manage_access", manage):
-            wire = await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx", latest_message={"role": "agent"}, payload={"history": [1]}, owner_email="creator@test.com")
+            wire = await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx", latest_message={"role": "agent"}, payload={"history": [1]}, owner_email="creator@test.com", credential_turn=False)
 
         row = real_task_db.query(A2ATask).one()
         assert (row.owner_email, row.state, row.context_id, row.completed_at is not None) == ("creator@test.com", "completed", "ctx", True)
@@ -4756,12 +4807,31 @@ class TestUpsertTaskOwner:
         manage.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_credential_turn_survives_a_reload_and_a_later_payload_write_keeps_the_flag(self, service, real_task_db):
+        """The flag is a column: a credential turn stores it, and a later turn that assigns payload leaves it set."""
+        self._row(real_task_db, "creator@test.com", state="auth-required")
+        await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx-9", latest_message={"role": "agent"}, payload={"history": ["leak"]}, owner_email="creator@test.com", credential_turn=True)
+        real_task_db.expire_all()
+        row = real_task_db.query(A2ATask).one()
+        assert (row.auth_sensitive, row.latest_message, row.payload, row.context_id, row.state) == (True, None, None, "ctx-9", "completed")
+
+        await service.upsert_task(real_task_db, "agent-1", "task-1", "working", payload={"history": ["kept"]}, latest_message={"role": "agent"}, owner_email="creator@test.com", credential_turn=False)
+        real_task_db.expire_all()
+        row = real_task_db.query(A2ATask).one()
+        assert (row.auth_sensitive, row.payload, row.latest_message) == (True, {"history": ["kept"]}, {"role": "agent"})
+
+    @pytest.mark.asyncio
+    async def test_a_normal_turn_on_a_new_task_leaves_the_flag_unset(self, service, real_task_db):
+        await service.upsert_task(real_task_db, "agent-1", "task-1", "working", owner_email="creator@test.com", credential_turn=False)
+        assert real_task_db.query(A2ATask).one().auth_sensitive is False
+
+    @pytest.mark.asyncio
     async def test_the_owner_updates_their_own_row_without_the_manage_check(self, service, real_task_db):
         row = self._row(real_task_db, "creator@test.com")
         manage = AsyncMock(return_value=False)
 
         with patch.object(service, "check_agent_manage_access", manage):
-            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="creator@test.com")
+            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="creator@test.com", credential_turn=False)
 
         assert row.state == "completed"
         manage.assert_not_awaited()
@@ -4778,7 +4848,7 @@ class TestUpsertTaskOwner:
 
         with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=False)) as manage:
             with pytest.raises(A2ATaskOwnerError, match="another caller created"):
-                await service.upsert_task(real_task_db, "agent-1", "task-1", "failed", latest_message={"x": 1}, payload={"history": []}, owner_email=caller)
+                await service.upsert_task(real_task_db, "agent-1", "task-1", "failed", latest_message={"x": 1}, payload={"history": []}, owner_email=caller, credential_turn=False)
 
         manage.assert_awaited_once()
         real_task_db.refresh(row)
@@ -4790,14 +4860,14 @@ class TestUpsertTaskOwner:
         row = self._row(real_task_db, stored_owner)
 
         with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=True)) as manage:
-            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", token_teams=["team-1"])
+            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", token_teams=["team-1"], credential_turn=False)
 
         manage.assert_awaited_once_with(real_task_db, "agent-1", "manager@test.com", ["team-1"])
         assert (row.state, row.owner_email) == ("completed", stored_owner)
 
     @pytest.mark.asyncio
     async def test_does_not_create_a_row_when_the_request_cannot_create_one(self, service, real_task_db):
-        result = await service.upsert_task(real_task_db, "agent-1", "never-stored", "working", owner_email="caller@test.com", create=False)
+        result = await service.upsert_task(real_task_db, "agent-1", "never-stored", "working", owner_email="caller@test.com", create=False, credential_turn=False)
 
         assert result is None
         assert real_task_db.query(A2ATask).count() == 0
@@ -4812,7 +4882,7 @@ class TestUpsertTaskOwner:
         with patch.object(real_task_db, "query") as stale_query:
             stale_query.return_value.filter.return_value.first.return_value = None
             with pytest.raises(IntegrityError):
-                await service.upsert_task(real_task_db, "agent-1", "task-1", "working", owner_email="second@test.com")
+                await service.upsert_task(real_task_db, "agent-1", "task-1", "working", owner_email="second@test.com", credential_turn=False)
         real_task_db.rollback()
 
         real_task_db.refresh(row)

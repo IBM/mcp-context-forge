@@ -15,7 +15,8 @@ import pytest
 # First-Party
 from mcpgateway.services.a2a_protocol import (
     answer_texts,
-    redact_task_content,
+    marked_sensitive,
+    redact_task_part_fields,
     request_message,
     request_task_id,
     _build_default_message,
@@ -1228,32 +1229,50 @@ class TestAnswerHelpers:
         assert answer_texts({}) == []
         assert answer_texts(None) == []
 
-    def test_remove_answer_texts_redacts_whole_strings_and_long_substrings(self):
-        value = {"a": "token-12345678", "b": ["got token-12345678 ok"], "c": 1, "d": None}
-        assert remove_answer_texts(value, ["token-12345678"]) == {"a": "[redacted]", "b": ["got [redacted] ok"], "c": 1, "d": None}
+    def test_remove_answer_texts_redacts_whole_strings_and_credential_like_substrings(self):
+        value = {"a": "token-1234567890abcdef", "b": ["got token-1234567890abcdef ok"], "c": 1, "d": None}
+        assert remove_answer_texts(value, ["token-1234567890abcdef"]) == {"a": "[redacted]", "b": ["got [redacted] ok"], "c": 1, "d": None}
 
-    def test_remove_answer_texts_cleans_keys_only_on_request_and_keeps_colliding_entries(self):
-        value = {"token-12345678": 1, "[redacted]": 2, "n": {"token-12345678": 3}}
-        assert remove_answer_texts(value, ["token-12345678"]) == value
-        assert remove_answer_texts(value, ["token-12345678"], redact_keys=True) == {"[redacted]": 2, "n": {"[redacted]": 3}, "[redacted]-2": 1}
+    def test_remove_answer_texts_keeps_object_keys_as_the_agent_sent_them(self):
+        value = {"token-1234567890abcdef": 1, "[redacted]": 2, "n": {"token-1234567890abcdef": "token-1234567890abcdef"}}
+        assert remove_answer_texts(value, ["token-1234567890abcdef"]) == {"token-1234567890abcdef": 1, "[redacted]": 2, "n": {"token-1234567890abcdef": "[redacted]"}}
 
-    def test_redact_task_content_keeps_protocol_fields(self):
+    @pytest.mark.parametrize("answer", ["Summarize the Q3 revenue report", "482913", "yes", "a-token-with-15", "tab\tseparated-credential-value"])
+    def test_remove_answer_texts_keeps_text_that_does_not_look_like_a_credential(self, answer):
+        """A multi-word prompt, a short code and a short word are not removed, in the equal and in the substring case."""
+        value = {"whole": answer, "inside": f"echo: {answer} done"}
+        assert remove_answer_texts(value, [answer]) == value
+
+    def test_remove_answer_texts_removes_the_credential_when_other_answers_are_prompts(self):
+        value = ["Summarize the Q3 revenue report", "FAKE-TOKEN-not-a-real-secret-0000"]
+        assert remove_answer_texts(value, ["Summarize the Q3 revenue report", "FAKE-TOKEN-not-a-real-secret-0000"]) == ["Summarize the Q3 revenue report", "[redacted]"]
+
+    def test_marked_sensitive_reads_the_contextforge_mark_on_any_part(self):
+        marked = {"parts": [{"text": "a"}, {"text": "b", "metadata": {"contextforge": {"sensitive": True}}}]}
+        assert marked_sensitive(marked) is True
+        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"contextforge": {"sensitive": "yes"}}}]}) is False, "only a true value counts"
+        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"other": {"sensitive": True}}}]}) is False
+        assert marked_sensitive({"parts": "odd"}) is False and marked_sensitive({}) is False and marked_sensitive("odd") is False
+
+    def test_redact_task_part_fields_hides_secret_values_and_keeps_keys_and_protocol_fields(self):
         task = {
             "id": "t",
-            "contextId": "order-12345678",
-            "status": {"state": "agent", "message": {"role": "agent", "messageId": "agent", "parts": [{"text": "12345678", "metadata": {"k": "12345678"}}]}},
-            "history": [{"role": "agent", "parts": [{"data": {"12345678": "agent"}}, {"text": "agent"}]}],
-            "artifacts": [{"artifactId": "agent", "parts": [{"text": "x 12345678 y"}], "metadata": {"otp": "12345678"}}],
+            "contextId": "ctx-1",
+            "status": {"state": "working", "message": {"role": "agent", "parts": [{"kind": "data", "data": {"password": "hunter2", "city": "Paris"}, "metadata": {"api_key": "abc"}}]}},
+            "history": [{"role": "agent", "parts": [{"data": {"api_key": "abc"}}, {"text": "api_key=abc stays in text"}]}],
+            "artifacts": [{"artifactId": "a1", "parts": [{"data": {"nested": {"client_secret": "x"}}}]}],
         }
-        redacted = redact_task_content(task, ["12345678", "agent"])
-        assert redacted["contextId"] == "order-12345678" and redacted["status"]["state"] == "agent"
-        assert redacted["status"]["message"]["role"] == "agent" and redacted["status"]["message"]["messageId"] == "agent"
-        assert redacted["status"]["message"]["parts"] == [{"text": "[redacted]", "metadata": {"k": "[redacted]"}}]
-        assert redacted["history"][0]["role"] == "agent"
-        assert redacted["history"][0]["parts"] == [{"data": {"[redacted]": "[redacted]"}}, {"text": "[redacted]"}]
-        assert redacted["artifacts"][0]["artifactId"] == "agent"
-        assert redacted["artifacts"][0]["parts"] == [{"text": "x [redacted] y"}] and redacted["artifacts"][0]["metadata"] == {"otp": "[redacted]"}
-        assert task["contextId"] == "order-12345678" and task["status"]["message"]["parts"][0]["text"] == "12345678", "the input stays as it was"
+        redacted = redact_task_part_fields(task)
+        assert redacted["contextId"] == "ctx-1" and redacted["status"]["state"] == "working"
+        assert redacted["status"]["message"]["parts"] == [{"kind": "data", "data": {"password": "***", "city": "Paris"}, "metadata": {"api_key": "***"}}]
+        assert redacted["history"][0]["parts"] == [{"data": {"api_key": "***"}}, {"text": "api_key=abc stays in text"}]
+        assert redacted["history"][0]["role"] == "agent" and redacted["artifacts"][0]["artifactId"] == "a1"
+        assert redacted["artifacts"][0]["parts"][0]["data"]["nested"]["client_secret"] == "***"
+        assert task["history"][0]["parts"][0]["data"] == {"api_key": "abc"}, "the input stays as it was"
+
+    def test_redact_task_part_fields_leaves_odd_shapes_alone(self):
+        task = {"id": "t", "status": "working", "history": ["odd", {"parts": "odd"}, {"parts": ["odd"]}], "artifacts": "odd"}
+        assert redact_task_part_fields(task) == task
 
     def test_request_message_and_task_id_read_every_accepted_shape(self):
         assert request_message({"message": {"a": 1}}) == {"a": 1}
@@ -1264,13 +1283,10 @@ class TestAnswerHelpers:
         assert request_task_id({"params": {"taskId": "q"}}) == "q"
         assert request_task_id({"taskId": ""}) is None and request_task_id(None) is None
 
-    def test_remove_answer_texts_keeps_a_short_answer_inside_longer_text(self):
-        assert remove_answer_texts(["yes", "yes, done"], ["yes"]) == ["[redacted]", "yes, done"]
-
     def test_remove_answer_texts_does_not_change_its_input(self):
-        value = {"a": ["token-12345678"]}
-        remove_answer_texts(value, ["token-12345678"])
-        assert value == {"a": ["token-12345678"]}
+        value = {"a": ["token-1234567890abcdef"]}
+        remove_answer_texts(value, ["token-1234567890abcdef"])
+        assert value == {"a": ["token-1234567890abcdef"]}
 
     def test_remove_answer_texts_without_answers_returns_equal_value(self):
         value = {"a": ["x", {"b": "y"}]}
