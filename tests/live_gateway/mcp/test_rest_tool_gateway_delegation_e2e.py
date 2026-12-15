@@ -34,7 +34,6 @@ from __future__ import annotations
 from collections import OrderedDict
 import logging
 import os
-import secrets
 import socket
 import threading
 import time
@@ -53,7 +52,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 import uvicorn
 
 # Local
-from ..helpers.mcp_test_helpers import ADMIN_EMAIL, BASE_URL, JWT_SECRET, skip_no_gateway
+from ..helpers.mcp_test_helpers import ADMIN_EMAIL, BASE_URL, JWT_SECRET, skip_no_gateway, TEST_PASSWORD
 from tests.helpers.auth import make_test_jwt
 
 logger = logging.getLogger(__name__)
@@ -190,19 +189,20 @@ def stub_upstream() -> Generator[dict[str, Any], None, None]:
         _stop_uvicorn(server, thread, "delegation-upstream")
 
 
-def _register_gateway(admin_api: httpx.Client, url: str, **auth: Any) -> dict[str, Any]:
-    """Register a public gateway and wait until it publishes its tool.
+def _register_gateway(admin_api: httpx.Client, url: str, visibility: str = "public", **auth: Any) -> dict[str, Any]:
+    """Register a gateway and wait until it publishes its tool.
 
     Args:
         admin_api: Admin API client.
         url: MCP URL of the stub upstream.
+        visibility: Visibility of the gateway.
         **auth: Authentication fields of the registration body.
 
     Returns:
         dict[str, Any]: The gateway ID and name.
     """
     name = f"delegation-e2e-{uuid.uuid4().hex[:8]}"
-    resp = admin_api.post("/gateways", json={"name": name, "url": url, "transport": "STREAMABLEHTTP", "visibility": "public", **auth})
+    resp = admin_api.post("/gateways", json={"name": name, "url": url, "transport": "STREAMABLEHTTP", "visibility": visibility, **auth})
     assert resp.status_code in (200, 201), f"Failed to register gateway: {resp.status_code} {resp.text}"
     gateway_id = resp.json()["id"]
     deadline = time.monotonic() + _SYNC_DEADLINE
@@ -226,6 +226,16 @@ def bearer_gateway(admin_api: httpx.Client, stub_upstream: dict[str, Any]) -> Ge
 
 
 @pytest.fixture(scope="module")
+def private_gateway(admin_api: httpx.Client, stub_upstream: dict[str, Any]) -> Generator[dict[str, Any], None, None]:
+    """Register a private gateway of the admin. Only its owner can see it."""
+    gateway = _register_gateway(admin_api, stub_upstream["mcp_url"], visibility="private", auth_type="bearer", auth_token=_GATEWAY_TOKEN)
+    try:
+        yield gateway
+    finally:
+        admin_api.delete(f"/gateways/{gateway['id']}")
+
+
+@pytest.fixture(scope="module")
 def unauthenticated_gateway(admin_api: httpx.Client, stub_upstream: dict[str, Any]) -> Generator[dict[str, Any], None, None]:
     """Register a gateway without credentials. A tool cannot inherit from it."""
     gateway = _register_gateway(admin_api, stub_upstream["mcp_url"])
@@ -239,7 +249,7 @@ def unauthenticated_gateway(admin_api: httpx.Client, stub_upstream: dict[str, An
 def outsider_world(admin_api: httpx.Client) -> Generator[dict[str, Any], None, None]:
     """Persisted developer of a team. The developer does not own the gateways of the module."""
     suffix = uuid.uuid4().hex[:8]
-    password = f"Aa1!{secrets.token_urlsafe(24)}"
+    password = TEST_PASSWORD
     email = f"delegation-dev-{suffix}@example.com"
     team_id: str | None = None
     developer_id: str | None = None
@@ -265,7 +275,7 @@ def outsider_world(admin_api: httpx.Client) -> Generator[dict[str, Any], None, N
 
         token = make_test_jwt(email, is_admin=False, teams=[team_id], secret=JWT_SECRET, include_email_claim=True)
         with httpx.Client(base_url=BASE_URL, headers={"Authorization": f"Bearer {token}"}, timeout=30.0) as client:
-            yield {"client": client, "team_id": team_id}
+            yield {"client": client, "team_id": team_id, "email": email}
     finally:
         if developer_id and team_id:
             admin_api.delete(f"/rbac/users/{email}/roles/{developer_id}", params={"scope": "team", "scope_id": team_id})
@@ -275,6 +285,11 @@ def outsider_world(admin_api: httpx.Client) -> Generator[dict[str, Any], None, N
             admin_api.delete(f"/auth/email/admin/users/{email}")
         if team_id:
             admin_api.delete(f"/teams/{team_id}")
+
+
+def _tools_named(admin_api: httpx.Client, name: str) -> list[dict[str, Any]]:
+    """Return the stored tools whose name contains ``name``."""
+    return [tool for tool in admin_api.get("/tools?limit=0").json() if name in tool["name"]]
 
 
 def _tool_body(name: str, **fields: Any) -> dict[str, Any]:
@@ -414,13 +429,27 @@ class TestEndpointDelegationLive:
 
         assert resp.status_code == 401, f"expected 401, got {resp.status_code} {resp.text}"
 
-    def test_caller_without_tool_permission_is_rejected(self, bearer_gateway: dict[str, Any]) -> None:
-        token = make_test_jwt("nobody@example.com", is_admin=False, teams=[], scopes={"permissions": ["tools.read"]}, secret=JWT_SECRET)
+    def test_caller_without_tool_permission_is_rejected(self, admin_api: httpx.Client, bearer_gateway: dict[str, Any]) -> None:
+        name = f"endpoint-noperm-{uuid.uuid4().hex[:8]}"
+        token = make_test_jwt(ADMIN_EMAIL, is_admin=False, teams=[], scopes={"permissions": ["tools.read"]}, secret=JWT_SECRET)
 
         with httpx.Client(base_url=BASE_URL, headers={"Authorization": f"Bearer {token}"}, timeout=30.0) as limited:
-            resp = limited.post("/tools", json=_tool_body(f"endpoint-noperm-{uuid.uuid4().hex[:8]}", endpoint="/api/orders", gateway_id=bearer_gateway["id"]))
+            resp = limited.post("/tools", json={**_tool_body(name, endpoint="/api/orders", gateway_id=bearer_gateway["id"]), "visibility": "public"})
 
-        assert resp.status_code in (401, 403), f"expected a deny, got {resp.status_code} {resp.text}"
+        assert resp.status_code == 403, f"expected 403, got {resp.status_code} {resp.text}"
+        assert resp.json() == {"detail": "Access denied"}
+        assert not _tools_named(admin_api, name), "the denied request created a tool"
+
+    def test_caller_with_the_tool_create_scope_can_register_an_endpoint_tool(self, admin_api: httpx.Client, bearer_gateway: dict[str, Any]) -> None:
+        """The same identity succeeds once the token grants ``tools.create``, so the deny above comes from the missing permission."""
+        name = f"endpoint-scoped-{uuid.uuid4().hex[:8]}"
+        token = make_test_jwt(ADMIN_EMAIL, is_admin=False, teams=[], scopes={"permissions": ["tools.create"]}, secret=JWT_SECRET)
+
+        with httpx.Client(base_url=BASE_URL, headers={"Authorization": f"Bearer {token}"}, timeout=30.0) as scoped:
+            resp = scoped.post("/tools", json={**_tool_body(name, endpoint="/api/orders", gateway_id=bearer_gateway["id"]), "visibility": "public"})
+
+        assert resp.status_code in (200, 201), f"expected a created tool, got {resp.status_code} {resp.text}"
+        admin_api.delete(f"/tools/{resp.json()['id']}")
 
 
 @skip_no_gateway
@@ -462,9 +491,7 @@ class TestCredentialInheritanceLive:
 
         for body in bodies:
             assert _GATEWAY_TOKEN not in body, "the gateway credential leaked through the tool API"
-        read = admin_api.get(f"/tools/{tool_id}").json()
-        assert read["authType"] == "inherit"
-        assert not read.get("auth", {}).get("authValue")
+        assert admin_api.get(f"/tools/{tool_id}").json()["auth"]["authType"] == "inherit"
 
     def test_inherit_without_a_gateway_is_rejected(self, admin_api: httpx.Client, stub_upstream: dict[str, Any]) -> None:
         resp = admin_api.post("/tools", json=_tool_body(f"inherit-nogw-{uuid.uuid4().hex[:8]}", url=f"{stub_upstream['origin']}/x", auth_type="inherit"))
@@ -499,3 +526,70 @@ class TestCredentialInheritanceLive:
         assert denied_endpoint.status_code == 403, f"expected 403 for a non-owner using an endpoint, got {denied_endpoint.status_code} {denied_endpoint.text}"
         assert "User not found" not in denied_inherit.text, "the caller must exist so the ownership gate, not authentication, denies it"
         assert _GATEWAY_TOKEN not in denied_inherit.text + denied_endpoint.text
+
+
+@skip_no_gateway
+class TestDelegationUpdateLive:
+    """Changing a tool applies the same gateway rules as creating it."""
+
+    def test_owner_update_to_a_url_clears_the_endpoint(self, admin_api: httpx.Client, bearer_gateway: dict[str, Any], rest_tool_factory: Any, stub_upstream: dict[str, Any]) -> None:
+        resp = rest_tool_factory("endpoint-to-url", endpoint="/api/orders", gateway_id=bearer_gateway["id"])
+        assert resp.status_code in (200, 201), resp.text
+        tool_id = resp.json()["id"]
+        new_url = f"{stub_upstream['origin']}{_REST_PREFIX}/moved"
+
+        updated = admin_api.put(f"/tools/{tool_id}", json={"url": new_url})
+
+        assert updated.status_code == 200, f"{updated.status_code} {updated.text}"
+        read = admin_api.get(f"/tools/{tool_id}").json()
+        assert read["endpoint"] is None
+        assert read["url"] == new_url
+
+    @pytest.mark.parametrize("delegation", [{"endpoint": "/api/orders"}, {"auth": {"auth_type": "inherit"}}], ids=["endpoint", "inherit"])
+    def test_non_owner_of_the_gateway_cannot_update_a_tool_to_delegate(
+        self, admin_api: httpx.Client, outsider_world: dict[str, Any], bearer_gateway: dict[str, Any], rest_tool_factory: Any, stub_upstream: dict[str, Any], delegation: dict[str, Any]
+    ) -> None:
+        """The team owner may edit the team tool but does not own the gateway. The update must not add a delegation."""
+        client: httpx.Client = outsider_world["client"]
+        created = rest_tool_factory("update-outsider", url=f"{stub_upstream['origin']}/x", gateway_id=bearer_gateway["id"], team_id=outsider_world["team_id"], visibility="team")
+        assert created.status_code in (200, 201), created.text
+        tool_id = created.json()["id"]
+        promoted = admin_api.put(f"/teams/{outsider_world['team_id']}/members/{outsider_world['email']}", json={"role": "owner"})
+        assert promoted.status_code == 200, f"{promoted.status_code} {promoted.text}"
+
+        edited = client.put(f"/tools/{tool_id}", json={"description": "edited by the team owner"})
+        denied = client.put(f"/tools/{tool_id}", json=delegation)
+
+        assert edited.status_code == 200, f"the team owner must pass the tool ownership gate: {edited.status_code} {edited.text}"
+        assert denied.status_code == 403, f"expected 403, got {denied.status_code} {denied.text}"
+        assert _GATEWAY_TOKEN not in denied.text
+        read = admin_api.get(f"/tools/{tool_id}").json()
+        assert read["endpoint"] is None
+        assert read["auth"] is None or read["auth"]["authType"] != "inherit"
+
+    def test_public_only_token_cannot_bind_a_private_gateway(self, admin_api: httpx.Client, private_gateway: dict[str, Any]) -> None:
+        """A public-only token sees public gateways only, even for the owner of a private gateway."""
+        body = _tool_body(f"endpoint-public-only-{uuid.uuid4().hex[:8]}", endpoint="/api/orders", gateway_id=private_gateway["id"])
+        public_only = make_test_jwt(ADMIN_EMAIL, is_admin=False, teams=[], secret=JWT_SECRET)
+
+        with httpx.Client(base_url=BASE_URL, headers={"Authorization": f"Bearer {public_only}"}, timeout=30.0) as client:
+            denied = client.post("/tools", json={**body, "visibility": "public"})
+
+        assert denied.status_code == 403, f"expected 403, got {denied.status_code} {denied.text}"
+        allowed = admin_api.post("/tools", json=body)
+        assert allowed.status_code in (200, 201), f"the owner with an unrestricted token must bind: {allowed.status_code} {allowed.text}"
+        admin_api.delete(f"/tools/{allowed.json()['id']}")
+
+    def test_unknown_and_hidden_gateways_return_the_same_error(self, outsider_world: dict[str, Any], private_gateway: dict[str, Any]) -> None:
+        """The error does not tell a caller whether a gateway ID exists."""
+        client: httpx.Client = outsider_world["client"]
+        team_fields = {"team_id": outsider_world["team_id"], "visibility": "team"}
+
+        def _bind(gateway_id: str) -> httpx.Response:
+            return client.post("/tools", json={**_tool_body(f"endpoint-probe-{uuid.uuid4().hex[:8]}", endpoint="/api/orders", gateway_id=gateway_id), **team_fields})
+
+        hidden = _bind(private_gateway["id"])
+        unknown = _bind(uuid.uuid4().hex)
+
+        assert hidden.status_code == unknown.status_code == 403, f"hidden {hidden.status_code} {hidden.text}, unknown {unknown.status_code} {unknown.text}"
+        assert hidden.json() == unknown.json()

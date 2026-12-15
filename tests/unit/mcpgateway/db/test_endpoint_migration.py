@@ -13,13 +13,18 @@ from pathlib import Path
 from types import ModuleType
 
 # Third-Party
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 MODULE_NAME = "mcpgateway.alembic.versions.c4e8a1d7b392_add_endpoint_to_tools"
+REVISION = "c4e8a1d7b392"  # pragma: allowlist secret
+DOWN_REVISION = "d7a3c5e9b1f4"  # pragma: allowlist secret
+ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
 
 
 @pytest.fixture(name="migration")
@@ -102,6 +107,13 @@ def _rows(engine: Engine) -> dict:
         return {row.id: (row.auth_type, bool(row.enabled)) for row in connection.execute(sa.text("SELECT id, auth_type, enabled FROM tools"))}
 
 
+def test_migration_chain_has_a_single_head(migration: ModuleType) -> None:
+    """The migration follows the previous head and leaves one head."""
+    assert (migration.revision, migration.down_revision) == (REVISION, DOWN_REVISION)
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    assert len(script.get_heads()) == 1
+
+
 def test_upgrade_adds_a_nullable_endpoint_column(engine: Engine, migration: ModuleType) -> None:
     """Existing tools keep a NULL endpoint after the upgrade."""
     _create_tools_table(engine)
@@ -124,6 +136,26 @@ def test_downgrade_disables_and_resets_only_delegating_tools(engine: Engine, mig
 
     assert "endpoint" not in _columns(engine)
     assert _rows(engine) == {"inheriting": (None, False), "bearer": ("bearer", True), "endpoint": (None, False), "plain": (None, True)}
+
+
+def test_downgrade_keeps_auth_type_of_endpoint_tool(engine: Engine, migration: ModuleType) -> None:
+    """An endpoint tool with its own credential is disabled and keeps its auth type. An endpoint tool that inherits loses it."""
+    _create_tools_table(engine)
+    _run(engine, migration.upgrade)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text("INSERT INTO tools (id, auth_type, enabled, endpoint) VALUES (:id, :auth_type, :enabled, :endpoint)"),
+            [
+                {"id": "endpoint-bearer", "auth_type": "bearer", "enabled": True, "endpoint": "/v1/items"},
+                {"id": "endpoint-inherit", "auth_type": "inherit", "enabled": True, "endpoint": "/v1/items"},
+            ],
+        )
+
+    _run(engine, migration.downgrade)
+
+    rows = _rows(engine)
+    assert rows["endpoint-bearer"] == ("bearer", False)
+    assert rows["endpoint-inherit"] == (None, False)
 
 
 def test_upgrade_is_repeatable_after_a_downgrade(engine: Engine, migration: ModuleType) -> None:

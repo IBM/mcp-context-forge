@@ -11,6 +11,7 @@ resolution through ``ToolService.invoke_tool``, and the bulk and export paths.
 
 # Standard
 from datetime import datetime, timezone
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -23,6 +24,7 @@ import pytest
 from mcpgateway.db import Gateway as DbGateway
 from mcpgateway.schemas import ToolCreate, ToolUpdate
 from mcpgateway.services.export_service import ExportService
+from mcpgateway.services.oauth_manager import OAuthError
 from mcpgateway.services.tool_service import (
     _declared_endpoint,
     _resolve_gateway_endpoint,
@@ -61,9 +63,26 @@ class TestEndpointSchema:
     def test_accepts_a_path_with_template_and_query(self):
         assert _create(endpoint="/v1/items/{item_id}?expand=true").endpoint == "/v1/items/{item_id}?expand=true"
 
+    def test_accepts_endpoint_at_max_length(self):
+        endpoint = "/" + "a" * 766
+        assert len(endpoint) == 767
+        assert _create(endpoint=endpoint).endpoint == endpoint
+
+    @pytest.mark.parametrize("endpoint", ["/", "/a?x=../b"])
+    def test_accepts_edge_case_endpoints(self, endpoint):
+        assert _create(endpoint=endpoint).endpoint == endpoint
+
+    def test_rejects_empty_endpoint(self):
+        with pytest.raises(ValidationError, match="starts with a single '/'"):
+            _create(endpoint="")
+
     @pytest.mark.parametrize(
         ("endpoint", "message"),
         [
+            ("/a\tb", "forbidden character"),
+            ("/a\nb", "forbidden character"),
+            ("/a/%2e%2F", "encoded path separators or dots"),
+            ("/a/%2E%2e/b", "encoded path separators or dots"),
             ("v1/items", "starts with a single '/'"),
             ("//evil.example/x", "starts with a single '/'"),
             ("https://evil.example/x", "starts with a single '/'"),
@@ -92,9 +111,14 @@ class TestEndpointSchema:
         with pytest.raises(ValidationError, match="require a gateway_id"):
             _create(gateway_id=None)
 
-    def test_rejects_endpoint_on_a_non_rest_tool(self):
-        with pytest.raises(ValidationError):
+    def test_rejects_endpoint_on_a_manually_created_mcp_tool(self):
+        with pytest.raises(ValidationError, match="Cannot manually create MCP tools"):
             _create(integration_type="MCP", request_type="SSE")
+
+    def test_rejects_endpoint_on_a_non_rest_tool(self):
+        fields = {"name": "delegated", "endpoint": "/v1/items", "integration_type": "A2A", "request_type": "POST", "gateway_id": "gw-1"}
+        with pytest.raises(ValidationError, match="only valid for integration_type 'REST'"):
+            ToolCreate.model_validate(fields, context={"trusted_a2a_agent": True})
 
     def test_update_rejects_unsafe_endpoint(self):
         with pytest.raises(ValidationError, match="'.' or '..'"):
@@ -119,6 +143,24 @@ class TestInheritSchema:
         update = ToolUpdate(auth_type="inherit")
         assert update.auth.auth_type == "inherit"
         assert update.auth.auth_value is None
+
+    @pytest.mark.parametrize("auth_type", ["inherit", "Inherit", "INHERIT"])
+    def test_inherit_discards_supplied_auth_value(self, auth_type):
+        created = _create(endpoint=None, url="https://api.example.com/x", auth_type=auth_type, auth_value="smuggled")
+        updated = ToolUpdate(auth_type=auth_type, auth_value="smuggled")
+
+        for tool in (created, updated):
+            assert tool.auth.auth_type == "inherit"
+            assert tool.auth.auth_value is None
+
+    def test_inherit_is_case_insensitive(self):
+        with pytest.raises(ValidationError, match="require a gateway_id"):
+            _create(endpoint=None, url="https://api.example.com/x", auth_type="Inherit", gateway_id=None)
+
+    def test_inherit_rejects_non_rest_tool(self):
+        fields = {"name": "delegated", "url": "https://api.example.com/x", "auth_type": "inherit", "integration_type": "A2A", "request_type": "POST", "gateway_id": "gw-1"}
+        with pytest.raises(ValidationError, match="only valid for integration_type 'REST'"):
+            ToolCreate.model_validate(fields, context={"trusted_a2a_agent": True})
 
 
 class TestPureHelpers:
@@ -512,6 +554,71 @@ class TestUpdateTool:
         assert tool.auth_type == "inherit"
         assert tool.endpoint == "/v1/items"
 
+    @pytest.mark.asyncio
+    async def test_update_to_inherit_on_tool_without_gateway_is_rejected(self, run_update):
+        tool = _stored_tool(gateway_id=None, endpoint=None, url="https://api.example.com/x")
+
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with pytest.raises(ToolError, match="must belong to a gateway to inherit its credential"):
+                await run_update(tool, _update(auth=SimpleNamespace(auth_type="inherit", auth_value=None)), user_email="owner@example.com")
+
+    @pytest.mark.asyncio
+    async def test_update_endpoint_on_tool_without_gateway_is_rejected(self, run_update):
+        tool = _stored_tool(gateway_id=None, endpoint=None, url="https://api.example.com/x")
+
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with pytest.raises(ToolError, match="must belong to a gateway to use an endpoint"):
+                await run_update(tool, _update(endpoint="/v1/other"), user_email="owner@example.com")
+
+    def test_update_auth_type_returns_none_when_credentials_clear(self):
+        tool = _stored_tool(auth_type="inherit")
+
+        assert ToolService._update_auth_type(tool, _update(), True) is None
+        assert ToolService._update_auth_type(tool, _update(), False) == "inherit"
+        assert ToolService._update_auth_type(tool, _update(auth=SimpleNamespace(auth_type="bearer", auth_value=None)), True) == "bearer"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("clear_credentials", "expected_flags"),
+        [
+            (False, {"require_sigv4": False, "require_inheritable": True, "require_url": True}),
+            (True, {"require_sigv4": False, "require_url": True}),
+        ],
+        ids=["credentials-kept", "credentials-cleared"],
+    )
+    async def test_clearing_credentials_drops_the_inherit_requirement(self, service, run_update, clear_credentials, expected_flags):
+        tool = _stored_tool(auth_type="inherit")
+
+        with patch.object(service, "_require_gateway_bind_access", AsyncMock()) as guard:
+            await run_update(tool, _update(endpoint="/v1/other"), user_email="owner@example.com", import_clear_credentials=clear_credentials)
+
+        assert guard.await_args.kwargs == expected_flags
+
+
+class TestGatewayOwnershipWithRealPermissionService:
+    """The gateway bind check with the real ownership rules: owner, team owner, platform admin."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("is_platform_admin", "team_role", "allowed"),
+        [(False, "owner", True), (True, None, True), (False, "developer", False), (False, None, False)],
+        ids=["team-owner", "platform-admin", "team-developer", "no-team-role"],
+    )
+    async def test_team_owner_may_register_inherit_tool(self, service, is_platform_admin, team_role, allowed):
+        db = MagicMock()
+        db.get.return_value = _gateway(visibility="team", owner_email="someone-else@example.com", team_id="team-a")
+        bind = service._require_gateway_bind_access(db, "gw-1", "member@example.com", ["team-a"], require_inheritable=True, require_url=True)
+
+        with (
+            patch("mcpgateway.services.permission_service.PermissionService._is_user_admin", AsyncMock(return_value=is_platform_admin)),
+            patch("mcpgateway.services.permission_service.PermissionService._get_user_team_role", AsyncMock(return_value=team_role)),
+        ):
+            if allowed:
+                await bind
+            else:
+                with pytest.raises(PermissionError, match="Only the owner of the gateway can bind tools to it"):
+                    await bind
+
 
 class TestReadPayloads:
     def _db_tool(self, **overrides):
@@ -575,14 +682,24 @@ class TestReadPayloads:
     def test_read_returns_the_endpoint_and_the_inherit_marker(self):
         svc = ToolService()
         with patch.object(ToolService, "_get_tool_metrics_summary", return_value=None, create=True):
-            try:
-                read = svc.convert_tool_to_read(self._db_tool(), include_metrics=False, include_auth=True)
-            except Exception as exc:  # pragma: no cover - fixture shape drift is reported, not hidden
-                pytest.skip(f"ORM stand-in no longer satisfies convert_tool_to_read: {exc}")
+            read = svc.convert_tool_to_read(self._db_tool(), include_metrics=False, include_auth=True)
 
         assert read.endpoint == "/v1/items"
         assert read.auth.auth_type == "inherit"
         assert read.auth.auth_value is None
+
+    @pytest.mark.parametrize("include_auth", [True, False])
+    def test_read_hides_stale_auth_value_of_inherit_tool(self, include_auth):
+        stale = encode_auth({"Authorization": "Bearer stale-credential"})
+        svc = ToolService()
+        with patch.object(ToolService, "_get_tool_metrics_summary", return_value=None, create=True):
+            read = svc.convert_tool_to_read(self._db_tool(auth_value=stale), include_metrics=False, include_auth=include_auth)
+
+        assert read.auth.auth_type == "inherit"
+        assert read.auth.auth_value is None
+        dumped = read.model_dump_json()
+        assert "stale-credential" not in dumped
+        assert stale not in dumped
 
     def test_cache_payload_carries_the_endpoint(self, service, mock_tool):  # noqa: F811
         mock_tool.endpoint = "/v1/items"
@@ -593,6 +710,19 @@ class TestReadPayloads:
         assert payload["endpoint"] == "/v1/items"
         assert payload["auth_type"] == "inherit"
         assert "auth_value" not in payload
+
+    def test_cache_payload_keeps_the_gateway_credential_encrypted(self, service, mock_tool, mock_gateway):  # noqa: F811
+        encrypted = encode_auth({"Authorization": f"Bearer {GATEWAY_TOKEN}"})
+        mock_gateway.auth_type = "bearer"
+        mock_gateway.auth_value = encrypted
+        mock_tool.endpoint = "/v1/items"
+        mock_tool.auth_type = "inherit"
+
+        payload = service._build_tool_cache_payload(mock_tool, mock_gateway)
+
+        assert "auth_value" not in payload["tool"]
+        assert payload["gateway"]["auth_value"] == encrypted
+        assert GATEWAY_TOKEN not in repr(payload)
 
 
 class TestBulkAndExport:
@@ -658,12 +788,175 @@ class TestBulkAndExport:
         db.execute.return_value.scalars.return_value.all.return_value = [endpoint_tool, inherit_tool, plain_tool]
 
         with patch.object(service, "_is_scoped_selective_export", return_value=False):
-            try:
-                exported = await service._export_selected_tools(db, ["t1", "t2", "t3"])
-            except Exception as exc:  # pragma: no cover - fixture shape drift is reported, not hidden
-                pytest.skip(f"ORM stand-in no longer satisfies _export_selected_tools: {exc}")
+            exported = await service._export_selected_tools(db, ["t1", "t2", "t3"])
 
         assert [entry["name"] for entry in exported] == ["plain"]
+
+    @pytest.mark.asyncio
+    async def test_full_export_skips_delegating_tools(self):
+        service = ExportService()
+
+        def read_tool(tool_id, name, *, auth_type=None, endpoint=None, url="https://api.example.com/x"):
+            return SimpleNamespace(
+                id=tool_id,
+                gateway_id="gw-1",
+                integration_type="REST",
+                request_type="GET",
+                original_name=name,
+                displayName=None,
+                url=url,
+                endpoint=endpoint,
+                description="d",
+                original_description="d",
+                headers={},
+                input_schema=None,
+                output_schema=None,
+                annotations={},
+                jsonpath_filter=None,
+                tool_validation_policy=None,
+                tags=[],
+                visibility="public",
+                enabled=True,
+                created_at=None,
+                updated_at=None,
+                auth=SimpleNamespace(auth_type=auth_type) if auth_type else None,
+            )
+
+        tools = [read_tool("t1", "endpoint-tool", endpoint="/v1/x", url=None), read_tool("t2", "inherit-tool", auth_type="inherit"), read_tool("t3", "plain")]
+        db = MagicMock()
+        db.execute.return_value = []
+
+        with patch.object(service, "_fetch_all_tools", AsyncMock(return_value=tools)):
+            exported = await service._export_tools(db, None, False)
+
+        assert [entry["name"] for entry in exported] == ["plain"]
+
+
+def _existing_row(**overrides):
+    """Stored tool row as the bulk overwrite path reads and writes it."""
+    values = dict(
+        name="delegated",
+        gateway_id="gw-1",
+        display_name="old",
+        title=None,
+        url=None,
+        endpoint="/v1/items",
+        description="old",
+        original_description="old",
+        integration_type="REST",
+        request_type="GET",
+        headers={},
+        input_schema={"type": "object"},
+        output_schema=None,
+        annotations={},
+        jsonpath_filter="",
+        auth_type="inherit",
+        auth_value=None,
+        sigv4_config=None,
+        tags=[],
+        modified_by=None,
+        modified_from_ip=None,
+        modified_via=None,
+        modified_user_agent=None,
+        updated_at=None,
+        version=1,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _process_bulk(service, tool, existing=None, strategy="update"):
+    return service._process_single_tool_for_bulk(
+        tool=tool,
+        existing_tools_map={tool.name: existing} if existing is not None else {},
+        conflict_strategy=strategy,
+        visibility="public",
+        team_id=None,
+        owner_email="owner@example.com",
+        created_by="owner@example.com",
+        created_from_ip=None,
+        created_via="api",
+        created_user_agent=None,
+        import_batch_id=None,
+        federation_source=None,
+    )
+
+
+class TestBulkOverwrite:
+    @pytest.mark.parametrize("tool_factory", [_inherit_tool, _create], ids=["inherit", "endpoint"])
+    def test_bulk_overwrite_with_inherit_from_other_gateway_is_rejected(self, service, tool_factory):
+        existing = _existing_row()
+
+        result = _process_bulk(service, tool_factory(name="delegated", gateway_id="gw-2"), existing)
+
+        assert result["status"] == "fail"
+        assert "belongs to a different gateway" in result["error"]
+        assert existing.gateway_id == "gw-1"
+        assert existing.endpoint == "/v1/items"
+        assert existing.auth_type == "inherit"
+        assert existing.version == 1
+
+    def test_bulk_overwrite_plain_tool_clears_endpoint(self, service):
+        existing = _existing_row()
+        plain = ToolCreate(name="delegated", url="https://api.example.com/x", integration_type="REST", request_type="GET", gateway_id="gw-1")
+
+        result = _process_bulk(service, plain, existing)
+
+        assert result["status"] == "update"
+        assert existing.endpoint is None
+        assert existing.url == "https://api.example.com/x"
+        assert existing.auth_type is None
+
+    def test_bulk_overwrite_with_endpoint_from_the_same_gateway_replaces_the_url(self, service):
+        existing = _existing_row(endpoint=None, url="https://api.example.com/x", auth_type=None)
+
+        result = _process_bulk(service, _create(name="delegated", endpoint="/v1/other"), existing)
+
+        assert result["status"] == "update"
+        assert existing.endpoint == "/v1/other"
+        assert existing.url is None
+
+    def test_bulk_create_stores_endpoint_without_url(self, service):
+        result = _process_bulk(service, _create(name="delegated"), None, strategy="skip")
+
+        assert result["status"] == "add"
+        assert result["tool"].endpoint == "/v1/items"
+        assert result["tool"].url is None
+
+
+class TestBulkConflictRegate:
+    async def _load(self, service, incoming, bind_error=None):
+        stored = SimpleNamespace(name="delegated", gateway_id="gw-1", url=None, endpoint="/v1/items", integration_type="REST")
+        db = MagicMock()
+        db.execute.return_value.scalars.return_value.all.return_value = [stored]
+        bind = AsyncMock(side_effect=bind_error)
+        with (
+            patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)),
+            patch.object(service, "_require_gateway_bind_access", bind),
+        ):
+            _, unowned = await service._load_authorized_tool_conflicts(db, [incoming], "update", "public", None, "owner@example.com", "owner@example.com", "owner@example.com")
+        return bind, unowned
+
+    @pytest.mark.asyncio
+    async def test_bulk_conflict_endpoint_change_regates_non_owner(self, service):
+        bind, unowned = await self._load(service, _create(name="delegated", endpoint="/v1/other"), PermissionError("Only the owner of the gateway can bind tools to it"))
+
+        bind.assert_awaited_once()
+        assert unowned == frozenset({"delegated"})
+
+    @pytest.mark.asyncio
+    async def test_bulk_conflict_endpoint_change_allows_the_owner(self, service):
+        bind, unowned = await self._load(service, _create(name="delegated", endpoint="/v1/other"))
+
+        bind.assert_awaited_once()
+        assert unowned == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_bulk_conflict_same_endpoint_skips_gate(self, service):
+        bind, unowned = await self._load(service, _create(name="delegated", endpoint="/v1/items"))
+
+        bind.assert_not_awaited()
+        assert unowned == frozenset()
 
 
 class Upstream:
@@ -743,6 +1036,7 @@ def invoke(runtime_service, mock_tool, mock_gateway, test_db, mock_global_config
         gateway_auth_type="bearer",
         gateway_auth_value=None,
         gateway_oauth_config=None,
+        gateway_auth_query_params=None,
         has_gateway=True,
         gateway_owner=None,
         request_headers=None,
@@ -767,7 +1061,7 @@ def invoke(runtime_service, mock_tool, mock_gateway, test_db, mock_global_config
             mock_gateway.auth_value = gateway_auth_value if gateway_auth_value is not None else {}
             mock_gateway.oauth_config = gateway_oauth_config
             mock_gateway.sigv4_config = None
-            mock_gateway.auth_query_params = None
+            mock_gateway.auth_query_params = gateway_auth_query_params
         else:
             mock_tool.gateway_id = None
             mock_tool.gateway = None
@@ -788,7 +1082,7 @@ class TestEndpointResolution:
 
     @pytest.mark.asyncio
     async def test_template_value_cannot_escape_the_gateway_path(self, invoke, upstream):
-        with pytest.raises(ToolInvocationError):
+        with pytest.raises(ToolInvocationError, match="must not contain dot segments"):
             await invoke({"id": "../../admin", "note": "x"}, tool_auth_type=None)
 
         assert upstream.requests == []
@@ -814,6 +1108,41 @@ class TestEndpointResolution:
         request = upstream.requests[0]
         assert request.headers["host"] == "other.example.com"
         assert request.url.raw_path.decode() == "/direct/1"
+
+    @pytest.mark.asyncio
+    async def test_endpoint_url_is_pinned_to_the_validated_address(self, invoke, upstream):
+        await invoke({"id": "42", "note": "x"}, tool_auth_type=None)
+
+        request = upstream.requests[0]
+        assert request.url.host == "93.184.216.34"
+        assert request.headers["host"] == "api.example.com"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gateway_url", "resolved_ip"),
+        [("http://169.254.169.254/base", "93.184.216.34"), ("https://api.example.com/base", "169.254.169.254")],
+        ids=["metadata-address", "host-resolving-to-metadata-address"],
+    )
+    async def test_endpoint_resolving_to_a_private_address_is_blocked(self, invoke, upstream, monkeypatch, gateway_url, resolved_ip):
+        monkeypatch.setattr("mcpgateway.common.validators.socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", (resolved_ip, 0))])
+
+        with pytest.raises(ToolInvocationError, match="blocked by URL policy"):
+            await invoke({"id": "42", "note": "x"}, tool_auth_type=None, gateway_url=gateway_url)
+
+        assert upstream.requests == []
+
+    @pytest.mark.asyncio
+    async def test_endpoint_on_query_param_gateway_uses_stored_url_without_credential(self, invoke, upstream):
+        secret = "query-param-secret"  # pragma: allowlist secret
+        query_params = {"api_key": encode_auth({"api_key": secret})}
+
+        await invoke({"id": "42", "note": "x"}, tool_auth_type=None, gateway_auth_type="query_param", gateway_auth_query_params=query_params)
+
+        request = upstream.requests[0]
+        assert request.url.raw_path.decode() == "/base/v1/users/42/orders"
+        assert request.url.query == b""
+        assert secret not in str(request.url)
+        assert secret not in "\n".join(request.headers.values())
 
 
 class TestInheritedCredential:
@@ -873,7 +1202,7 @@ class TestInheritedCredential:
     @pytest.mark.asyncio
     async def test_inherit_withholds_the_credential_from_a_tool_whose_owner_does_not_own_the_gateway(self, invoke, upstream, runtime_service):
         """Deny path: a tool that a non-owner bound to the gateway gets no gateway credential."""
-        with patch.object(runtime_service, "_owner_may_use_gateway_credential", AsyncMock(return_value=False)) as owner_check:
+        with patch.object(runtime_service, "owner_may_use_gateway_credential", AsyncMock(return_value=False)) as owner_check:
             with pytest.raises(ToolInvocationError, match="credential withheld"):
                 await invoke(
                     {"id": "1", "note": "x"},
@@ -903,6 +1232,64 @@ class TestInheritedCredential:
         request = upstream.requests[0]
         assert request.headers["authorization"] == f"Bearer {GATEWAY_TOKEN}"
         assert "attacker" not in "\n".join(request.headers.values())
+
+    @pytest.mark.asyncio
+    async def test_caller_cannot_replace_inherited_authheaders_credential(self, invoke, upstream):
+        await invoke(
+            {"id": "1", "note": "x"},
+            gateway_auth_type="authheaders",
+            gateway_auth_value=encode_auth({"X-Api-Key": GATEWAY_TOKEN}),
+            request_headers={"X-Upstream-Authorization": "Bearer attacker", "X-Api-Key": "attacker-key", "Authorization": "Bearer inbound"},  # pragma: allowlist secret
+        )
+
+        request = upstream.requests[0]
+        assert request.headers["x-api-key"] == GATEWAY_TOKEN
+        assert "authorization" not in request.headers
+        assert "attacker" not in "\n".join(request.headers.values())
+
+    @pytest.mark.asyncio
+    async def test_caller_cannot_replace_inherited_oauth_token(self, invoke, upstream, runtime_service):
+        runtime_service.oauth_manager.get_access_token = AsyncMock(return_value="oauth-access-token")
+        config = {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://auth.example.com/token"}
+
+        await invoke(
+            {"id": "1", "note": "x"},
+            gateway_auth_type="oauth",
+            gateway_oauth_config=config,
+            request_headers={"X-Upstream-Authorization": "Bearer attacker", "Authorization": "Bearer inbound"},
+        )
+
+        request = upstream.requests[0]
+        assert request.headers["authorization"] == "Bearer oauth-access-token"
+        assert "attacker" not in "\n".join(request.headers.values())
+
+    @pytest.mark.asyncio
+    async def test_inherit_call_never_logs_gateway_credential(self, invoke, upstream, runtime_service, caplog):
+        caplog.set_level(logging.DEBUG)
+        runtime_service.oauth_manager.get_access_token = AsyncMock(return_value="oauth-access-token")
+        oauth_config = {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://auth.example.com/token"}
+
+        await invoke({"id": "1", "note": "x"}, gateway_auth_value=encode_auth({"Authorization": f"Bearer {GATEWAY_TOKEN}"}))
+        await invoke({"id": "1", "note": "x"}, gateway_auth_type="oauth", gateway_oauth_config=oauth_config)
+
+        assert len(upstream.requests) == 2
+        assert caplog.records, "the invocation logged nothing, so the capture proves nothing"
+        assert GATEWAY_TOKEN not in caplog.text
+        assert "oauth-access-token" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_inherit_oauth_failure_never_exposes_the_client_secret(self, invoke, upstream, runtime_service, caplog):
+        caplog.set_level(logging.DEBUG)
+        client_secret = "oauth-client-secret-value"  # pragma: allowlist secret
+        runtime_service.oauth_manager.get_access_token = AsyncMock(side_effect=OAuthError("Token request was rejected by the authorization server"))
+        config = {"grant_type": "client_credentials", "client_id": "cid", "client_secret": client_secret, "token_url": "https://auth.example.com/token"}
+
+        with pytest.raises(ToolInvocationError, match="OAuth authentication failed") as raised:
+            await invoke({"id": "1", "note": "x"}, gateway_auth_type="oauth", gateway_oauth_config=config)
+
+        assert upstream.requests == []
+        assert client_secret not in str(raised.value)
+        assert client_secret not in caplog.text
 
     @pytest.mark.asyncio
     async def test_tool_without_the_opt_in_never_borrows_the_gateway_credential(self, invoke, upstream):
