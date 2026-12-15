@@ -162,6 +162,7 @@ def _new_transfer_tool(gateway_id, owner):
 @pytest.fixture
 def transfer_rows(test_engine):
     """Create isolated gateway rows and users for the transfer checks."""
+    assert test_engine.dialect.name == "postgresql"
     factory = sessionmaker(bind=test_engine, expire_on_commit=False)
     suffix = uuid.uuid4().hex[:8]
     owner, target, member = (f"transfer-{name}-{suffix}@example.com" for name in ("owner", "target", "member"))
@@ -192,8 +193,11 @@ async def test_gateway_transfer_http_rejects_locked_tool(transfer_rows, monkeypa
     with factory.begin() as db:
         db.execute(select(EmailUser).where(EmailUser.email == owner)).scalar_one().is_admin = True
         tool = _new_transfer_tool(gateway_id, member)
-        db.add(tool)
-    tool_id = tool.id
+        movable_tool = _new_transfer_tool(gateway_id, owner)
+        movable_tool.visibility = "private"
+        db.add_all([tool, movable_tool])
+        team_id = db.get(Gateway, gateway_id).team_id
+    tool_id, movable_tool_id = tool.id, movable_tool.id
 
     request_factory = sessionmaker(bind=factory.kw["bind"], expire_on_commit=False)
 
@@ -211,14 +215,17 @@ async def test_gateway_transfer_http_rejects_locked_tool(transfer_rows, monkeypa
     with factory.begin() as writer:
         writer.execute(select(Tool).where(Tool.id == tool_id).with_for_update()).scalar_one()
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post(f"/admin/gateways/{gateway_id}/transfer-ownership", json={"target_owner_email": target})
+            response = await client.post(f"/admin/gateways/{gateway_id}/transfer-ownership", json={"target_owner_email": target, "target_team_id": team_id})
         assert response.status_code == 400
-        assert response.json() == {"detail": "The gateway changed during the transfer. Try again."}
+        assert response.json() == {"detail": "A linked tool is locked. Try again."}
 
         with factory.begin() as observer:
             gateway = observer.execute(select(Gateway).where(Gateway.id == gateway_id).with_for_update(nowait=True)).scalar_one()
-            assert gateway.owner_email == owner
-            assert observer.get(Tool, tool_id).owner_email == member
+            locked = observer.get(Tool, tool_id)
+            movable = observer.get(Tool, movable_tool_id)
+            assert (gateway.owner_email, gateway.team_id, gateway.visibility) == (owner, team_id, "team")
+            assert (locked.owner_email, locked.team_id, locked.visibility) == (member, tool.team_id, tool.visibility)
+            assert (movable.owner_email, movable.team_id, movable.visibility) == (owner, None, "private")
             assert observer.scalar(select(AuditTrail.id).where(AuditTrail.action == "gateway.transfer_ownership", AuditTrail.resource_id == gateway_id)) is None
 
 
