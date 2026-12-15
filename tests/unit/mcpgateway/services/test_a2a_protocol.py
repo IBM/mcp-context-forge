@@ -1258,14 +1258,14 @@ class TestAnswerHelpers:
         task = {
             "id": "t",
             "contextId": "ctx-1",
-            "status": {"state": "working", "message": {"role": "agent", "parts": [{"kind": "data", "data": {"password": "hunter2", "city": "Paris"}, "metadata": {"api_key": "abc"}}]}},
+            "status": {"state": "working", "message": {"role": "agent", "parts": [{"kind": "data", "data": {"password": "hunter2", "city": "Paris"}, "metadata": {"api_key": "abc"}}]}},  # pragma: allowlist secret
             "history": [{"role": "agent", "parts": [{"data": {"api_key": "abc"}}, {"text": "api_key=abc stays in text"}]}],
             "artifacts": [{"artifactId": "a1", "parts": [{"data": {"nested": {"client_secret": "x"}}}]}],
         }
         redacted = redact_task_part_fields(task)
         assert redacted["contextId"] == "ctx-1" and redacted["status"]["state"] == "working"
-        assert redacted["status"]["message"]["parts"] == [{"kind": "data", "data": {"password": "***", "city": "Paris"}, "metadata": {"api_key": "***"}}]
-        assert redacted["history"][0]["parts"] == [{"data": {"api_key": "***"}}, {"text": "api_key=abc stays in text"}]
+        assert redacted["status"]["message"]["parts"] == [{"kind": "data", "data": {"password": "***", "city": "Paris"}, "metadata": {"api_key": "***"}}]  # pragma: allowlist secret
+        assert redacted["history"][0]["parts"] == [{"data": {"api_key": "***"}}, {"text": "api_key=abc stays in text"}]  # pragma: allowlist secret
         assert redacted["history"][0]["role"] == "agent" and redacted["artifacts"][0]["artifactId"] == "a1"
         assert redacted["artifacts"][0]["parts"][0]["data"]["nested"]["client_secret"] == "***"
         assert task["history"][0]["parts"][0]["data"] == {"api_key": "abc"}, "the input stays as it was"

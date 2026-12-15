@@ -1543,13 +1543,13 @@ class TestA2AAgentService:
         """A data part with api_key or password is saved with the value replaced. Keys, text and protocol fields stay."""
         reply = _task_reply_echoing("ok")
         task = reply["result"]
-        task["history"][0]["parts"].append({"kind": "data", "data": {"api_key": "abc123", "city": "Paris"}, "metadata": {"password": "hunter2"}})
+        task["history"][0]["parts"].append({"kind": "data", "data": {"api_key": "abc123", "city": "Paris"}, "metadata": {"password": "hunter2"}})  # pragma: allowlist secret
         task["contextId"] = "order-1"
 
         result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required"), parameters={"message": {"taskId": "t1", "parts": [{"text": "hi"}]}})
 
         saved = seen.upsert_task.call_args.kwargs
-        assert saved["payload"]["history"][0]["parts"][2] == {"kind": "data", "data": {"api_key": "***", "city": "Paris"}, "metadata": {"password": "***"}}
+        assert saved["payload"]["history"][0]["parts"][2] == {"kind": "data", "data": {"api_key": "***", "city": "Paris"}, "metadata": {"password": "***"}}  # pragma: allowlist secret
         assert saved["context_id"] == "order-1" and saved["payload"]["history"][0]["role"] == "agent"
         assert "abc123" in json.dumps(result), "the caller still receives the full reply"
 
