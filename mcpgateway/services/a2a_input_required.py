@@ -290,16 +290,18 @@ def follow_up_parameters(state: Dict[str, Any], reply: str) -> Dict[str, Any]:
     return {"message": message}
 
 
-def record_task_state(agent_id: str, response: Any) -> None:
+def record_task_state(agent_id: str, response: Any, owner_email: Optional[str] = None) -> None:
     """Save the task of an agent reply as a state-only task row.
 
-    The row holds the task ID, the state and the context ID. It never holds the agent message, the history,
-    the artifacts or the caller reply, because a reply to an ``auth-required`` task can carry a credential.
+    The row holds the task ID, the state, the context ID and the caller who created it. It never holds the
+    agent message, the history, the artifacts or the caller reply, because a reply to an ``auth-required``
+    task can carry a credential. A row that another caller created, or that has no creator, stays unchanged.
     A failure to save is logged and does not fail the tool call.
 
     Args:
         agent_id: ID of the agent that owns the task.
         response: Agent reply, as a task or as a JSON-RPC response that wraps one.
+        owner_email: Caller whose call produced the reply. A new row records this caller as its creator.
     """
     task = task_from_response(response)
     task_id = (task.get("id") or task.get("task_id")) if task else None
@@ -311,8 +313,11 @@ def record_task_state(agent_id: str, response: Any) -> None:
         with fresh_db_session() as db:
             row = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
             if row is None:
-                row = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id)
+                row = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
                 db.add(row)
+            elif not owner_email or row.owner_email != owner_email:
+                logger.warning("Skipped the state of A2A task %s for agent %s, because another caller created it", task_id, agent_id)
+                return
             row.state = state
             if context_id is not None:
                 row.context_id = context_id
