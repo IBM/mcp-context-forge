@@ -2868,16 +2868,29 @@ def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, capl
     assert not any(_CONFLICT_WARNING in record.getMessage() for record in caplog.records)
 
 
-def test_a2a_task_retention_defaults_and_bounds(monkeypatch):
-    """The A2A task retention windows default to 30 days, accept 0 to disable, and reject a negative value (#7797)."""
-    for name in ("A2A_TASK_RETENTION_DAYS", "A2A_TASK_EVENT_RETENTION_DAYS"):
+def test_a2a_task_retention_defaults(monkeypatch):
+    """The A2A task retention settings default to a 30 day task window, a 30 day event window, a 6 hour interval and a 1000 row batch (#7797)."""
+    for name in ("A2A_TASK_RETENTION_DAYS", "A2A_TASK_EVENT_RETENTION_DAYS", "A2A_TASK_CLEANUP_INTERVAL_HOURS", "A2A_TASK_CLEANUP_BATCH_SIZE"):
         monkeypatch.delenv(name, raising=False)
-    defaults = Settings(_env_file=None)
-    assert (defaults.a2a_task_retention_days, defaults.a2a_task_event_retention_days) == (30, 30)
+    settings = Settings(_env_file=None)
+    assert (settings.a2a_task_retention_days, settings.a2a_task_event_retention_days, settings.a2a_task_cleanup_interval_hours, settings.a2a_task_cleanup_batch_size) == (30, 30, 6, 1000)
 
-    monkeypatch.setenv("A2A_TASK_RETENTION_DAYS", "0")
-    assert Settings(_env_file=None).a2a_task_retention_days == 0
 
-    monkeypatch.setenv("A2A_TASK_RETENTION_DAYS", "-1")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
+@pytest.mark.parametrize(
+    "name, attribute, minimum, maximum",
+    [
+        ("A2A_TASK_RETENTION_DAYS", "a2a_task_retention_days", 0, 3650),
+        ("A2A_TASK_EVENT_RETENTION_DAYS", "a2a_task_event_retention_days", 0, 3650),
+        ("A2A_TASK_CLEANUP_INTERVAL_HOURS", "a2a_task_cleanup_interval_hours", 1, 168),
+        ("A2A_TASK_CLEANUP_BATCH_SIZE", "a2a_task_cleanup_batch_size", 10, 100000),
+    ],
+)
+def test_a2a_task_retention_bounds(monkeypatch, name, attribute, minimum, maximum):
+    """Each A2A task retention setting accepts its limits and rejects a value one step outside them (#7797)."""
+    for value in (minimum, maximum):
+        monkeypatch.setenv(name, str(value))
+        assert getattr(Settings(_env_file=None), attribute) == value
+    for value in (minimum - 1, maximum + 1):
+        monkeypatch.setenv(name, str(value))
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
