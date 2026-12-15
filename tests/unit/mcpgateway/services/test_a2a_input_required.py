@@ -179,24 +179,24 @@ class TestFollowUpParameters:
 
 
 class TestRecordTaskState:
-    def _record(self, response, existing=None):
+    def _record(self, response, existing=None, owner="creator@example.com"):
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = existing
         with patch.object(module, "fresh_db_session") as session:
             session.return_value.__enter__.return_value = db
-            record_task_state("agent-1", response)
+            record_task_state("agent-1", response, owner_email=owner)
         return db
 
     def test_new_row_holds_only_the_state_and_the_context(self):
         db = self._record(_task("input-required", history=[{"parts": [{"text": "secret"}]}], artifacts=[{"parts": [{"text": "secret"}]}]))
 
         row = db.add.call_args.args[0]
-        assert (row.a2a_agent_id, row.task_id, row.state, row.context_id) == ("agent-1", "t1", "input-required", "ctx-1")
+        assert (row.a2a_agent_id, row.task_id, row.state, row.context_id, row.owner_email) == ("agent-1", "t1", "input-required", "ctx-1", "creator@example.com")
         assert row.latest_message is None and row.payload is None and row.last_error is None
         db.commit.assert_called_once()
 
     def test_existing_row_gets_the_new_state_and_keeps_what_it_has(self):
-        existing = SimpleNamespace(state="input-required", context_id="ctx-1", latest_message={"kept": True}, payload={"kept": True}, completed_at=None)
+        existing = SimpleNamespace(state="input-required", context_id="ctx-1", latest_message={"kept": True}, payload={"kept": True}, completed_at=None, owner_email="creator@example.com")
 
         db = self._record(_task("completed"), existing)
 
@@ -205,11 +205,20 @@ class TestRecordTaskState:
         assert existing.latest_message == {"kept": True} and existing.payload == {"kept": True}
 
     def test_a_waiting_state_does_not_stamp_a_completion_time(self):
-        existing = SimpleNamespace(state="working", context_id=None, completed_at=None)
+        existing = SimpleNamespace(state="working", context_id=None, completed_at=None, owner_email="creator@example.com")
 
         self._record(_task("input-required"), existing)
 
         assert existing.state == "input-required" and existing.context_id == "ctx-1" and existing.completed_at is None
+
+    @pytest.mark.parametrize("row_owner, caller", [("someone-else@example.com", "creator@example.com"), (None, "creator@example.com"), ("creator@example.com", None)], ids=["another-creator", "no-creator", "no-caller"])
+    def test_a_row_the_caller_did_not_create_stays_unchanged(self, row_owner, caller):
+        existing = SimpleNamespace(state="working", context_id="ctx-0", completed_at=None, owner_email=row_owner)
+
+        db = self._record(_task("completed"), existing, owner=caller)
+
+        assert existing.state == "working" and existing.context_id == "ctx-0" and existing.completed_at is None and existing.owner_email == row_owner
+        db.commit.assert_not_called()
 
     @pytest.mark.parametrize("response", [{"response": "plain"}, None, {"result": {"status": {"state": "working"}}}, {"result": {"id": "t1"}}])
     def test_reply_without_a_task_saves_nothing(self, response):

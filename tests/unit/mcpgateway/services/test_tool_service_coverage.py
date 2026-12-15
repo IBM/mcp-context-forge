@@ -11762,7 +11762,7 @@ class TestInvokeToolA2AInputRequired:
         pinned = SimpleNamespace(endpoint_url="http://a2a-agent:9000/", headers={}, extensions={})
         monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", AsyncMock(return_value=pinned))
         monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", lambda **_kwargs: ClientCtx())
-        monkeypatch.setattr("mcpgateway.services.tool_service.record_task_state", lambda agent_id, response: saved.append((agent_id, response)))
+        monkeypatch.setattr("mcpgateway.services.tool_service.record_task_state", lambda agent_id, response, owner_email=None: saved.append((agent_id, response)))
 
         with (
             _setup_cache_for_invoke(tp),
