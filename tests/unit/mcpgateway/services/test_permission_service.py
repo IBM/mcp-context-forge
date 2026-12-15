@@ -551,9 +551,18 @@ async def test_check_resource_ownership_private_none_owner_blank_user_denied(svc
 
 
 @pytest.mark.asyncio
+async def test_check_resource_ownership_platform_admin_own_private_allowed(svc):
+    """Platform admin can access their own private resource (with email normalization)."""
+    resource = SimpleNamespace(visibility="private", owner_email="Admin@Test.com ", team_id="team-1")
+    with patch.object(svc, "_is_user_admin", return_value=True) as mock_admin:
+        assert await svc.check_resource_ownership("  admin@test.com", resource) is True
+    mock_admin.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_check_resource_ownership_private_owned_admin_denied(svc):
     """Owned private resource denies platform admin without consulting _is_user_admin."""
-    resource = SimpleNamespace(owner_email="owner@example.com", visibility="private")
+    resource = SimpleNamespace(owner_email="owner@example.com", visibility="private", team_id="team-1")
     with patch.object(svc, "_is_user_admin", return_value=True) as mock_admin:
         result = await svc.check_resource_ownership("admin@example.com", resource)
     assert result is False
