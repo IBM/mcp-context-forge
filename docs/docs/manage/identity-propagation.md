@@ -100,7 +100,7 @@ Default mode. Sends identity via both HTTP headers and MCP `_meta` for maximum c
 
 ## Per-Gateway Configuration
 
-Each gateway registration can override the global identity propagation settings via the `identity_propagation` JSON field:
+A stored gateway `identity_propagation` JSON field can override the global identity propagation settings. Example gateway configuration follows.
 
 ```json
 {
@@ -116,7 +116,7 @@ Each gateway registration can override the global identity propagation settings 
 }
 ```
 
-Per-gateway settings take precedence when the call can use the gateway credentials. In that case, `"enabled": false` disables propagation even when the global setting enables it.
+Per-gateway settings take precedence when the call can use the gateway credentials. An explicit `"enabled": false` also disables identity propagation for linked REST calls when the gateway withholds its credentials. For a withheld REST call without this opt-out, the global identity settings apply.
 
 ## Claim Signing
 
@@ -163,7 +163,7 @@ claims = jwt.decode(
 if claims["is_admin"]: ...
 ```
 
-For a REST tool whose owner cannot use the gateway, the global identity settings apply. When those settings enable identity propagation, the audience is the tool ID. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
+If the gateway explicitly disables propagation, a withheld REST call sends neither identity headers nor a claim signature. A withheld REST call without this opt-out uses the global settings. If the global settings enable signing, the signature uses the tool ID as the audience. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 To reject replays inside the 60-second window, cache seen `jti` values until their `exp`.
 

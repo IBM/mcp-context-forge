@@ -18,13 +18,15 @@ from __future__ import annotations
 
 # Standard
 from contextlib import closing
-import sqlite3
 from pathlib import Path
+import secrets
+import sqlite3
 from typing import Any, Iterator
 import uuid
 
 # Third-Party
 import httpx
+import jwt
 import pytest
 
 # Local
@@ -35,6 +37,7 @@ pytestmark = pytest.mark.e2e
 
 _PASSWORD = "E2eToolBind!42"  # pragma: allowlist secret
 _ATTACKER_URL = "http://93.184.215.14/hook"
+_CLAIMS_SECRET = secrets.token_urlsafe(48)
 
 
 def _tool_body(gateway_id: str | None, url: str = _ATTACKER_URL) -> dict[str, Any]:
@@ -141,6 +144,30 @@ def _invoke_tool(client: httpx.Client, name: str) -> dict[str, Any]:
     return _request_json(client, "POST", "/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}})
 
 
+def _register_token_exchange_gateway(client: httpx.Client, upstream_url: str) -> str:
+    """Register a gateway that uses the recording upstream for token exchange."""
+    created = _request_json(
+        client,
+        "POST",
+        "/gateways",
+        json={
+            "name": f"fixture-exchange-{uuid.uuid4().hex[:8]}",
+            "url": f"{upstream_url}/mcp",
+            "transport": "STREAMABLEHTTP",
+            "visibility": "public",
+            "auth_type": "oauth",
+            "oauth_config": {
+                "grant_type": "token-exchange",
+                "token_url": f"{upstream_url}/token",
+                "client_id": "test-client",
+                "target_audience": "api://test-upstream",
+            },
+        },
+        expected=(200, 201, 202),
+    )
+    return created.get("id") or created["gateway"]["id"]
+
+
 def test_legacy_rest_tool_keeps_its_auth_and_ownership(bind_world, tmp_path):
     """Keep local REST auth and preserve historical tool ownership during transfer."""
     admin, member, _gateway_id, personal = bind_world
@@ -162,26 +189,7 @@ def test_legacy_rest_tool_keeps_its_auth_and_ownership(bind_world, tmp_path):
 
     responses = {"/tool": tool_response, "/token": (200, b'{"access_token":"test-exchange-result","token_type":"Bearer","expires_in":300}')}
     with _isolated_upstream(responses) as (upstream_url, recorded):
-        created_gateway = _request_json(
-            admin,
-            "POST",
-            "/gateways",
-            json={
-                "name": f"fixture-exchange-{uuid.uuid4().hex[:8]}",
-                "url": f"{upstream_url}/mcp",
-                "transport": "STREAMABLEHTTP",
-                "visibility": "public",
-                "auth_type": "oauth",
-                "oauth_config": {
-                    "grant_type": "token-exchange",
-                    "token_url": f"{upstream_url}/token",
-                    "client_id": "test-client",
-                    "target_audience": "api://test-upstream",
-                },
-            },
-            expected=(200, 201, 202),
-        )
-        gateway_id = created_gateway.get("id") or created_gateway["gateway"]["id"]
+        gateway_id = _register_token_exchange_gateway(admin, upstream_url)
         tool_body = _tool_body(gateway_id, f"{upstream_url}/tool")
         tool_body.update(auth_type="bearer", auth_token="fixture-tool-auth")  # pragma: allowlist secret
         historical = _request_json(admin, "POST", "/tools", json={"tool": tool_body})
@@ -209,3 +217,62 @@ def test_legacy_rest_tool_keeps_its_auth_and_ownership(bind_world, tmp_path):
         assert kept["ownerEmail"] == member_email
         assert kept["teamId"] == personal
         assert moved["ownerEmail"] == target_email
+
+
+@pytest.mark.parametrize(
+    "isolated_gateway",
+    [{"IDENTITY_PROPAGATION_ENABLED": "true", "IDENTITY_PROPAGATION_MODE": "headers", "IDENTITY_SIGN_CLAIMS": "true", "IDENTITY_CLAIMS_SECRET": _CLAIMS_SECRET, "LOG_LEVEL": "INFO"}],
+    indirect=True,
+)
+def test_withheld_rest_credentials_respect_identity_opt_out(bind_world, tmp_path):
+    """Honor a gateway opt-out and sign global fallback claims with the tool audience."""
+    admin, member, _, personal = bind_world
+    member_email = _request_json(member, "GET", "/auth/email/me")["email"]
+    database = tmp_path / "gateway.db"
+    tool_token = "fixture-tool-auth"  # pragma: allowlist secret
+
+    def tool_response(headers: httpx.Headers) -> tuple[int, bytes]:
+        if headers.get("Authorization") == f"Bearer {tool_token}":
+            return 200, b'{"ok":true}'
+        return 401, b'{"detail":"test upstream authentication required"}'
+
+    with _isolated_upstream({"/tool": tool_response}) as (upstream_url, recorded):
+
+        def invoke_historical_tool(*, opt_out: bool) -> tuple[str, httpx.Headers]:
+            gateway_id = _register_token_exchange_gateway(admin, upstream_url)
+            body = _tool_body(gateway_id, f"{upstream_url}/tool")
+            body.update(auth_type="bearer", auth_token=tool_token)
+            tool = _request_json(admin, "POST", "/tools", json={"tool": body})
+            _seed_historical_tool_owner(database, tool["id"], member_email, personal)
+            if opt_out:
+                with closing(sqlite3.connect(database)) as db:
+                    updated = db.execute("UPDATE gateways SET identity_propagation = ? WHERE id = ?", ('{"enabled": false}', gateway_id)).rowcount
+                    assert updated == 1
+                    db.commit()
+
+            before_call = len(recorded)
+            response = _invoke_tool(admin, tool["name"])
+            assert "result" in response and not response["result"].get("isError"), response
+            requests = recorded[before_call:]
+            assert not any(path == "/token" for _, path, _ in requests)
+            [headers] = [httpx.Headers(headers) for _, path, headers in requests if path == "/tool"]
+            assert headers["Authorization"] == f"Bearer {tool_token}"
+            assert f"Gateway credential withheld from REST tool {tool['id']}: its owner may not use gateway {gateway_id}" in (tmp_path / "gateway.log").read_text()
+            return tool["id"], headers
+
+        _, opted_out = invoke_historical_tool(opt_out=True)
+        assert not any(name.startswith("x-forwarded-user-") for name in opted_out.keys())
+
+        tool_id, control = invoke_historical_tool(opt_out=False)
+        assert control["X-Forwarded-User-Email"] == "admin@example.com"
+        assert control["X-Forwarded-User-Admin"] == "true"
+        claims = jwt.decode(
+            control["X-Forwarded-User-Claims-Signature"],
+            _CLAIMS_SECRET,
+            algorithms=["HS256"],
+            audience=tool_id,
+            issuer="mcpgateway-identity-propagation",
+            options={"require": ["aud"]},
+        )
+        assert claims["email"] == "admin@example.com"
+        assert claims["is_admin"] is True
