@@ -23,7 +23,7 @@ from sqlalchemy.pool import StaticPool
 # First-Party
 from mcpgateway.db import A2AAgent, A2APushNotificationConfig, A2ATask, Base
 from mcpgateway.main import _decode_a2a_page_token, _encode_a2a_page_token, app, get_current_user_with_permissions, get_db
-from mcpgateway.services.a2a_service import A2AAgentService
+from mcpgateway.services.a2a_service import A2AAgentService, A2ATaskOwnerError
 
 BASE = "/v1/a2a/agent-1/tasks"
 HEADERS = {"Authorization": "Bearer test-token"}
@@ -156,6 +156,20 @@ class TestTasks:
     def test_cancel(self, service, client):
         """POST cancel returns the canceled task."""
         assert client.post(f"{BASE}/t1/cancel", headers=HEADERS).json()["status"]["state"] == "canceled"
+
+    def test_cancel_returns_outcome_and_forwards_request_context(self, service, client):
+        """The cancel outcome reaches the caller, and the agent call carries the caller's context."""
+        service.cancel_task.return_value = {**_wire("t1", "canceled"), "metadata": {"severity": "info", "cancel": {"outcome": "local", "reason": "unreachable"}}}
+        body = client.post(f"{BASE}/t1/cancel", headers=HEADERS).json()
+        assert body["metadata"]["cancel"] == {"outcome": "local", "reason": "unreachable"}
+        kwargs = service.cancel_task.call_args.kwargs
+        assert kwargs["agent_id"] == "agent-1" and kwargs["owner_email"] is None
+        assert {"user_id", "hop_count", "bearer_token", "request_headers"} <= kwargs.keys()
+
+    def test_cancel_owner_error_404(self, service, client):
+        """An agent reply naming a task the caller may not update returns 404."""
+        service.cancel_task.side_effect = A2ATaskOwnerError("not yours")
+        assert client.post(f"{BASE}/t1/cancel", headers=HEADERS).status_code == 404
 
     def test_cancel_not_visible_404(self, service, client):
         """Cancel of a hidden task returns 404."""

@@ -220,6 +220,7 @@ from mcpgateway.services.a2a_service import (
     A2ACardWriteError,
     A2ARegistrationToolConflictError,
     A2ARegistrationToolError,
+    A2ATaskOwnerError,
     A2ATaskStateError,
     raise_if_a2a_disabled,
     require_a2a_registration_scope,
@@ -6052,10 +6053,12 @@ async def cancel_a2a_task(
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
 ) -> Dict[str, Any]:
-    """Cancel an A2A task in the gateway's task store.
+    """Cancel an A2A task on the agent and in the gateway's task store.
 
-    The route changes local task state only and does not signal the remote agent.
-    Tasks already in a terminal state are returned unchanged.
+    A JSON-RPC agent receives ``tasks/cancel`` or ``CancelTask`` for its protocol version.
+    When the agent refuses or does not answer, the task is canceled in the gateway only.
+    ``metadata.cancel.outcome`` tells the caller which happened. Tasks already in a
+    terminal state are returned unchanged, without a call to the agent.
 
     Args:
         agent_id: Owning agent ID.
@@ -6071,11 +6074,15 @@ async def cancel_a2a_task(
         HTTPException: 404 if the task does not exist or is not visible.
     """
     service = _require_a2a_service()
-    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
-    task = await service.cancel_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
+    _, _, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
+    try:
+        task = await service.cancel_task(db, task_id, agent_id=agent_id, owner_email=owner_email, **_extract_a2a_request_context(request, user))
+    except A2ATaskOwnerError:
+        task = None
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-    _audit_a2a_task_action(request, user, "cancel_a2a_task", agent_id, task_id, {"state": task["status"]["state"]})
+    cancel = task["metadata"].get("cancel", {})
+    _audit_a2a_task_action(request, user, "cancel_a2a_task", agent_id, task_id, {"state": task["status"]["state"], "outcome": cancel.get("outcome"), "reason": cancel.get("reason")})
     return task
 
 

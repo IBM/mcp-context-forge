@@ -667,7 +667,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
-- The cancel route changes the task state in the gateway only. It does not signal the remote agent. A task in a terminal state is returned unchanged.
+- The cancel route sends `tasks/cancel` (A2A 0.3) or `CancelTask` (A2A 1.0) to a JSON-RPC agent, and the stored state follows the agent's answer. When the agent refuses, does not answer, or does not use JSON-RPC, ContextForge cancels the task in the gateway only and stores the failure on the task. `metadata.cancel` on the response tells the caller which happened: `outcome` is `agent` or `local`, and a local cancel carries `reason` (`refused`, `unreachable` or `unsupported`), the failure text in `error` and, for a refusal, the JSON-RPC error `code` or HTTP status. A `task_cancel_requested` task event records each attempt. A task in a terminal state is returned unchanged, and the agent receives nothing.
 - Creating a push notification config returns `201`. Posting the same `webhook_url` again updates the config and returns `200`. Responses never include `auth_token`.
 - Cancel, follow-up message, and push config writes create audit trail entries. The follow-up entry holds IDs only.
 
