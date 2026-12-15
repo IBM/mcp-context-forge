@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 
+
+import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -56,3 +60,24 @@ def test_nginx_tls_documents_unsupported_dynamic_resolution() -> None:
 
     assert "server gateway:4444 max_fails=0;" in config
     assert "`resolve` is unsupported by the bundled nginx image" in config
+
+
+def assert_gateway_origin_headers(config: str) -> None:
+    """Check each proxy location that defines its own upstream headers."""
+    locations = re.split(r"(?m)^\s*location\s+", config)[1:]
+    proxied = [location for location in locations if re.search(r"(?m)^\s*proxy_pass ", location)]
+    assert proxied
+    for location in proxied:
+        headers = re.findall(r"(?m)^\s*proxy_set_header\s+(X-Forwarded-\S+)\s+([^;]+);", location)
+        expected = [("X-Forwarded-Proto", "$scheme"), ("X-Forwarded-Host", '""')]
+        if not location.startswith("= /health "):
+            expected.append(("X-Forwarded-For", "$proxy_add_x_forwarded_for"))
+        assert sorted(headers) == sorted(expected), location.splitlines()[0]
+
+
+@pytest.mark.parametrize("service", ["nginx", "nginx_tls"])
+def test_compose_nginx_proxy_sets_origin_headers(service: str) -> None:
+    """Check gateway origin headers in the nginx files mounted by Compose."""
+    services = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    source = next(volume.split(":", 1)[0] for volume in services[service]["volumes"] if ":/etc/nginx/nginx.conf:" in volume)
+    assert_gateway_origin_headers((REPO_ROOT / source).read_text(encoding="utf-8"))

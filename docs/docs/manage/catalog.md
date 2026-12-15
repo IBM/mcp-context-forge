@@ -390,8 +390,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 Changing these defaults does not rewrite existing catalog gateways. Review
 existing registrations before relying on their visibility or ownership.
 
-Administrators can transfer a gateway and its linked tools, resources, and
-prompts with:
+#### Transferring gateway ownership
+
+Administrators can transfer a gateway and its eligible linked tools, resources, and prompts.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -400,11 +401,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:4444/admin/gateways/GATEWAY_ID/transfer-ownership
 ```
 
-The target user must be active. When `target_team_id` is supplied, the target
-user must also be an active member of that team. Private gateways and linked
-resources become team-visible when assigned to a team. Missing gateways return
-`404`; invalid targets or team membership return `400`; insufficient
-permission returns `403`.
+The target user must be active. When `target_team_id` is supplied, the target user must also be an active member of that team. Private gateways and transferred private entities become team-visible when assigned to a team.
+
+A REST tool keeps its owner, team, and visibility if its owner cannot use the gateway before transfer. The audit entry records the full `tools_kept_count` and up to 20 kept tool IDs in `tools_kept`.
+
+A missing gateway returns HTTP 404. An invalid target or team membership, or a concurrent change to the gateway or tool bindings, returns HTTP 400. A caller with insufficient permission receives HTTP 403.
 
 ### Filtering by Tags
 

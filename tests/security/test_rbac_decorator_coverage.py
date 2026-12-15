@@ -114,10 +114,12 @@ def test_router_has_require_permission(rel_path: str, permission: str) -> None:
     assert _has_require_permission(_read(rel_path), permission), f'{rel_path}: missing @require_permission("{permission}")'
 
 
-def test_rbac_router_uses_admin_permission_decorator() -> None:
+def test_rbac_router_gates_role_writes_with_user_management() -> None:
     source = _read("mcpgateway/routers/rbac.py")
-    assert "@require_admin_permission()" in source
-    assert '"admin.user_management"' in source
+    assert "require_admin_permission" not in source
+    for route in ('@router.post("/roles"', '@router.put("/roles/{role_id}"', '@router.delete("/roles/{role_id}")'):
+        decorator = source.split(route, 1)[1].split("\n", 2)[1]
+        assert decorator == '@require_permission("admin.user_management")', f"{route}: {decorator}"
     assert '"admin.security_audit"' in source
 
 

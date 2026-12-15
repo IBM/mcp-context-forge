@@ -28,7 +28,6 @@ from cpex.framework.settings import settings
 from mcpgateway import config
 
 _ORIG_REQUIRE_PERMISSION = _rbac_mod.require_permission
-_ORIG_REQUIRE_ADMIN_PERMISSION = _rbac_mod.require_admin_permission
 _ORIG_REQUIRE_ANY_PERMISSION = _rbac_mod.require_any_permission
 
 
@@ -38,6 +37,7 @@ class MockPermissionService:
     # Class-level mock that can be patched by individual tests
     check_permission = AsyncMock(return_value=True)
     check_admin_permission = AsyncMock(return_value=True)
+    check_a2a_binding_permission = AsyncMock(return_value=False)
 
     def __init__(self, db=None):
         self.db = db
@@ -59,12 +59,12 @@ def mock_permission_service(monkeypatch):
     """
     # Restore real RBAC decorators (may have been replaced by noop in e2e test modules)
     monkeypatch.setattr(_rbac_mod, "require_permission", _ORIG_REQUIRE_PERMISSION)
-    monkeypatch.setattr(_rbac_mod, "require_admin_permission", _ORIG_REQUIRE_ADMIN_PERMISSION)
     monkeypatch.setattr(_rbac_mod, "require_any_permission", _ORIG_REQUIRE_ANY_PERMISSION)
 
     # Reset the mock before each test to ensure clean state
     MockPermissionService.check_permission = AsyncMock(return_value=True)
     MockPermissionService.check_admin_permission = AsyncMock(return_value=True)
+    MockPermissionService.check_a2a_binding_permission = AsyncMock(return_value=False)
     monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", MockPermissionService)
     return MockPermissionService
 
@@ -104,8 +104,10 @@ def _reset_plugin_framework_redis_provider():
 _SANDBOX_POOL_HOOKS = (
     "start_validation_pool",
     "start_cel_pool",
+    "start_prompt_pool",
     "shutdown_validation_pool",
     "shutdown_cel_pool",
+    "shutdown_prompt_pool",
 )
 
 

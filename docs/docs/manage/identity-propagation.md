@@ -116,7 +116,7 @@ Each gateway registration can override the global identity propagation settings 
 }
 ```
 
-Per-gateway settings take precedence over global defaults. If a gateway sets `"enabled": false`, identity will not be propagated to that upstream regardless of the global setting.
+Per-gateway settings take precedence when the call can use the gateway credentials. In that case, `"enabled": false` disables propagation even when the global setting enables it.
 
 ## Claim Signing
 
@@ -130,7 +130,7 @@ The JWS payload holds every identity claim (`id`, `email`, `full_name`, `groups`
 | Claim | Value |
 |-------|-------|
 | `iss` | `mcpgateway-identity-propagation` |
-| `aud` | Target gateway id (for REST tools without a gateway: the tool id) |
+| `aud` | Target gateway id (for a REST tool without a gateway, or whose owner may not use the gateway: the tool id) |
 | `iat` / `exp` | Issue time and expiry, 60 seconds apart |
 | `jti` | Unique token id per request |
 
@@ -162,6 +162,8 @@ claims = jwt.decode(
 )
 if claims["is_admin"]: ...
 ```
+
+For a REST tool whose owner cannot use the gateway, the global identity settings apply. When those settings enable identity propagation, the audience is the tool ID. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 To reject replays inside the 60-second window, cache seen `jti` values until their `exp`.
 

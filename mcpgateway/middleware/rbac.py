@@ -31,8 +31,9 @@ from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import fresh_db_session, Permissions, SessionLocal
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
+from mcpgateway.services.a2a_agent_plugin_binding_service import a2a_binding_team_scope
 from mcpgateway.services.observability_service import current_trace_id
-from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.services.permission_service import PermissionService, restricted_platform_permission
 from mcpgateway.transports.context import UserContext
 from mcpgateway.utils.trace_context import (
     clear_trace_context,
@@ -42,7 +43,7 @@ from mcpgateway.utils.trace_context import (
     set_trace_user_email,
     set_trace_user_is_admin,
 )
-from mcpgateway.utils.verify_credentials import ConfigurableHTTPBearer, is_proxy_auth_trust_active
+from mcpgateway.utils.verify_credentials import ConfigurableHTTPBearer, get_auth_bearer_token_from_request, get_request_cookie_token, is_proxy_auth_trust_active
 
 logger = logging.getLogger(__name__)
 
@@ -330,8 +331,8 @@ async def get_current_user_with_permissions(request: Request, credentials: Optio
 
     # When proxy trust is active proxy header wins regardless of cookies; otherwise
     # cookie JWTs bypass this block so a valid session doesn't loop to /admin/login.
-    _has_cookie_jwt = bool(request.cookies.get("jwt_token") or request.cookies.get("access_token") or jwt_token)  # Cookie() dependency value
-    if not settings.mcp_client_auth_enabled and (not _has_cookie_jwt or is_proxy_auth_trust_active(settings)):
+    cookie_token = get_request_cookie_token(request) or (jwt_token.strip() if isinstance(jwt_token, str) else None)
+    if not settings.mcp_client_auth_enabled and (not cookie_token or is_proxy_auth_trust_active(settings)):
         # Read plugin context from request.state for cross-hook context sharing
         # (set by HttpAuthMiddleware for passing contexts between different hook types)
         plugin_context_table = getattr(request.state, "plugin_context_table", None)
@@ -472,27 +473,11 @@ async def get_current_user_with_permissions(request: Request, credentials: Optio
             "plugin_global_context": plugin_global_context,
         }
 
-    # Standard JWT authentication flow
-    # Try multiple sources for the token, prioritizing Authorization header for API requests
-    token = None
-    token_from_cookie = False
-
-    # 1. First try Authorization header (preferred for API requests)
-    if credentials and credentials.credentials:
-        token = credentials.credentials
-
-    # 2. Try manual cookie reading (for browser requests)
-    if not token and request.cookies:
-        # Try both jwt_token and access_token cookie names
-        manual_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
-        if manual_token:
-            token = manual_token
-            token_from_cookie = True
-
-    # 3. Finally try FastAPI Cookie dependency (fallback)
-    if not token and jwt_token:
-        token = jwt_token
-        token_from_cookie = True
+    bearer_token = get_auth_bearer_token_from_request(request)
+    if not bearer_token and credentials and credentials.credentials:
+        bearer_token = credentials.credentials
+    token = bearer_token or cookie_token
+    token_from_cookie = not bearer_token and bool(cookie_token)
 
     # Check if this is a browser/admin-UI request (not an external API request)
     accept_header = request.headers.get("accept", "")
@@ -643,7 +628,7 @@ def _get_resource_param_to_model():
     }
 
 
-def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
+def _derive_team_from_resource(kwargs, db_session, resource_type: Optional[str] = None) -> Optional[str]:
     """Look up resource's team_id from DB for RBAC context (Tier 1).
 
     For endpoints that target a specific resource (get, update, delete, execute),
@@ -652,11 +637,17 @@ def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
     Args:
         kwargs: Endpoint function kwargs containing resource ID params
         db_session: Active SQLAlchemy session
+        resource_type: Explicit route resource type, when supplied.
 
     Returns:
         team_id string if found, None otherwise
     """
     mapping = _get_resource_param_to_model()
+    if resource_type == "grpc_service":
+        # First-Party
+        from mcpgateway.db import GrpcService  # pylint: disable=import-outside-toplevel
+
+        mapping = {"service_id": GrpcService}
     for param_name, model_cls in mapping.items():
         resource_id = kwargs.get(param_name)
         if resource_id:
@@ -670,19 +661,21 @@ def _derive_team_from_resource(kwargs, db_session) -> Optional[str]:
     return None  # No resource ID param
 
 
-async def _derive_team_from_payload(kwargs) -> Optional[str]:
+async def _derive_team_from_payload(kwargs, resource_type: Optional[str] = None) -> Optional[str]:
     """Extract team_id from create payload objects or form data (Tier 3).
 
     For create endpoints, derive team context from the Pydantic payload or form data.
 
     Args:
         kwargs: Endpoint function kwargs
+        resource_type: Explicit route resource type, when supplied.
 
     Returns:
         team_id string if found, None otherwise
     """
     # Try Pydantic payload objects (API endpoints)
-    for param_name in ("gateway", "tool", "server", "resource", "prompt", "agent"):
+    payload_names = ("service",) if resource_type == "grpc_service" else ("gateway", "tool", "server", "resource", "prompt", "agent")
+    for param_name in payload_names:
         payload_obj = kwargs.get(param_name)
         if payload_obj and hasattr(payload_obj, "team_id"):
             tid = getattr(payload_obj, "team_id", None)
@@ -707,7 +700,7 @@ async def _derive_team_from_payload(kwargs) -> Optional[str]:
     return None
 
 
-async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict) -> tuple[Optional[str], bool]:
+async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict, resource_type: Optional[str] = None) -> tuple[Optional[str], bool]:
     """Resolve team_id and determine whether to check any team for RBAC.
 
     Shared by ``require_permission`` and ``require_any_permission`` to avoid
@@ -727,9 +720,9 @@ async def _resolve_team_and_check_mode(user_context: dict, kwargs: dict) -> tupl
         if token_use in ("session", "api"):
             db_session = kwargs.get("db") or user_context.get("db")
             if db_session:
-                team_id = _derive_team_from_resource(kwargs, db_session)
+                team_id = _derive_team_from_resource(kwargs, db_session, resource_type=resource_type)
                 if team_id is None:
-                    team_id = await _derive_team_from_payload(kwargs)
+                    team_id = await _derive_team_from_payload(kwargs, resource_type=resource_type)
         # Tokens without team_id (including legacy tokens with no token_use)
         # fall through here.  Authorization ("does this user have the
         # permission?") is separate from resource scoping ("which team owns
@@ -782,72 +775,26 @@ def _is_mutate_permission(permission: str) -> bool:
     return parts[-1] in _MUTATE_PERMISSION_ACTIONS if len(parts) >= 2 else False
 
 
-async def check_permission_inline(
-    user_context: dict,
+async def _permission_plugin_decision(
+    user_context: dict[str, Any],
     permission: str,
     *,
     resource_type: Optional[str] = None,
     team_id: Optional[str] = None,
-    check_any_team: bool = False,
-    db: Optional[Session] = None,
     request: Optional[Request] = None,
-    allow_admin_bypass: bool = True,
-) -> bool:
-    """Check a permission without raising, for additive in-handler checks.
-
-    Shares one code path with :func:`require_permission`: plugin ``HTTP_AUTH_CHECK_PERMISSION``
-    hooks are consulted first, then the standard RBAC check. Unlike the decorator this
-    never raises for a denial — it returns ``False`` so callers can degrade a response
-    (e.g. omit a section of a feed) instead of rejecting the request.
-
-    Layer 1 (API token scopes) is enforced here, before plugin hooks and RBAC, so direct
-    callers get the same gate as the ``@require_permission`` decorator.
+) -> Optional[bool]:
+    """Return the applicable plugin decision for an eligible permission.
 
     Args:
-        user_context: Authenticated user context dict; must contain ``email``.
-        permission: Permission string to check (e.g. ``"security:read"``).
-        resource_type: Optional resource type for resource-specific permissions.
-        team_id: Optional team scope for the check.
-        check_any_team: If True, grant when the permission holds in any of the user's teams.
-        db: Optional existing session; a fresh session is opened when omitted.
-        request: Optional request, used only to derive plugin content-type context.
-        allow_admin_bypass: If True, platform admins bypass the RBAC check.
+        user_context: Verified permission context.
+        permission: Permission under evaluation.
+        resource_type: Resource type for the plugin, if present.
+        team_id: Team under evaluation, if present.
+        request: Request that provides the content type, if present.
 
     Returns:
-        bool: True when the permission is granted, False otherwise.
-
-    Examples:
-        >>> import asyncio
-        >>> class DummyPS:
-        ...     def __init__(self, db):
-        ...         pass
-        ...     async def check_permission(self, **kwargs):
-        ...         return True
-        >>> from unittest.mock import AsyncMock, patch
-        >>> with patch('mcpgateway.plugins.get_plugin_manager', AsyncMock(return_value=None)):
-        ...     with patch('mcpgateway.middleware.rbac.PermissionService', DummyPS):
-        ...         asyncio.run(check_permission_inline({"email": "u"}, "tools.read", db=object()))
-        True
-
-        Malformed context is denied rather than raising:
-        >>> asyncio.run(check_permission_inline({}, "tools.read"))
-        False
+        The plugin decision, or None to continue with the role check.
     """
-    if not user_context or not isinstance(user_context, dict) or "email" not in user_context:
-        return False
-    identity = get_user_id(user_context)
-
-    # SECURITY: Check API token scopes BEFORE plugin hooks and RBAC (Layer 1).
-    # A scoped API token must carry the required permission; this is independent of
-    # the RBAC role checks below (Layer 2). Session tokens and tokens whose scopes
-    # are empty ("inherit from RBAC") pass through — see token_scope_grants().
-    token_scopes = user_context.get("token_scopes")
-    if not token_scope_grants(token_scopes, permission):
-        # Log detailed info server-side but return generic error message to avoid permission disclosure
-        logger.warning(f"API token scope check failed: user={user_context['email']}, permission={permission}, token_scopes={token_scopes}")
-        return False
-
-    # First, check if any plugins want to handle permission checking
     # Third-Party
     from cpex.framework import HttpAuthCheckPermissionPayload, HttpHookType  # pylint: disable=import-outside-toplevel
 
@@ -879,7 +826,7 @@ async def check_permission_inline(
         result, _ = await plugin_manager.invoke_hook(
             HttpHookType.HTTP_AUTH_CHECK_PERMISSION,
             payload=HttpAuthCheckPermissionPayload(
-                user_email=identity,
+                user_email=get_user_id(user_context),
                 permission=permission,
                 resource_type=resource_type,
                 team_id=team_id,
@@ -944,6 +891,81 @@ async def check_permission_inline(
                 )
                 return False
 
+    return None
+
+
+async def check_permission_inline(
+    user_context: dict[str, Any],
+    permission: str,
+    *,
+    resource_type: Optional[str] = None,
+    team_id: Optional[str] = None,
+    check_any_team: bool = False,
+    db: Optional[Session] = None,
+    request: Optional[Request] = None,
+    allow_admin_bypass: bool = True,
+) -> bool:
+    """Check a permission without raising, for additive in-handler checks.
+
+    Shares one code path with :func:`require_permission`: plugin ``HTTP_AUTH_CHECK_PERMISSION``
+    hooks are consulted first, then the standard RBAC check. Unlike the decorator this
+    never raises for a denial — it returns ``False`` so callers can degrade a response
+    (e.g. omit a section of a feed) instead of rejecting the request.
+
+    Layer 1 (API token scopes) is enforced here, before plugin hooks and RBAC, so direct
+    callers get the same gate as the ``@require_permission`` decorator.
+
+    Args:
+        user_context: Authenticated user context dict; must contain ``email``.
+        permission: Permission string to check (e.g. ``"security:read"``).
+        resource_type: Optional resource type for resource-specific permissions.
+        team_id: Optional team scope for the check.
+        check_any_team: If True, grant when the permission holds in any of the user's teams.
+        db: Optional existing session; a fresh session is opened when omitted.
+        request: Optional request, used only to derive plugin content-type context.
+        allow_admin_bypass: If True, platform admins bypass the RBAC check.
+
+    Returns:
+        bool: True when the permission is granted, False otherwise.
+
+    Examples:
+        >>> import asyncio
+        >>> class DummyPS:
+        ...     def __init__(self, db):
+        ...         pass
+        ...     async def check_permission(self, **kwargs):
+        ...         return True
+        >>> from unittest.mock import AsyncMock, patch
+        >>> with patch('mcpgateway.plugins.get_plugin_manager', AsyncMock(return_value=None)):
+        ...     with patch('mcpgateway.middleware.rbac.PermissionService', DummyPS):
+        ...         asyncio.run(check_permission_inline({"email": "u"}, "tools.read", db=object()))
+        True
+
+        Malformed context is denied rather than raising:
+        >>> asyncio.run(check_permission_inline({}, "tools.read"))
+        False
+    """
+    if not user_context or not isinstance(user_context, dict) or "email" not in user_context:
+        return False
+    identity = get_user_id(user_context)
+
+    if restricted_platform_permission(permission, user_context.get("token_teams"), user_context.get("token_use")):
+        return False
+
+    # SECURITY: Check API token scopes BEFORE plugin hooks and RBAC (Layer 1).
+    # A scoped API token must carry the required permission; this is independent of
+    # the RBAC role checks below (Layer 2). Session tokens and tokens whose scopes
+    # are empty ("inherit from RBAC") pass through — see token_scope_grants().
+    token_scopes = user_context.get("token_scopes")
+    if not token_scope_grants(token_scopes, permission):
+        # Log detailed info server-side but return generic error message to avoid permission disclosure
+        logger.warning(f"API token scope check failed: user={user_context['email']}, permission={permission}, token_scopes={token_scopes}")
+        return False
+
+    plugin_decision = await _permission_plugin_decision(user_context, permission, resource_type=resource_type, team_id=team_id, request=request)
+    if plugin_decision is not None:
+        return plugin_decision
+
     # No plugin handled it, fall through to standard RBAC check
     if db:
         permission_service = PermissionService(db)
@@ -953,6 +975,7 @@ async def check_permission_inline(
             resource_type=resource_type,
             team_id=team_id,
             token_teams=user_context.get("token_teams"),
+            token_use=user_context.get("token_use"),
             ip_address=user_context.get("ip_address"),
             user_agent=user_context.get("user_agent"),
             allow_admin_bypass=allow_admin_bypass,
@@ -968,6 +991,7 @@ async def check_permission_inline(
                 resource_type=resource_type,
                 team_id=team_id,
                 token_teams=user_context.get("token_teams"),
+                token_use=user_context.get("token_use"),
                 ip_address=user_context.get("ip_address"),
                 user_agent=user_context.get("user_agent"),
                 allow_admin_bypass=allow_admin_bypass,
@@ -975,6 +999,61 @@ async def check_permission_inline(
             )
 
     return granted
+
+
+async def get_authorized_teams(
+    user_context: dict[str, Any],
+    permission: str,
+    allowed_teams: Optional[set[str]],
+    *,
+    db: Session,
+    candidate_teams: Optional[set[str]] = None,
+) -> Optional[set[str]]:
+    """Return visible teams that grant the requested permission.
+
+    Args:
+        user_context: Authenticated principal and token scope.
+        permission: Permission required in each team.
+        allowed_teams: Derived visibility scope, or None for unrestricted admins.
+        db: Database session for permission checks.
+        candidate_teams: Target teams, or None to check every visible team.
+
+    Returns:
+        Authorized team IDs, or None for unrestricted admins.
+    """
+    if allowed_teams is None:
+        return None
+    targets = allowed_teams if candidate_teams is None else allowed_teams & candidate_teams
+    authorized: set[str] = set()
+    for team_id in sorted(targets):
+        if await check_permission_inline(user_context, permission, team_id=team_id, check_any_team=False, db=db):
+            authorized.add(team_id)
+    return authorized
+
+
+async def check_admin_a2a_binding_permission(user_context: dict[str, Any], team_id: Optional[str], *, db: Session, request: Request) -> bool:
+    """Check Admin UI binding permission for one eligible team.
+
+    Args:
+        user_context: Verified request principal and token scope.
+        team_id: Requested or stored team ID.
+        db: Database session.
+        request: Authenticated Admin UI request.
+
+    Returns:
+        True when the binding permission applies to the target.
+    """
+    teams = a2a_binding_team_scope(user_context)
+    if teams is None:
+        return await check_permission_inline(user_context, Permissions.ADMIN_PLUGINS, team_id=team_id, check_any_team=team_id is None, db=db, request=request, allow_admin_bypass=False)
+    if not team_id or team_id not in teams or not token_scope_grants(user_context.get("token_scopes"), Permissions.ADMIN_PLUGINS):
+        return False
+
+    plugin_decision = await _permission_plugin_decision(user_context, Permissions.ADMIN_PLUGINS, team_id=team_id, request=request)
+    if plugin_decision is not None:
+        return plugin_decision
+
+    return await PermissionService(db).check_a2a_binding_permission(get_user_id(user_context), team_id, teams, ip_address=user_context.get("ip_address"), user_agent=user_context.get("user_agent"))
 
 
 def require_permission(permission: str, resource_type: Optional[str] = None, allow_admin_bypass: bool = True, global_only: bool = False):
@@ -1048,7 +1127,7 @@ def require_permission(permission: str, resource_type: Optional[str] = None, all
             if global_only:
                 team_id, check_any_team = None, False
             else:
-                team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs)
+                team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs, resource_type=resource_type)
 
             granted = await check_permission_inline(
                 user_context,
@@ -1074,88 +1153,6 @@ def require_permission(permission: str, resource_type: Optional[str] = None, all
         setattr(wrapper, "_required_permission", permission)
         setattr(wrapper, "_resource_type", resource_type)
         setattr(wrapper, "_allow_admin_bypass", allow_admin_bypass)
-
-        return wrapper
-
-    return decorator
-
-
-def require_admin_permission():
-    """Decorator to require admin permissions for accessing an endpoint.
-
-    Returns:
-        Callable: Decorated function that enforces admin permission requirement
-
-    Examples:
-        >>> decorator = require_admin_permission()
-        >>> callable(decorator)
-        True
-
-        Execute when admin permission granted:
-        >>> import asyncio
-        >>> class DummyPS:
-        ...     def __init__(self, db):
-        ...         pass
-        ...     async def check_admin_permission(self, email, token_teams=None):
-        ...         return True
-        >>> @require_admin_permission()
-        ... async def demo(user=None):
-        ...     return "admin-ok"
-        >>> from unittest.mock import patch
-        >>> with patch('mcpgateway.middleware.rbac.PermissionService', DummyPS):
-        ...     asyncio.run(demo(user={"email": "u", "db": object()}))
-        'admin-ok'
-    """
-
-    def decorator(func: Callable) -> Callable:
-        """Decorator function that wraps the original function with admin permission checking.
-
-        Args:
-            func: The function to be decorated
-
-        Returns:
-            Callable: The wrapped function with admin permission checking
-        """
-
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            """Async wrapper function that performs admin permission check before calling original function.
-
-            Args:
-                *args: Positional arguments passed to the wrapped function
-                **kwargs: Keyword arguments passed to the wrapped function
-
-            Returns:
-                Any: Result from the wrapped function if admin permission check passes
-
-            Raises:
-                HTTPException: If user authentication or admin permission check fails
-            """
-            # Extract user context from named kwargs only (security: avoid picking up request body dicts)
-            user_context = kwargs.get("user") or kwargs.get("_user") or kwargs.get("current_user") or kwargs.get("current_user_ctx")
-            if not user_context or not isinstance(user_context, dict) or "email" not in user_context:
-                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User authentication required")
-            identity = get_user_id(user_context)
-
-            # Get db session: prefer endpoint's db param, then user_context["db"], then create fresh
-            db_session = kwargs.get("db") or user_context.get("db")
-            token_teams = user_context.get("token_teams")  # Forward token scope
-            if db_session:
-                # Use existing session from endpoint or user_context
-                permission_service = PermissionService(db_session)
-                has_admin_permission = await permission_service.check_admin_permission(identity, token_teams=token_teams)
-            else:
-                # Create fresh db session for permission check
-                with fresh_db_session() as db:
-                    permission_service = PermissionService(db)
-                    has_admin_permission = await permission_service.check_admin_permission(identity, token_teams=token_teams)
-
-            if not has_admin_permission:
-                logger.warning(f"Admin permission denied: user={user_context['email']}")
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
-
-            # Admin permission granted, execute the original function
-            return await func(*args, **kwargs)
 
         return wrapper
 
@@ -1230,12 +1227,15 @@ def require_any_permission(permissions: List[str], resource_type: Optional[str] 
             # independent of the RBAC role checks below (Layer 2). Session tokens and tokens
             # whose scopes are empty ("inherit from RBAC") pass through — see token_scope_grants().
             token_scopes = user_context.get("token_scopes")
-            if permissions and not any(token_scope_grants(token_scopes, perm) for perm in permissions):
+            token_teams = user_context.get("token_teams")
+            token_use = user_context.get("token_use")
+            eligible_permissions = [permission for permission in permissions if token_scope_grants(token_scopes, permission) and not restricted_platform_permission(permission, token_teams, token_use)]
+            if permissions and not eligible_permissions:
                 # Log detailed info server-side but return generic error message to avoid permission disclosure
                 logger.warning(f"API token scope check failed: user={user_context['email']}, required_any_of={permissions}, token_scopes={token_scopes}")
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
 
-            team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs)
+            team_id, check_any_team = await _resolve_team_and_check_mode(user_context, kwargs, resource_type=resource_type)
 
             # Get db session: prefer endpoint's db param, then user_context["db"], then create fresh
             db_session = kwargs.get("db") or user_context.get("db")
@@ -1244,13 +1244,14 @@ def require_any_permission(permissions: List[str], resource_type: Optional[str] 
                 permission_service = PermissionService(db_session)
                 # Check if user has any of the required permissions
                 granted = False
-                for permission in permissions:
+                for permission in eligible_permissions:
                     if await permission_service.check_permission(
                         user_email=identity,
                         permission=permission,
                         resource_type=resource_type,
                         team_id=team_id,
-                        token_teams=user_context.get("token_teams"),
+                        token_teams=token_teams,
+                        token_use=token_use,
                         ip_address=user_context.get("ip_address"),
                         user_agent=user_context.get("user_agent"),
                         allow_admin_bypass=allow_admin_bypass,
@@ -1264,13 +1265,14 @@ def require_any_permission(permissions: List[str], resource_type: Optional[str] 
                     permission_service = PermissionService(db)
                     # Check if user has any of the required permissions
                     granted = False
-                    for permission in permissions:
+                    for permission in eligible_permissions:
                         if await permission_service.check_permission(
                             user_email=identity,
                             permission=permission,
                             resource_type=resource_type,
                             team_id=team_id,
-                            token_teams=user_context.get("token_teams"),
+                            token_teams=token_teams,
+                            token_use=token_use,
                             ip_address=user_context.get("ip_address"),
                             user_agent=user_context.get("user_agent"),
                             allow_admin_bypass=allow_admin_bypass,
@@ -1336,6 +1338,7 @@ class PermissionChecker:
                 resource_id=resource_id,
                 team_id=team_id,
                 token_teams=self.user_context.get("token_teams"),
+                token_use=self.user_context.get("token_use"),
                 ip_address=self.user_context.get("ip_address"),
                 user_agent=self.user_context.get("user_agent"),
                 check_any_team=check_any_team,
@@ -1350,6 +1353,7 @@ class PermissionChecker:
                 resource_id=resource_id,
                 team_id=team_id,
                 token_teams=self.user_context.get("token_teams"),
+                token_use=self.user_context.get("token_use"),
                 ip_address=self.user_context.get("ip_address"),
                 user_agent=self.user_context.get("user_agent"),
                 check_any_team=check_any_team,
@@ -1365,11 +1369,11 @@ class PermissionChecker:
         if self.db_session:
             # Use existing session
             permission_service = PermissionService(self.db_session)
-            return await permission_service.check_admin_permission(self.identity, token_teams=token_teams)
+            return await permission_service.check_admin_permission(self.identity, token_teams=token_teams, token_use=self.user_context.get("token_use"))
         # Create fresh db session
         with fresh_db_session() as db:
             permission_service = PermissionService(db)
-            return await permission_service.check_admin_permission(self.identity, token_teams=token_teams)
+            return await permission_service.check_admin_permission(self.identity, token_teams=token_teams, token_use=self.user_context.get("token_use"))
 
     async def has_any_permission(self, permissions: List[str], resource_type: Optional[str] = None, team_id: Optional[str] = None) -> bool:
         """Check if user has any of the specified permissions.
@@ -1392,6 +1396,7 @@ class PermissionChecker:
                     resource_type=resource_type,
                     team_id=team_id,
                     token_teams=self.user_context.get("token_teams"),
+                    token_use=self.user_context.get("token_use"),
                     ip_address=self.user_context.get("ip_address"),
                     user_agent=self.user_context.get("user_agent"),
                 ):
@@ -1407,6 +1412,7 @@ class PermissionChecker:
                     resource_type=resource_type,
                     team_id=team_id,
                     token_teams=self.user_context.get("token_teams"),
+                    token_use=self.user_context.get("token_use"),
                     ip_address=self.user_context.get("ip_address"),
                     user_agent=self.user_context.get("user_agent"),
                 ):

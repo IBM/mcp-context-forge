@@ -18,7 +18,7 @@ Tests cover:
 # Standard
 import asyncio
 import time
-from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
@@ -28,13 +28,14 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 # First-Party
-from mcpgateway.db import Base
+from mcpgateway.db import A2AAgentPluginBinding, Base
 from mcpgateway.plugins import reload_plugin_context, set_global_observability
 from mcpgateway.plugins.gateway_plugin_manager import (
     CONTEXT_ID_SEPARATOR,
     GatewayTenantPluginManagerFactory,
     PluginConfigOverride,
     TenantPluginManagerFactory,
+    make_agent_context_id,
     make_context_id,
 )
 from mcpgateway.plugins.utils import apply_attribute_mapping
@@ -937,8 +938,6 @@ class TestApplyAttributeMapping:
         assert result is not attrs
 
 
-
-
 # ---------------------------------------------------------------------------
 # _BINDING_MODE_TO_PLUGIN_MODE: enforce_ignore_error DB binding path
 # ---------------------------------------------------------------------------
@@ -1009,8 +1008,6 @@ class TestInvalidateTeamPrefixSafety:
 # ---------------------------------------------------------------------------
 # Cache TTL default and config knob
 # ---------------------------------------------------------------------------
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1218,3 +1215,142 @@ class TestSharedTeamManagerWithRealBindings:
         factory = _make_factory(db_session)
         assert self._resolved_key(factory, "team-w::tool_a") == "team-w::*"
         assert self._resolved_key(factory, "team-w::tool_b") == "team-w::*"
+
+
+# ---------------------------------------------------------------------------
+# Agent contexts resolve against agent bindings, never tool bindings
+# ---------------------------------------------------------------------------
+
+
+def _seed_agent_binding(db_session, team_id, agent_name, plugin_id="OutputLengthGuardPlugin"):
+    """Insert one A2AAgentPluginBinding row."""
+    db_session.add(
+        A2AAgentPluginBinding(
+            team_id=team_id,
+            agent_name=agent_name,
+            plugin_id=plugin_id,
+            mode="enforce",
+            priority=10,
+            config=_OLG,
+            created_by="admin@example.com",
+            updated_by="admin@example.com",
+        )
+    )
+    db_session.commit()
+
+
+class TestAgentContextIsolation:
+    """Agent and tool contexts use separate binding tables and separate cache slots."""
+
+    def test_make_agent_context_id_differs_from_tool_context_id(self):
+        assert make_agent_context_id("t1", "search") == "a2a-agent::t1::search"
+        assert make_agent_context_id("t1", "search") != make_context_id("t1", "search")
+
+    @pytest.mark.asyncio
+    async def test_agent_context_reads_agent_bindings(self, db_session):
+        _seed_agent_binding(db_session, "t1", "agent-x")
+        factory = _make_factory(db_session)
+
+        rows = await factory._fetch_bindings(make_agent_context_id("t1", "agent-x"))
+
+        assert [type(r) for r in rows] == [A2AAgentPluginBinding]
+        assert rows[0].agent_name == "agent-x"
+
+    @pytest.mark.asyncio
+    async def test_agent_context_ignores_same_named_tool_binding(self, db_session):
+        _seed_binding(db_session, "t1", "agent-x")
+        factory = _make_factory(db_session)
+
+        assert await factory._fetch_bindings(make_agent_context_id("t1", "agent-x")) == []
+
+    @pytest.mark.asyncio
+    async def test_agent_context_ignores_wildcard_tool_binding(self, db_session):
+        _seed_binding(db_session, "t1", "*")
+        factory = _make_factory(db_session)
+
+        assert await factory._fetch_bindings(make_agent_context_id("t1", "agent-x")) == []
+
+    @pytest.mark.asyncio
+    async def test_tool_context_ignores_same_named_agent_binding(self, db_session):
+        _seed_agent_binding(db_session, "t1", "search")
+        _seed_agent_binding(db_session, "t1", "*")
+        factory = _make_factory(db_session)
+
+        assert await factory._fetch_bindings(make_context_id("t1", "search")) == []
+
+    @pytest.mark.asyncio
+    async def test_agent_context_includes_wildcard_agent_binding(self, db_session):
+        _seed_agent_binding(db_session, "t1", "*")
+        factory = _make_factory(db_session)
+
+        rows = await factory._fetch_bindings(make_agent_context_id("t1", "agent-x"))
+
+        assert [r.agent_name for r in rows] == ["*"]
+
+    @pytest.mark.asyncio
+    async def test_context_without_team_separator_has_no_bindings(self, db_session):
+        factory = _make_factory(db_session)
+
+        assert await factory._fetch_bindings("11111111-agent-id-without-team") == []
+
+    def test_resolve_cache_key_keeps_agent_slot_for_specific_binding(self):
+        row = SimpleNamespace(agent_name="agent-x")
+        ctx = make_agent_context_id("t1", "agent-x")
+
+        assert TenantPluginManagerFactory._resolve_cache_key(ctx, [row]) == ctx
+
+    def test_resolve_cache_key_shares_agent_slot_for_wildcard_only(self):
+        row = SimpleNamespace(agent_name="*")
+
+        key = TenantPluginManagerFactory._resolve_cache_key(make_agent_context_id("t1", "agent-x"), [row])
+
+        assert key == "a2a-agent::t1::*"
+
+    def test_agent_and_tool_shared_slots_differ(self):
+        agent_key = TenantPluginManagerFactory._resolve_cache_key(make_agent_context_id("t1", "x"), [])
+        tool_key = TenantPluginManagerFactory._resolve_cache_key(make_context_id("t1", "x"), [])
+
+        assert agent_key != tool_key
+        assert tool_key == "t1::*"
+
+    @pytest.mark.asyncio
+    async def test_same_named_tool_and_agent_get_distinct_managers(self, db_session):
+        _seed_binding(db_session, "t1", "x")
+        _seed_agent_binding(db_session, "t1", "x")
+        factory = _make_factory(db_session)
+        built = []
+
+        async def fake_build_manager(context_id):
+            built.append(context_id)
+            manager = MagicMock()
+            factory._managers[context_id] = manager
+            return manager
+
+        with patch.object(factory, "_build_manager", side_effect=fake_build_manager):
+            tool_mgr = await factory.get_manager(make_context_id("t1", "x"))
+            agent_mgr = await factory.get_manager(make_agent_context_id("t1", "x"))
+
+        assert tool_mgr is not agent_mgr
+        assert built == ["t1::x", "a2a-agent::t1::x"]
+
+    @pytest.mark.asyncio
+    async def test_invalidate_team_agent_kind_skips_tool_contexts(self):
+        with patch("cpex.framework.manager.ConfigLoader.load_config", return_value=MagicMock(plugins=[])):
+            factory = TenantPluginManagerFactory(yaml_path="/fake.yaml")
+        factory._managers = {"t::tool_a": MagicMock(), "a2a-agent::t::agent_a": MagicMock(), "a2a-agent::t2::agent_b": MagicMock()}
+        factory.reload_tenant = AsyncMock()
+
+        await factory.invalidate_team("t", kind="agent")
+
+        assert [c.args[0] for c in factory.reload_tenant.call_args_list] == ["a2a-agent::t::agent_a"]
+
+    @pytest.mark.asyncio
+    async def test_invalidate_team_tool_kind_skips_agent_contexts(self):
+        with patch("cpex.framework.manager.ConfigLoader.load_config", return_value=MagicMock(plugins=[])):
+            factory = TenantPluginManagerFactory(yaml_path="/fake.yaml")
+        factory._managers = {"t::tool_a": MagicMock(), "a2a-agent::t::agent_a": MagicMock()}
+        factory.reload_tenant = AsyncMock()
+
+        await factory.invalidate_team("t")
+
+        assert [c.args[0] for c in factory.reload_tenant.call_args_list] == ["t::tool_a"]

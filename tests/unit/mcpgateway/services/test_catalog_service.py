@@ -304,7 +304,10 @@ async def test_register_catalog_server_success(service):
         db = MagicMock()
         db.execute.return_value.scalar_one_or_none.return_value = None
         with patch("mcpgateway.services.catalog_service.select"), patch.object(service._gateway_service, "register_gateway", AsyncMock(return_value=MagicMock(id=1, name="srv"))):
-            result = await service.register_catalog_server("1", None, db, created_by="test@example.com", owner_email="test@example.com", token_teams=None)
+            result = await service.register_catalog_server(
+                "1", CatalogServerRegisterRequest(server_id="1", visibility="public"), db, created_by="test@example.com", owner_email="test@example.com", token_teams=[]
+            )
+            assert service._gateway_service.register_gateway.call_args.kwargs["token_teams"] == []
             assert result.success
             assert "Successfully" in result.message
 

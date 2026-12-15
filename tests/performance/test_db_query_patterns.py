@@ -14,9 +14,12 @@ Run with query output:
     uv run pytest -v -s tests/performance/test_query_patterns.py
 """
 
+import uuid
+
 import pytest
 
-from mcpgateway.db import Gateway, Tool
+from mcpgateway.db import A2AAgent as DbA2AAgent, Gateway, Tool
+from mcpgateway.services.a2a_service import A2AAgentService
 
 
 class TestQueryPatterns:
@@ -116,6 +119,55 @@ class TestQueryPatterns:
             for tool in tools:
                 if tool.gateway:
                     _ = tool.gateway.name
+
+    @pytest.mark.asyncio
+    async def test_list_a2a_agents_query_count_is_constant(self, test_db, query_counter):
+        """Listing more A2A agents must not cause additional per-agent queries."""
+        test_db.expire_on_commit = False
+
+        agents = [
+            DbA2AAgent(
+                id=uuid.uuid4().hex,
+                name=f"query-test-agent-{i}",
+                slug=f"query-test-agent-{i}",
+                endpoint_url=f"https://example.com/agent/{i}",
+                agent_type="custom",
+                protocol_version="1.0",
+                capabilities={},
+                config={},
+                enabled=True,
+                reachable=True,
+                tags=[],
+            )
+            for i in range(5)
+        ]
+
+        test_db.add_all(agents)
+        test_db.commit()
+
+        service = A2AAgentService()
+
+        with query_counter() as single_counter:
+            single_result, _ = await service.list_agents(
+                test_db,
+                limit=1,
+                token_teams=[],
+            )
+
+        with query_counter() as multiple_counter:
+            multiple_result, _ = await service.list_agents(
+                test_db,
+                limit=5,
+                token_teams=[],
+            )
+
+        assert len(single_result) == 1
+        assert len(multiple_result) == 5
+        assert multiple_counter.count == single_counter.count, (
+            "Listing multiple A2A agents should not execute additional "
+            f"per-agent queries: 1 agent = {single_counter.count}, "
+            f"5 agents = {multiple_counter.count}"
+        )
 
 
 class TestSelectInLoadPatterns:

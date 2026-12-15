@@ -59,9 +59,9 @@ class TestSecurityHeaders:
         assert "X-Powered-By" not in response.headers
         assert "Server" not in response.headers
 
-    def test_hsts_header_on_https_request(self, client: TestClient):
-        """Test HSTS header is present when X-Forwarded-Proto indicates HTTPS."""
-        response = client.get("/health", headers={"X-Forwarded-Proto": "https"})
+    def test_hsts_header_on_https_request(self, trusted_proxy_client: TestClient):
+        """Set HSTS when a trusted proxy reports an HTTPS connection."""
+        response = trusted_proxy_client.get("/health", headers={"X-Forwarded-Proto": "https"})
 
         assert "Strict-Transport-Security" in response.headers
         hsts_value = response.headers["Strict-Transport-Security"]
@@ -74,6 +74,14 @@ class TestSecurityHeaders:
 
         # HSTS should not be present for HTTP requests
         assert "Strict-Transport-Security" not in response.headers
+
+    @pytest.mark.parametrize("scheme,forwarded_proto", [("http", "https"), ("https", "http")])
+    def test_hsts_uses_native_scheme_for_untrusted_peer(self, app_with_temp_db, scheme: str, forwarded_proto: str):
+        """Use the native scheme when the peer is outside the allowlist."""
+        client = TestClient(app_with_temp_db, base_url=f"{scheme}://testserver", client=("192.0.2.10", 1234))
+        response = client.get("/health", headers={"X-Forwarded-Proto": forwarded_proto})
+
+        assert ("Strict-Transport-Security" in response.headers) == (scheme == "https")
 
     def test_content_security_policy_structure(self, client: TestClient):
         """Test CSP header has proper structure and directives."""
@@ -419,9 +427,9 @@ class TestSecurityHeadersEdgeCases:
         assert "Content-Security-Policy" in response.headers
 
     @pytest.mark.parametrize("forwarded_proto", ["http", "https", "invalid"])
-    def test_hsts_with_various_forwarded_proto_values(self, client: TestClient, forwarded_proto: str):
-        """Test HSTS behavior with various X-Forwarded-Proto values."""
-        response = client.get("/health", headers={"X-Forwarded-Proto": forwarded_proto})
+    def test_hsts_with_various_forwarded_proto_values(self, trusted_proxy_client: TestClient, forwarded_proto: str):
+        """Test HSTS for protocol values from a trusted proxy."""
+        response = trusted_proxy_client.get("/health", headers={"X-Forwarded-Proto": forwarded_proto})
 
         if forwarded_proto == "https":
             assert "Strict-Transport-Security" in response.headers
@@ -433,6 +441,12 @@ class TestSecurityHeadersEdgeCases:
 def client(app_with_temp_db):
     """Create a test client for the FastAPI app."""
     return TestClient(app_with_temp_db)
+
+
+@pytest.fixture
+def trusted_proxy_client(app_with_temp_db):
+    """Use a loopback peer from the default proxy allowlist."""
+    return TestClient(app_with_temp_db, client=("127.0.0.1", 1234))
 
 
 class TestCacheControlHardening:

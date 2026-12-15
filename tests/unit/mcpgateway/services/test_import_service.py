@@ -644,3 +644,36 @@ async def test_find_gateway_bundles_returns_empty_when_no_gateways(import_servic
 @pytest.mark.asyncio
 async def test_find_server_dependencies_returns_empty_when_no_servers(import_service):
     assert import_service._find_server_dependencies({"tools": []}) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+@pytest.mark.parametrize("existing", [None, "existing"])
+async def test_gateway_import_forwards_scope(import_service, mock_db, scope, existing):
+    """Keep the caller scope on gateway create and update during import."""
+    from mcpgateway.schemas import GatewayCreate
+
+    schema = GatewayCreate(name="gateway", url="https://example.com")
+    stored = None if existing is None else MagicMock(id="gateway-id")
+    await import_service._write_import_entity(mock_db, "gateways", schema, stored, {}, "actor@example.com", None, False, False, scope)
+    service = import_service.gateway_service.register_gateway if existing is None else import_service.gateway_service.update_gateway
+    service.assert_awaited_once()
+    assert service.call_args.kwargs["token_teams"] == scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+@pytest.mark.parametrize("updating", [False, True])
+async def test_server_import_preserves_caller_token_scope(import_service, mock_db, scope, updating):
+    """Forward the actual token scope to both server association write paths."""
+    from mcpgateway.schemas import ServerCreate, ServerUpdate
+
+    schema = ServerUpdate(name="server") if updating else ServerCreate(name="server")
+    existing = MagicMock(id="server-id") if updating else None
+    register = import_service.server_service.register_server
+    update = import_service.server_service.update_server
+    await import_service._write_import_entity(mock_db, "servers", schema, existing, {}, "actor@example.com", None, False, False, scope)
+    called, not_called = (update, register) if updating else (register, update)
+    called.assert_awaited_once()
+    not_called.assert_not_called()
+    assert called.call_args.kwargs["token_teams"] == scope

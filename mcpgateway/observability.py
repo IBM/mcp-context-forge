@@ -22,6 +22,9 @@ import sys
 from typing import Any, Callable, cast, Dict, Generator, Mapping, MutableMapping, Optional
 from urllib.parse import urlparse
 
+# Third-Party
+from fastapi.telemetry import TelemetryConfig
+
 _UPSTREAM_LOCAL_BAGGAGE: ContextVar[Optional[Mapping[str, Any]]] = ContextVar("upstream_local_baggage", default=None)
 
 # Third-Party - Try to import OpenTelemetry core components - make them truly optional
@@ -1305,6 +1308,42 @@ def _should_trace_request_path(path: str) -> bool:
     if normalized.startswith("/_internal/mcp/"):
         return True
     return False
+
+
+def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
+    """Return whether OpenTelemetryRequestMiddleware creates the server span for the request.
+
+    FastAPI native tracing calls this predicate as ``TelemetryConfig["exclude"]``. FastAPI skips
+    its own server span when the predicate returns ``True``, so each request gets 1 server span.
+
+    Args:
+        scope: ASGI connection scope.
+
+    Returns:
+        bool: ``True`` for HTTP requests to a traced path while gateway OTEL tracing is active.
+
+    Examples:
+        >>> from unittest.mock import patch
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/tools/abc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
+        False
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
+        ...     gateway_owns_request_span({"type": "http", "path": "/rpc"})
+        False
+    """
+
+    if scope.get("type") != "http" or not otel_tracing_enabled():
+        return False
+    return _should_trace_request_path(str(scope.get("path", "") or ""))
+
+
+FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"exclude": gateway_owns_request_span}
 
 
 class OpenTelemetryRequestMiddleware:

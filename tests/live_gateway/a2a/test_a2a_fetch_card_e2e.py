@@ -85,7 +85,7 @@ def agent_server():
 
 
 @pytest.fixture(scope="module")
-def gateway(tmp_path_factory):
+def gateway(tmp_path_factory, request):
     """Start an authenticated gateway; yield its base URL and the signing key."""
     tmp_path = tmp_path_factory.mktemp("a2a-fetch-card-gateway")
     port = _free_port()
@@ -102,6 +102,7 @@ def gateway(tmp_path_factory):
         "DEFAULT_USER_PASSWORD": secrets.token_urlsafe(32),
         "PLATFORM_ADMIN_EMAIL": "admin@example.com",
         "AUTH_REQUIRED": "true",
+        "USE_STATEFUL_SESSIONS": str(getattr(request, "param", False)).lower(),
         "REQUIRE_USER_IN_DB": "false",
         "MCPGATEWAY_ADMIN_API_ENABLED": "true",
         "MCPGATEWAY_UI_ENABLED": "false",
@@ -163,6 +164,20 @@ def test_fetches_v1_card_on_both_aliases(gateway, agent_server, prefix):
     body = response.json()
     assert body["outcome"] == "found" and body["detectedVersion"] == "1.0"
     assert body["suggestedAgent"]["auth_type"] == "bearer"
+
+
+def test_fetches_card_after_ipv6_connection_refusal(gateway, agent_server):
+    """Fetch a card from IPv4 loopback after the first validated IPv6 address refuses the connection."""
+    port = int(agent_server.rsplit(":", 1)[1])
+    addresses = list(dict.fromkeys(item[4][0] for item in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)))
+    if not addresses or addresses[0] != "::1" or "127.0.0.1" not in addresses:
+        pytest.skip("localhost must resolve to IPv6 before IPv4 for this fallback check")
+
+    response = _post(gateway, {"baseUrl": f"http://localhost:{port}/v1"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "found"
+    assert response.json()["card"]["name"] == V1_CARD["name"]
 
 
 def test_fetches_legacy_card(gateway, agent_server):
