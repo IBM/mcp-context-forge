@@ -6491,7 +6491,7 @@ class ToolService(BaseService):
                             logger.debug("[AFFINITY] Worker %s | Session %s... | Tool: %s | Normalized MCP-Session-Id → x-mcp-session-id for pool affinity", worker_id, session_short, name)
 
                     # Inject identity propagation headers for REST tools
-                    if global_context and global_context.user_context:
+                    if global_context and global_context.user_context and (gateway_identity_propagation or {}).get("enabled") is not False:
                         try:
                             headers.update(
                                 build_identity_headers(
