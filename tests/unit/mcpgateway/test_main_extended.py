@@ -4556,7 +4556,8 @@ class TestLifespanAdvanced:
     """Cover lifespan startup/shutdown branches."""
 
     @pytest.mark.asyncio
-    async def test_lifespan_with_feature_flags(self, monkeypatch):
+    @pytest.mark.parametrize("a2a_enabled", [True, False], ids=["a2a-enabled", "a2a-disabled"])
+    async def test_lifespan_with_feature_flags(self, monkeypatch, a2a_enabled):
         # Use fresh in-memory database to avoid state conflicts
         monkeypatch.setattr("mcpgateway.config.settings.database_url", "sqlite:///:memory:")
 
@@ -4681,6 +4682,13 @@ class TestLifespanAdvanced:
             MagicMock(return_value=metrics_rollup_service),
         )
 
+        # A2A task retention: starts and stops only when A2A is enabled (#7797)
+        a2a_task_cleanup_service = MagicMock()
+        a2a_task_cleanup_service.start = AsyncMock()
+        a2a_task_cleanup_service.shutdown = AsyncMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_task_cleanup_service.get_a2a_task_cleanup_service", MagicMock(return_value=a2a_task_cleanup_service))
+        monkeypatch.setattr(main_mod.settings, "mcpgateway_a2a_enabled", a2a_enabled)
+
         # MCP session pool hooks
         monkeypatch.setattr("mcpgateway.services.session_affinity.init_session_affinity", MagicMock())
         monkeypatch.setattr("mcpgateway.services.session_affinity.start_affinity_notification_service", AsyncMock())
@@ -4724,6 +4732,9 @@ class TestLifespanAdvanced:
 
         mock_get_pm.assert_awaited_once()
         mock_shutdown_factory.assert_awaited()
+        expected_calls = 1 if a2a_enabled else 0
+        assert a2a_task_cleanup_service.start.await_count == expected_calls
+        assert a2a_task_cleanup_service.shutdown.await_count == expected_calls
 
     @pytest.mark.asyncio
     async def test_lifespan_exits_on_plugin_initialization_failed(self, monkeypatch):
