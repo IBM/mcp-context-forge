@@ -310,11 +310,23 @@ def test_events_are_ordered_and_paged_on_sequence(task_gateway):
 
 
 def test_events_errors(task_gateway):
-    """An unknown task is 404, a malformed pageToken is 400, and a caller without access is denied."""
+    """An unknown task is 404, a malformed pageToken is 400, and a caller the gateway does not know is 401."""
     admin, other, agent_id = task_gateway
     assert admin.get(f"/v1/a2a/{agent_id}/tasks/missing/events").status_code == 404
     assert admin.get(f"/v1/a2a/{agent_id}/tasks/task-1/events", params={"pageToken": "!!"}).status_code == 400
-    assert other.get(f"/v1/a2a/{agent_id}/tasks/task-1/events").status_code in {401, 403, 404}
+    assert other.get(f"/v1/a2a/{agent_id}/tasks/task-1/events").status_code == 401
+
+
+def test_creator_reads_the_events_of_their_own_task_only(task_gateway):
+    """A creator who does not manage the agent gets 200 for their own task and 404 for another caller's task. A second non-manager gets 404, and an anonymous caller gets 401."""
+    creator, reader, stub_agent_id = task_gateway.creator, task_gateway.reader, task_gateway.stub_agent_id
+    own = f"/v1/a2a/{stub_agent_id}/tasks/creator-task/events"
+
+    assert creator.get(own).status_code == 200
+    assert creator.get(f"/v1/a2a/{stub_agent_id}/tasks/ask-3/events").status_code == 404
+    assert reader.get(own).status_code == 404
+    with httpx.Client(base_url=str(task_gateway[0].base_url), timeout=15, trust_env=False) as anonymous:
+        assert anonymous.get(own).status_code == 401
 
 
 def test_follow_up_message_appears_in_the_events_without_its_content(task_gateway):
