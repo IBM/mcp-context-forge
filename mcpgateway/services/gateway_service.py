@@ -7417,7 +7417,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             if (getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)) != "55P03":
                 raise
             db.rollback()
-            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE) from exc
+            raise PublicValidationError("A linked tool is locked. Try again.") from exc
         if [(tool.id, tool.owner_email, tool.integration_type) for tool in tools] != [tuple(row) for row in tool_snapshot]:
             raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
         tools_kept = {tool.id for tool in tools if tool.integration_type == "REST" and not owners_allowed[tool.owner_email]}

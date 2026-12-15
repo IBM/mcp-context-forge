@@ -286,7 +286,7 @@ async def test_transfer_rejects_locked_tool(service, mock_db, sqlstate, pgcode):
     with (
         patch("mcpgateway.services.gateway_service.get_for_update", return_value=gateway),
         patch("mcpgateway.services.gateway_service.get_audit_trail_service") as audit,
-        pytest.raises(PublicValidationError, match="The gateway changed during the transfer"),
+        pytest.raises(PublicValidationError, match=r"^A linked tool is locked\. Try again\.$"),
     ):
         await service.transfer_gateway_ownership(mock_db, "gw-1", "target@example.com", "actor@example.com")
 

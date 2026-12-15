@@ -405,7 +405,12 @@ The target user must be active. When `target_team_id` is supplied, the target us
 
 A REST tool keeps its owner, team, and visibility if its owner cannot use the gateway before transfer. The audit entry records the full `tools_kept_count` and up to 20 kept tool IDs in `tools_kept`.
 
-A missing gateway returns HTTP 404. An invalid target or team membership, or a concurrent change to the gateway or tool bindings, returns HTTP 400. A caller with insufficient permission receives HTTP 403.
+If the initial lookup finds no gateway, the transfer returns HTTP 404. An invalid target or team membership returns HTTP 400. A caller with insufficient permission receives HTTP 403.
+
+The transfer also returns HTTP 400 in these cases:
+
+- `A linked tool is locked. Try again.` A concurrent transaction holds a linked-tool row lock.
+- `The gateway changed during the transfer. Try again.` The gateway owner, team, visibility, or linked-tool snapshot changes during transfer. This also applies if the gateway disappears after the initial lookup.
 
 ### Filtering by Tags
 

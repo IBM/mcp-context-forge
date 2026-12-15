@@ -698,6 +698,31 @@ def test_identity_audience_falls_back_to_tool_id_for_foreign_bind(env, monkeypat
     assert calls == [(None, foreign["id"]), (gateway_config, env.gateways["G4"])]
 
 
+def test_withheld_gateway_credentials_respect_identity_opt_out(env, monkeypatch, caplog):
+    """Suppress identity headers when a linked gateway explicitly disables propagation."""
+    # First-Party
+    from mcpgateway.config import settings
+    import mcpgateway.main as main_mod
+
+    monkeypatch.setattr(settings, "identity_propagation_enabled", True)
+    gateway_id = env.gateways["G3"]
+    with env.factory.begin() as db:
+        db.get(db_mod.Gateway, gateway_id).identity_propagation = {"enabled": False}
+    historical = env.legacy_bind(MAL, gateway="G3")
+    check = AsyncMock(wraps=main_mod.tool_service.owner_may_use_gateway_credential)
+    monkeypatch.setattr(main_mod.tool_service, "owner_may_use_gateway_credential", check)
+
+    with caplog.at_level(logging.INFO, logger="mcpgateway.services.tool_service"):
+        response = env.call(A, historical["name"])
+
+    assert response.status_code == 200
+    check.assert_awaited_once()
+    assert check.await_args.args[1] == MAL
+    assert f"Gateway credential withheld from REST tool {historical['id']}: its owner may not use gateway {gateway_id}" in caplog.messages
+    [send] = env.sent
+    assert not any(name.lower().startswith("x-forwarded-user-") for name in send["headers"])
+
+
 @pytest.mark.asyncio
 async def test_invocation_denial_cache_rechecks_expired_and_changed_entries(env, monkeypatch):
     import mcpgateway.services.tool_service as ts_mod
