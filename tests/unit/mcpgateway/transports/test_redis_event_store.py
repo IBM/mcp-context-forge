@@ -13,7 +13,7 @@ import asyncio
 import uuid
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from mcpgateway.transports.redis_event_store import RedisEventStore
@@ -517,7 +517,7 @@ class TestRedisEventStore:
         callback.assert_not_awaited()
 
     async def test_replay_events_after_returns_none_when_index_missing_fields(self, monkeypatch: pytest.MonkeyPatch):
-        import orjson
+        import meteorjson as orjson
 
         class DummyRedis:
             def __init__(self) -> None:
@@ -534,7 +534,7 @@ class TestRedisEventStore:
         callback.assert_not_awaited()
 
     async def test_replay_events_after_handles_bad_start_seq_and_bad_messages(self, monkeypatch: pytest.MonkeyPatch):
-        import orjson
+        import meteorjson as orjson
 
         store = RedisEventStore(max_events_per_stream=10, ttl=60, key_prefix="mcpgw:eventstore:test:mocked")
         stream_id = "s"
@@ -566,7 +566,7 @@ class TestRedisEventStore:
         callback.assert_awaited_once_with(None)
 
     async def test_replay_events_after_returns_none_when_event_evicted_by_start_seq(self, monkeypatch: pytest.MonkeyPatch):
-        import orjson
+        import meteorjson as orjson
 
         store = RedisEventStore(max_events_per_stream=10, ttl=60, key_prefix="mcpgw:eventstore:test:mocked")
         stream_id = "s"
@@ -593,7 +593,7 @@ class TestRedisEventStore:
         callback.assert_not_awaited()
 
     async def test_replay_events_after_with_missing_start_seq_still_replays(self, monkeypatch: pytest.MonkeyPatch):
-        import orjson
+        import meteorjson as orjson
 
         store = RedisEventStore(max_events_per_stream=10, ttl=60, key_prefix="mcpgw:eventstore:test:mocked")
         stream_id = "s"

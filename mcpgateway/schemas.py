@@ -30,7 +30,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 # Third-Party
 from mcp.shared.inbound import find_invalid_x_mcp_header
-import orjson
+import meteorjson as orjson
 from pydantic import (
     AfterValidator,
     AliasChoices,

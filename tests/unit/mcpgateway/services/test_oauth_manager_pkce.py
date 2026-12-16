@@ -1270,7 +1270,7 @@ class TestCompleteFlowHMACBranches:
 
             # Create valid HMAC state but with different gateway_id
             # Third-Party
-            import orjson
+            import meteorjson as orjson
 
             state_data = {"gateway_id": "other_gw", "app_user_email": "user@test.com", "nonce": "abc", "timestamp": "2025-01-01T00:00:00"}
             state_bytes = orjson.dumps(state_data)
@@ -1504,7 +1504,7 @@ class TestValidateAuthorizationStateRedisEdgeCases:
     async def test_redis_datetime_fallback_parse(self, monkeypatch):
         """Datetime fromisoformat fails, fallback to strptime (lines 743-745)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -1522,7 +1522,7 @@ class TestValidateAuthorizationStateRedisEdgeCases:
     async def test_redis_expired_state(self, monkeypatch):
         """Expired state in Redis (lines 753-754)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -1538,7 +1538,7 @@ class TestValidateAuthorizationStateRedisEdgeCases:
     async def test_redis_naive_datetime(self, monkeypatch):
         """Naive datetime in Redis requires UTC assumption (branch 747->752)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -1715,7 +1715,7 @@ class TestValidateAndRetrieveStateRedisEdgeCases:
     async def test_redis_datetime_fallback(self, monkeypatch):
         """Fallback datetime parse (lines 866-867)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -1735,7 +1735,7 @@ class TestValidateAndRetrieveStateRedisEdgeCases:
     async def test_redis_expired(self, monkeypatch):
         """Expired state returns None (line 873)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -1751,7 +1751,7 @@ class TestValidateAndRetrieveStateRedisEdgeCases:
     async def test_redis_naive_datetime(self, monkeypatch):
         """Naive datetime requires UTC assumption (branch 869->872)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
         redis = AsyncMock()
@@ -2419,7 +2419,7 @@ class TestLegacyStateGatewayMismatch:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager(token_storage=AsyncMock())
 
@@ -2462,7 +2462,7 @@ class TestLegacyStateGatewayMismatch:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager(token_storage=AsyncMock())
 
@@ -2494,7 +2494,7 @@ class TestLegacyStatePayloadStripsIdentity:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
 
@@ -2514,7 +2514,7 @@ class TestLegacyStatePayloadStripsIdentity:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager()
 
@@ -2540,7 +2540,7 @@ class TestLegacyStatePayloadStripsIdentity:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         manager = OAuthManager(token_storage=MagicMock())
         manager.token_storage.store_tokens = AsyncMock(

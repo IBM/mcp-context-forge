@@ -133,7 +133,7 @@ async def test_servers_use_check_passes_check_any_team_for_session_token():
     transport level before even reaching call_tool.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var

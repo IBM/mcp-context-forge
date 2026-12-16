@@ -25,7 +25,7 @@ from cpex.framework.hooks.tools import ToolHookType
 from cpex.framework.models import PluginResult
 import jsonschema
 from mcp.shared.exceptions import MCPError
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError

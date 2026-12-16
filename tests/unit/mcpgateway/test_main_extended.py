@@ -27,7 +27,7 @@ from cpex.framework import PluginError
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi import Response as FastAPIResponse
 from fastapi.testclient import TestClient
-import orjson
+import meteorjson as orjson
 import pytest
 import sqlalchemy as sa
 from starlette.applications import Starlette
@@ -8724,7 +8724,7 @@ class TestRemainingCoverageGaps:
 
     async def test_list_tools_and_get_tool_jsonpath_modifier(self, monkeypatch):
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         import mcpgateway.main as main_mod
@@ -8768,7 +8768,7 @@ class TestRemainingCoverageGaps:
     async def test_list_tools_apijsonpath_with_pagination(self, monkeypatch):
         """Test list_tools with apijsonpath and pagination returns cursor (lines 4100-4109)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         import mcpgateway.main as main_mod
@@ -8826,7 +8826,7 @@ class TestRemainingCoverageGaps:
     async def test_list_tools_apijsonpath_pagination_last_page(self, monkeypatch):
         """Test list_tools with apijsonpath on last page returns null cursor (lines 4100-4109)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         import mcpgateway.main as main_mod
@@ -8986,7 +8986,7 @@ class TestRemainingCoverageGaps:
     async def test_list_tools_apijsonpath_with_empty_tools_list(self, monkeypatch):
         """Test list_tools with empty tools list and jsonpath (line 3684-3685 branch)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         import mcpgateway.main as main_mod

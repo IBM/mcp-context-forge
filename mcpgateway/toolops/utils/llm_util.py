@@ -9,7 +9,7 @@ This module defines the utility funtions to use MCP-CF supported LLM providers i
 """
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config_sections import ToolOpsSettings

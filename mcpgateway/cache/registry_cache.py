@@ -561,7 +561,7 @@ class RegistryCache:
                 data = await self._redis_operation_with_timeout(redis.get, cache_key, operation_name="get")
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -617,7 +617,7 @@ class RegistryCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await self._redis_operation_with_timeout(redis.setex, cache_key, ttl, orjson.dumps(data), operation_name="setex")
             except Exception as e:

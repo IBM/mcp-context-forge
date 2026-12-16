@@ -25,7 +25,7 @@ import uuid
 # Third-Party
 from mcp.server.streamable_http import EventCallback, EventStore
 from mcp_types import jsonrpc_message_adapter, JSONRPCMessage
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.utils.redis_client import get_redis_client

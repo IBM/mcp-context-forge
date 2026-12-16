@@ -14,7 +14,7 @@ redirected response channel is rejected.
 """
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 
 # First-Party

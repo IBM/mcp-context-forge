@@ -12,7 +12,7 @@ import time
 from unittest.mock import AsyncMock, call, MagicMock, patch
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 
 # First-Party

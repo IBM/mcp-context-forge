@@ -44,7 +44,7 @@ from urllib.parse import urlencode
 
 # Third-Party
 from fastapi import Request
-import orjson
+import meteorjson as orjson
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
