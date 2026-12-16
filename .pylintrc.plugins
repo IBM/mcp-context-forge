@@ -13,7 +13,7 @@
 [MAIN]
 analyse-fallback-blocks=no
 clear-cache-post-run=no
-extension-pkg-allow-list=orjson
+extension-pkg-allow-list=meteorjson
 fail-on=
 fail-under=10
 ignore=CVS
