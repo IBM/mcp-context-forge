@@ -23,9 +23,11 @@ from urllib.parse import urlparse
 # Third-Party
 import httpx
 import jsonschema
-import orjson
-import pytest
+from mcp import types
 from mcp.shared.exceptions import MCPError
+import orjson
+from pydantic import SecretStr
+import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 # First-Party
@@ -37,6 +39,8 @@ from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import ToolMetrics, ToolRead, ToolUpdate
 from mcpgateway.transports.context import request_headers_var
 
+from mcpgateway.services import a2a_input_required as a2a_input_required_module
+from mcpgateway.services.a2a_input_required import build_input_required, TaskWait, verify_request_state
 from mcpgateway.services.tool_service import (
     TOOL_ERROR_CODE,
     _canonicalize_schema,
@@ -45,6 +49,8 @@ from mcpgateway.services.tool_service import (
     _get_validator_class_and_check,
     apply_response_filter,
     ToolError,
+    ToolInputRequired,
+    ToolRetryRejected,
     ToolInvocationError,
     ToolLockConflictError,
     ToolNameConflictError,
@@ -2849,7 +2855,9 @@ class TestCreateToolFromA2AAgent:
         """Retry requires matching type, binding, and scope."""
         db = MagicMock()
         agent = SimpleNamespace(id="agent-1", slug="my-agent", tool_id=None, visibility="public", team_id=None, owner_email="owner@example.com")
-        tool = SimpleNamespace(id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="public", team_id=None, owner_email=agent.owner_email, enabled=True)
+        tool = SimpleNamespace(
+            id="tool-1", name="a2a_my-agent", integration_type="A2A", annotations={"a2a_agent_id": agent.id}, visibility="public", team_id=None, owner_email=agent.owner_email, enabled=True
+        )
         setattr(tool, field, value)
         db.get.return_value = agent
         db.execute.return_value.scalars.return_value.all.return_value = [tool]
@@ -8328,7 +8336,11 @@ class TestInvokeToolA2A:
         from mcpgateway.config import settings
 
         long_tail = "x" * (settings.rest_response_text_max_length + 200)
-        body = {"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": f"Failed contacting https://api.example.com/endpoint?api_key=supersecret123&data={long_tail}"}}  # pragma: allowlist secret
+        body = {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "error": {"code": -32001, "message": f"Failed contacting https://api.example.com/endpoint?api_key=supersecret123&data={long_tail}"},
+        }  # pragma: allowlist secret
         metrics_buffer = MagicMock()
         await self._invoke_a2a_tool_via_invoke_tool(tool_service, body, response_text=json.dumps(body), metrics_buffer=metrics_buffer)
 
@@ -10582,9 +10594,7 @@ class TestMcpSseTimeoutPostInvokeFiresOnce:
 
         plugin_manager.has_hooks_for = MagicMock(side_effect=_has_hooks_for)
         # Return retry_delay_ms=0 so no retry is attempted.
-        plugin_manager.invoke_hook = AsyncMock(
-            return_value=(SimpleNamespace(modified_payload=None, retry_delay_ms=0, metadata=None, executions=[]), {})
-        )
+        plugin_manager.invoke_hook = AsyncMock(return_value=(SimpleNamespace(modified_payload=None, retry_delay_ms=0, metadata=None, executions=[]), {}))
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
@@ -10645,9 +10655,7 @@ class TestMcpStreamableHttpTimeoutPostInvokeFiresOnce:
             return hook_type == ToolHookType.TOOL_POST_INVOKE
 
         plugin_manager.has_hooks_for = MagicMock(side_effect=_has_hooks_for)
-        plugin_manager.invoke_hook = AsyncMock(
-            return_value=(SimpleNamespace(modified_payload=None, retry_delay_ms=0, metadata=None, executions=[]), {})
-        )
+        plugin_manager.invoke_hook = AsyncMock(return_value=(SimpleNamespace(modified_payload=None, retry_delay_ms=0, metadata=None, executions=[]), {}))
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
@@ -11724,3 +11732,253 @@ class TestTokenExchangeDiscoveryInvocationIsolation:
             source = inspect.getsource(module)
             for forbidden in ("_resolve_discovery_header", "build_discovery_oauth_config", "GatewayServiceTokenCache", "get_client_credentials_token_response"):
                 assert forbidden not in source, f"{module.__name__} references {forbidden}"
+
+
+class TestInvokeToolA2AInputRequired:
+    """A tool call to an A2A agent whose task waits for the caller (#7785)."""
+
+    CALLER = "caller@example.com"
+
+    @pytest.fixture(autouse=True)
+    def _signing_secret(self, monkeypatch):
+        """Set a real secret before the tests sign a state, because the gateway issues none under the placeholder."""
+        monkeypatch.setattr(a2a_input_required_module.settings, "auth_encryption_secret", SecretStr("a-real-secret-value-for-the-tests-0000"))  # pragma: allowlist secret
+
+    @staticmethod
+    def _task(state, message="Which city?"):
+        return {"jsonrpc": "2.0", "id": 1, "result": {"id": "task-1", "contextId": "ctx-1", "status": {"state": state, "message": {"role": "agent", "parts": [{"text": message}]}}}}
+
+    async def _invoke(self, tool_service, monkeypatch, reply, *, user_email=CALLER, arguments=None, owns_task=True, accepts_reply=True, **invoke_kwargs):
+        """Invoke an A2A tool whose agent answers ``reply``. Return the outcome and what the gateway sent and saved."""
+        tp = _make_tool_payload(integration_type="A2A", request_type="POST", annotations={"a2a_agent_id": "agent-uuid-1"})
+        db = MagicMock()
+        db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=_make_a2a_agent())))
+        sent, saved = [], []
+
+        class Client:
+            async def post(self, url, **kwargs):
+                sent.append(kwargs["json"])
+                response = MagicMock(status_code=200, text=json.dumps(reply))
+                response.json.return_value = reply
+                return response
+
+        class ClientCtx:
+            async def __aenter__(self):
+                return Client()
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        pinned = SimpleNamespace(endpoint_url="http://a2a-agent:9000/", headers={}, extensions={})
+        monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", AsyncMock(return_value=pinned))
+        monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", lambda **_kwargs: ClientCtx())
+
+        async def record(_service, _db, agent_id, response, parameters, *, owner_email, token_teams):
+            saved.append((agent_id, response, parameters, owner_email))
+            return owns_task
+
+        monkeypatch.setattr("mcpgateway.services.a2a_service.A2AAgentService.record_tool_task_state", record)
+        monkeypatch.setattr("mcpgateway.services.a2a_service.A2AAgentService.task_accepts_reply", staticmethod(lambda _db, _agent_id, _task_id: accepts_reply))
+        monkeypatch.setattr("mcpgateway.services.tool_service.fresh_db_session", MagicMock())
+
+        with (
+            _setup_cache_for_invoke(tp),
+            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
+            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
+            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
+            patch("mcpgateway.services.tool_service.metrics_buffer", MagicMock()),
+            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
+        ):
+            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
+            mock_trace.get = MagicMock(return_value=None)
+            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
+            try:
+                outcome = await tool_service.invoke_tool(db, "test_tool", arguments if arguments is not None else {"query": "weather"}, user_email=user_email, **invoke_kwargs)
+            except (ToolInputRequired, ToolInvocationError) as error:
+                outcome = error
+        return outcome, sent, saved
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["input-required", "auth-required", "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"])
+    async def test_waiting_task_returns_an_input_required_result_with_a_state_for_the_caller(self, tool_service, monkeypatch, state):
+        outcome, _, saved = await self._invoke(tool_service, monkeypatch, self._task(state), allow_input_required=True, client_can_elicit=True)
+
+        assert isinstance(outcome, ToolInputRequired)
+        assert outcome.result.input_requests["reply"].params.message == "Which city?"
+        assert verify_request_state(outcome.result.request_state, "agent-uuid-1", self.CALLER)["task_id"] == "task-1"
+        assert [entry[:2] for entry in saved] == [("agent-uuid-1", self._task(state))], "the task row is saved"
+        assert saved[0][3] == self.CALLER
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"allow_input_required": True}, {"client_can_elicit": True}],
+        ids=["no-opt-in", "protocol-only", "capability-only"],
+    )
+    async def test_caller_that_did_not_opt_in_gets_the_ordinary_result(self, tool_service, monkeypatch, kwargs):
+        outcome, _, saved = await self._invoke(tool_service, monkeypatch, self._task("input-required"), **kwargs)
+
+        assert outcome.is_error is False
+        assert json.loads(outcome.content[0].text)["result"]["status"]["state"] == "input-required"
+        assert len(saved) == 1, "the task row is saved for every caller"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["working", "completed", "failed", "canceled"])
+    async def test_other_task_states_return_the_current_result(self, tool_service, monkeypatch, state):
+        outcome, _, saved = await self._invoke(tool_service, monkeypatch, self._task(state), allow_input_required=True, client_can_elicit=True)
+
+        assert outcome.is_error is False and len(saved) == 1
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_error_is_not_an_input_request(self, tool_service, monkeypatch):
+        reply = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "agent rejected the task"}}
+
+        outcome, _, saved = await self._invoke(tool_service, monkeypatch, reply, allow_input_required=True, client_can_elicit=True)
+
+        assert outcome.is_error is True and saved == []
+
+    @pytest.mark.asyncio
+    async def test_retry_sends_the_reply_into_the_open_task_and_returns_the_final_result(self, tool_service, monkeypatch):
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", "ctx-1", "Which city?"), self.CALLER).request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+
+        outcome, sent, saved = await self._invoke(
+            tool_service, monkeypatch, self._task("completed", "It is sunny today"), request_state=state, input_responses=responses, allow_input_required=True, client_can_elicit=True
+        )
+
+        message = sent[0]["params"]["message"]
+        assert (message["taskId"], message["contextId"], message["role"]) == ("task-1", "ctx-1", "user")
+        assert "Paris" in json.dumps(message["parts"])
+        assert outcome.is_error is False and "sunny" in outcome.content[0].text
+        assert len(saved) == 1 and "Paris" not in json.dumps([entry[:2] for entry in saved]), "the saved reply does not carry the caller reply"
+
+    @pytest.mark.asyncio
+    async def test_retry_with_a_state_issued_to_another_caller_is_refused_before_the_agent_is_called(self, tool_service, monkeypatch):
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", "ctx-1", ""), "someone-else@example.com").request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+
+        outcome, sent, saved = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state=state, input_responses=responses, allow_input_required=True, client_can_elicit=True)
+
+        assert isinstance(outcome, ToolInvocationError) and "not issued to this caller" in str(outcome)
+        assert sent == [] and saved == []
+
+    @pytest.mark.asyncio
+    async def test_retry_with_a_state_for_another_agent_is_refused(self, tool_service, monkeypatch):
+        state = build_input_required("another-agent", TaskWait("task-1", "input-required", None, ""), self.CALLER).request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+
+        outcome, sent, _ = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state=state, input_responses=responses)
+
+        assert isinstance(outcome, ToolInvocationError) and "not issued for this agent" in str(outcome) and sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["garbage", "a.b"])
+    async def test_retry_with_an_altered_state_is_refused(self, tool_service, monkeypatch, state):
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "x"})}
+
+        outcome, sent, _ = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state=state, input_responses=responses)
+
+        assert isinstance(outcome, ToolInvocationError) and sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("responses", [None, {}, {"reply": types.ElicitResult(action="decline")}])
+    async def test_retry_without_an_accepted_reply_is_refused_and_does_not_reach_the_agent(self, tool_service, monkeypatch, responses):
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", None, ""), self.CALLER).request_state
+
+        outcome, sent, _ = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state=state, input_responses=responses)
+
+        assert isinstance(outcome, ToolInvocationError) and "reply is required" in str(outcome) and sent == []
+
+    @pytest.mark.asyncio
+    async def test_task_that_waits_again_after_the_reply_asks_again(self, tool_service, monkeypatch):
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", "ctx-1", ""), self.CALLER).request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+
+        outcome, _, _ = await self._invoke(
+            tool_service, monkeypatch, self._task("auth-required", "Sign in to continue"), request_state=state, input_responses=responses, allow_input_required=True, client_can_elicit=True
+        )
+
+        assert isinstance(outcome, ToolInputRequired) and outcome.result.input_requests["reply"].params.message == "Sign in to continue"
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_another_caller_owns_gets_no_state(self, tool_service, monkeypatch):
+        """The gateway issues a requestState only for a task it holds for this caller, so a caller cannot reply into another caller's task."""
+        outcome, _, _ = await self._invoke(tool_service, monkeypatch, self._task("input-required"), owns_task=False, allow_input_required=True, client_can_elicit=True)
+
+        assert not isinstance(outcome, ToolInputRequired)
+        assert outcome.is_error is False and json.loads(outcome.content[0].text)["result"]["status"]["state"] == "input-required"
+
+    @pytest.mark.asyncio
+    async def test_a_raw_task_request_passes_its_parameters_so_the_service_can_refuse_to_create_the_row(self, tool_service, monkeypatch):
+        arguments = {"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}}
+
+        _, _, saved = await self._invoke(tool_service, monkeypatch, self._task("input-required"), arguments=arguments, owns_task=False, allow_input_required=True, client_can_elicit=True)
+
+        assert saved[0][2] == arguments
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_email, secret",
+        [(None, "a-real-secret-value-for-the-tests-0000"), ("caller@example.com", "__REPLACE_ME__run_init-secrets_before_starting")],
+        ids=["no-caller-email", "placeholder-secret"],
+    )  # pragma: allowlist secret
+    async def test_no_state_is_issued_when_it_cannot_be_bound_or_signed_safely(self, tool_service, monkeypatch, user_email, secret):
+        monkeypatch.setattr(a2a_input_required_module.settings, "auth_encryption_secret", SecretStr(secret))
+
+        outcome, _, _ = await self._invoke(tool_service, monkeypatch, self._task("input-required"), user_email=user_email, allow_input_required=True, client_can_elicit=True)
+
+        assert not isinstance(outcome, ToolInputRequired) and outcome.is_error is False
+
+    @pytest.mark.asyncio
+    async def test_a_replayed_state_for_a_task_that_no_longer_waits_is_refused_before_the_agent_is_called(self, tool_service, monkeypatch):
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", "ctx-1", ""), self.CALLER).request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+
+        outcome, sent, _ = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state=state, input_responses=responses, accepts_reply=False)
+
+        assert isinstance(outcome, ToolInvocationError) and "no longer waits" in str(outcome) and sent == []
+
+    @pytest.mark.asyncio
+    async def test_a_refused_retry_is_a_client_error_that_skips_the_failure_handling(self, tool_service, monkeypatch):
+        outcome, sent, _ = await self._invoke(tool_service, monkeypatch, self._task("completed"), request_state="garbage", input_responses={})
+
+        assert isinstance(outcome, ToolRetryRejected) and sent == []
+
+
+class TestRetryForwardsInputRequiredArguments:
+    """A plugin retry must keep the caller opt-in, or an input_required result turns into an ordinary result without any error (#7785)."""
+
+    @pytest.mark.asyncio
+    async def test_retry_forwards_client_can_elicit_and_the_other_input_required_arguments(self, tool_service):
+        invoke = AsyncMock(return_value="retried")
+        with patch.object(tool_service, "invoke_tool", invoke), patch("mcpgateway.services.tool_service.fresh_db_session"), patch("mcpgateway.services.tool_service.asyncio.sleep", AsyncMock()):
+            result = await tool_service._retry_tool_invocation(
+                0,
+                0,
+                "test_tool",
+                {"query": "x"},
+                {},
+                None,
+                "caller@example.com",
+                [],
+                None,
+                None,
+                None,
+                None,
+                None,
+                skip_pre_invoke=False,
+                require_app_visible=False,
+                require_model_visible=False,
+                path_label="test",
+                allow_input_required=True,
+                input_responses={"reply": "x"},
+                request_state="sealed",
+                client_can_elicit=True,
+            )
+
+        assert result == "retried"
+        kwargs = invoke.call_args.kwargs
+        assert (kwargs["allow_input_required"], kwargs["client_can_elicit"], kwargs["request_state"], kwargs["input_responses"]) == (True, True, "sealed", {"reply": "x"})
+        assert kwargs["retry_attempt"] == 1
