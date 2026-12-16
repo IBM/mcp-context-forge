@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi import HTTPException, Request
 import httpx
 import orjson
+from pydantic import ValidationError
 import pytest
 
 # First-Party
@@ -402,7 +403,11 @@ class TestAuthFields:
             "scopes": ["read"],
         }
         assert "token_url" not in fields["oauth_config"]
-        assert A2AAgentCreate(**fields).oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        with pytest.raises(ValidationError, match="oauth_config.client_id is required"):
+            A2AAgentCreate(**fields)
+        # The suggestion carries no credentials; the operator supplies them before create.
+        config = {**fields["oauth_config"], "client_id": "c", "client_secret": "s"}  # pragma: allowlist secret
+        assert A2AAgentCreate(**{**fields, "oauth_config": config}).oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
 
     def test_client_credentials_is_preferred_over_authorization_code_in_same_scheme(self):
         """A scheme that also advertises authorization_code still maps the supported flow."""

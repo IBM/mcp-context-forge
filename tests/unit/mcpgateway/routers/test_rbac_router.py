@@ -57,6 +57,25 @@ def _make_user_role(role_id: str = "r1") -> SimpleNamespace:
     )
 
 
+@pytest.fixture(autouse=True)
+def _allow_role_containment(monkeypatch):
+    """Bypass caller containment; test_rbac_role_privilege_escalation.py covers it end to end."""
+    current = _make_role("r1")
+    current.get_effective_permissions = lambda: ["p1"]
+    monkeypatch.setattr(rbac_router, "_ensure_caller_holds", AsyncMock())
+    monkeypatch.setattr(rbac_router, "_get_role_or_404", AsyncMock(return_value=current))
+
+
+@pytest.mark.asyncio
+async def test_get_role_or_404_raises_when_missing(monkeypatch):
+    monkeypatch.undo()
+    service = MagicMock()
+    service.get_role_by_id = AsyncMock(return_value=None)
+    with pytest.raises(rbac_router.HTTPException) as excinfo:
+        await rbac_router._get_role_or_404(service, "missing")  # pylint: disable=protected-access
+    assert excinfo.value.status_code == 404
+
+
 def test_get_db_commits_on_success(monkeypatch):
     db = MagicMock()
     monkeypatch.setattr(rbac_router, "SessionLocal", lambda: db)

@@ -507,6 +507,21 @@ class TestJSONRPCPassthroughErrorHandling:
         assert response_json["id"] == 1
 
 
+class TestJSONRPCTaskOwnerRefusal:
+    """The owner refusal is a JSON-RPC error with HTTP 400 on the JSON-RPC route (#7790)."""
+
+    def test_reply_naming_another_callers_task_is_a_400_json_rpc_error(self, mock_a2a_service, mock_auth, auth_headers):
+        from mcpgateway.services.a2a_service import A2ATaskOwnerError
+
+        mock_a2a_service.invoke_agent = AsyncMock(side_effect=A2ATaskOwnerError("The agent returned task 't1', which another caller created"))
+
+        response = TestClient(app).post("/a2a/test-agent/jsonrpc", json={"jsonrpc": "2.0", "method": "SendMessage", "params": {}, "id": 7}, headers=auth_headers)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        body = response.json()
+        assert body["error"]["code"] == -32603 and "another caller created" in body["error"]["message"] and body["id"] == 7
+
+
 class TestJSONRPCPassthroughGovernance:
     """Test that governance features are applied."""
 

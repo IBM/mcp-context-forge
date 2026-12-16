@@ -22,6 +22,10 @@ class GrpcServiceError(Exception):
     """Base class for gRPC service-related errors."""
 
 
+class GrpcServiceValidationError(GrpcServiceError):
+    """Invalid gRPC configuration that the caller can correct."""
+
+
 _GRPC_DISALLOWED_SCHEMES = ("unix:", "unix-abstract:", "vsock:", "fd:")
 
 
@@ -42,16 +46,16 @@ def _validate_grpc_target(target: str) -> None:
             rejected because they bypass the network-level SSRF model.
 
     Raises:
-        GrpcServiceError: If the target uses a forbidden scheme or resolves to a blocked address.
+        GrpcServiceValidationError: If the target uses a forbidden scheme or resolves to a blocked address.
     """
     if not target:
-        raise GrpcServiceError("Empty gRPC target address")
+        raise GrpcServiceValidationError("Empty gRPC target address")
 
     # Local-only schemes bypass the IP-based SSRF model entirely; reject outright.
     lowered = target.lower()
     for scheme in _GRPC_DISALLOWED_SCHEMES:
         if lowered.startswith(scheme):
-            raise GrpcServiceError(f"gRPC target scheme '{scheme.rstrip(':')}' is not permitted")
+            raise GrpcServiceValidationError(f"gRPC target scheme '{scheme.rstrip(':')}' is not permitted")
 
     # Strip recognised gRPC name-resolver scheme prefixes so the host check below sees a bare host:port.
     for scheme_prefix in ("dns:///", "dns://", "dns:", "ipv4:", "ipv6:"):
@@ -63,12 +67,12 @@ def _validate_grpc_target(target: str) -> None:
     if target.startswith("["):
         end = target.find("]")
         if end < 0:
-            raise GrpcServiceError(f"Malformed bracketed gRPC target: {target!r}")
+            raise GrpcServiceValidationError(f"Malformed bracketed gRPC target: {target!r}")
         host = target[1:end]
     else:
         host = target.rsplit(":", 1)[0].strip("[]")
     if not host:
-        raise GrpcServiceError("Empty gRPC target address")
+        raise GrpcServiceValidationError("Empty gRPC target address")
 
     # Reserved / multicast IP literals are unconditionally blocked. SecurityValidator._validate_ssrf
     # only checks blocked-networks / localhost / private; it does not flag is_reserved/is_multicast,
@@ -80,7 +84,7 @@ def _validate_grpc_target(target: str) -> None:
     except ValueError:
         addr = None
     if addr is not None and not addr.is_loopback and (addr.is_reserved or addr.is_multicast):
-        raise GrpcServiceError(f"gRPC target address '{host}' is blocked (reserved/multicast)")
+        raise GrpcServiceValidationError(f"gRPC target address '{host}' is blocked (reserved/multicast)")
 
     # Delegate the hostname/IP-network/DNS-resolution policy to the shared SecurityValidator
     # so gRPC and HTTP follow the same SSRF rules and a hostname like ``metadata.google.internal``
@@ -92,7 +96,7 @@ def _validate_grpc_target(target: str) -> None:
         try:
             SecurityValidator._validate_ssrf(host, "gRPC target")  # pylint: disable=protected-access
         except ValueError as exc:
-            raise GrpcServiceError(str(exc)) from exc
+            raise GrpcServiceValidationError(str(exc)) from exc
 
 
 def _validate_tls_path(path_str: str, label: str = "TLS path") -> Path:
@@ -106,7 +110,7 @@ def _validate_tls_path(path_str: str, label: str = "TLS path") -> Path:
         Resolved Path object.
 
     Raises:
-        GrpcServiceError: If the path escapes allowed directories.
+        GrpcServiceValidationError: If the path escapes allowed directories.
     """
     resolved = Path(path_str).resolve()
     # Allow only paths under /certs/, /etc/ssl/, /etc/pki/, or the CWD/certs dir
@@ -117,5 +121,20 @@ def _validate_tls_path(path_str: str, label: str = "TLS path") -> Path:
         Path.cwd().joinpath("certs").resolve(),
     )
     if not any(resolved.is_relative_to(prefix) for prefix in allowed_prefixes):
-        raise GrpcServiceError(f"{label} '{path_str}' is outside allowed certificate directories")
+        raise GrpcServiceValidationError(f"{label} '{path_str}' is outside allowed certificate directories")
     return resolved
+
+
+def _validate_tls_paths(cert_path: str | None, key_path: str | None) -> None:
+    """Validate configured certificate and key paths.
+
+    Args:
+        cert_path: Optional certificate path.
+        key_path: Optional private-key path.
+
+    Raises:
+        GrpcServiceValidationError: If a path is outside the permitted certificate directories.
+    """
+    for path, label in ((cert_path, "TLS cert path"), (key_path, "TLS key path")):
+        if path:
+            _validate_tls_path(path, label)

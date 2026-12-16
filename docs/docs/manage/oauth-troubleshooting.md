@@ -606,7 +606,7 @@ make dev
 ```bash
 # Only needed if you're using CACHE_TYPE=memory
 # (Not recommended - switch to database or redis instead)
-gunicorn mcpgateway.main:app --workers 1 --bind 0.0.0.0:4444
+gunicorn -c gunicorn.config.py mcpgateway.main:app --workers 1 --bind 0.0.0.0:4444
 
 # Or using make
 WORKERS=1 make serve

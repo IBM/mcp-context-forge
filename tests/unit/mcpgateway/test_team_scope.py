@@ -356,7 +356,7 @@ async def test_ui_owner_or_admin_contract(role: str | None, is_admin: bool, allo
             with pytest.raises(HTTPException) as error:
                 await admin._require_team_owner_or_admin("b", {"email": "actor@example.com", "token_teams": ["b"]}, MagicMock())
             assert error.value.status_code == 403
-    permission.check_platform_admin_permission.assert_awaited_once_with("actor@example.com", token_teams=["b"])
+    permission.check_platform_admin_permission.assert_awaited_once_with("actor@example.com", token_teams=["b"], token_use=None)
 
 
 @pytest.mark.asyncio

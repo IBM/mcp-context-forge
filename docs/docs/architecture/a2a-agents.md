@@ -247,16 +247,8 @@ ENABLE_SENSITIVE_HEADER_PASSTHROUGH=false
 ```
 
 **Startup Warning:**
-When `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`, ContextForge logs a security audit warning at startup:
-
-```
-🔐 SECURITY AUDIT: Sensitive Header Passthrough ENABLED - whitelisted sensitive headers
-(Authorization, X-API-Key, etc.) will be forwarded to downstream A2A agents. Monitor metric
-'a2a.downstream_headers.forwarded' for visibility (requires OBSERVABILITY_ENABLED=true).
-Only enable when trusted A2A agents require upstream credentials.
-```
-
-This warning reminds operators that sensitive credentials can flow to downstream agents.
+When `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`, look for `SECURITY AUDIT: Sensitive Header Passthrough ENABLED` in the startup log.
+The warning covers sensitive headers on A2A agent allowlists and global credential headers that MCP gateway tools inherit.
 
 **Agent Schema:**
 

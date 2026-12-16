@@ -12,7 +12,7 @@ It handles role-based permission validation, permission auditing, and caching.
 # Standard
 from datetime import datetime
 import logging
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 # Third-Party
 from sqlalchemy import and_, or_, select
@@ -38,6 +38,20 @@ GLOBAL_ONLY_PERMISSIONS: frozenset[str] = frozenset(
         Permissions.ADMIN_SSO_PROVIDERS_DELETE,
     }
 )
+
+
+def restricted_platform_permission(permission: str, token_teams: Optional[List[str]], token_use: Optional[str]) -> bool:
+    """Check whether API or legacy token scope excludes a platform permission.
+
+    Args:
+        permission: Permission under evaluation.
+        token_teams: Normalized token team scope.
+        token_use: Verified token provenance.
+
+    Returns:
+        True if the token scope excludes the requested permission.
+    """
+    return token_teams is not None and token_use != "session" and (permission in GLOBAL_ONLY_PERMISSIONS or (permission.startswith("admin.") and permission != Permissions.ADMIN_DASHBOARD))
 
 
 class PermissionService:
@@ -92,6 +106,7 @@ class PermissionService:
         user_agent: Optional[str] = None,
         allow_admin_bypass: bool = True,
         check_any_team: bool = False,
+        token_use: Optional[str] = None,
     ) -> bool:
         """Check if user has specific permission.
 
@@ -115,6 +130,7 @@ class PermissionService:
                                Default is True for backward compatibility.
             check_any_team: If True, check permission across ALL team-scoped roles
                            (used for list/read endpoints with multi-team session tokens)
+            token_use: Verified token provenance.
 
         ``team_id`` and ``check_any_team`` are ignored for ``GLOBAL_ONLY_PERMISSIONS``.
 
@@ -136,6 +152,8 @@ class PermissionService:
             True
         """
         try:
+            if restricted_platform_permission(permission, token_teams, token_use):
+                return False
             # SECURITY: Public-only tokens (teams=[]) must never satisfy ANY permissions
             # via admin bypass or team-scoped roles, even when the backing user identity is an admin.
             # This enforces strict isolation: token_teams=[] means public-only access at both Layer 1 and Layer 2.
@@ -144,51 +162,107 @@ class PermissionService:
                 if allow_admin_bypass and await self._is_user_admin(user_email):
                     logger.warning(f"[RBAC] Admin bypass suppressed for public-only token: user={SecurityValidator.sanitize_log_message(user_email)}, permission={permission}")
                 # Continue to permission check without admin bypass
-            elif allow_admin_bypass and await self._is_user_admin(user_email):
+            elif allow_admin_bypass and (token_teams is None or token_use == "session") and await self._is_user_admin(user_email):
                 # Check if user is admin (bypass all permission checks if allowed)
                 return True
 
             if permission in GLOBAL_ONLY_PERMISSIONS:
                 team_id, check_any_team = None, False
 
-            # Get user's effective permissions (uses cache when valid)
-            user_permissions = await self.get_user_permissions(user_email, team_id, include_all_teams=check_any_team, token_teams=token_teams)
-
-            # Check if user has the specific permission or wildcard
-            granted = permission in user_permissions or Permissions.ALL_PERMISSIONS in user_permissions
-
-            # Log the permission check if auditing is enabled
-            if self.audit_enabled:
-                # Reuse roles cached by get_user_permissions (no second query)
-                roles_checked = self._get_roles_for_audit(user_email, team_id)
-                await self._log_permission_check(
-                    user_email=user_email,
-                    permission=permission,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    team_id=team_id,
-                    granted=granted,
-                    roles_checked=roles_checked,
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                )
-
-            logger.debug(
-                "Permission check: user=%s, permission=%s, team=%s, granted=%s",
-                SecurityValidator.sanitize_log_message(user_email),
+            return await self._check_role_permission(
+                user_email,
                 permission,
-                SecurityValidator.sanitize_log_message(team_id),
-                granted,
+                team_id,
+                token_teams,
+                check_any_team,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                ip_address=ip_address,
+                user_agent=user_agent,
             )
-
-            return granted
 
         except Exception as e:
             logger.error("Error checking permission for %s: %s", SecurityValidator.sanitize_log_message(user_email), e)
             # Default to deny on error
             return False
 
-    async def has_admin_permission(self, user_email: str, team_id: Optional[str] = None, token_teams: Optional[List[str]] = None) -> bool:
+    async def check_a2a_binding_permission(
+        self,
+        user_email: str,
+        team_id: str,
+        token_teams: set[str],
+        *,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Check a role grant for an A2A binding in one verified team.
+
+        Args:
+            user_email: Authenticated user identity.
+            team_id: Requested or stored binding team.
+            token_teams: Teams eligible for the authenticated caller.
+            ip_address: Client IP address for the permission audit.
+            user_agent: Client user agent for the permission audit.
+
+        Returns:
+            True when a role grants binding access in the team.
+        """
+        if not team_id or team_id not in token_teams:
+            return False
+        try:
+            return await self._check_role_permission(
+                user_email,
+                Permissions.ADMIN_PLUGINS,
+                team_id,
+                [team_id],
+                False,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        except Exception:
+            logger.exception("Could not check the Admin UI binding permission")
+            return False
+
+    async def _check_role_permission(
+        self,
+        user_email: str,
+        permission: str,
+        team_id: Optional[str],
+        token_teams: Optional[List[str]],
+        check_any_team: bool,
+        *,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> bool:
+        """Resolve roles and audit the permission decision."""
+        user_permissions = await self.get_user_permissions(user_email, team_id, include_all_teams=check_any_team, token_teams=token_teams)
+        granted = permission in user_permissions or Permissions.ALL_PERMISSIONS in user_permissions
+
+        if self.audit_enabled:
+            await self._log_permission_check(
+                user_email=user_email,
+                permission=permission,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                team_id=team_id,
+                granted=granted,
+                roles_checked=self._get_roles_for_audit(user_email, team_id, check_any_team, token_teams),
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+
+        logger.debug(
+            "Permission check: user=%s, permission=%s, team=%s, granted=%s",
+            SecurityValidator.sanitize_log_message(user_email),
+            permission,
+            SecurityValidator.sanitize_log_message(team_id),
+            granted,
+        )
+        return granted
+
+    async def has_admin_permission(self, user_email: str, team_id: Optional[str] = None, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has any admin-level permission.
 
         This is used by AdminAuthMiddleware to allow access to /admin/* routes
@@ -198,6 +272,7 @@ class PermissionService:
         When team_id is provided (team-scoped request), team-scoped roles are
         included in the permission check.  When team_id is None, only global
         and personal roles are evaluated (original behavior).
+        Scoped API and legacy tokens require dashboard access in their team scope.
 
         Args:
             user_email: Email of the user to check
@@ -205,11 +280,24 @@ class PermissionService:
                 Must be pre-validated against the user's DB-resolved teams
                 before passing here.
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
-            bool: True if user is an admin OR has any admin.* permission
+            bool: True if the user can access Admin UI routes.
         """
         try:
+            if token_teams is not None and token_use != "session":
+                if not token_teams or (team_id is not None and team_id not in token_teams):
+                    return False
+                return await self.check_permission(
+                    user_email,
+                    Permissions.ADMIN_DASHBOARD,
+                    team_id=team_id,
+                    token_teams=token_teams,
+                    token_use=token_use,
+                    allow_admin_bypass=False,
+                    check_any_team=team_id is None,
+                )
             # SECURITY: Public-only tokens (token_teams=[]) suppress admin bypass
             if token_teams is not None and len(token_teams) == 0:
                 user_permissions = await self.get_user_permissions(user_email, team_id=team_id, token_teams=token_teams)
@@ -271,20 +359,7 @@ class PermissionService:
             >>> asyncio.iscoroutinefunction(service.get_user_permissions)
             True
         """
-        # Use distinct cache key for any-team lookups to avoid poisoning global cache.
-        # token_teams must be encoded in the key: None (unrestricted), [] (public-only),
-        # and ["team-a"] (narrowed) all produce different permission sets.
-        if token_teams is None:
-            tt_suffix = ""
-        elif len(token_teams) == 0:
-            tt_suffix = ":__public__"
-        else:
-            tt_suffix = f":{','.join(sorted(set(token_teams)))}"
-
-        if include_all_teams:
-            cache_key = f"{user_email}:__anyteam__{tt_suffix}"
-        else:
-            cache_key = f"{user_email}:{team_id or 'global'}{tt_suffix}"
+        cache_key = self._role_cache_key(user_email, team_id, include_all_teams, token_teams)
         if self._is_cache_valid(cache_key):
             cached_perms = self._permission_cache[cache_key]
             logger.debug("[RBAC] Cache hit for %s (team_id=%s): %s", SecurityValidator.sanitize_log_message(user_email), SecurityValidator.sanitize_log_message(team_id), cached_perms)
@@ -422,12 +497,13 @@ class PermissionService:
 
         return False
 
-    async def check_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None) -> bool:
+    async def check_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has any admin permissions.
 
         Args:
             user_email: Email of the user
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
             bool: True if user has admin permissions
@@ -440,6 +516,8 @@ class PermissionService:
             >>> asyncio.iscoroutinefunction(service.check_admin_permission)
             True
         """
+        if token_teams is not None and token_use != "session":
+            return False
         # SECURITY: Public-only tokens (token_teams=[]) suppress admin bypass
         if token_teams is not None and len(token_teams) == 0:
             # Public-only token: check permissions without admin bypass
@@ -456,20 +534,20 @@ class PermissionService:
         user_permissions = await self.get_user_permissions(user_email, token_teams=token_teams)
         return any(perm in user_permissions for perm in admin_permissions)
 
-    async def check_platform_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None) -> bool:
+    async def check_platform_admin_permission(self, user_email: str, token_teams: Optional[List[str]] = None, token_use: Optional[str] = None) -> bool:
         """Check if user has platform-admin privileges (DB flag or global * role).
 
-        Public-only tokens (token_teams=[]) suppress admin bypass.
+        Team-restricted API and legacy tokens cannot use platform-admin privileges.
 
         Args:
             user_email: Email of the user
             token_teams: Optional list of team IDs to scope the permission check (Layer 1 narrowing)
+            token_use: Verified token provenance.
 
         Returns:
             bool: True if user is a platform admin
         """
-        # SECURITY: Public-only tokens suppress admin bypass
-        if token_teams is not None and len(token_teams) == 0:
+        if token_teams is not None and (not token_teams or token_use != "session"):
             return False
 
         # First check if user is admin (handles DB is_admin and platform_admin_email)
@@ -667,7 +745,26 @@ class PermissionService:
         self.db.add(audit_log)
         self.db.commit()
 
-    def _get_roles_for_audit(self, user_email: str, team_id: Optional[str]) -> Dict:
+    @staticmethod
+    def _role_cache_key(user_email: str, team_id: Optional[str], include_all_teams: bool, token_teams: Optional[List[str]]) -> str:
+        """Return the cache key for one role lookup scope."""
+        # Use distinct cache key for any-team lookups to avoid poisoning global cache.
+        # token_teams must be encoded in the key: None (unrestricted), [] (public-only),
+        # and ["team-a"] (narrowed) all produce different permission sets.
+        if token_teams is None:
+            tt_suffix = ""
+        elif len(token_teams) == 0:
+            tt_suffix = ":__public__"
+        else:
+            tt_suffix = f":{','.join(sorted(set(token_teams)))}"
+
+        if include_all_teams:
+            cache_key = f"{user_email}:__anyteam__{tt_suffix}"
+        else:
+            cache_key = f"{user_email}:{team_id or 'global'}{tt_suffix}"
+        return cache_key
+
+    def _get_roles_for_audit(self, user_email: str, team_id: Optional[str], include_all_teams: bool = False, token_teams: Optional[List[str]] = None) -> Dict[str, List[dict[str, Any]]]:
         """Get role information for audit logging from cached roles.
 
         Uses roles cached by get_user_permissions() to avoid a duplicate DB query.
@@ -675,11 +772,13 @@ class PermissionService:
         Args:
             user_email: Email address of the user.
             team_id: Optional team ID for context.
+            include_all_teams: Whether the role check included all eligible teams.
+            token_teams: Team scope used by the role check.
 
         Returns:
             Dict: Role information for audit logging
         """
-        cache_key = f"{user_email}:{team_id or 'global'}"
+        cache_key = self._role_cache_key(user_email, team_id, include_all_teams, token_teams)
         user_roles = self._roles_cache.get(cache_key, [])
         return {"roles": [{"id": ur.role_id, "name": ur.role.name, "scope": ur.scope, "permissions": ur.role.permissions} for ur in user_roles]}
 

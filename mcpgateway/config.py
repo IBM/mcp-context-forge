@@ -55,13 +55,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import Annotated, Any, ClassVar, Dict, List, Literal, NotRequired, Optional, Self, Set, TypedDict
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Mapping, NotRequired, Optional, Self, Set, TypedDict
 from urllib.parse import urlparse, urlsplit
 
 # Third-Party
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 import orjson
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, field_validator, HttpUrl, model_validator, SecretStr, ValidationInfo
 from pydantic_settings import NoDecode
 
@@ -95,6 +96,51 @@ if not logging.getLogger().handlers:
 logger = logging.getLogger(__name__)
 
 FRONTEND_MOUNT_PREFIX = "/app"
+
+
+def _test_endpoint_alias(suffix: str) -> AliasChoices:
+    """Return the accepted names of one ``/admin/gateways/test`` setting.
+
+    The ``MCP_SERVER_TEST_`` name comes first and wins over ``GATEWAY_TEST_`` when both are in
+    the same source. The field name comes last, so ``Settings(gateway_test_<suffix>=...)`` keeps working.
+
+    Args:
+        suffix: Upper-case setting name after the prefix, for example ``DNS_TIMEOUT``.
+
+    Returns:
+        AliasChoices: The three accepted names.
+
+    Examples:
+        >>> _test_endpoint_alias("DNS_TIMEOUT").choices
+        ['MCP_SERVER_TEST_DNS_TIMEOUT', 'GATEWAY_TEST_DNS_TIMEOUT', 'gateway_test_dns_timeout']
+    """
+    return AliasChoices(f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}", f"gateway_test_{suffix.lower()}")
+
+
+_TEST_ENDPOINT_SUFFIXES = ("ALLOWED_HOSTS", "ALLOW_REGISTERED_ONLY", "DNS_TIMEOUT")
+
+
+def _warn_on_conflicting_test_endpoint_names(sources: Mapping[str, Mapping[str, Optional[str]]]) -> None:
+    """Warn when both names of a ``/admin/gateways/test`` setting are set with different values in one source.
+
+    The ``MCP_SERVER_TEST_`` name wins over ``GATEWAY_TEST_`` inside one source, so the other value is
+    ignored without a sign. The warning names the settings and never prints their values. Names match
+    without regard to case, as ``Settings`` reads them.
+
+    Args:
+        sources: Source label (for example ``"the environment"``) mapped to the variables that source holds.
+
+    Examples:
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"MCP_SERVER_TEST_DNS_TIMEOUT": "7", "GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+        >>> _warn_on_conflicting_test_endpoint_names({"the environment": {"GATEWAY_TEST_DNS_TIMEOUT": "9"}})
+    """
+    for label, variables in sources.items():
+        lowered = {name.lower(): value for name, value in variables.items()}
+        for suffix in _TEST_ENDPOINT_SUFFIXES:
+            preferred, ignored = f"MCP_SERVER_TEST_{suffix}", f"GATEWAY_TEST_{suffix}"
+            preferred_value, ignored_value = lowered.get(preferred.lower()), lowered.get(ignored.lower())
+            if preferred_value is not None and ignored_value is not None and preferred_value != ignored_value:
+                logger.warning("%s and %s are both set with different values in %s. %s is used and %s is ignored. Remove %s.", preferred, ignored, label, preferred, ignored, ignored)
 
 
 def _normalize_env_list_vars() -> None:
@@ -625,7 +671,11 @@ class Settings(  # pylint: disable=too-many-ancestors
     proxy_user_header: str = Field(default="X-Authenticated-User", description="Header containing authenticated username from proxy")
     forwarded_allow_ips: str = Field(
         default="127.0.0.1,::1",
-        description="Comma-separated proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto. '*' trusts every peer and lets clients spoof their IP.",
+        description=(
+            "Comma-separated direct proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto/Host. "
+            "For HTTP, accept one X-Forwarded-Proto value of http or https. Ignore invalid, repeated, or list values. "
+            "'*' trusts every peer and lets clients spoof their IP."
+        ),
     )
 
     @field_validator("forwarded_allow_ips")
@@ -832,6 +882,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Gateway Test Endpoint Security
     gateway_test_allowed_hosts: List[str] = Field(
         default_factory=list,
+        validation_alias=_test_endpoint_alias("ALLOWED_HOSTS"),
         description=(
             "Allowlist of host patterns for /admin/gateways/test endpoint. Supports exact hostnames "
             "(example.com) and wildcards (*.example.com). Empty list = allow only registered gateways. "
@@ -842,6 +893,7 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     gateway_test_allow_registered_only: bool = Field(
         default=True,
+        validation_alias=_test_endpoint_alias("ALLOW_REGISTERED_ONLY"),
         description=(
             "When true, /admin/gateways/test only allows testing URLs that match registered gateway "
             "base URLs in the database. When false, uses gateway_test_allowed_hosts patterns. "
@@ -850,6 +902,7 @@ class Settings(  # pylint: disable=too-many-ancestors
     )
     gateway_test_dns_timeout: float = Field(
         default=5.0,
+        validation_alias=_test_endpoint_alias("DNS_TIMEOUT"),
         gt=0.0,
         le=30.0,
         description="Timeout in seconds for DNS resolution performed during /admin/gateways/test validation.",
@@ -2369,8 +2422,12 @@ class Settings(  # pylint: disable=too-many-ancestors
             r"^/servers/[^/]+/mcp/?$",
             r"^/servers/[^/]+/sse$",
             r"^/servers/[^/]+/message$",
-            r"^/a2a(?:/|$)",
-            r"^/v1/a2a(?:/|$)",  # versioned a2a endpoint
+            r"^/a2a/invoke/?$",
+            r"^/a2a/[^/]+/invoke/?$",
+            r"^/a2a/[^/]+/jsonrpc/?$",
+            r"^/v1/a2a/invoke/?$",
+            r"^/v1/a2a/[^/]+/invoke/?$",
+            r"^/v1/a2a/[^/]+/jsonrpc/?$",
         ],
         description="Regex patterns to include for tracing (when empty, all paths are eligible before excludes)",
     )
@@ -2753,6 +2810,20 @@ class Settings(  # pylint: disable=too-many-ancestors
         return validated
 
     @model_validator(mode="after")
+    def warn_on_conflicting_test_endpoint_names(self) -> Self:
+        """Warn when both names of a test endpoint setting disagree within the environment or the ``.env`` file.
+
+        Returns:
+            Self: The settings instance, unchanged.
+        """
+        dotenv_path = self.model_config.get("env_file")
+        sources: Dict[str, Mapping[str, Optional[str]]] = {"the environment": os.environ}
+        if dotenv_path:
+            sources["the .env file"] = dotenv_values(dotenv_path)
+        _warn_on_conflicting_test_endpoint_names(sources)
+        return self
+
+    @model_validator(mode="after")
     def load_siem_destinations_from_file(self) -> Self:
         """Load SIEM destinations from optional JSON/YAML config file.
 
@@ -3061,9 +3132,30 @@ class Settings(  # pylint: disable=too-many-ancestors
     mcpgateway_affinity_session_lock_timeout: int = 30  # Max seconds to wait for a same-session forward lock before executing without ordering
 
     # Prompts
-    prompt_cache_size: int = 100
-    max_prompt_size: int = 100 * 1024  # 100KB
-    prompt_render_timeout: int = 10  # seconds
+    prompt_cache_size: int = Field(default=100, ge=1, description="Maximum compiled templates per prompt rendering worker")
+    max_prompt_size: int = Field(default=100 * 1024, ge=1, description="Maximum rendered prompt size in UTF-8 bytes")
+    prompt_render_timeout: float = Field(default=10, gt=0, allow_inf_nan=False, description="Prompt compilation and rendering timeout in seconds, excluding worker startup and queueing")
+    prompt_render_workers: int = Field(default=1, ge=1, le=8, description="Isolated prompt rendering processes per gateway worker")
+    prompt_render_memory_mb: int = Field(default=128, ge=16, le=1024, description="Additional Linux worker address space in MiB above startup mappings")
+    prompt_render_max_intermediate_bytes: int = Field(default=1024 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum guarded intermediate prompt value in UTF-8 bytes")
+    prompt_render_max_argument_bytes: int = Field(default=256 * 1024, ge=512, le=16 * 1024 * 1024, description="Maximum aggregate prompt argument keys and values in UTF-8 bytes")
+    prompt_render_queue_size: int = Field(default=16, ge=0, le=128, description="Maximum waiting prompt renders per gateway worker")
+    prompt_render_queue_timeout: float = Field(default=1, ge=0, le=60, description="Maximum prompt worker queue wait in seconds")
+    prompt_render_allow_inprocess_dev: bool = Field(default=False, description="Allow guarded in-process rendering on unsupported development hosts without enforced memory or time limits")
+
+    @model_validator(mode="after")
+    def validate_prompt_render_mode(self) -> Self:
+        """Restrict the reduced-isolation fallback to explicit development use.
+
+        Returns:
+            The validated settings instance.
+
+        Raises:
+            ValueError: If the fallback is enabled outside development.
+        """
+        if self.prompt_render_allow_inprocess_dev and self.environment != "development":
+            raise ValueError("PROMPT_RENDER_ALLOW_INPROCESS_DEV requires ENVIRONMENT=development")
+        return self
 
     # Health Checks
     # Interval in seconds between gateway health checks.
@@ -4117,9 +4209,8 @@ Disallow: /
     enable_overwrite_base_headers: bool = Field(default=False, description="Enable overwriting of base headers")
     enable_sensitive_header_passthrough: bool = Field(
         default=False,
-        description="Enable passthrough of sensitive headers (Authorization, X-API-Key, etc.) when explicitly whitelisted. "
-        "Requires enable_header_passthrough=true. Default: false for security. "
-        "When enabled, whitelisted sensitive headers bypass router-level filtering.",
+        description="Allow sensitive headers on explicit A2A agent allowlists and on global allowlists inherited by MCP gateway tools. "
+        "Explicit MCP gateway allowlists can permit eligible credential headers independently. Requires enable_header_passthrough=true.",
     )
 
     # Passthrough headers configuration

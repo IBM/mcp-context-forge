@@ -55,6 +55,7 @@ import socket
 import ssl
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
@@ -71,7 +72,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult
 from pydantic import ValidationError
 from sqlalchemy import and_, case, delete, desc, or_, select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, selectinload, Session
 
 try:
@@ -186,7 +187,7 @@ from mcpgateway.utils.safe_jsonschema import warn_unprovable_patterns
 from mcpgateway.utils.services_auth import decode_auth, encode_auth, rebuild_basic_auth_with_stored_password
 from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
-from mcpgateway.utils.ssl_context_cache import client_credentials_use_paths, get_cached_ssl_context
+from mcpgateway.utils.ssl_context_cache import build_client_ssl_context, client_credentials_use_paths, get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.ssrf_pinning import SniPinningTransport as _SniPinningTransport
 from mcpgateway.utils.streamable_http_compat import REDIRECT_STATUS_CODES as _REDIRECT_STATUS_CODES
@@ -465,6 +466,8 @@ def _resolve_tool_title(tool) -> Optional[str]:
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
 _TOOL_LOOKUP_CACHE = None
+_TRANSFER_TOOL_SAMPLE_SIZE = 20
+_TRANSFER_CHANGED_MESSAGE = "The gateway changed during the transfer. Try again."
 
 
 def _get_registry_cache():
@@ -1597,7 +1600,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # First-Party
         from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
-        if not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None if token_teams is None else list(token_teams)):
+        if token_teams is not None or not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None):
             raise PermissionError("Filesystem client certificate and key paths require platform administrator privileges. Supply inline PEM instead.")
 
     @staticmethod
@@ -6288,12 +6291,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 except Exception:
                     logger.debug("client_key decryption skipped during health check")
 
-            if gateway_url and gateway_url.lower().startswith("http://"):
-                ssl_context = None
-            elif valid and gateway_ca_certificate:
-                ssl_context = get_cached_ssl_context(gateway_ca_certificate, client_cert=health_client_cert, client_key=_hc_client_key)
-            else:
-                ssl_context = None
+            try:
+                ssl_context = build_client_ssl_context(gateway_url, gateway_ca_certificate, client_cert=health_client_cert, client_key=_hc_client_key, ca_signature_valid=valid)
+            except (OSError, ValueError):
+                error = GatewayCredentialError("The gateway TLS configuration could not be loaded")
+                if span:
+                    set_span_attribute(span, "health.status", "unhealthy")
+                    set_span_error(span, error)
+                await self._handle_gateway_failure(gateway, error=error, auth_query_params=auth_query_params_decrypted)
+                return
 
             def get_httpx_client_factory(
                 headers: dict[str, str] | None = None,
@@ -6383,7 +6389,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                     gateway_name=gateway_name,
                                     ca_certificate=gateway.ca_certificate,
                                     client_cert=gateway.client_cert,
-                                    client_key=gateway.client_key,
+                                    client_key=_hc_client_key,
                                 )
                             except Exception as e:
                                 if span:
@@ -6404,7 +6410,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             # For Client Credentials flow, get token directly
                             try:
                                 access_token = await self.oauth_manager.get_access_token(
-                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key
+                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=_hc_client_key
                                 )
                                 headers["Authorization"] = f"Bearer {access_token}"
                             except Exception as e:
@@ -6477,6 +6483,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             headers=headers,
                             timeout=settings.health_check_timeout,
                             httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, health_sigv4_mcp_auth),
+                            pinned_target=pinned_target,
                         ) as client:
                             pass  # Client auto-initializes on first RPC call (health check only does initialize)
 
@@ -7353,6 +7360,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
     ) -> GatewayRead:
         """Transfer gateway ownership to another user.
 
+        Direct callers must roll back or close the session after an error.
+        The HTTP database dependency handles this cleanup for route callers.
+
         Args:
             db: Database session
             gateway_id: Gateway to transfer
@@ -7385,6 +7395,32 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         previous_owner = gateway.owner_email
         previous_team = gateway.team_id
+
+        # Security: a REST tool moves only when its owner could use the gateway credentials before the
+        # transfer. A REST tool that another user bound keeps its owner, so it cannot gain the credentials
+        # of the new owner. Only REST tools receive gateway credentials at their own URL, so other tools
+        # always move. Permission lookups can release the gateway lock. Check the original gateway
+        # and tool snapshots under fresh locks before any writes.
+        previous_gateway = SimpleNamespace(owner_email=previous_owner, team_id=previous_team, visibility=gateway.visibility)
+        tool_snapshot = db.execute(select(DbTool.id, DbTool.owner_email, DbTool.integration_type).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id)).all()
+        owners = {owner for _, owner, integration_type in tool_snapshot if integration_type == "REST"}
+        owners_allowed = {owner: await self.tool_service.owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in owners}
+        gateway = db.execute(select(DbGateway).where(DbGateway.id == gateway_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+        if gateway is None or (gateway.owner_email, gateway.team_id, gateway.visibility) != (previous_owner, previous_team, previous_gateway.visibility):
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        try:
+            # Catalog writers can lock tools first. Cancel the transfer if they hold a tool lock.
+            tools = (
+                db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id).with_for_update(of=DbTool, nowait=True).execution_options(populate_existing=True)).scalars().all()
+            )
+        except OperationalError as exc:
+            if (getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)) != "55P03":
+                raise
+            db.rollback()
+            raise PublicValidationError("A linked tool is locked. Try again.") from exc
+        if [(tool.id, tool.owner_email, tool.integration_type) for tool in tools] != [tuple(row) for row in tool_snapshot]:
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        tools_kept = {tool.id for tool in tools if tool.integration_type == "REST" and not owners_allowed[tool.owner_email]}
 
         # For team-visibility gateways, validate team membership
         effective_team_id = target_team_id or gateway.team_id
@@ -7422,9 +7458,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if target_team_id:
             _apply_team_transfer(gateway)
 
-        # Update linked tools
-        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
         for tool in tools:
+            if tool.id in tools_kept:
+                continue
             tool.owner_email = target_owner_email
             if target_team_id:
                 _apply_team_transfer(tool)
@@ -7449,6 +7485,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         cache = _get_registry_cache()
         await cache.invalidate_gateways()
         await cache.invalidate_tools()
+        await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
         await cache.invalidate_resources()
         await cache.invalidate_prompts()
 
@@ -7465,6 +7502,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 "new_owner": target_owner_email,
                 "previous_team": previous_team,
                 "new_team": target_team_id or gateway.team_id,
+                "tools_kept": sorted(tools_kept)[:_TRANSFER_TOOL_SAMPLE_SIZE],
+                "tools_kept_count": len(tools_kept),
             },
         )
 
@@ -8965,7 +9004,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # Client auto-initializes on entry; no manual initialize() needed.
         try:
-            async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse") as client:
+            async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse", pinned_target=pinned_target) as client:
                 # Read negotiated capabilities from the auto-initialized session
                 capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
                 raw_instructions = client.instructions or None
@@ -9134,12 +9173,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             Returns:
                 httpx2.AsyncClient: Configured HTTPX async client
             """
-            if server_url and server_url.lower().startswith("http://"):
-                ctx = None
-            elif ca_certificate:
-                ctx = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-            else:
-                ctx = None
+            ctx = build_client_ssl_context(server_url, ca_certificate, client_cert=client_cert, client_key=client_key)
 
             return httpx2.AsyncClient(
                 follow_redirects=False,
@@ -9157,7 +9191,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             )
 
         # Client auto-initializes on entry; no manual initialize() needed.
-        async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth), transport="sse") as client:
+        async with mcp_proxy_client(
+            url=server_url, headers=authentication, httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth), transport="sse", pinned_target=pinned_target
+        ) as client:
             # Read negotiated capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
             raw_instructions = client.instructions or None
@@ -9312,12 +9348,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             Returns:
                 httpx2.AsyncClient: Configured HTTPX async client
             """
-            if server_url and server_url.lower().startswith("http://"):
-                ctx = None
-            elif ca_certificate:
-                ctx = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-            else:
-                ctx = None
+            ctx = build_client_ssl_context(server_url, ca_certificate, client_cert=client_cert, client_key=client_key)
 
             return httpx2.AsyncClient(
                 follow_redirects=False,
@@ -9338,6 +9369,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             url=server_url,
             headers=authentication,
             httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth),
+            pinned_target=pinned_target,
         ) as client:
             # Client auto-initializes; get capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
@@ -10424,21 +10456,42 @@ async def _test_gateway_handshake(
     # pinned address, and a differently-cased key would be sent as a second Host header.
     form_headers = {key: value for key, value in (request.headers or {}).items() if key.lower() != "host"}
     candidate_only = request.credential_mode == "candidate_only"
+    uses_oauth_client = gateway is not None and gateway.auth_type == "oauth" and gateway.oauth_config and gateway.oauth_config.get("grant_type", "client_credentials") != "authorization_code"
     uses_stored_credential = (
         not candidate_only
         and gateway is not None
-        and (
-            (gateway.auth_type == "oauth" and gateway.oauth_config and gateway.oauth_config.get("grant_type", "client_credentials") != "authorization_code")
-            or (gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value)
-            or (gateway.auth_type == "sigv4" and gateway.sigv4_config)
-            or gateway.client_cert
-        )
+        and (uses_oauth_client or (gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value) or (gateway.auth_type == "sigv4" and gateway.sigv4_config) or gateway.client_cert)
     )
     if uses_stored_credential and (path_suffix or form_headers):
         await _require_stored_credential_authority(user, gateway, db)
     # A form-supplied Authorization header replaces stored credentials, so don't fail the
     # handshake on an unobtainable stored OAuth token the caller is not going to use.
     form_supplies_authorization = any(key.lower() == "authorization" for key in form_headers)
+    handshake_verify: Any = get_default_verify()
+    handshake_client_key = None
+    ca_signature_valid = True
+    gateway_uses_tls = validated_base_url.lower().startswith("https://")
+    # OAuth can use a TLS token endpoint even when the MCP endpoint uses HTTP.
+    fetches_oauth_token = uses_oauth_client and not (strict or candidate_only or form_supplies_authorization)
+    if gateway and (gateway_uses_tls or fetches_oauth_token):
+        try:
+            if gateway.ca_certificate and settings.enable_ed25519_signing:
+                ca_signature_valid = validate_signature(gateway.ca_certificate.encode(), gateway.ca_certificate_sig or "", settings.ed25519_public_key or "")
+            if not candidate_only and gateway.client_key:
+                handshake_client_key = await get_encryption_service(settings.auth_encryption_secret).decrypt_secret_or_plaintext_async(gateway.client_key)
+            handshake_ctx = build_client_ssl_context(
+                validated_base_url if gateway_uses_tls else None,
+                gateway.ca_certificate,
+                client_cert=None if candidate_only else gateway.client_cert,
+                client_key=handshake_client_key,
+                ca_signature_valid=ca_signature_valid,
+            )
+        except (OSError, ValueError):
+            return _failure("transport", "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key.")
+        if gateway_uses_tls and handshake_ctx is not None:
+            handshake_verify = handshake_ctx
+            if not candidate_only and gateway.client_cert:
+                credential_source = "stored"
     if strict:
         if gateway is None or gateway.auth_type != "oauth" or not gateway.oauth_config or gateway.oauth_config.get("grant_type") != "authorization_code":
             raise _PostAuthorizationFailure("unsupported_auth", "gateway")
@@ -10482,7 +10535,9 @@ async def _test_gateway_handshake(
                 headers["Authorization"] = f"Bearer {access_token}"
             else:
                 oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
-                access_token = await oauth_manager.get_access_token(gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key)
+                access_token = await oauth_manager.get_access_token(
+                    gateway.oauth_config, ca_certificate=gateway.ca_certificate if ca_signature_valid else None, client_cert=gateway.client_cert, client_key=handshake_client_key
+                )
                 headers["Authorization"] = f"Bearer {access_token}"
             credential_source = "stored"
         except Exception as e:
@@ -10523,12 +10578,6 @@ async def _test_gateway_handshake(
         headers.update(form_headers)
         if candidate_only or "authorization" in form_header_keys or overridden_stored_keys:
             credential_source = "form"
-
-    handshake_verify: Any = get_default_verify()
-    if gateway and gateway.ca_certificate and not validated_base_url.lower().startswith("http://"):
-        client_cert = None if candidate_only else gateway.client_cert
-        client_key = None if candidate_only else gateway.client_key
-        handshake_verify = get_cached_ssl_context(gateway.ca_certificate, client_cert=client_cert, client_key=client_key)
 
     def get_httpx_client_factory(
         headers: Optional[Dict[str, str]] = None,

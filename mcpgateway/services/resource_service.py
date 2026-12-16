@@ -31,7 +31,7 @@ import re
 import ssl
 import time
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, TYPE_CHECKING, Union
+from typing import Any, AsyncGenerator, Callable, Collection, Dict, List, Optional, Sequence, TYPE_CHECKING, Union
 import uuid
 
 # Third-Party
@@ -86,7 +86,7 @@ from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.services_auth import decode_auth
-from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, SigV4ConfigError, sigv4_client_factory, with_sigv4_auth
+from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, sigv4_client_factory, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
 from mcpgateway.utils.subject_token import extract_inbound_bearer, looks_like_jwt
@@ -414,6 +414,87 @@ def _validate_resource_team_assignment(db: Session, user_email: Optional[str], t
     )
     if not membership:
         raise PublicValidationError("User membership in team not sufficient for this update.")
+
+
+async def resource_visible_to(
+    db: Session,
+    resource: DbResource,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    resolve_team_ids: Callable[[], Collection[str]] | None = None,
+) -> bool:
+    """Check if user has access to a resource based on visibility rules.
+
+    Implements the same access control logic as list_resources() for consistency.
+
+    Args:
+        db: Database session for team membership lookup if needed.
+        resource: Resource ORM object with visibility, team_id, owner_email.
+        user_email: Email of the requesting user (None = unauthenticated).
+        token_teams: List of team IDs from token.
+            - None = unrestricted admin access
+            - [] = public-only token
+            - [...] = team-scoped token
+
+        resolve_team_ids: Optional caller-local lookup that does not commit the write transaction.
+
+    Returns:
+        True if access is allowed, False otherwise.
+    """
+    visibility = getattr(resource, "visibility", "public")
+    resource_team_id = getattr(resource, "team_id", None)
+    resource_owner_email = getattr(resource, "owner_email", None)
+
+    # Public resources are accessible by everyone
+    if visibility == "public":
+        return True
+
+    # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
+    # Anonymous bypass sees public + team only; a DB-resolved admin session
+    # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
+    if token_teams is None and user_email is None:
+        return visibility != "private"
+    if token_teams is None and user_email and is_user_admin(db, user_email):
+        return visibility != "private" or resource_owner_email == user_email
+
+    # No user context (but not admin) = deny access to non-public resources
+    if not user_email:
+        return False
+
+    # Public-only tokens (empty teams array) can ONLY access public resources
+    is_public_only_token = token_teams is not None and len(token_teams) == 0
+    if is_public_only_token:
+        return False  # Already checked public above
+
+    # Owner can access their own private resources
+    if visibility == "private" and resource_owner_email and resource_owner_email == user_email:
+        return True
+
+    # Team resources: check team membership (matches list_resources behavior)
+    if resource_team_id:
+        # Use token_teams if provided, otherwise look up from DB
+        team_ids: Collection[str]
+        if token_teams is not None:
+            team_ids = token_teams
+        elif resolve_team_ids is not None:
+            team_ids = resolve_team_ids()
+        else:
+            if db is None:
+                logger.warning("Missing database session for team-scoped resource access check")
+                return False
+            # First-Party
+            from mcpgateway.services.team_management_service import TeamManagementService  # pylint: disable=import-outside-toplevel
+
+            team_service = TeamManagementService(db)
+            user_teams = await team_service.get_user_teams(user_email)
+            team_ids = [team.id for team in user_teams]
+
+        # Team/public visibility allows access if user is in the team
+        if visibility in ["team", "public"] and resource_team_id in team_ids:
+            return True
+
+    return False
 
 
 class ResourceService(BaseService):
@@ -1332,72 +1413,8 @@ class ResourceService(BaseService):
         user_email: Optional[str],
         token_teams: Optional[List[str]],
     ) -> bool:
-        """Check if user has access to a resource based on visibility rules.
-
-        Implements the same access control logic as list_resources() for consistency.
-
-        Args:
-            db: Database session for team membership lookup if needed.
-            resource: Resource ORM object with visibility, team_id, owner_email.
-            user_email: Email of the requesting user (None = unauthenticated).
-            token_teams: List of team IDs from token.
-                - None = unrestricted admin access
-                - [] = public-only token
-                - [...] = team-scoped token
-
-        Returns:
-            True if access is allowed, False otherwise.
-        """
-        visibility = getattr(resource, "visibility", "public")
-        resource_team_id = getattr(resource, "team_id", None)
-        resource_owner_email = getattr(resource, "owner_email", None)
-
-        # Public resources are accessible by everyone
-        if visibility == "public":
-            return True
-
-        # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
-        # Anonymous bypass sees public + team only; a DB-resolved admin session
-        # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
-        if token_teams is None and user_email is None:
-            return visibility != "private"
-        if token_teams is None and user_email and is_user_admin(db, user_email):
-            return visibility != "private" or resource_owner_email == user_email
-
-        # No user context (but not admin) = deny access to non-public resources
-        if not user_email:
-            return False
-
-        # Public-only tokens (empty teams array) can ONLY access public resources
-        is_public_only_token = token_teams is not None and len(token_teams) == 0
-        if is_public_only_token:
-            return False  # Already checked public above
-
-        # Owner can access their own private resources
-        if visibility == "private" and resource_owner_email and resource_owner_email == user_email:
-            return True
-
-        # Team resources: check team membership (matches list_resources behavior)
-        if resource_team_id:
-            # Use token_teams if provided, otherwise look up from DB
-            if token_teams is not None:
-                team_ids = token_teams
-            else:
-                if db is None:
-                    logger.warning("Missing database session for team-scoped resource access check")
-                    return False
-                # First-Party
-                from mcpgateway.services.team_management_service import TeamManagementService  # pylint: disable=import-outside-toplevel
-
-                team_service = TeamManagementService(db)
-                user_teams = await team_service.get_user_teams(user_email)
-                team_ids = [team.id for team in user_teams]
-
-            # Team/public visibility allows access if user is in the team
-            if visibility in ["team", "public"] and resource_team_id in team_ids:
-                return True
-
-        return False
+        """Apply the shared resource read-side visibility rule."""
+        return await resource_visible_to(db, resource, user_email, token_teams)
 
     async def list_resources(
         self,
