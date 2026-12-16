@@ -11,11 +11,12 @@ import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 from unittest.mock import patch
 
 # Third-Party
 import pytest
-from sqlalchemy import create_engine, event, func, insert, select
+from sqlalchemy import create_engine, event, func, insert, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -30,11 +31,32 @@ OLD = NOW - timedelta(days=90)
 RECENT = NOW - timedelta(days=1)
 
 
-@pytest.fixture
-def session_factory():
-    """Return a session factory on an in-memory database. The engine hangs on the factory for the tests that listen to it."""
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+@pytest.fixture(scope="module")
+def postgres_engine():
+    """Return an engine on the PostgreSQL database in ``TEST_POSTGRES_URL`` with the tables created, or skip the test."""
+    url = os.environ.get("TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("TEST_POSTGRES_URL not set")
+    engine = create_engine(url)
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    yield engine
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def session_factory(request):
+    """Return a session factory on an in-memory SQLite database or on PostgreSQL. The engine hangs on the factory for the tests that listen to it."""
+    if request.param == "postgres":
+        engine = request.getfixturevalue("postgres_engine")
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM a2a_task_events"))
+            conn.execute(text("DELETE FROM a2a_tasks"))
+            conn.execute(text("DELETE FROM a2a_agents"))
+    else:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     factory.engine = engine
     return factory
@@ -463,6 +485,7 @@ def test_shutdown_stops_a_pass_between_batches(session_factory, make_service):
         for index in range(5):
             _task(db, agent_id, f"old-{index}", "completed", finished=OLD)
     service = make_service(batch_size=2, event_days=0)
+    service._shutdown_event = asyncio.Event()  # pylint: disable=protected-access
     service._shutdown_event.set()  # pylint: disable=protected-access
 
     assert service.cleanup_sync() == A2ATaskCleanupResult()
@@ -582,8 +605,8 @@ async def test_start_twice_keeps_one_task(make_service):
 @pytest.mark.asyncio
 async def test_the_loop_runs_a_pass_after_the_startup_delay_and_again_after_each_interval(make_service, monkeypatch):
     """The first pass comes shortly after startup, and a later pass follows each interval."""
-    monkeypatch.setattr(cleanup_module, "_STARTUP_DELAY_SECONDS", 0)
     service = make_service()
+    service.startup_delay_seconds = 0
     service.interval_hours = 0.00001
     ticks = []
     two_ticks = asyncio.Event()
@@ -604,8 +627,8 @@ async def test_the_loop_runs_a_pass_after_the_startup_delay_and_again_after_each
 @pytest.mark.asyncio
 async def test_the_loop_survives_a_failing_pass_and_logs_it(make_service, monkeypatch, caplog):
     """A pass that raises is logged, and the next pass still runs."""
-    monkeypatch.setattr(cleanup_module, "_STARTUP_DELAY_SECONDS", 0)
     service = make_service()
+    service.startup_delay_seconds = 0
     service.interval_hours = 0.00001
     calls = []
     recovered = asyncio.Event()
@@ -629,6 +652,7 @@ async def test_the_loop_survives_a_failing_pass_and_logs_it(make_service, monkey
 async def test_the_first_pass_waits_for_the_startup_delay_only(make_service, monkeypatch):
     """With the default delay and a 6 hour interval, the first pass does not wait 6 hours."""
     service = make_service()
+    service.startup_delay_seconds = 60
     waits = []
     real_wait_for = asyncio.wait_for
 
@@ -638,11 +662,12 @@ async def test_the_first_pass_waits_for_the_startup_delay_only(make_service, mon
 
     monkeypatch.setattr(cleanup_module.asyncio, "wait_for", record)
     service._tick = lambda: asyncio.sleep(0)  # pylint: disable=protected-access
-    task = asyncio.create_task(service._loop())  # pylint: disable=protected-access
+    shutdown_event = asyncio.Event()
+    task = asyncio.create_task(service._loop(shutdown_event))  # pylint: disable=protected-access
     await asyncio.sleep(0.05)
-    service._shutdown_event.set()  # pylint: disable=protected-access
+    shutdown_event.set()
     await asyncio.sleep(0.05)
     task.cancel()
 
-    assert waits[0] == cleanup_module._STARTUP_DELAY_SECONDS  # pylint: disable=protected-access
+    assert waits[0] == service.startup_delay_seconds == 60
     assert waits[1] == service.interval_hours * 3600
