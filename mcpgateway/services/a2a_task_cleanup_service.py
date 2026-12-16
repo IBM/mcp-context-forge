@@ -21,7 +21,7 @@ them. This service deletes rows past a retention window on a schedule.
 - A window of ``0`` disables that part of the pass.
 - Each batch deletes at most ``A2A_TASK_CLEANUP_BATCH_SIZE`` rows from one table in one transaction,
   and the pass sleeps between batches.
-- The first pass runs shortly after startup, then every interval. Only one worker per cluster should
+- The first pass runs after ``A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS`` (default 60), then every interval. Only one worker per cluster should
   run it: use the ``redis`` primary-worker election backend for a multi-host deployment.
 """
 
@@ -31,11 +31,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 import time
-from typing import Any, Callable, Optional, Tuple, cast
+from typing import Callable, Optional, Tuple
 
 # Third-Party
-from sqlalchemy import and_, ColumnElement, CursorResult, Delete, delete, exists, func, select
+from sqlalchemy import and_, ColumnElement, delete, exists, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import ReturningDelete
 
 # First-Party
 from mcpgateway.config import settings
@@ -44,8 +45,6 @@ from mcpgateway.services.a2a_protocol import TERMINAL_TASK_STATE_SPELLINGS
 from mcpgateway.utils.primary_worker import is_primary_worker
 
 logger = logging.getLogger(__name__)
-
-_STARTUP_DELAY_SECONDS = 60
 
 
 @dataclass
@@ -86,7 +85,7 @@ def _expired_task(cutoff: datetime) -> ColumnElement[bool]:
     return and_(_is_terminal_task(), _finished_at() < cutoff)
 
 
-def _delete_events_of_expired_tasks(cutoff: datetime, limit: int) -> Delete:
+def _delete_events_of_expired_tasks(cutoff: datetime, limit: int, after_id: Optional[str] = None) -> ReturningDelete[Tuple[str]]:
     """Build the DELETE for one batch of events whose task is terminal and finished before ``cutoff``.
 
     The batch is selected inside the statement, and the outer WHERE repeats the condition, so an event of a task that changes meanwhile stays.
@@ -94,9 +93,10 @@ def _delete_events_of_expired_tasks(cutoff: datetime, limit: int) -> Delete:
     Args:
         cutoff: Tasks that finished before this time are expired.
         limit: Maximum events to delete.
+        after_id: When set, the batch starts after this row ID, so a scan never revisits the rows it passed.
 
     Returns:
-        The DELETE statement.
+        The DELETE statement. It returns the IDs it deleted.
     """
 
     def expired_task() -> ColumnElement[bool]:
@@ -107,34 +107,42 @@ def _delete_events_of_expired_tasks(cutoff: datetime, limit: int) -> Delete:
         """
         return exists().where(A2ATask.a2a_agent_id == A2ATaskEvent.a2a_agent_id, A2ATask.task_id == A2ATaskEvent.task_id, _expired_task(cutoff))
 
-    batch = select(A2ATaskEvent.id).where(expired_task()).order_by(A2ATaskEvent.id).limit(limit)
-    return delete(A2ATaskEvent).where(A2ATaskEvent.id.in_(batch), expired_task())
+    batch = select(A2ATaskEvent.id).where(expired_task())
+    if after_id is not None:
+        batch = batch.where(A2ATaskEvent.id > after_id)
+    batch = batch.order_by(A2ATaskEvent.id).limit(limit)
+    return delete(A2ATaskEvent).where(A2ATaskEvent.id.in_(batch), expired_task()).returning(A2ATaskEvent.id)
 
 
-def _delete_expired_tasks_without_events(cutoff: datetime, limit: int) -> Delete:
+def _delete_expired_tasks_without_events(cutoff: datetime, limit: int, after_id: Optional[str] = None) -> ReturningDelete[Tuple[str]]:
     """Build the DELETE for one batch of terminal tasks that finished before ``cutoff`` and have no event left.
 
     Args:
         cutoff: Tasks that finished before this time are expired.
         limit: Maximum tasks to delete.
+        after_id: When set, the batch starts after this row ID, so a scan never revisits the rows it passed.
 
     Returns:
-        The DELETE statement.
+        The DELETE statement. It returns the IDs it deleted.
     """
     no_event_left = ~exists().where(A2ATaskEvent.a2a_agent_id == A2ATask.a2a_agent_id, A2ATaskEvent.task_id == A2ATask.task_id)
-    batch = select(A2ATask.id).where(_expired_task(cutoff), no_event_left).order_by(A2ATask.id).limit(limit)
-    return delete(A2ATask).where(A2ATask.id.in_(batch), _expired_task(cutoff), no_event_left)
+    batch = select(A2ATask.id).where(_expired_task(cutoff), no_event_left)
+    if after_id is not None:
+        batch = batch.where(A2ATask.id > after_id)
+    batch = batch.order_by(A2ATask.id).limit(limit)
+    return delete(A2ATask).where(A2ATask.id.in_(batch), _expired_task(cutoff), no_event_left).returning(A2ATask.id)
 
 
-def _delete_old_events_of_finished_tasks(cutoff: datetime, limit: int) -> Delete:
+def _delete_old_events_of_finished_tasks(cutoff: datetime, limit: int, after_id: Optional[str] = None) -> ReturningDelete[Tuple[str]]:
     """Build the DELETE for one batch of events created before ``cutoff`` whose task is terminal or gone.
 
     Args:
         cutoff: Events created before this time are candidates.
         limit: Maximum events to delete.
+        after_id: When set, the batch starts after this row ID, so a scan never revisits the rows it passed.
 
     Returns:
-        The DELETE statement.
+        The DELETE statement. It returns the IDs it deleted.
     """
 
     def live_task() -> ColumnElement[bool]:
@@ -145,8 +153,11 @@ def _delete_old_events_of_finished_tasks(cutoff: datetime, limit: int) -> Delete
         """
         return exists().where(A2ATask.a2a_agent_id == A2ATaskEvent.a2a_agent_id, A2ATask.task_id == A2ATaskEvent.task_id, ~_is_terminal_task())
 
-    batch = select(A2ATaskEvent.id).where(A2ATaskEvent.created_at < cutoff, ~live_task()).order_by(A2ATaskEvent.id).limit(limit)
-    return delete(A2ATaskEvent).where(A2ATaskEvent.id.in_(batch), A2ATaskEvent.created_at < cutoff, ~live_task())
+    batch = select(A2ATaskEvent.id).where(A2ATaskEvent.created_at < cutoff, ~live_task())
+    if after_id is not None:
+        batch = batch.where(A2ATaskEvent.id > after_id)
+    batch = batch.order_by(A2ATaskEvent.id).limit(limit)
+    return delete(A2ATaskEvent).where(A2ATaskEvent.id.in_(batch), A2ATaskEvent.created_at < cutoff, ~live_task()).returning(A2ATaskEvent.id)
 
 
 class A2ATaskCleanupService:
@@ -165,8 +176,9 @@ class A2ATaskCleanupService:
         self.event_retention_days = settings.a2a_task_event_retention_days
         self.interval_hours = settings.a2a_task_cleanup_interval_hours
         self.batch_size = settings.a2a_task_cleanup_batch_size
+        self.startup_delay_seconds = settings.a2a_task_cleanup_startup_delay_seconds
         self._task: Optional["asyncio.Task[None]"] = None
-        self._shutdown_event = asyncio.Event()
+        self._shutdown_event: Optional[asyncio.Event] = None
 
     @property
     def enabled(self) -> bool:
@@ -186,7 +198,7 @@ class A2ATaskCleanupService:
             return
         self._discard_task_of_another_loop()
         self._shutdown_event = asyncio.Event()
-        self._task = asyncio.create_task(self._loop())
+        self._task = asyncio.create_task(self._loop(self._shutdown_event))
         logger.info("A2A task cleanup started (task retention %sd, event retention %sd, every %sh)", self.task_retention_days, self.event_retention_days, self.interval_hours)
 
     async def shutdown(self) -> None:
@@ -197,7 +209,8 @@ class A2ATaskCleanupService:
             task = None
         self._task = None
         if task is not None:
-            self._shutdown_event.set()
+            if self._shutdown_event is not None:
+                self._shutdown_event.set()
             task.cancel()
             try:
                 await task
@@ -226,13 +239,25 @@ class A2ATaskCleanupService:
                 logger.debug("A2A task cleanup: the task's event loop is closed, so the task is dropped without a cancel")
         self._task = None
 
-    async def _loop(self) -> None:
-        """Run a cleanup pass shortly after startup and then at each interval, on the primary worker only."""
-        delay_seconds = float(_STARTUP_DELAY_SECONDS)
-        while not self._shutdown_event.is_set():
+    def _stopping(self) -> bool:
+        """Return True once the service shuts down.
+
+        Returns:
+            Whether the service has a shutdown request.
+        """
+        return self._shutdown_event is not None and self._shutdown_event.is_set()
+
+    async def _loop(self, shutdown_event: asyncio.Event) -> None:
+        """Run a cleanup pass after the startup delay and then at each interval, on the primary worker only.
+
+        Args:
+            shutdown_event: Event that stops the loop when it is set.
+        """
+        delay_seconds = float(self.startup_delay_seconds)
+        while not shutdown_event.is_set():
             try:
                 try:
-                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay_seconds)
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=delay_seconds)
                     break
                 except asyncio.TimeoutError:
                     pass
@@ -278,26 +303,30 @@ class A2ATaskCleanupService:
         if sleep_ms > 0:
             time.sleep(sleep_ms / 1000)
 
-    def _delete_batches(self, db: Session, build_delete: Callable[[int], Delete]) -> int:
+    def _delete_batches(self, db: Session, build_delete: Callable[[int, Optional[str]], ReturningDelete[Tuple[str]]]) -> int:
         """Run a batch DELETE until it deletes no row, with a commit per batch, and stop when the service shuts down.
 
         The statement selects its own batch, so the read and the delete happen in one statement and the
-        DELETE repeats every condition. A row that changes meanwhile stays.
+        DELETE repeats every condition. A row that changes meanwhile stays. Each batch starts after the
+        last row ID of the previous batch, so the scan never revisits the rows it passed and a pass over a
+        large backlog takes time in proportion to the table size.
 
         Args:
             db: Database session.
-            build_delete: Function that takes the batch size and returns the batch DELETE statement.
+            build_delete: Function that takes the batch size and the row ID to start after, and returns the batch DELETE statement.
 
         Returns:
             The number of rows deleted.
         """
         total = 0
-        while not self._shutdown_event.is_set():
-            deleted = cast(CursorResult[Any], db.execute(build_delete(self.batch_size))).rowcount or 0
+        after_id: Optional[str] = None
+        while not self._stopping():
+            deleted_ids = [str(row[0]) for row in db.execute(build_delete(self.batch_size, after_id)).all()]
             db.commit()
-            if deleted == 0:
+            if not deleted_ids:
                 break
-            total += deleted
+            total += len(deleted_ids)
+            after_id = max(deleted_ids)
             self._pause()
         return total
 
@@ -314,8 +343,8 @@ class A2ATaskCleanupService:
         Returns:
             The number of task rows and event rows deleted.
         """
-        events_deleted = self._delete_batches(db, lambda limit: _delete_events_of_expired_tasks(cutoff, limit))
-        tasks_deleted = self._delete_batches(db, lambda limit: _delete_expired_tasks_without_events(cutoff, limit))
+        events_deleted = self._delete_batches(db, lambda limit, after_id: _delete_events_of_expired_tasks(cutoff, limit, after_id))
+        tasks_deleted = self._delete_batches(db, lambda limit, after_id: _delete_expired_tasks_without_events(cutoff, limit, after_id))
         return tasks_deleted, events_deleted
 
     def _delete_expired_events(self, db: Session, cutoff: datetime) -> int:
@@ -328,7 +357,7 @@ class A2ATaskCleanupService:
         Returns:
             The number of event rows deleted.
         """
-        return self._delete_batches(db, lambda limit: _delete_old_events_of_finished_tasks(cutoff, limit))
+        return self._delete_batches(db, lambda limit, after_id: _delete_old_events_of_finished_tasks(cutoff, limit, after_id))
 
 
 _a2a_task_cleanup_service: Optional[A2ATaskCleanupService] = None

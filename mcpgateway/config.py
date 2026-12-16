@@ -3358,6 +3358,10 @@ class Settings(  # pylint: disable=too-many-ancestors
 
     a2a_task_cleanup_interval_hours: int = Field(default=6, ge=1, le=168, description="Hours between A2A task and event cleanup passes, run on the primary worker (default: 6)")
 
+    a2a_task_cleanup_startup_delay_seconds: int = Field(
+        default=60, ge=0, le=3600, description="Seconds between startup and the first A2A task and event cleanup pass. Later passes follow every A2A_TASK_CLEANUP_INTERVAL_HOURS (default: 60)"
+    )
+
     a2a_task_cleanup_batch_size: int = Field(
         default=1000,
         ge=10,

@@ -1207,16 +1207,16 @@ The gateway includes built-in observability features for tracking HTTP requests,
 
 ### A2A Task Retention
 
-A cleanup job on the primary worker deletes old A2A task and event rows. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`. With `false`, nothing is cleaned, even when old rows exist. The first pass runs about one minute after startup, then every `A2A_TASK_CLEANUP_INTERVAL_HOURS` hours.
+A cleanup job on the primary worker deletes old A2A task and event rows. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`. With `false`, nothing is cleaned, even when old rows exist. The first pass runs `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` seconds after startup (default 60), then every `A2A_TASK_CLEANUP_INTERVAL_HOURS` hours.
 
 - A task ages from its completion time, or from its last update when it has no completion time.
 - A terminal task older than the task window is deleted. Its events go first, in batches, and the task row goes last. No event outlives its task.
 - An event of a terminal or missing task is deleted once it is older than the event window. The event window is independent of the task window, so the shorter window wins for the events of a terminal task. An event window longer than the task window has no effect for a terminal task.
-- A task that is not terminal is never deleted, and neither are its events, because the task can still wait on the caller. Each DELETE repeats this check, so a task that changes during a pass stays.
+- A task that is not terminal is never deleted, and neither are its events, because the task can still wait on the caller. Each DELETE repeats this check, so a task that changes between batches stays. A task that becomes active while one DELETE runs keeps its row. The job can still delete the events of that task in the same statement, as if the change had come just after the statement.
 - A window of `0` disables that part of the pass. Each pass logs the number of task and event rows it deleted.
 - The job pauses `METRICS_CLEANUP_BATCH_SLEEP_MS` milliseconds between batches.
 
-**Effects on the A2A API and other tables:** `tasks/get`, `tasks/list` and the task event route return not found for a deleted task. A client that polls an old task ID gets a 404 after the window. The job does not delete push notification configs or server task mappings of a deleted task. The state filter is not indexed, so a pass scans the terminal tasks on each batch. The migration adds an index on the creation time of the events.
+**Effects on the A2A API and other tables:** `tasks/get`, `tasks/list` and the task event route return not found for a deleted task. A client that polls an old task ID gets a 404 after the window. The job does not delete push notification configs or server task mappings of a deleted task. The state filter is not indexed. On SQLite, a pass that deletes nothing takes about 5 seconds for 200,000 tasks with 600,000 events, and about 25 seconds for 1,000,000 tasks with 3,000,000 events. The time grows in proportion to the table size. On PostgreSQL 18, a first pass that deletes 160,000 expired tasks and 320,000 events takes about 10 seconds, and 320,000 tasks with 640,000 events take about 32 seconds. The time grows a little faster than the row count. An index on `lower(state)` or on the finish time did not shorten the pass in this test. The migration adds an index on the creation time of the events.
 
 **Multi-host deployments:** the primary-worker election picks one worker for each host with the default `filelock` backend. With several hosts on one database, every host runs the job. Set the `redis` election backend to run one job for the whole cluster.
 
@@ -1226,6 +1226,7 @@ A cleanup job on the primary worker deletes old A2A task and event rows. The job
 | `A2A_TASK_EVENT_RETENTION_DAYS`   | Days to keep an event of a terminal or missing task (`0` disables). The shorter window wins | `30`    | 0-3650    |
 | `A2A_TASK_CLEANUP_INTERVAL_HOURS` | Hours between cleanup passes                                             | `6`     | 1-168     |
 | `A2A_TASK_CLEANUP_BATCH_SIZE`     | Task rows (task pass) or event rows (event pass) per transaction. The task pass deletes the events of expired tasks in their own batches first | `1000`  | 10-100000 |
+| `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` | Seconds between startup and the first cleanup pass                | `60`    | 0-3600    |
 
 ### Transport
 
