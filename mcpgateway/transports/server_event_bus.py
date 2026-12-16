@@ -443,7 +443,7 @@ class RedisServerEventBus(ServerEventBus):
         pubsub = redis.pubsub()
         try:
             await pubsub.subscribe(_channel(session_id))
-        except Exception:
+        except BaseException:  # CancelledError inherits BaseException; still release the connection
             try:
                 await pubsub.aclose()
             except Exception as close_exc:  # noqa: BLE001 — best-effort cleanup; preserve original
