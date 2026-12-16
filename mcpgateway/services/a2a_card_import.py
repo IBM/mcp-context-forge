@@ -20,7 +20,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 # First-Party

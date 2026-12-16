@@ -10,7 +10,7 @@ Tests for AdminStatsCache.
 from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 
 # First-Party

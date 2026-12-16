@@ -55,7 +55,7 @@ from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import x_mcp_header_map
 import mcp_types as types
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, ValidationError
 import referencing.exceptions
 from sqlalchemy import and_, delete, desc, or_, select

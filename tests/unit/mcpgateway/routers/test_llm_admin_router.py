@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import HTMLResponse
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from datetime import datetime, timezone

@@ -1,6 +1,6 @@
 # Load testing dependencies
 faker>=40.69.0
 numpy>=2.5.5
-pyyaml>=6.0.4
+pyyaml>=6.0.5
 rich>=15.0.0
-tqdm>=4.70.1
+tqdm>=4.70.2

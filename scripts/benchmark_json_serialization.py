@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Tuple
 from uuid import uuid4
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:
     print("Error: orjson not installed. Run: pip install orjson")
     exit(1)

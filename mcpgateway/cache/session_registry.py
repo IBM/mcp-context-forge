@@ -60,7 +60,7 @@ import uuid
 # Third-Party
 from fastapi import HTTPException, status
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway import __version__

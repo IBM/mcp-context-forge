@@ -52,7 +52,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 import httpx
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, SecretStr, ValidationError
 from pydantic_core import ValidationError as CoreValidationError
 from sqlalchemy import and_, bindparam, case, cast, desc, false, func, or_, select, String, text
@@ -15676,7 +15676,7 @@ async def admin_events(request: Request, _user=Depends(get_current_user_with_per
         Example:
             Basic doctest demonstrating SSE formatting from mock data:
 
-            >>> import orjson, asyncio
+            >>> import meteorjson as orjson, asyncio
             >>> class DummyRequest:
             ...     async def is_disconnected(self):
             ...         return False

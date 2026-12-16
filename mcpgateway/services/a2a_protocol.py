@@ -18,7 +18,7 @@ import uuid
 
 # Third-Party
 from cryptography.exceptions import InvalidTag
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator

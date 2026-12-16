@@ -17,7 +17,7 @@ import uuid
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 

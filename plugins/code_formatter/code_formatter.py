@@ -24,7 +24,7 @@ from textwrap import dedent
 from typing import Any, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel
 
 # Third-Party

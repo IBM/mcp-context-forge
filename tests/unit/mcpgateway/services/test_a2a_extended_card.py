@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
 from fastapi import HTTPException
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker

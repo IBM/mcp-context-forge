@@ -18,7 +18,7 @@ from typing import Any
 
 # Third-Party
 import mcp_types as types
-import orjson
+import meteorjson as orjson
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.orm import Session

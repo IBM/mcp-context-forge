@@ -13,7 +13,7 @@ This module loads redis client for caching, updates, retrieves and deletes cache
 import os
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import redis.asyncio as aioredis
 
 # First-Party
