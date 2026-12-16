@@ -160,16 +160,30 @@ def remove_answer_texts(value: Any, texts: List[str]) -> Any:
     return value
 
 
-def marked_sensitive(message: Any) -> bool:
-    """Return True when a message part carries ``metadata.contextforge.sensitive``.
+SENSITIVE_INPUT_EXTENSION_URI = "https://ibm.github.io/mcp-context-forge/extensions/sensitive-input/v1"
 
-    The screen that collected a credential sets this mark, so the gateway withholds the turn
-    even when the task is not in the ``auth-required`` state.
+
+def marked_sensitive(message: Any) -> bool:
+    """Return True when a message part carries the sensitive-input mark in its ``metadata``.
+
+    The mark is ``{SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": true}}``. A2A keys extension data by a
+    versioned URI, so the mark cannot collide with the keys of another implementation. The screen that
+    collected a credential sets it, so the gateway withholds the turn even when the task is not in the
+    ``auth-required`` state.
+
+    Args:
+        message: A2A message object from the caller.
+
+    Returns:
+        Whether a part of the message carries the mark with a true value.
 
     Examples:
-        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": True}}}]})
+        >>> uri = SENSITIVE_INPUT_EXTENSION_URI
+        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}]})
         True
-        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": False}}}, "odd", {"text": "y"}]})
+        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {uri: {"sensitive": False}}}, "odd", {"text": "y"}]})
+        False
+        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": True}}}]})
         False
         >>> marked_sensitive(None)
         False
@@ -177,10 +191,39 @@ def marked_sensitive(message: Any) -> bool:
     parts = message.get("parts") if isinstance(message, dict) else None
     for part in parts if isinstance(parts, list) else []:
         metadata = part.get("metadata") if isinstance(part, dict) else None
-        marker = metadata.get("contextforge") if isinstance(metadata, dict) else None
+        marker = metadata.get(SENSITIVE_INPUT_EXTENSION_URI) if isinstance(metadata, dict) else None
         if isinstance(marker, dict) and marker.get("sensitive") is True:
             return True
     return False
+
+
+def declare_sensitive_input_extension(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the message with the sensitive-input extension URI in ``extensions`` when a part carries the mark.
+
+    A part has no ``extensions`` field, so the message declares the extension that its parts use.
+
+    Args:
+        message: A2A message object that the gateway builds.
+
+    Returns:
+        The message, with the URI added once to ``extensions`` when a part is marked. Any other message is returned unchanged.
+
+    Examples:
+        >>> uri = SENSITIVE_INPUT_EXTENSION_URI
+        >>> declare_sensitive_input_extension({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}], "extensions": ["urn:other"]})["extensions"] == ["urn:other", uri]
+        True
+        >>> declare_sensitive_input_extension({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}], "extensions": [uri]})["extensions"] == [uri]
+        True
+        >>> declare_sensitive_input_extension({"parts": [{"text": "x"}]})
+        {'parts': [{'text': 'x'}]}
+    """
+    if not marked_sensitive(message):
+        return message
+    extensions = message.get("extensions")
+    declared = [item for item in extensions if isinstance(item, str)] if isinstance(extensions, list) else []
+    if SENSITIVE_INPUT_EXTENSION_URI not in declared:
+        declared.append(SENSITIVE_INPUT_EXTENSION_URI)
+    return {**message, "extensions": declared}
 
 
 def _redact_part_fields(holder: Any) -> Any:

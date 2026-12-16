@@ -28,6 +28,7 @@ from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import A2ATask, Base
+from mcpgateway.services.a2a_protocol import SENSITIVE_INPUT_EXTENSION_URI
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
 from mcpgateway.services.a2a_service import (
@@ -1454,8 +1455,8 @@ class TestA2AAgentService:
 
     @pytest.mark.parametrize("stored", [None, "working"], ids=["no-task", "task-not-auth-required"])
     async def test_a_part_marked_sensitive_is_a_credential_turn_without_the_auth_required_state(self, service, mock_db, sample_db_agent, stored):
-        """The Try it screen has no task state. A part with metadata.contextforge.sensitive withholds the turn."""
-        message = {"messageId": "m-1", "parts": [{"text": SECRET_ANSWER, "metadata": {"contextforge": {"sensitive": True}}}]}
+        """The Try it screen has no task state. A part with the sensitive-input mark in its metadata withholds the turn."""
+        message = {"messageId": "m-1", "parts": [{"text": SECRET_ANSWER, "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}]}
         reply = _task_reply_echoing(SECRET_ANSWER)
 
         _, seen = await self._invoke_capturing_task_save(
@@ -1468,7 +1469,7 @@ class TestA2AAgentService:
 
     async def test_a_message_without_the_mark_or_the_state_is_not_a_credential_turn(self, service, mock_db, sample_db_agent):
         """A mark set to false or in another namespace does not withhold the turn."""
-        message = {"parts": [{"text": SECRET_ANSWER, "metadata": {"contextforge": {"sensitive": False}, "other": {"sensitive": True}}}]}
+        message = {"parts": [{"text": SECRET_ANSWER, "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": False}, "other": {"sensitive": True}, "contextforge": {"sensitive": True}}}]}
 
         _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=None, parameters={"message": message})
 
@@ -8294,3 +8295,22 @@ class TestListAgentsForUserTypeValidation:
             # Should call get_user_teams with empty string
             mock_team_service.return_value.get_user_teams.assert_called_once_with("")
             assert result == []
+
+
+class TestFollowUpMessageDeclaresTheSensitiveInputExtension:
+    """The gateway builds the follow-up message, so it declares the extension that the marked parts use (#7906)."""
+
+    task = {"id": "t1", "contextId": "ctx-1"}
+
+    def test_a_marked_part_adds_the_uri_to_extensions_of_the_message(self):
+        message = {"parts": [{"text": "secret", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}], "extensions": ["urn:other"]}
+
+        follow_up = A2AAgentService._bind_follow_up_message(self.task, "t1", message)  # pylint: disable=protected-access
+
+        assert follow_up["extensions"] == ["urn:other", SENSITIVE_INPUT_EXTENSION_URI]
+        assert (follow_up["taskId"], follow_up["contextId"], follow_up["role"]) == ("t1", "ctx-1", "user")
+
+    def test_a_message_without_a_mark_gets_no_extensions(self):
+        follow_up = A2AAgentService._bind_follow_up_message(self.task, "t1", {"parts": [{"text": "hello"}]})  # pylint: disable=protected-access
+
+        assert "extensions" not in follow_up

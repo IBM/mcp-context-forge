@@ -77,6 +77,7 @@ from mcpgateway.services.a2a_protocol import (
     jsonrpc_error_message,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
+    declare_sensitive_input_extension,
     marked_sensitive,
     redact_task_part_fields,
     remove_answer_texts,
@@ -5218,7 +5219,7 @@ class A2AAgentService(BaseService):
         """Decide whether this call carries a credential, and list the text the user sent.
 
         The call carries a credential when the stored task is in the ``auth-required`` state, or when a part of
-        the message has ``metadata.contextforge.sensitive``. Only this turn counts. The ``auth_sensitive`` flag of
+        a part of the message has the sensitive-input mark in its ``metadata``. Only this turn counts. The ``auth_sensitive`` flag of
         the task does not change the decision. The task comes from ``message.taskId``, ``params.taskId`` or ``taskId``.
 
         Args:
@@ -5295,7 +5296,7 @@ class A2AAgentService(BaseService):
         follow_up = {**message, "messageId": f"contextforge-{uuid.uuid4().hex}", "role": "user", "taskId": task_id}
         if context_id:
             follow_up["contextId"] = context_id
-        return follow_up
+        return declare_sensitive_input_extension(follow_up)
 
     @staticmethod
     def _record_task_event(db: Session, agent_id: str, task_id: str, event_type: str, payload: Dict[str, Any]) -> None:

@@ -30,6 +30,7 @@ import httpx
 import pytest
 
 # First-Party
+from mcpgateway.services.a2a_protocol import SENSITIVE_INPUT_EXTENSION_URI
 from mcpgateway.services.password_policy_service import PasswordPolicyService
 
 # Local
@@ -398,10 +399,10 @@ def test_answer_sent_through_invoke_is_protected_like_a_continuation(task_gatewa
 
 
 def test_part_marked_sensitive_is_withheld_when_the_task_has_no_state(task_gateway):
-    """Try it sends a first message with no task. A part with metadata.contextforge.sensitive is still withheld."""
+    """Try it sends a first message with no task. A part with the sensitive-input mark in its metadata is still withheld."""
     admin = task_gateway[0]
     answer = "FAKE-TOKEN-not-a-real-secret-0003"  # pragma: allowlist secret
-    part = {"text": answer, "metadata": {"contextforge": {"sensitive": True}}}
+    part = {"text": answer, "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}
     response = admin.post("/a2a/task-stub/invoke", json={"parameters": {"message": {"role": "user", "messageId": "m-2", "parts": [part]}}, "interaction_type": "query"})
     assert response.status_code == 200, response.text
     assert answer in response.text, "the caller receives the full reply"

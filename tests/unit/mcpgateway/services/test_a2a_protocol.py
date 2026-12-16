@@ -14,6 +14,8 @@ import pytest
 
 # First-Party
 from mcpgateway.services.a2a_protocol import (
+    declare_sensitive_input_extension,
+    SENSITIVE_INPUT_EXTENSION_URI,
     answer_texts,
     marked_sensitive,
     redact_task_part_fields,
@@ -1248,9 +1250,9 @@ class TestAnswerHelpers:
         assert remove_answer_texts(value, ["Summarize the Q3 revenue report", "FAKE-TOKEN-not-a-real-secret-0000"]) == ["Summarize the Q3 revenue report", "[redacted]"]
 
     def test_marked_sensitive_reads_the_contextforge_mark_on_any_part(self):
-        marked = {"parts": [{"text": "a"}, {"text": "b", "metadata": {"contextforge": {"sensitive": True}}}]}
+        marked = {"parts": [{"text": "a"}, {"text": "b", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}]}
         assert marked_sensitive(marked) is True
-        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"contextforge": {"sensitive": "yes"}}}]}) is False, "only a true value counts"
+        assert marked_sensitive({"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": "yes"}}}]}) is False, "only a true value counts"
         assert marked_sensitive({"parts": [{"text": "a", "metadata": {"other": {"sensitive": True}}}]}) is False
         assert marked_sensitive({"parts": "odd"}) is False and marked_sensitive({}) is False and marked_sensitive("odd") is False
 
@@ -1260,7 +1262,7 @@ class TestAnswerHelpers:
             "contextId": "ctx-1",
             "status": {"state": "working", "message": {"role": "agent", "parts": [{"kind": "data", "data": {"password": "hunter2", "city": "Paris"}, "metadata": {"api_key": "abc"}}]}},  # pragma: allowlist secret
             "history": [{"role": "agent", "parts": [{"data": {"api_key": "abc"}}, {"text": "api_key=abc stays in text"}]}],
-            "artifacts": [{"artifactId": "a1", "parts": [{"data": {"nested": {"client_secret": "x"}}}]}],
+            "artifacts": [{"artifactId": "a1", "parts": [{"data": {"nested": {"client_secret": "x"}}}]}],  # pragma: allowlist secret
         }
         redacted = redact_task_part_fields(task)
         assert redacted["contextId"] == "ctx-1" and redacted["status"]["state"] == "working"
@@ -1291,3 +1293,20 @@ class TestAnswerHelpers:
     def test_remove_answer_texts_without_answers_returns_equal_value(self):
         value = {"a": ["x", {"b": "y"}]}
         assert remove_answer_texts(value, []) == value
+
+
+class TestSensitiveInputExtension:
+    def test_the_old_contextforge_key_is_not_a_mark(self):
+        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"contextforge": {"sensitive": True}}}]}) is False
+
+    def test_the_uri_is_added_once_to_a_message_with_a_marked_part(self):
+        message = {"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}], "extensions": ["urn:other", 5]}
+
+        declared = declare_sensitive_input_extension(declare_sensitive_input_extension(message))
+
+        assert declared["extensions"] == ["urn:other", SENSITIVE_INPUT_EXTENSION_URI]
+        assert message["extensions"] == ["urn:other", 5], "the input message stays unchanged"
+
+    @pytest.mark.parametrize("message", [{"parts": [{"text": "a"}]}, {"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": False}}}]}])
+    def test_a_message_without_a_mark_is_unchanged(self, message):
+        assert declare_sensitive_input_extension(message) is message
