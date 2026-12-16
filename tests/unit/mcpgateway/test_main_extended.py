@@ -5761,7 +5761,8 @@ class TestA2AEndpoints:
             assert mock_scope.call_args.args[4] == expected_visibility
             assert mock_service.register_agent.call_args.kwargs["visibility"] == expected_visibility
 
-    def test_create_a2a_agent_rejects_nested_null_visibility_when_top_level_omitted(self, test_client, auth_headers):
+    @pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+    def test_create_a2a_agent_defaults_nested_null_visibility_to_public(self, test_client, auth_headers, path):
         payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": None}}
         with (
             patch("mcpgateway.main.a2a_service") as mock_service,
@@ -5778,11 +5779,12 @@ class TestA2AEndpoints:
             ),
         ):
             mock_service.register_agent = AsyncMock(return_value=self._agent_read())
-            response = test_client.post("/v1/a2a", json=payload, headers=auth_headers)
-            assert response.status_code == 400
-            mock_service.register_agent.assert_not_awaited()
+            response = test_client.post(path, json=payload, headers=auth_headers)
+            assert response.status_code == 201
+            assert mock_service.register_agent.call_args.kwargs["visibility"] == "public"
 
-    def test_create_a2a_agent_rejects_null_visibility_when_both_fields_null(self, test_client, auth_headers):
+    @pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+    def test_create_a2a_agent_rejects_null_visibility_when_both_fields_null(self, test_client, auth_headers, path):
         payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": None}, "visibility": None}
         with (
             patch("mcpgateway.main.a2a_service") as mock_service,
@@ -5799,9 +5801,33 @@ class TestA2AEndpoints:
             ),
         ):
             mock_service.register_agent = AsyncMock(return_value=self._agent_read())
-            response = test_client.post("/v1/a2a", json=payload, headers=auth_headers)
+            response = test_client.post(path, json=payload, headers=auth_headers)
             assert response.status_code == 400
             mock_service.register_agent.assert_not_awaited()
+
+    @pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+    def test_create_a2a_agent_rejects_nested_team_without_team(self, test_client, auth_headers, path):
+        payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": "team"}}
+        with (
+            patch("mcpgateway.main.a2a_service") as mock_service,
+            patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", None)),
+        ):
+            response = test_client.post(path, json=payload, headers=auth_headers)
+            assert response.status_code == 400
+            assert response.json()["detail"] == "Team visibility requires a team"
+            mock_service.register_agent.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+    def test_create_a2a_agent_rejects_nested_private_with_public_only_token(self, test_client, auth_headers, path):
+        payload = {"agent": {"name": "Agent One", "endpoint_url": "http://example.com/agent", "visibility": "private"}}
+        with (
+            patch("mcpgateway.main.a2a_service") as mock_service,
+            patch("mcpgateway.main.get_scoped_resource_access_context", return_value=("user@example.com", [])),
+        ):
+            response = test_client.post(path, json=payload, headers=auth_headers)
+            assert response.status_code == 403
+            assert "Public-only tokens cannot create" in response.json()["message"]
+            mock_service.register_agent.assert_not_called()
 
     def test_update_a2a_agent(self, test_client, auth_headers):
         with (
