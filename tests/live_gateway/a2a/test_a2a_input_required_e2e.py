@@ -289,6 +289,7 @@ def test_test_route_returns_input_required_then_continues_and_refuses_another_ca
 
     without_state = _request(gateway, "POST", url, email=CALLER, json={"reply": ANSWER})
     assert without_state.status_code == 422, without_state.text
+    assert isinstance(without_state.json()["detail"], list), "body validation returns the FastAPI error list"
 
     final = _request(gateway, "POST", url, email=CALLER, json={"requestState": required["requestState"], "reply": ANSWER})
     assert final.status_code == 200, final.text

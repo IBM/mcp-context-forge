@@ -5265,6 +5265,19 @@ class TestA2AAgentEndpoints:
         assert kwargs["query"] == "hi"
         assert "interaction_type" not in kwargs
 
+    @pytest.mark.parametrize("body", [{"reply": "Paris"}, {"requestState": "", "reply": "Paris"}], ids=["reply-only", "empty-request-state"])
+    @patch("mcpgateway.main.a2a_service")
+    def test_test_a2a_agent_reply_without_request_state_is_a_body_validation_422(self, mock_service, test_client, auth_headers, body):
+        """A reply without a requestState fails body validation with the default FastAPI 422 list, and the service is not called."""
+        mock_service.test_agent = AsyncMock()
+
+        response = test_client.post("/a2a/agent-1/test", json=body, headers=auth_headers)
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert isinstance(detail, list) and "requestState is required with reply" in json.dumps(detail)
+        mock_service.test_agent.assert_not_awaited()
+
     @patch("mcpgateway.main.a2a_service")
     def test_test_a2a_agent_input_required_is_camel_case_and_absent_otherwise(self, mock_service, test_client, auth_headers):
         """inputRequired appears under its camelCase name for a waiting task, and is left out of every other reply."""

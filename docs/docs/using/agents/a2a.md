@@ -131,14 +131,14 @@ curl -X POST "http://localhost:4444/v1/a2a/$AGENT_ID/test" \
   -d '{"query": "hello"}'
 ```
 
-Success returns 200 with `success`, `result`, `agent_name`, and `test_timestamp`. A task that waits for input adds `inputRequired`. Failure returns an error status with a `detail` object holding `success`, `error`, `error_type`, and `agent_id`. Request body validation failures (an extra field, a `query` over 4096 characters, a non-JSON body) return the default FastAPI 422, where `detail` is a list of validation errors.
+Success returns 200 with `success`, `result`, `agent_name`, and `test_timestamp`. A task that waits for input adds `inputRequired`. Failure returns an error status with a `detail` object holding `success`, `error`, `error_type`, and `agent_id`. Request body validation failures (an extra field, a `query` over 4096 characters, a `reply` without `requestState`, a `requestState` over 4096 characters, a non-JSON body) return the default FastAPI 422, where `detail` is a list of validation errors.
 
 | Status | `error_type` | `error` | Cause |
 |--------|--------------|---------|-------|
 | 404 | `not_found` | `A2A agent not found` | Agent missing or not visible to the caller |
 | 502 | `agent_disabled` | `A2A agent is disabled` | Agent is disabled |
 | 502 | `agent_error` | `A2A agent invocation failed` | Agent unreachable or returned an error |
-| 422 | `validation_error` | Validation message | Invalid test parameters, a `requestState` that is not valid for this caller or agent or has expired, a task that no longer waits, or a `reply` without `requestState` |
+| 422 | `validation_error` | Validation message | A `requestState` that is not valid for this caller or agent or has expired, a task that no longer waits, or a `requestState` sent without a reply |
 | 500 | `internal_error` | Sanitized message | Unexpected error |
 
 The 404 response is identical for a missing agent and an agent the caller cannot see. The 502 response never carries upstream error text; the gateway logs it. The `result` field relays the agent response unchanged. The gateway forwards the same passthrough headers as a normal invocation, and a test call counts in the agent metrics.
