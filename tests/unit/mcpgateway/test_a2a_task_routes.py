@@ -516,8 +516,23 @@ class TestEventPageToken:
 
     @pytest.mark.parametrize(
         "payload",
-        [{"s": -1, "i": "x"}, {"s": "3", "i": "x"}, {"s": True, "i": "x"}, {"s": 2**63, "i": "x"}, {"s": 1}, {"s": 1, "i": 7}, {"s": 1, "i": ""}, {"s": 1, "i": "x" * 37}, {"x": 1}, [1]],
-        ids=["negative", "string", "bool", "overflow", "no-id", "int-id", "empty-id", "long-id", "missing", "list"],
+        [
+            {"s": -1, "i": "x"},
+            {"s": "3", "i": "x"},
+            {"s": True, "i": "x"},
+            {"s": 2**63, "i": "x"},
+            {"s": 1},
+            {"s": 1, "i": 7},
+            {"s": 1, "i": ""},
+            {"s": 1, "i": "x" * 37},
+            {"s": 1.5, "i": "x"},
+            {"x": 1},
+            [1],
+            7,
+            "text",
+            None,
+        ],
+        ids=["negative", "string", "bool", "overflow", "no-id", "int-id", "empty-id", "long-id", "float-sequence", "missing", "list", "scalar-number", "scalar-string", "scalar-null"],
     )
     def test_malformed_token_is_400(self, payload):
         """A token outside the cursor shape is rejected."""
@@ -588,6 +603,13 @@ class TestTaskEvents:
                 break
         assert sorted(seen) == ["dup-a", "dup-b", "dup-c", "e1", "e2", "e3", "e4", "e5"]
         assert len(seen) == len(set(seen))
+
+    def test_the_events_route_checks_the_task_without_building_it_in_wire_format(self):
+        """The route needs only the answer, so it does not convert the history and the artifacts of the task for every page."""
+        with patch("mcpgateway.main.a2a_service.get_task", AsyncMock(side_effect=AssertionError("get_task must not run"))):
+            response = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS)
+
+        assert response.status_code == 200 and len(response.json()["events"]) == 5
 
     def test_an_event_stored_with_no_agent_id_is_not_returned(self, events_db):
         """The route reads only the events of the agent in the path, so an event with no agent ID stays out."""
