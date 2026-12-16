@@ -5901,6 +5901,27 @@ class TestA2ABranchCoverage:
             assert register.call_args.kwargs["team_id"] == "team-1"
             assert register.call_args.kwargs["owner_email"] == "user@example.com"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("nested", "top_level", "expected"),
+        [({"visibility": "private"}, {}, "private"), ({"visibility": "team"}, {}, "team"), ({"visibility": "private"}, {"visibility": "public"}, "public"), ({}, {}, "public")],
+        ids=["nested-private", "nested-team", "top-level-wins", "default-public"],
+    )
+    async def test_create_a2a_agent_resolves_visibility_from_request_body(self, monkeypatch, test_client, auth_headers, nested, top_level, expected):
+        """Use nested agent visibility when the body has no top-level visibility."""
+        # First-Party
+        import mcpgateway.main as main_mod
+
+        register = AsyncMock(side_effect=main_mod.A2AAgentError("stop after capture"))
+        monkeypatch.setattr(main_mod.a2a_service, "register_agent", register)
+        monkeypatch.setattr(main_mod, "require_a2a_registration_scope", MagicMock())
+
+        body = {"agent": {"name": "agent", "endpoint_url": "https://agent.example.com", **nested}, **top_level}
+        response = test_client.post("/v1/a2a", json=body, headers=auth_headers)
+
+        assert response.status_code == 400, response.text
+        assert register.call_args.kwargs["visibility"] == expected
+
     async def test_create_a2a_agent_team_mismatch_and_service_unavailable(self, monkeypatch):
         # First-Party
         import mcpgateway.main as main_mod
