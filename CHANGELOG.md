@@ -12,6 +12,7 @@
 ### Added
 
 - **Virtual-server associations respect visibility** ([#7684](https://github.com/IBM/mcp-context-forge/issues/7684)) - Creating or updating a virtual server can attach only the tools, resources and prompts the caller can see. A missing ID and an invisible ID return the same not-found error, so the response does not reveal whether the item exists. An item already on the server stays allowed when a client sends back a read. The Admin UI and configuration import use the caller's token scope. Admin UI form submissions with unavailable IDs return HTTP 400; the error lists only the unavailable IDs supplied in the request.
+- **Read the event log of an A2A task** ([#7788](https://github.com/IBM/mcp-context-forge/issues/7788)) - `GET /v1/a2a/{agent_id}/tasks/{task_id}/events` returns the events of one task in `sequence` order with `pageSize` and `pageToken` paging. The route needs `a2a.read` and the same access as the single-task route. The internal event routes are unchanged.
 - **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
 
 ### Security

@@ -41,7 +41,7 @@ import re
 import signal
 import sys
 import threading
-from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, cast, Dict, List, Optional, Tuple, TypeAlias, Union
+from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, cast, Dict, List, Optional, Tuple, TypeAlias, TypeVar, Union
 from urllib.parse import urlparse, urlunparse
 import uuid
 import warnings
@@ -162,6 +162,7 @@ from mcpgateway.schemas import (
     A2AStoredCardRead,
     A2ATaskListResponse,
     A2ATaskMessageRequest,
+    A2ATaskEventListResponse,
     A2ATaskResponse,
     A2ATaskState,
     A2ATestErrorResponse,
@@ -5833,12 +5834,63 @@ def _extract_mcp_session_id(request: Request, body: Optional[Dict[str, Any]] = N
 
 A2A_TASKS_DEFAULT_PAGE_SIZE = 50
 A2A_TASKS_MAX_PAGE_SIZE = 100
+A2A_EVENTS_DEFAULT_PAGE_SIZE = 100
+A2A_EVENTS_MAX_PAGE_SIZE = 500
+A2A_MAX_EVENT_SEQUENCE = 2**63 - 1
 A2A_PAGE_TOKEN_MAX_ID_LENGTH = 36
+_CursorT = TypeVar("_CursorT")
+
+
+def _encode_a2a_cursor(fields: Dict[str, Any]) -> str:
+    """Encode the fields of the last row of a page as an opaque ``pageToken``."""
+    return base64.urlsafe_b64encode(json.dumps(fields).encode()).decode()
+
+
+def _decode_a2a_cursor(page_token: str, read_fields: Callable[[Dict[str, Any]], _CursorT]) -> _CursorT:
+    """Decode an opaque ``pageToken`` and read its cursor fields with ``read_fields``.
+
+    Args:
+        page_token: Token returned as ``nextPageToken`` by a previous page.
+        read_fields: Function that reads and validates the cursor fields. It raises ``ValueError``, ``KeyError`` or ``TypeError`` for a field it refuses.
+
+    Returns:
+        The cursor that ``read_fields`` returns.
+
+    Raises:
+        HTTPException: If the token is malformed or ``read_fields`` refuses a field.
+    """
+    try:
+        return read_fields(json.loads(base64.urlsafe_b64decode(page_token.encode())))
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid pageToken")
+
+
+def _cursor_row_id(value: Any) -> str:
+    """Return a row ID from a cursor, or raise ``ValueError`` when it is not a short non-empty string."""
+    if not isinstance(value, str) or not value or len(value) > A2A_PAGE_TOKEN_MAX_ID_LENGTH:
+        raise ValueError("invalid cursor field")
+    return value
+
+
+def _next_a2a_page(rows: List[Tuple[Dict[str, Any], _CursorT, str]], page_size: int, make_token: Callable[[_CursorT, str], str]) -> Tuple[List[Dict[str, Any]], str]:
+    """Cut a list that was read with one extra row into a page and its ``nextPageToken``.
+
+    Args:
+        rows: Tuples of ``(wire dict, sort value, row id)``, read with a limit of ``page_size + 1``.
+        page_size: Maximum rows on the page.
+        make_token: Function that builds the token from the sort value and the row ID of the last row of the page.
+
+    Returns:
+        The wire dicts of the page, and the token of the next page. The token is an empty string on the last page.
+    """
+    page = rows[:page_size]
+    next_token = make_token(page[-1][1], page[-1][2]) if len(rows) > page_size else ""
+    return [wire for wire, _, _ in page], next_token
 
 
 def _encode_a2a_page_token(updated_at: datetime, row_id: str) -> str:
     """Encode the last row of a page as an opaque A2A ``pageToken``."""
-    return base64.urlsafe_b64encode(json.dumps({"u": updated_at.isoformat(), "i": row_id}).encode()).decode()
+    return _encode_a2a_cursor({"u": updated_at.isoformat(), "i": row_id})
 
 
 def _decode_a2a_page_token(page_token: Optional[str]) -> Optional[Tuple[datetime, str]]:
@@ -5849,20 +5901,45 @@ def _decode_a2a_page_token(page_token: Optional[str]) -> Optional[Tuple[datetime
 
     Returns:
         The cursor, or None when no token is given.
-
-    Raises:
-        HTTPException: If the token is malformed.
     """
     if not page_token:
         return None
-    try:
-        payload = json.loads(base64.urlsafe_b64decode(page_token.encode()))
-        updated_at, row_id = payload["u"], payload["i"]
-        if not isinstance(updated_at, str) or not isinstance(row_id, str) or not row_id or len(row_id) > A2A_PAGE_TOKEN_MAX_ID_LENGTH:
+
+    def read_fields(fields: Dict[str, Any]) -> Tuple[datetime, str]:
+        """Read the update time and the row ID."""
+        updated_at = fields["u"]
+        if not isinstance(updated_at, str):
             raise ValueError("invalid cursor field")
-        return datetime.fromisoformat(updated_at), row_id
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(status_code=400, detail="Invalid pageToken")
+        return datetime.fromisoformat(updated_at), _cursor_row_id(fields["i"])
+
+    return _decode_a2a_cursor(page_token, read_fields)
+
+
+def _encode_a2a_event_page_token(sequence: int, row_id: str) -> str:
+    """Encode the last ``(sequence, row id)`` of a page as an opaque ``pageToken`` for task events."""
+    return _encode_a2a_cursor({"s": sequence, "i": row_id})
+
+
+def _decode_a2a_event_page_token(page_token: Optional[str]) -> Optional[Tuple[int, str]]:
+    """Decode an opaque ``pageToken`` for task events into the ``(sequence, row id)`` to read after.
+
+    Args:
+        page_token: Token returned as ``nextPageToken`` by a previous page.
+
+    Returns:
+        The cursor after which the next page starts, or ``None`` when no token is given.
+    """
+    if not page_token:
+        return None
+
+    def read_fields(fields: Dict[str, Any]) -> Tuple[int, str]:
+        """Read the sequence and the row ID."""
+        sequence = fields["s"]
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or not 0 <= sequence <= A2A_MAX_EVENT_SEQUENCE:
+            raise ValueError("invalid cursor field")
+        return sequence, _cursor_row_id(fields["i"])
+
+    return _decode_a2a_cursor(page_token, read_fields)
 
 
 def _require_a2a_service() -> A2AAgentService:
@@ -6006,9 +6083,8 @@ async def list_a2a_tasks(
     _, _, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
     cursor = _decode_a2a_page_token(page_token)
     rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor, owner_email=owner_email)
-    page = rows[:page_size]
-    next_token = _encode_a2a_page_token(page[-1][1], page[-1][2]) if len(rows) > page_size else ""
-    return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
+    tasks, next_token = _next_a2a_page(rows, page_size, _encode_a2a_page_token)
+    return {"tasks": tasks, "nextPageToken": next_token}
 
 
 @a2a_router.get("/{agent_id}/tasks/{task_id}", response_model=A2ATaskResponse, response_model_exclude_unset=True)
@@ -6041,6 +6117,47 @@ async def get_a2a_task(
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     return task
+
+
+@a2a_router.get("/{agent_id}/tasks/{task_id}/events", response_model=A2ATaskEventListResponse)
+@require_permission("a2a.read")
+async def list_a2a_task_events(
+    agent_id: str,
+    task_id: str,
+    request: Request,
+    page_size: int = Query(A2A_EVENTS_DEFAULT_PAGE_SIZE, alias="pageSize", ge=1, le=A2A_EVENTS_MAX_PAGE_SIZE),
+    page_token: Optional[str] = Query(None, alias="pageToken"),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_with_permissions),
+) -> Dict[str, Any]:
+    """List the events of an A2A task in ``sequence`` order with ``pageToken`` pagination.
+
+    A caller who manages the agent reads the events of every task. Any other caller who can see the agent
+    reads only the events of the tasks they created. The ``payload`` of an event is returned as stored.
+
+    Args:
+        agent_id: Owning agent ID.
+        task_id: Agent-side task ID.
+        request: The FastAPI request object.
+        page_size: Maximum events per page.
+        page_token: Opaque token returned as ``nextPageToken`` by the previous page.
+        db: Database session.
+        user: Authenticated user.
+
+    Returns:
+        Dict with ``events`` and ``nextPageToken`` (empty string on the last page).
+
+    Raises:
+        HTTPException: 404 if the task does not exist or is not visible, 400 for a malformed ``pageToken``.
+    """
+    service = _require_a2a_service()
+    user_email, token_teams, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
+    after = _decode_a2a_event_page_token(page_token)
+    if not await service.task_is_visible(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email):
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+    rows = service.list_task_events_page(db, agent_id, task_id, after=after, limit=page_size + 1)
+    events, next_token = _next_a2a_page(rows, page_size, _encode_a2a_event_page_token)
+    return {"events": events, "nextPageToken": next_token}
 
 
 @a2a_router.post("/{agent_id}/tasks/{task_id}/cancel", response_model=A2ATaskResponse, response_model_exclude_unset=True)
