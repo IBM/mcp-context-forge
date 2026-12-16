@@ -14,6 +14,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Optional
+from urllib.parse import urlparse
 
 # Third-Party
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -32,6 +33,7 @@ from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.server_service import ServerError, ServerNotFoundError, ServerService
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.paths import resolve_root_path
+from mcpgateway.utils.server_urls import build_server_mcp_url
 from mcpgateway.utils.verify_credentials import require_auth
 
 # Get logger instance
@@ -71,6 +73,30 @@ def get_base_url_with_protocol(request: Request) -> str:
         True
     """
     return str(request.base_url).rstrip("/")
+
+
+def _build_protected_resource_url(request: Request, server_id: str) -> str:
+    """Build the RFC 9728 resource identifier for a virtual server.
+
+    A TLS-terminating proxy can leave the gateway on plain HTTP. In that case the
+    request origin is not the public origin. When ``settings.app_domain`` declares
+    an HTTPS public URL, advertise the canonical resource URL from that value.
+    Token validation enforces the same URL as the audience. Every other case
+    keeps the request-derived URL.
+
+    Args:
+        request: The FastAPI request object.
+        server_id: The virtual server identifier.
+
+    Returns:
+        Resource URL with the /mcp suffix.
+    """
+    base_url = get_base_url_with_protocol(request)
+    if urlparse(base_url).scheme == "http" and urlparse(str(settings.app_domain)).scheme == "https":
+        canonical_url = build_server_mcp_url(server_id)
+        if canonical_url:
+            return canonical_url
+    return f"{base_url}/servers/{server_id}/mcp"
 
 
 def validate_security_txt(content: str) -> Optional[str]:
@@ -178,8 +204,7 @@ async def get_oauth_protected_resource_rfc9728(
         raise HTTPException(status_code=404, detail="Invalid resource path format. Expected: /.well-known/oauth-protected-resource/servers/{server_id}/mcp")
 
     # Build resource URL with /mcp suffix per MCP specification
-    base_url = get_base_url_with_protocol(request)
-    resource_url = f"{base_url}/servers/{server_id}/mcp"
+    resource_url = _build_protected_resource_url(request, server_id)
 
     server_service = ServerService()
     try:
