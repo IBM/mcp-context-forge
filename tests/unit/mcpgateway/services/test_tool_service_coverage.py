@@ -6314,6 +6314,8 @@ class TestUpdateToolBranches:
         tool.name = "internal_name"
         tool.custom_name = "display_name"  # Diverges from name
         tool.team_id = None
+        tool.gateway_id = None
+        tool.gateway = None
         tool.visibility = "public"
         tool.version = 1
 
@@ -6350,6 +6352,8 @@ class TestUpdateToolBranches:
         tool.name = "internal_name"
         tool.custom_name = "display_name"  # Diverges from name
         tool.team_id = None
+        tool.gateway_id = None
+        tool.gateway = None
         tool.visibility = "public"
         tool.version = 1
 

@@ -8119,9 +8119,16 @@ class ToolService(BaseService):
             visibility_is_changing = tool_update.visibility is not None and tool_update.visibility.lower() != tool.visibility
             gateway_id = getattr(tool, "gateway_id", None)
             gateway_name = getattr(getattr(tool, "gateway", None), "name", None)
-            gateway_collision_check = isinstance(gateway_id, str) and bool(gateway_id) and isinstance(gateway_name, str) and (tool_update.custom_name is not None or visibility_is_changing)
+            gateway_collision_check = (
+                isinstance(gateway_id, str) and bool(gateway_id) and isinstance(gateway_name, str) and (name_is_changing or tool_update.custom_name is not None or visibility_is_changing)
+            )
             if gateway_collision_check:
-                final_custom_name = tool.custom_name if tool_update.custom_name is None else tool_update.custom_name
+                if tool_update.custom_name is not None:
+                    final_custom_name = tool_update.custom_name
+                elif name_is_changing and tool_update.name is not None:
+                    final_custom_name = tool_update.name
+                else:
+                    final_custom_name = tool.custom_name
                 invocation_name = build_gateway_tool_invocation_name(gateway_name, final_custom_name)
                 tool_visibility_ref = tool.visibility if tool_update.visibility is None else tool_update.visibility.lower()
                 self._check_gateway_tool_invocation_name_conflict(

@@ -1144,7 +1144,8 @@ class TestToolService:
         assert stored.name == "fetch-user"
 
     @pytest.mark.asyncio
-    async def test_update_tool_renames_gateway_tool_by_bare_name(self, tool_service, test_db):
+    @pytest.mark.parametrize("other_gateway_name", [None, "other-gw", "test-gw"])
+    async def test_update_tool_renames_gateway_tool_by_bare_name(self, tool_service, tmp_path, other_gateway_name):
         """A gateway tool is renamed the same way, and keeps a single gateway prefix.
 
         A federated tool's stored name is always prefixed, so it never equalled its
@@ -1152,26 +1153,54 @@ class TestToolService:
         sends becomes the new ``custom_name``, and the listener prepends the gateway
         slug to it once. Regression test for the gateway half of #7770.
         """
-        tool_service._notify_tool_added = AsyncMock()
-        tool_service._notify_tool_updated = AsyncMock()
+        engine = create_engine(f"sqlite:///{tmp_path / 'rename.db'}")
+        Base.metadata.create_all(engine)
+        try:
+            with Session(engine) as test_db:
+                tool_service._notify_tool_added = AsyncMock()
+                tool_service._notify_tool_updated = AsyncMock()
 
-        gateway = DbGateway(name="test-gw", slug="test-gw", url="https://example.com/mcp", transport="SSE", capabilities={}, visibility="public", enabled=True)
-        test_db.add(gateway)
-        test_db.commit()
-        test_db.refresh(gateway)
+                gateway = DbGateway(name="test-gw", slug="test-gw", url="https://example.com/mcp", transport="SSE", capabilities={}, visibility="public", enabled=True)
+                test_db.add(gateway)
+                test_db.commit()
+                test_db.refresh(gateway)
 
-        created = await tool_service.register_tool(
-            test_db,
-            ToolCreate(name="list_users", url="http://example.com/users", integration_type="REST", request_type="GET", gateway_id=gateway.id),
-        )
-        assert created.name == "test-gw-list-users"
+                created = await tool_service.register_tool(
+                    test_db,
+                    ToolCreate(name="list_users", url="http://example.com/users", integration_type="REST", request_type="GET", gateway_id=gateway.id),
+                )
+                assert created.name == "test-gw-list-users"
 
-        updated = await tool_service.update_tool(test_db, created.id, ToolUpdate(name="fetch_users"))
+                if other_gateway_name:
+                    other_gateway = gateway
+                    if other_gateway_name != gateway.name:
+                        other_gateway = DbGateway(
+                            name=other_gateway_name, slug=other_gateway_name, url="https://other.example.com/mcp", transport="SSE", capabilities={}, visibility="public", enabled=True
+                        )
+                        test_db.add(other_gateway)
+                        test_db.commit()
+                        test_db.refresh(other_gateway)
+                    other_tool = await tool_service.register_tool(
+                        test_db,
+                        ToolCreate(name="fetch_users", url="http://other.example.com/users", integration_type="REST", request_type="GET", gateway_id=other_gateway.id),
+                    )
+                    assert other_tool.name == f"{other_gateway_name}-fetch-users"
 
-        assert updated.name == "test-gw-fetch-users"
-        stored = test_db.get(DbTool, created.id)
-        assert stored.custom_name == "fetch_users"
-        assert stored.name == "test-gw-fetch-users"
+                if other_gateway_name == gateway.name:
+                    with pytest.raises(ToolNameConflictError):
+                        await tool_service.update_tool(test_db, created.id, ToolUpdate(name="fetch_users"))
+                    test_db.refresh(test_db.get(DbTool, created.id))
+                    assert test_db.get(DbTool, created.id).name == "test-gw-list-users"
+                    return
+
+                updated = await tool_service.update_tool(test_db, created.id, ToolUpdate(name="fetch_users"))
+
+                assert updated.name == "test-gw-fetch-users"
+                stored = test_db.get(DbTool, created.id)
+                assert stored.custom_name == "fetch_users"
+                assert stored.name == "test-gw-fetch-users"
+        finally:
+            engine.dispose()
 
     @pytest.mark.asyncio
     async def test_register_tool_name_conflict(self, tool_service, mock_tool, test_db):
