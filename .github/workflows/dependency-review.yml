@@ -87,16 +87,24 @@ jobs:
             OSL-3.0,
             CPAL-1.0
 
-          # To allowlist a specific dependency whose license would otherwise
-          # be denied (e.g. a transitively-pulled GPL package that has been
-          # legally reviewed and approved), add it to `allow-dependencies-licenses`
-          # as a comma-separated list of Package URLs (purl spec). Example:
-          #
-          #   allow-dependencies-licenses: "pkg:pypi/some-package, pkg:npm/another-pkg"
-          #
-          # Each entry exempts that one package from the `deny-licenses` check
-          # above while keeping the policy in force for every other dependency.
+          # Packages exempted from the deny-licenses check above.
+          # Each entry is a Package URL (purl spec). Add a package here only
+          # after confirming its license is compatible with Apache-2.0.
           # See: https://github.com/actions/dependency-review-action#configuration-options
+          #
+          # meteorjson: Trail of Bits fork of orjson.
+          #   License-Expression: MPL-2.0 AND (Apache-2.0 OR MIT)
+          #   MPL-2.0 is file-level copyleft, compatible with Apache-2.0.
+          #   The action misreads the compound expression because the PyPI
+          #   `license` field is null for this package.
+          #
+          # pyphen: hyphenation library, transitive dep of weasyprint -> mkdocs-with-pdf
+          #   (docs group only, never shipped to production).
+          #   License-Expression: GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1
+          #   The action matches GPL-2.0-or-later against the deny list without
+          #   evaluating the OR alternatives (LGPL-2.1, MPL-1.1); the PyPI
+          #   `license` field is null so no fallback is available.
+          allow-dependencies-licenses: "pkg:pypi/meteorjson, pkg:pypi/pyphen"
           license-check: true # (default)
           # ───────── UX tweaks ─────────
           warn-only: false # actually fail the workflow
