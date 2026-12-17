@@ -856,7 +856,7 @@ ignore_errors = true
 # --------------------------------------------------------------------
 [tool.pylint.main]
 # C extension modules that pylint cannot introspect - trust their members
-extension-pkg-allow-list = ["orjson"]
+extension-pkg-allow-list = ["meteorjson"]
 
 [tool.pylint."messages control"]
 # Rules migrated to ruff PL — see [tool.ruff.lint] select and .pylintrc for full list
