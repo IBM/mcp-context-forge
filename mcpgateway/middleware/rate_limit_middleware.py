@@ -273,14 +273,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     locked_out_dims.append(dimension)
 
         if locked_out_dims:
-            for dim in locked_out_dims:
-                self._log_security_event(
-                    request=request,
-                    dimension=dim,
-                    tier=tier,
-                    tier_name=tier_name,
-                    is_lockout=True,
-                )
+            self._log_security_event(
+                request=request,
+                dimension=locked_out_dims[0],
+                dimensions=locked_out_dims,
+                tier=tier,
+                tier_name=tier_name,
+                is_lockout=True,
+            )
 
             return self._create_rate_limit_response(
                 request=request,
@@ -300,15 +300,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 violation_dims.append(dimension)
 
         if violation_dims:
-            for dim in violation_dims:
-                self._log_security_event(
-                    request=request,
-                    dimension=dim,
-                    tier=tier,
-                    tier_name=tier_name,
-                    is_lockout=False,
-                )
-                if lockout_applies:
+            self._log_security_event(
+                request=request,
+                dimension=violation_dims[0],
+                dimensions=violation_dims,
+                tier=tier,
+                tier_name=tier_name,
+                is_lockout=False,
+            )
+            if lockout_applies:
+                for dim in violation_dims:
                     await self._increment_violation(dim, tier_name)
 
             return self._create_rate_limit_response(
@@ -493,17 +494,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         tier: Dict[str, Any],
         tier_name: str,  # pylint: disable=unused-argument
         is_lockout: bool,
+        dimensions: Optional[List[str]] = None,
     ) -> None:
         """Log security event."""
         try:
-            event_type = SecurityEventType.BRUTE_FORCE_ATTEMPT if is_lockout else SecurityEventType.RATE_LIMIT_EXCEEDED
-            severity = SecuritySeverity.HIGH if is_lockout else SecuritySeverity.MEDIUM
+            event_type = SecurityEventType.RATE_LIMIT_LOCKOUT if is_lockout else SecurityEventType.RATE_LIMIT_EXCEEDED
+            severity = SecuritySeverity.MEDIUM
 
             user_id = getattr(request.state, "user_id", None)
             user_email = getattr(request.state, "user_email", None)
             team_id = getattr(request.state, "team_id", None)
 
             client_ip = self._get_client_ip(request)
+            matched_dimensions = dimensions or [dimension]
+            label = "Rate limit lockout" if is_lockout else "Rate limit exceeded"
 
             self.security_logger._create_security_event(  # pylint: disable=protected-access
                 event_type=event_type,
@@ -512,10 +516,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 user_id=user_id,
                 user_email=user_email,
                 client_ip=client_ip,
-                description=f"Rate limit exceeded for {dimension} on {request.url.path}",
-                threat_score=0.8 if is_lockout else 0.5,
+                description=f"{label} for {', '.join(matched_dimensions)} on {request.url.path}",
+                threat_score=0.5,
                 context={
                     "dimension": dimension,
+                    "dimensions": matched_dimensions,
                     "tier": tier_name,
                     "team_id": team_id,
                     "limit": tier["limit"],

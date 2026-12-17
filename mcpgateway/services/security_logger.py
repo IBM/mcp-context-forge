@@ -46,6 +46,7 @@ class SecurityEventType(str, Enum):
     AUTHORIZATION_FAILURE = "authorization_failure"
     SUSPICIOUS_ACTIVITY = "suspicious_activity"
     RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
+    RATE_LIMIT_LOCKOUT = "rate_limit_lockout"
     BRUTE_FORCE_ATTEMPT = "brute_force_attempt"
     TOKEN_MANIPULATION = "token_manipulation"  # nosec B105 - Not a password, security event type constant
     DATA_EXFILTRATION = "data_exfiltration"
