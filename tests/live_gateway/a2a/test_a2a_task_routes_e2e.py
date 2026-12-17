@@ -29,12 +29,16 @@ import time
 import httpx
 import pytest
 
+# First-Party
+from mcpgateway.services.password_policy_service import PasswordPolicyService
+
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
 
 pytestmark = pytest.mark.e2e
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 TASK_COUNT = 3
+SEEDED_TASK_IDS = [f"task-{i}" for i in range(TASK_COUNT)] + ["task-sev", "task-wait"]
 WEBHOOK = {"webhook_url": "https://example.com/hook", "auth_token": "webhook-secret"}  # pragma: allowlist secret
 
 
@@ -43,6 +47,18 @@ def _free_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+def _test_password():
+    """Return a random password that the gateway password policy accepts.
+
+    The policy rejects runs of sequential characters, such as ``abc`` in any letter case, which a random string
+    sometimes contains. The check below is the policy's own, so the two cannot drift apart.
+    """
+    while True:
+        candidate = f"Aa1!{secrets.token_urlsafe(24)}"
+        if not PasswordPolicyService._has_sequential_chars(candidate):  # pylint: disable=protected-access
+            return candidate
 
 
 class _StubAgent(BaseHTTPRequestHandler):
@@ -55,7 +71,7 @@ class _StubAgent(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         _StubAgent.received.append(body)
         message = body.get("params", {}).get("message", {})
-        result = {"id": message.get("taskId"), "contextId": message.get("contextId"), "status": {"state": "completed"}}
+        result = {"id": message.get("taskId") or f"created-{len(_StubAgent.received)}", "contextId": message.get("contextId"), "status": {"state": "completed"}}
         payload = json.dumps({"jsonrpc": "2.0", "id": body.get("id"), "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -73,6 +89,7 @@ class _Gateway(tuple):
     db_path = None
     invoker = None
     reader = None
+    creator = None
     stub_agent_id = None
 
 
@@ -118,6 +135,7 @@ def task_gateway(tmp_path_factory, stub_agent):
     other_token = make_test_jwt("other@example.com", is_admin=False, teams=[], secret=signing_key, algorithm="HS256")
     invoker_token = make_test_jwt("invoker@example.com", is_admin=False, teams=[], scopes={"permissions": ["a2a.invoke"]}, secret=signing_key, algorithm="HS256")
     reader_token = make_test_jwt("reader@example.com", is_admin=False, teams=[], scopes={"permissions": ["a2a.read"]}, secret=signing_key, algorithm="HS256")
+    creator_token = make_test_jwt("creator@example.com", is_admin=False, teams=[], scopes={"permissions": ["a2a.read", "a2a.invoke"]}, secret=signing_key, algorithm="HS256")
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log_file:
         process = subprocess.Popen(
@@ -134,6 +152,7 @@ def task_gateway(tmp_path_factory, stub_agent):
                 httpx.Client(base_url=base_url, headers=make_auth_headers(other_token), timeout=15, trust_env=False) as other,
                 httpx.Client(base_url=base_url, headers=make_auth_headers(invoker_token), timeout=15, trust_env=False) as invoker,
                 httpx.Client(base_url=base_url, headers=make_auth_headers(reader_token), timeout=15, trust_env=False) as reader,
+                httpx.Client(base_url=base_url, headers=make_auth_headers(creator_token), timeout=15, trust_env=False) as creator,
             ):
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
@@ -159,8 +178,8 @@ def task_gateway(tmp_path_factory, stub_agent):
 
                 role = admin.post("/rbac/roles", json={"name": "a2a-tester", "description": "Invoke A2A agents", "scope": "global", "permissions": ["a2a.read", "a2a.invoke"]})
                 assert role.status_code == 200, role.text
-                for email in ("invoker@example.com", "reader@example.com"):
-                    user = {"email": email, "password": f"Aa1!{secrets.token_urlsafe(24)}", "full_name": email, "is_admin": False}
+                for email in ("invoker@example.com", "reader@example.com", "creator@example.com"):
+                    user = {"email": email, "password": _test_password(), "full_name": email, "is_admin": False}
                     assert admin.post("/auth/email/admin/users", json=user).status_code == 201
                     granted = admin.post(f"/rbac/users/{email}/roles", json={"role_id": role.json()["id"], "scope": "global"})
                     assert granted.status_code == 200, granted.text
@@ -172,13 +191,26 @@ def task_gateway(tmp_path_factory, stub_agent):
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES (?, ?, ?, 'working', '{\"history\": [\"private\"]}', ?, ?)",
                             (f"row-{i}", agent_id, f"task-{i}", stamp, stamp),
                         )
+                    conn.execute(
+                        "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-sev', ?, 'task-sev', 'working', NULL, ?, ?)",
+                        (agent_id, stamp, stamp),
+                    )
+                    conn.execute(
+                        "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-wait', ?, 'task-wait', 'input-required', NULL, ?, ?)",
+                        (agent_id, stamp, stamp),
+                    )
                     for row_id, task_id, state in (("stub-row-0", "ask-1", "input-required"), ("stub-row-1", "ask-2", "input-required"), ("stub-row-2", "ask-3", "input-required"), ("stub-row-3", "done-1", "completed")):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
                         )
+                    for row_id, task_id, state in (("creator-row-0", "creator-task", "input-required"), ("creator-row-1", "creator-cancel", "working"), ("creator-row-2", "creator-manager", "input-required")):
+                        conn.execute(
+                            "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, owner_email, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-2', 'creator@example.com', ?, ?)",
+                            (row_id, stub_agent_id, task_id, state, stamp, stamp),
+                        )
                 gateway = _Gateway((admin, other, agent_id))
-                gateway.db_path, gateway.invoker, gateway.reader, gateway.stub_agent_id = db_path, invoker, reader, stub_agent_id
+                gateway.db_path, gateway.invoker, gateway.reader, gateway.creator, gateway.stub_agent_id = db_path, invoker, reader, creator, stub_agent_id
                 yield gateway
         finally:
             process.terminate()
@@ -193,7 +225,7 @@ def test_list_paginates_without_history(task_gateway):
     """Pages of two cover all tasks once and omit history."""
     admin, _other, agent_id = task_gateway
     seen, token = [], None
-    for _ in range(TASK_COUNT):
+    for _ in range(len(SEEDED_TASK_IDS)):
         params = {"pageSize": 2, **({"pageToken": token} if token else {})}
         response = admin.get(f"/v1/a2a/{agent_id}/tasks", params=params)
         assert response.status_code == 200, response.text
@@ -203,7 +235,7 @@ def test_list_paginates_without_history(task_gateway):
         token = body["nextPageToken"]
         if not token:
             break
-    assert sorted(seen) == [f"task-{i}" for i in range(TASK_COUNT)]
+    assert sorted(seen) == sorted(SEEDED_TASK_IDS)
 
 
 def test_bad_page_token_is_400(task_gateway):
@@ -219,6 +251,41 @@ def test_get_includes_history_and_cancel(task_gateway):
     canceled = admin.post(f"/v1/a2a/{agent_id}/tasks/task-0/cancel")
     assert canceled.status_code == 200, canceled.text
     assert canceled.json()["status"]["state"] == "canceled"
+
+
+def test_task_responses_carry_times_and_severity(task_gateway):
+    """List, get and cancel return the state change time, create and complete times, and severity."""
+    admin, _other, agent_id = task_gateway
+    base = f"/v1/a2a/{agent_id}/tasks"
+
+    working = admin.get(f"{base}/task-sev").json()
+    assert working["metadata"]["severity"] == "info"
+    assert working["metadata"]["createdAt"] and working["status"]["timestamp"]
+    assert "completedAt" not in working["metadata"]
+    assert admin.get(f"{base}/task-wait").json()["metadata"]["severity"] == "warning"
+
+    listed = {task["id"]: task for task in admin.get(base, params={"pageSize": 100}).json()["tasks"]}
+    assert listed["task-wait"]["metadata"]["severity"] == "warning"
+    assert all(task["metadata"]["severity"] and task["status"]["timestamp"] for task in listed.values())
+
+    canceled = admin.post(f"{base}/task-sev/cancel").json()
+    assert canceled["status"]["state"] == "canceled"
+    assert canceled["metadata"]["severity"] == "info"
+    assert canceled["metadata"]["completedAt"]
+    assert canceled["metadata"]["createdAt"] == working["metadata"]["createdAt"]
+
+
+def test_openapi_types_task_routes(task_gateway):
+    """OpenAPI describes a typed response for the task routes."""
+    admin, _other, _agent_id = task_gateway
+    document = admin.get("/openapi.json").json()
+    schemas = document["components"]["schemas"]
+    assert {"A2ATaskResponse", "A2ATaskListResponse", "A2APushNotificationConfigListResponse"} <= set(schemas)
+    assert schemas["A2ATaskResponse"]["properties"]["metadata"]["$ref"].endswith("A2ATaskResponseMetadata")
+
+    register = document["paths"]["/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs"]["post"]["responses"]
+    for status in ("200", "201"):
+        assert register[status]["content"]["application/json"]["schema"]["$ref"].endswith("A2APushNotificationConfigRead")
 
 
 def test_push_config_crud(task_gateway):
@@ -326,3 +393,74 @@ def test_invoker_who_does_not_own_the_agent_gets_404(task_gateway):
     assert invoker.post(url, json={"text": "hijack"}).status_code == 404
     assert len(_StubAgent.received) == sent
     assert admin.get(f"/v1/a2a/{task_gateway.stub_agent_id}/tasks/ask-3").json()["status"]["state"] == "input-required"
+
+
+def test_creator_who_does_not_own_the_agent_reads_only_their_own_tasks(task_gateway):
+    """A caller with a2a.read and a2a.invoke lists and reads the tasks their calls created, and no others."""
+    creator, stub_agent_id = task_gateway.creator, task_gateway.stub_agent_id
+    base = f"/v1/a2a/{stub_agent_id}/tasks"
+    listed = creator.get(base, params={"pageSize": 100})
+    assert listed.status_code == 200, listed.text
+    assert sorted(task["id"] for task in listed.json()["tasks"]) == ["creator-cancel", "creator-manager", "creator-task"]
+    assert creator.get(f"{base}/creator-task").status_code == 200
+    assert creator.get(f"{base}/ask-3").status_code == 404
+    assert len(task_gateway[0].get(base, params={"pageSize": 100}).json()["tasks"]) > 2
+
+
+def test_creator_continues_and_cancels_only_their_own_task(task_gateway):
+    """The creator sends a follow-up and cancels their own task. A task another caller created returns 404 and never reaches the agent."""
+    admin, creator, stub_agent_id = task_gateway[0], task_gateway.creator, task_gateway.stub_agent_id
+    sent = len(_StubAgent.received)
+    assert creator.post(_messages_url(stub_agent_id, "ask-3"), json={"text": "hijack"}).status_code == 404
+    assert creator.post(f"/v1/a2a/{stub_agent_id}/tasks/ask-3/cancel").status_code == 404
+    assert len(_StubAgent.received) == sent
+
+    followed = creator.post(_messages_url(stub_agent_id, "creator-task"), json={"text": "my answer"})
+    assert followed.status_code == 200, followed.text
+    assert len(_StubAgent.received) == sent + 1
+
+    canceled = creator.post(f"/v1/a2a/{stub_agent_id}/tasks/creator-cancel/cancel")
+    assert canceled.status_code == 200, canceled.text
+    assert canceled.json()["status"]["state"] == "canceled"
+    assert admin.get(f"/v1/a2a/{stub_agent_id}/tasks/ask-3").json()["status"]["state"] == "input-required"
+
+
+def test_follow_up_does_not_change_the_task_creator(task_gateway):
+    """A manager who continues the creator's task does not take over the task."""
+    admin, creator, stub_agent_id = task_gateway[0], task_gateway.creator, task_gateway.stub_agent_id
+    base = f"/v1/a2a/{stub_agent_id}/tasks"
+    sent = len(_StubAgent.received)
+    followed = admin.post(_messages_url(stub_agent_id, "creator-manager"), json={"text": "manager reply"})
+    assert followed.status_code == 200, followed.text
+    assert len(_StubAgent.received) == sent + 1
+    message = _StubAgent.received[sent]["params"]["message"]
+    assert message["taskId"] == "creator-manager"
+    assert message["parts"][0]["text"] == "manager reply"
+    assert creator.get(f"{base}/creator-manager").status_code == 200
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = 'creator-manager'").fetchone()[0] == "creator@example.com"
+
+
+def test_reader_cannot_read_or_list_the_creators_tasks(task_gateway):
+    """A second non-manager with a2a.read sees the public agent, gets an empty list, and gets 404 for a task another caller created."""
+    reader, stub_agent_id = task_gateway.reader, task_gateway.stub_agent_id
+    base = f"/v1/a2a/{stub_agent_id}/tasks"
+
+    listed = reader.get(base, params={"pageSize": 100})
+
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"tasks": [], "nextPageToken": ""}
+    assert reader.get(f"{base}/creator-task").status_code == 404
+    assert reader.get(f"{base}/ask-3").status_code == 404
+
+
+def test_a_call_records_its_caller_as_the_task_creator(task_gateway):
+    """A task that a caller's own call creates is readable by that caller, and a second non-manager gets exactly 404 for it."""
+    creator, reader, stub_agent_id = task_gateway.creator, task_gateway.reader, task_gateway.stub_agent_id
+    called = creator.post("/a2a/task-stub/invoke", json={"parameters": {"message": {"role": "user", "parts": [{"text": "hello"}]}}})
+    assert called.status_code == 200, called.text
+    task_id = called.json()["result"]["id"]
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        assert conn.execute("SELECT owner_email FROM a2a_tasks WHERE task_id = ?", (task_id,)).fetchone()[0] == "creator@example.com"
+    assert creator.get(f"/v1/a2a/{stub_agent_id}/tasks/{task_id}").status_code == 200
+    assert reader.get(f"/v1/a2a/{stub_agent_id}/tasks/{task_id}").status_code == 404

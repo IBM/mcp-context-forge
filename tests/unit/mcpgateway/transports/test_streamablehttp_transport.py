@@ -54,6 +54,7 @@ from starlette.types import Scope
 
 # First-Party
 from mcpgateway.db import A2AAgent, Base, Server, Tool
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 
 # ---------------------------------------------------------------------------
@@ -5806,6 +5807,40 @@ async def test_complete_forwards_request_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_server_id, expected",
+    [
+        pytest.param("default_server_id", None, id="global-mcp-sentinel"),
+        pytest.param(None, None, id="no-server"),
+        pytest.param("server-1", "server-1", id="named-server"),
+    ],
+)
+async def test_complete_passes_only_a_real_server_id_to_the_service(monkeypatch, request_server_id, expected):
+    """The unscoped /mcp endpoint sends the "default_server_id" sentinel. Completion treats it as no server, so it stays gateway-wide."""
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    # Third-Party
+    import mcp_types as mcp_types
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(
+        "mcpgateway.transports.streamablehttp_transport._get_request_context_or_default",
+        AsyncMock(return_value=(request_server_id, {}, {"email": "viewer@example.com", "teams": [], "is_admin": False, "is_authenticated": True})),
+    )
+    with patch("mcpgateway.transports.streamablehttp_transport.completion_service") as mock_cs:
+        mock_cs.handle_completion = AsyncMock(return_value={"completion": {"values": [], "total": 0, "hasMore": False}})
+        argument = MagicMock()
+        argument.model_dump.return_value = {"name": "arg", "value": ""}
+
+        await tr.complete(mcp_types.PromptReference(type="ref/prompt", name="test"), argument)
+
+    assert mock_cs.handle_completion.await_args.kwargs["server_id"] == expected
+
+
+@pytest.mark.asyncio
 async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(monkeypatch):
     """Completion should use public-only scope when non-admin context has teams=None."""
     monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
@@ -5840,6 +5875,7 @@ async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(mo
         assert result.completion.values == ["public"]
         assert mock_cs.handle_completion.await_args.kwargs["user_email"] == "viewer@example.com"
         assert mock_cs.handle_completion.await_args.kwargs["token_teams"] == []
+        assert mock_cs.handle_completion.await_args.kwargs["server_id"] == "server-1"
 
 
 @pytest.mark.asyncio
@@ -15438,7 +15474,14 @@ class TestCheckServerOauthEnforcement:
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeypatch):
+@pytest.mark.parametrize(
+    "forwarding,prefix,origin",
+    [
+        ([], "", "http://gateway.example:8080"),
+        ([(b"x-forwarded-proto", b"https"), (b"x-forwarded-host", b"gateway.example:8443")], "/edge", "https://gateway.example:8443"),
+    ],
+)
+async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeypatch, forwarding, prefix, origin):
     """Permissive mode rejects unauthenticated requests to servers with oauth_enabled=True."""
     monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcp_require_auth", False)
 
@@ -15450,24 +15493,26 @@ async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeyp
 
     monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", _make_fake_get_db(mock_db))
 
-    scope = _make_scope("/servers/abc123def/mcp")
+    scope = _make_scope("/servers/abc123def/mcp", headers=[(b"host", b"gateway.example:8080"), *forwarding])
+    scope.update(scheme="http", root_path=f"{prefix}/servers/abc123def/mcp", app_root_path=prefix)
     called = []
 
     async def send(msg):
         called.append(msg)
 
+    async def app(normalized_scope, receive, send):
+        assert await streamable_http_auth(normalized_scope, receive, send) is False
+
     token = tr._oauth_checked_var.set(False)
     try:
-        result = await streamable_http_auth(scope, None, send)
+        await ForwardedOriginMiddleware(app, "127.0.0.1")(scope, None, send)
     finally:
         tr._oauth_checked_var.reset(token)
-    assert result is False
     assert len(called) == 2  # response start + body
     assert called[0]["status"] == 401
     # Verify WWW-Authenticate includes resource_metadata URL per RFC 9728
     www_auth = dict(called[0].get("headers", [])).get(b"www-authenticate", b"").decode()
-    assert "resource_metadata=" in www_auth
-    assert "abc123def" in www_auth  # pragma: allowlist secret
+    assert f'resource_metadata="{origin}{prefix}/.well-known/oauth-protected-resource/servers/abc123def/mcp"' in www_auth
 
 
 @pytest.mark.asyncio
@@ -15969,10 +16014,10 @@ class TestBuildResourceMetadataUrl:
         assert url == "https://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
 
     def test_x_forwarded_proto(self):
-        """Respects x-forwarded-proto header over scope scheme."""
+        """Use the normalized scope scheme."""
         scope = _make_scope("/servers/s1/mcp", headers=[(b"host", b"example.com"), (b"x-forwarded-proto", b"http")])
         url = tr._build_resource_metadata_url(scope, "s1")
-        assert url == "http://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
+        assert url == "https://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
 
     def test_server_tuple_fallback(self):
         """Falls back to scope["server"] tuple when no host header."""
@@ -16299,8 +16344,8 @@ async def test_complete_oauth_enforcement_rejects_unauthenticated(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_build_resource_metadata_url_invalid_proto_fallback():
-    """Invalid forwarded proto should fall back to https (line 476)."""
+def test_build_resource_metadata_url_missing_scheme_fallback():
+    """A missing scheme falls back to HTTPS."""
     scope = {
         "type": "http",
         "headers": [

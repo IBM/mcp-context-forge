@@ -7,7 +7,8 @@ Black-box checks for a gateway started with ``MCPGATEWAY_A2A_ENABLED=false``.
 
 The gateway runs as a subprocess with a private SQLite DB. Every A2A route
 answers authenticated callers with the typed ``a2a_disabled`` 404 and
-unauthenticated callers with 401. ``/auth/email/me`` reports ``features.a2a``.
+unauthenticated callers with 401. ``/auth/email/me`` reports ``features.a2a``
+and ``features.query_param_auth``.
 """
 
 # Standard
@@ -56,7 +57,18 @@ def _free_port():
 @pytest.fixture(scope="module")
 def disabled_gateway(tmp_path_factory):
     """Start a gateway with A2A disabled; yield (admin client, anonymous client, user client, token client factory)."""
-    tmp_path = tmp_path_factory.mktemp("a2a-disabled-gateway")
+    yield from _gateway(tmp_path_factory, "a2a-disabled-gateway")
+
+
+@pytest.fixture(scope="module")
+def queryparam_auth_gateway(tmp_path_factory):
+    """Start a gateway with A2A disabled and ``INSECURE_ALLOW_QUERYPARAM_AUTH=true``; yields the same clients."""
+    yield from _gateway(tmp_path_factory, "queryparam-auth-gateway", {"INSECURE_ALLOW_QUERYPARAM_AUTH": "true"})
+
+
+def _gateway(tmp_path_factory, name, extra_env=None):
+    """Start a gateway subprocess with A2A disabled; yield (admin client, anonymous client, user client, token client factory)."""
+    tmp_path = tmp_path_factory.mktemp(name)
     port = _free_port()
     signing_key = secrets.token_urlsafe(48)
     env = {
@@ -75,6 +87,7 @@ def disabled_gateway(tmp_path_factory):
         "MCPGATEWAY_ADMIN_API_ENABLED": "true",
         "MCPGATEWAY_UI_ENABLED": "false",
         "MCPGATEWAY_A2A_ENABLED": "false",
+        **(extra_env or {}),
         "PLUGINS_ENABLED": "false",
         "OBSERVABILITY_ENABLED": "false",
         "LOG_LEVEL": "ERROR",
@@ -174,7 +187,16 @@ def test_me_reports_a2a_flag_for_non_admin(disabled_gateway):
     _admin, _anonymous, user, _client_for = disabled_gateway
     response = user.get("/auth/email/me")
     assert response.status_code == 200, response.text
-    assert response.json()["features"] == {"a2a": False}
+    assert response.json()["features"] == {"a2a": False, "query_param_auth": False}
+
+
+def test_me_reports_query_param_auth_enabled(queryparam_auth_gateway):
+    """With INSECURE_ALLOW_QUERYPARAM_AUTH=true, /auth/email/me reports features.query_param_auth == true."""
+    admin, _anonymous, user, _client_for = queryparam_auth_gateway
+    for client in (admin, user):
+        response = client.get("/auth/email/me")
+        assert response.status_code == 200, response.text
+        assert response.json()["features"] == {"a2a": False, "query_param_auth": True}
 
 
 ADMIN_A2A_ROUTES = [route for route in A2A_ROUTES if route[1].startswith("/admin/")]
@@ -209,4 +231,4 @@ def test_me_reports_a2a_flag_for_scoped_and_sso_tokens(disabled_gateway, jwt_kwa
     _admin, _anonymous, _user, client_for = disabled_gateway
     response = client_for(**jwt_kwargs).get("/auth/email/me")
     assert response.status_code == 200, response.text
-    assert response.json()["features"] == {"a2a": False}
+    assert response.json()["features"] == {"a2a": False, "query_param_auth": False}

@@ -9164,7 +9164,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.settings", mock_settings)
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl:
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
             mock_ssl.return_value = MagicMock()
             await gateway_service._check_single_gateway_health(gw)
 
@@ -9215,7 +9215,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
         with (
-            patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl,
             patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("no enc")),
         ):
             mock_ssl.return_value = MagicMock()
@@ -12725,6 +12725,211 @@ class TestGatewayHandshakeLegacyDiscoverSkip:
         mock_resilient.assert_called_once()
 
 
+# ---------------------------------------------------------------------------
+# mTLS against peers trusted by the system CA bundle
+#
+# Regression coverage: these outbound clients used to build an SSL context only
+# when a custom CA certificate was configured, so a gateway that required mTLS
+# but presented a publicly trusted server certificate never had its configured
+# client_cert/client_key loaded into the httpx client.
+# ---------------------------------------------------------------------------
+
+
+class TestMtlsWithoutCustomCa:
+    @pytest.mark.asyncio
+    async def test_health_check_records_invalid_tls_material(self, gateway_service):
+        """Count a TLS setup failure before opening a connection."""
+        gateway = _make_gateway(id="mtls-health", reachable=True, url="https://example.com/mcp", client_cert="client-pem", client_key=None)
+        with (
+            patch.object(gateway_service, "_handle_gateway_failure", new_callable=AsyncMock) as failure,
+            patch("mcpgateway.services.gateway_service.build_client_ssl_context", side_effect=ValueError("private diagnostic")),
+            patch("mcpgateway.services.gateway_service.get_isolated_http_client") as client,
+        ):
+            await gateway_service._check_single_gateway_health(gateway)
+        failure.assert_awaited_once()
+        assert str(failure.await_args.kwargs["error"]) == "The gateway TLS configuration could not be loaded"
+        client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_health_check_sends_client_cert_without_custom_ca(self, gateway_service, monkeypatch):
+        """Health check presents the client identity even with no custom CA configured."""
+        encryption = get_encryption_service(settings.auth_encryption_secret)
+        gw = _make_gateway(
+            id="gw-mtls-no-ca",
+            name="mtls-no-ca-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,  # peer chains to the system trust store
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert="/path/to/cert.pem",
+            client_key=encryption.encrypt_secret("my-client-key"),
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(
+                enable_ed25519_signing=False,
+                health_check_timeout=5,
+                auto_refresh_servers=False,
+                httpx_admin_read_timeout=5,
+                mcp_session_pool_enabled=False,
+                auth_encryption_secret=settings.auth_encryption_secret,
+            ),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None  # no custom CA: system trust store retained
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "my-client-key"  # decrypted
+        # The context actually reaches the HTTP client.
+        assert captured["verify"] is sentinel_ctx
+
+    @pytest.mark.asyncio
+    async def test_health_check_without_any_tls_material_uses_default_verify(self, gateway_service, monkeypatch):
+        """With neither a CA nor client certs, no SSL context is built (unchanged behaviour)."""
+        gw = _make_gateway(
+            id="gw-plain-tls",
+            name="plain-tls-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert=None,
+            client_key=None,
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(enable_ed25519_signing=False, health_check_timeout=5, auto_refresh_servers=False, httpx_admin_read_timeout=5, mcp_session_pool_enabled=False),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_not_called()
+        assert captured["verify"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+    async def test_connect_helpers_send_client_cert_without_custom_ca(self, monkeypatch, transport):
+        """connect_to_*_server build an mTLS context when only client cert/key are set."""
+        service = GatewayService()
+        captured: dict = {}
+
+        class DummyClient:
+            server_capabilities = SimpleNamespace(model_dump=lambda **_kw: {})
+            instructions = None
+
+            async def list_tools(self):
+                return SimpleNamespace(tools=[])
+
+            async def list_resources(self):
+                return SimpleNamespace(resources=[])
+
+            async def list_resource_templates(self):
+                return SimpleNamespace(resource_templates=[])
+
+            async def list_prompts(self):
+                return SimpleNamespace(prompts=[])
+
+        class DummyProxyClient:
+            def __init__(self, **kwargs):
+                # Invoking the factory is what exercises the SSL branch under test.
+                kwargs["httpx_client_factory"]()
+
+            async def __aenter__(self):
+                return DummyClient()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        unpinned_target = SimpleNamespace(client_kwargs=lambda **kw: kw)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.resolve_pinned_target", AsyncMock(return_value=unpinned_target))
+        monkeypatch.setattr("mcpgateway.services.gateway_service.httpx2.AsyncClient", lambda **kw: captured.update(kw) or SimpleNamespace())
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_default_verify", lambda: True)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_httpx2_timeout", lambda: None)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.mcp_proxy_client", DummyProxyClient)
+
+        connect = service.connect_to_streamablehttp_server if transport == "streamablehttp" else service.connect_to_sse_server
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await connect(
+                "https://example.com/mcp",
+                ca_certificate=None,  # peer chains to the system trust store
+                client_cert="/path/to/cert.pem",
+                client_key="/path/to/key.pem",
+            )
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "/path/to/key.pem"
+        assert captured["verify"] is sentinel_ctx
+
+
 class TestGatewayClientCredentialPathPolicy:
     """Protect host-resident client credentials from gateway configuration requests."""
 
@@ -12748,7 +12953,7 @@ class TestGatewayClientCredentialPathPolicy:
         with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
             with pytest.raises(PermissionError, match="Filesystem client certificate"):
                 await gateway_service.register_gateway(test_db, gateway, owner_email="developer@example.com", token_teams=["team-a"])
-        permission.assert_awaited_once_with("developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
         gateway_service._prepare_gateway_registration.assert_not_awaited()
         gateway_service._initialize_gateway.assert_not_awaited()
 
@@ -12789,7 +12994,7 @@ class TestGatewayClientCredentialPathPolicy:
             with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
                 with pytest.raises(PermissionError, match="Filesystem client certificate"):
                     await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com", token_teams=scope, import_platform_admin=import_admin)
-        permission.assert_awaited_once_with("developer@example.com", token_teams=scope)
+        permission.assert_not_awaited()
         gateway_service._initialize_gateway.assert_not_awaited()
         assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
 
@@ -12833,11 +13038,11 @@ class TestGatewayClientCredentialPathPolicy:
             assert mock_gateway.description == "updated"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False)])
+    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False), (["team-a"], False)])
     async def test_import_admin_update_respects_scope(self, gateway_service, mock_gateway, test_db, monkeypatch, scope, allowed):
         """Keep import authority subordinate to the caller's token scope."""
         self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
-        permission = AsyncMock(return_value=allowed)
+        permission = AsyncMock(return_value=True)
         with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
             update = GatewayUpdate(client_key="/operator/replacement.key")
             if allowed:
@@ -12851,7 +13056,10 @@ class TestGatewayClientCredentialPathPolicy:
                 with pytest.raises(PermissionError):
                     await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, modified_via="import")
                 test_db.commit.assert_not_called()
-        permission.assert_any_await("admin@example.com", token_teams=scope)
+        if allowed:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_import_clears_stored_paths(self, gateway_service, mock_gateway, test_db, monkeypatch):
@@ -12887,7 +13095,7 @@ class TestGatewayClientCredentialPathPolicy:
             with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
                 with pytest.raises(PermissionError):
                     await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**{field: value}), user_email="developer@example.com", token_teams=["team-a"])
-        permission.assert_awaited_once_with("developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
         assert (mock_gateway.url, mock_gateway.client_cert, mock_gateway.client_key) == (original_url, stored_cert, stored_key)
         test_db.commit.assert_not_called()
         gateway_service._initialize_gateway.assert_not_awaited()

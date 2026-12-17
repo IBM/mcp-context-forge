@@ -24,12 +24,14 @@ from mcpgateway.services.a2a_protocol import (
     build_a2a_jsonrpc_request,
     is_jsonrpc_a2a_agent,
     is_v1_a2a_protocol,
+    jsonrpc_error_message,
     normalize_a2a_method,
     normalize_a2a_params,
     normalize_a2a_version_header,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
+    task_state_severity,
 )
 
 # ── is_v1_a2a_protocol ──────────────────────────────────────────────────────
@@ -1148,3 +1150,56 @@ async def test_prepare_pinned_a2a_invocation_wraps_validation_detail(monkeypatch
         await prepare_pinned_a2a_invocation(prepared)
 
     assert str(exc_info.value) == "Outbound A2A URL blocked by URL policy"
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"jsonrpc": "2.0", "error": {"message": "boom"}}, "A2A agent returned a JSON-RPC error: boom"),
+        ({"jsonrpc": "2.0", "error": "flat error"}, "A2A agent returned a JSON-RPC error: flat error"),
+        ({"jsonrpc": "2.0", "error": {"code": -1}}, "A2A agent returned a JSON-RPC error: code -1"),
+        ({"jsonrpc": "2.0", "error": {"foo": 1}}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "2.0", "error": [1]}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "2.0", "error": 42}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "1.0", "error": {"message": "x"}}, None),
+        ([{"jsonrpc": "2.0", "error": {"message": "x"}}], None),
+        ({"jsonrpc": "2.0", "error": {}}, None),
+        ({"jsonrpc": "2.0", "error": False}, None),
+        ({"jsonrpc": "2.0", "error": ""}, None),
+        ({"jsonrpc": "2.0", "error": 0}, None),
+        ({"jsonrpc": "2.0", "error": None}, None),
+        ({"jsonrpc": "2.0", "result": "ok"}, None),
+        ({"error": {"message": "boom"}}, None),
+        ({"error": False, "result": "ok"}, None),
+        ("not-an-object", None),
+    ],
+)
+def test_jsonrpc_error_message_shapes(response, expected):
+    """Only a valid JSON-RPC 2.0 error member produces a message."""
+    message = jsonrpc_error_message(response)
+    assert message == expected
+
+
+class TestTaskStateSeverity:
+    """The one map from A2A task state to app status severity."""
+
+    @pytest.mark.parametrize(
+        ("state", "severity"),
+        [
+            ("completed", "success"),
+            ("failed", "error"),
+            ("rejected", "error"),
+            ("input-required", "warning"),
+            ("auth-required", "warning"),
+            ("submitted", "info"),
+            ("working", "info"),
+            ("canceled", "info"),
+            ("TASK_STATE_INPUT_REQUIRED", "warning"),
+            ("cancelled", "info"),
+            ("unknown-state", "info"),
+            (None, "info"),
+        ],
+    )
+    def test_maps_state(self, state, severity):
+        """Each task state maps to its severity."""
+        assert task_state_severity(state) == severity

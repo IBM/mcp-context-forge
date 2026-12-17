@@ -18,6 +18,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import uuid
 
 # Third-Party
+import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -26,16 +27,30 @@ from sqlalchemy.orm import Session
 from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import Base
+from mcpgateway.db import A2ATask, Base
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
-from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService
+from mcpgateway.services.a2a_service import (
+    A2AAgentError,
+    A2AAgentNameConflictError,
+    A2AAgentNotFoundError,
+    A2AAgentService,
+    A2AAgentToolSyncError,
+    A2ARegistrationCleanupError,
+    A2ARegistrationToolConflictError,
+    A2ARegistrationToolError,
+    A2ATaskOwnerError,
+)
 from mcpgateway.services.encryption_service import get_encryption_service
+from mcpgateway.services.tool_service import ToolNameConflictError
 
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 
 # Local
 from tests.helpers.admin_mocks import install_admin_user
+
+
+pytestmark = pytest.mark.usefixtures("stub_a2a_tool_sync")
 
 
 @pytest.fixture(autouse=True)
@@ -212,15 +227,13 @@ class TestA2AAgentService:
             await service.register_agent(mock_db, sample_agent_create)
 
         # Verify
-        # add: 1 for agent, 1 for tool
-        assert mock_db.add.call_count == 2
-        assert mock_db.commit.call_count == 2
-        created_agent, created_tool = [entry.args[0] for entry in mock_db.add.call_args_list]
-        assert created_agent.tool is created_tool
+        # The stubbed tool creation adds and commits nothing, so only the agent is written here.
+        assert mock_db.add.call_count == 1
+        assert mock_db.commit.call_count == 1
         assert service.convert_agent_to_read.called
 
-    async def test_register_agent_retains_committed_agent_after_tool_failure(self, service, monkeypatch):
-        """Roll back an unfinished tool write and retain the committed agent."""
+    async def test_register_agent_removes_agent_and_unfinished_tool_after_tool_failure(self, service, monkeypatch):
+        """Roll back an unfinished tool write, remove the committed agent, and fail the registration."""
         async def failed_tool_creation(db, **_kwargs):
             tool = DbTool(original_name="pending-tool", url="https://agent.example.com", integration_type="A2A", request_type="POST", input_schema={})
             db.add(tool)
@@ -228,15 +241,17 @@ class TestA2AAgentService:
             raise RuntimeError("Tool step failed")
 
         monkeypatch.setattr("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", failed_tool_creation)
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", MagicMock)
         agent = A2AAgentCreate(name="Agent", endpoint_url="https://agent.example.com")
         engine = create_engine("sqlite://")
         Base.metadata.create_all(engine)
         try:
             with Session(engine) as db:
-                created = await service.register_agent(db, agent, created_by="owner@example.com")
-                assert created.tool_id is None
+                with pytest.raises(A2ARegistrationToolError, match="could not create its tool") as raised:
+                    await service.register_agent(db, agent, created_by="owner@example.com")
+                assert not isinstance(raised.value, A2ARegistrationCleanupError)
             with Session(engine) as db:
-                assert db.scalar(select(DbA2AAgent.id)) == created.id
+                assert db.scalar(select(DbA2AAgent.id)) is None
                 assert db.scalar(select(DbTool.id)) is None
         finally:
             engine.dispose()
@@ -556,6 +571,66 @@ class TestA2AAgentService:
         assert sample_db_agent.oauth_config["client_secret"] == existing_secret
         mock_db.commit.assert_not_called()
 
+    async def _update_oauth_agent(self, service, mock_db, agent, update_data):
+        """Run update_agent on ``agent`` with the row lookup and commit stubbed."""
+        agent.version = 1
+        with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent):
+            mock_db.commit = MagicMock()
+            mock_db.refresh = MagicMock()
+            with patch.object(service, "convert_agent_to_read", return_value=MagicMock()):
+                await service.update_agent(mock_db, agent.id, update_data)
+
+    @pytest.mark.parametrize(
+        "update_kwargs,stored_auth_type,missing",
+        [
+            ({"oauth_config": {"grant_type": "client_credentials", "client_id": "cid"}}, "oauth", "client_secret"),
+            ({"oauth_config": {"grant_type": "client_credentials", "client_secret": "s"}}, "oauth", "client_id"),  # pragma: allowlist secret
+            ({"auth_type": "oauth"}, "bearer", "client_id"),
+            ({"auth_type": "oauth", "oauth_config": {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token"}}, "bearer", "client_id"),
+        ],
+        ids=["drops-secret", "drops-client-id", "switch-without-config", "switch-with-partial-config"],
+    )
+    async def test_update_agent_refuses_oauth_state_without_credentials(self, service, mock_db, sample_db_agent, update_kwargs, stored_auth_type, missing):
+        """An update cannot leave an OAuth agent without the credentials its token method needs."""
+        sample_db_agent.auth_type = stored_auth_type
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials", "client_id": "cid", "client_secret": "enc"} if stored_auth_type == "oauth" else None  # pragma: allowlist secret
+
+        with pytest.raises(A2AAgentError, match=f"oauth_config.{missing} is required"):
+            await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(**update_kwargs))
+
+        mock_db.commit.assert_not_called()
+
+    async def test_update_agent_keeps_stored_secret_when_oauth_config_is_resent_masked(self, service, mock_db, sample_db_agent):
+        """A masked secret keeps the stored one, so the merged config still has both credentials."""
+        encryption = get_encryption_service(settings.auth_encryption_secret)
+        existing_secret = await encryption.encrypt_secret_async("existing-secret")
+        sample_db_agent.auth_type = "oauth"
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials", "client_id": "cid", "client_secret": existing_secret}
+
+        update_data = A2AAgentUpdate(oauth_config={"grant_type": "client_credentials", "client_id": "cid", "client_secret": settings.masked_auth_value})
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, update_data)
+
+        assert sample_db_agent.oauth_config["client_secret"] == existing_secret
+
+    async def test_update_agent_unrelated_edit_does_not_check_oauth_credentials(self, service, mock_db, sample_db_agent):
+        """An update that touches neither auth_type nor oauth_config leaves a legacy credential-less agent editable."""
+        sample_db_agent.auth_type = "oauth"
+        sample_db_agent.oauth_config = {"grant_type": "client_credentials"}
+
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(description="new text"))
+
+        assert sample_db_agent.description == "new text"
+
+    async def test_update_agent_oauth_method_none_needs_no_credentials(self, service, mock_db, sample_db_agent):
+        """The none token method switches to OAuth without a client_id or client_secret."""
+        sample_db_agent.auth_type = "bearer"
+        sample_db_agent.oauth_config = None
+        config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "token_endpoint_auth_method": "none"}
+
+        await self._update_oauth_agent(service, mock_db, sample_db_agent, A2AAgentUpdate(auth_type="oauth", oauth_config=config))
+
+        assert sample_db_agent.auth_type == "oauth"
+
     @pytest.mark.parametrize(
         "stored_discovery,new_discovery",
         [
@@ -863,6 +938,34 @@ class TestA2AAgentService:
         mock_db.commit.assert_called_once()
         assert service.convert_agent_to_read.called
 
+    async def test_set_agent_state_deactivate_clears_reachability(self, service, mock_db, sample_db_agent):
+        """A disabled agent reports no observation."""
+        sample_db_agent.reachable = True
+        sample_db_agent.last_seen = datetime.now(timezone.utc)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, False)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
+    async def test_set_agent_state_activate_does_not_invent_observation(self, service, mock_db, sample_db_agent):
+        """Activation without an explicit reachable value leaves the status unobserved."""
+        sample_db_agent.reachable = None
+        sample_db_agent.last_seen = None
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, sample_db_agent.id, True)
+
+        assert sample_db_agent.reachable is None
+        assert sample_db_agent.last_seen is None
+
     async def test_delete_agent_success(self, service, mock_db, sample_db_agent):
         """Test successful agent deletion."""
         # Mock database query
@@ -994,6 +1097,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -1038,36 +1142,6 @@ class TestA2AAgentService:
         mock_metrics_buffer.record_a2a_agent_metric_with_duration.assert_called_once()
         # last_interaction updated via fresh_db_session
         mock_ts_db.commit.assert_called()
-
-    @pytest.mark.parametrize(
-        "response,expected",
-        [
-            ({"jsonrpc": "2.0", "error": {"message": "boom"}}, "A2A agent returned a JSON-RPC error: boom"),
-            ({"jsonrpc": "2.0", "error": "flat error"}, "A2A agent returned a JSON-RPC error: flat error"),
-            ({"jsonrpc": "2.0", "error": {"code": -1}}, "A2A agent returned a JSON-RPC error: code -1"),
-            ({"jsonrpc": "2.0", "error": {"foo": 1}}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": [1]}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "2.0", "error": 42}, "A2A agent returned a JSON-RPC error: unknown error"),
-            ({"jsonrpc": "1.0", "error": {"message": "x"}}, None),
-            ([{"jsonrpc": "2.0", "error": {"message": "x"}}], None),
-            ({"jsonrpc": "2.0", "error": {}}, None),
-            ({"jsonrpc": "2.0", "error": False}, None),
-            ({"jsonrpc": "2.0", "error": ""}, None),
-            ({"jsonrpc": "2.0", "error": 0}, None),
-            ({"jsonrpc": "2.0", "error": None}, None),
-            ({"jsonrpc": "2.0", "result": "ok"}, None),
-            ({"error": {"message": "boom"}}, None),
-            ({"error": False, "result": "ok"}, None),
-            ("not-an-object", None),
-        ],
-    )
-    def test_jsonrpc_error_message_shapes(self, response, expected):
-        """Only a valid JSON-RPC 2.0 error member produces a message."""
-        # First-Party
-        from mcpgateway.services.a2a_service import _jsonrpc_error_message
-
-        message = _jsonrpc_error_message(response)
-        assert message == expected
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -1126,6 +1200,123 @@ class TestA2AAgentService:
         metric_kwargs = mock_metrics_buffer.record_a2a_agent_metric_with_duration.call_args.kwargs
         assert metric_kwargs["success"] is False, "a JSON-RPC error response is a failed invocation"
         assert "agent rejected the task" in (metric_kwargs["error_message"] or ""), "the metric must carry the JSON-RPC error message"
+
+    @pytest.mark.asyncio
+    async def _invoke_with_task_reply(self, service, mock_db, sample_db_agent, reply, stored, parameters=None, *, manages=False, user_email="caller@test.com"):
+        """Invoke an agent whose reply is ``reply`` while the gateway finds ``stored`` as the task row.
+
+        Returns the outcome (a result or the raised error) and the metrics buffer mock.
+        """
+        mock_client = AsyncMock()
+        mock_client.post.return_value = MagicMock(status_code=200, text=json.dumps(reply), json=MagicMock(return_value=reply))
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent.id
+        mock_agent = MagicMock(
+            id=sample_db_agent.id,
+            enabled=True,
+            endpoint_url=sample_db_agent.endpoint_url,
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            protocol_version=sample_db_agent.protocol_version,
+            agent_type="generic",
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+        )
+        mock_agent.name = sample_db_agent.name
+        mock_ts_db = MagicMock()
+        mock_ts_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent
+        mock_db.query.return_value.filter.return_value.first.return_value = stored
+        with (
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as metrics_buffer,
+            patch("mcpgateway.services.a2a_service.fresh_db_session") as mock_fresh_db,
+            patch("mcpgateway.services.http_client_service.get_http_client", return_value=mock_client),
+            patch("mcpgateway.services.a2a_service.get_for_update", return_value=mock_agent),
+            patch.object(service, "check_agent_manage_access", AsyncMock(return_value=manages)) as manage_check,
+        ):
+            mock_fresh_db.return_value.__enter__.return_value = mock_ts_db
+            mock_fresh_db.return_value.__exit__.return_value = None
+            try:
+                outcome = await service.invoke_agent(mock_db, sample_db_agent.name, parameters if parameters is not None else {"query": "hi"}, user_email=user_email)
+            except A2AAgentError as error:
+                outcome = error
+        return outcome, metrics_buffer.return_value.record_a2a_agent_metric_with_duration, manage_check
+
+    @staticmethod
+    def _task_reply(state="working", task_id="task-1"):
+        return {"jsonrpc": "2.0", "id": "1", "result": {"id": task_id, "status": {"state": state, "message": {"parts": [{"text": "from the agent"}]}}}}
+
+    @staticmethod
+    def _stored(owner):
+        return SimpleNamespace(task_id="task-1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, owner_email=owner, completed_at=None)
+
+    async def test_invoke_agent_records_the_caller_as_the_task_owner(self, service, mock_db, sample_db_agent):
+        """The task row that a send call creates takes the caller as its owner."""
+        outcome, _, manage_check = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply(), None)
+
+        assert not isinstance(outcome, Exception)
+        created = mock_db.add.call_args.args[0]
+        assert (created.task_id, created.owner_email) == ("task-1", "caller@test.com")
+        manage_check.assert_not_awaited()
+
+    async def test_invoke_agent_lets_a_manager_update_another_callers_task(self, service, mock_db, sample_db_agent):
+        """A manager's call updates the row, and the row keeps its owner."""
+        stored = self._stored("creator@test.com")
+
+        outcome, _, manage_check = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply("completed"), stored, manages=True)
+
+        assert not isinstance(outcome, Exception)
+        assert (stored.state, stored.owner_email) == ("completed", "creator@test.com")
+        manage_check.assert_awaited_once()
+
+    async def test_invoke_agent_fails_when_the_reply_names_another_callers_task(self, service, mock_db, sample_db_agent):
+        """An agent that returns the ID of a task another caller created fails the call. The row stays unchanged, the session rolls back and the metric records a failure."""
+        stored = self._stored("creator@test.com")
+
+        outcome, metric, _ = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply("failed"), stored, user_email="other@test.com")
+
+        assert isinstance(outcome, A2ATaskOwnerError) and "another caller created" in str(outcome)
+        assert (stored.state, stored.latest_message, stored.payload) == ("working", None, None)
+        mock_db.rollback.assert_called_once()
+        kwargs = metric.call_args.kwargs
+        assert kwargs["success"] is False
+        assert "another caller created" in kwargs["error_message"]
+
+    @pytest.mark.parametrize("email", ["other@test.com", None], ids=["other-email", "no-email"])
+    async def test_invoke_agent_refuses_an_ownerless_task_unless_the_caller_manages_it(self, service, mock_db, sample_db_agent, email):
+        """A row stored before the owner column counts as owned by nobody, also for a caller with no email."""
+        stored = self._stored(None)
+
+        outcome, _, manage_check = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply("failed"), stored, user_email=email)
+
+        assert isinstance(outcome, A2ATaskOwnerError)
+        assert stored.state == "working"
+        manage_check.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "parameters",
+        [
+            {"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}},
+            {"jsonrpc": "2.0", "method": "GetTask", "params": {"id": "task-1"}},
+            {"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"taskId": "task-1", "parts": []}}},
+            {"message": {"parts": []}, "taskId": "task-1"},
+        ],
+        ids=["tasks-get", "GetTask", "send-with-task-id", "task-id-beside-message"],
+    )
+    async def test_a_request_that_does_not_create_a_task_cannot_claim_an_unstored_task_id(self, service, mock_db, sample_db_agent, parameters):
+        """The reply of a read or a continuation names a task. The gateway stores no row for an ID it never stored."""
+        outcome, _, _ = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply(), None, parameters=parameters)
+
+        assert not isinstance(outcome, Exception), "the caller still gets the agent reply"
+        mock_db.add.assert_not_called()
+
+    async def test_a_request_that_does_not_create_a_task_still_updates_a_task_the_caller_owns(self, service, mock_db, sample_db_agent):
+        """The owner's tasks/get refreshes the row of the owner's own task."""
+        stored = self._stored("caller@test.com")
+
+        outcome, _, _ = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply("completed"), stored, parameters={"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}})
+
+        assert not isinstance(outcome, Exception) and stored.state == "completed"
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -1411,6 +1602,7 @@ class TestA2AAgentService:
         mock_agent.id = sample_db_agent.id
         mock_agent.name = sample_db_agent.name
         mock_agent.enabled = True
+        mock_agent.last_seen = None
         mock_agent.endpoint_url = sample_db_agent.endpoint_url
         mock_agent.auth_type = None
         mock_agent.auth_value = None
@@ -1736,6 +1928,17 @@ class TestA2AAgentService:
         result = service.convert_agent_to_read(sample_db_agent)
         assert (result.drifted, result.unverified) == (True, True)
 
+    @pytest.mark.parametrize("tool_id", ["tool-123", None])
+    def test_convert_agent_to_read_includes_tool_id(self, service, sample_db_agent, tool_id):
+        """The A2A read schema exposes the associated tool ID, or None."""
+        sample_db_agent.tool_id = tool_id
+        sample_db_agent.auth_type = None
+        sample_db_agent.auth_value = None
+
+        result = service.convert_agent_to_read(sample_db_agent)
+
+        assert result.tool_id == tool_id
+
     def test_convert_agent_to_read_masks_bearer_auth_credentials(self, service, sample_db_agent):
         """convert_agent_to_read must never return a usable bearer token (issue #6704)."""
         sample_db_agent.auth_type = "bearer"
@@ -1896,7 +2099,7 @@ class TestA2AAgentService:
 
         with patch("mcpgateway.services.a2a_service.get_for_update", return_value=None):
             with patch("mcpgateway.services.tool_service.tool_service") as tool_service:
-                tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=None)
+                tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=MagicMock(id="tool-1"))
                 service.convert_agent_to_read = MagicMock(return_value=MagicMock())
                 await service.register_agent(mock_db, agent_data, visibility="team", team_id="team-1")
 
@@ -1919,7 +2122,7 @@ class TestA2AAgentService:
 
         with patch("mcpgateway.services.a2a_service.get_for_update") as mock_get:
             with patch("mcpgateway.services.tool_service.tool_service") as tool_service:
-                tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=None)
+                tool_service.create_tool_from_a2a_agent = AsyncMock(return_value=MagicMock(id="tool-1"))
                 service.convert_agent_to_read = MagicMock(return_value=MagicMock())
                 await service.register_agent(mock_db, agent_data, visibility="private")
 
@@ -2129,7 +2332,7 @@ class TestSetAgentStateEdgeCases:
 
     async def test_set_state_with_reachable(self, service, mock_db):
         """Setting reachable flag together with activation."""
-        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, tool_id=None)
+        agent = SimpleNamespace(id="a1", enabled=False, name="ag", reachable=False, last_seen=None, tool_id=None)
         mock_db.execute.return_value.scalar_one_or_none.return_value = agent
         mock_db.commit = MagicMock()
         mock_db.refresh = MagicMock()
@@ -2138,6 +2341,21 @@ class TestSetAgentStateEdgeCases:
         await service.set_agent_state(mock_db, "a1", activate=True, reachable=True)
         assert agent.enabled is True
         assert agent.reachable is True
+        assert agent.last_seen is not None
+
+    @pytest.mark.parametrize(("activate", "reachable", "expected_reachable", "has_last_seen"), [(True, False, False, True), (False, True, None, False)])
+    async def test_set_state_explicit_reachable_follows_activation(self, service, mock_db, activate, reachable, expected_reachable, has_last_seen):
+        """An explicit reachable value is recorded with last_seen on activation. Deactivation ignores it and clears both fields."""
+        agent = SimpleNamespace(id="a1", enabled=not activate, name="ag", reachable=True, last_seen=datetime(2026, 1, 1, tzinfo=timezone.utc), tool_id=None)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = agent
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
+
+        await service.set_agent_state(mock_db, "a1", activate=activate, reachable=reachable)
+
+        assert agent.reachable is expected_reachable
+        assert (agent.last_seen is not None) is has_last_seen
 
 
 class TestDeleteAgentEdgeCases:
@@ -2240,25 +2458,125 @@ class TestRegisterAgentEdgeCases:
         service.convert_agent_to_read.assert_called_once()
 
     async def test_register_tool_creation_fails(self, service, mock_db, agent_data, monkeypatch):
-        """Tool creation failure logs warning but agent registration succeeds."""
+        """A tool failure fails the registration, removes the agent, and writes the audit trail."""
         monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
         mock_db.add = MagicMock()
         mock_db.commit = MagicMock()
         mock_db.refresh = MagicMock()
+        stored_agent = MagicMock()
+        mock_db.get.return_value = stored_agent
 
-        # Cache invalidation succeeds
         dummy_cache = SimpleNamespace(invalidate_agents=AsyncMock())
         monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: dummy_cache)
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+        service.convert_agent_to_read = MagicMock(return_value=MagicMock())
 
-        # Tool creation raises
-        with patch("mcpgateway.services.tool_service.tool_service") as ts:
-            ts.create_tool_from_a2a_agent = AsyncMock(side_effect=Exception("tool fail"))
-            service.convert_agent_to_read = MagicMock(return_value=MagicMock())
-            await service.register_agent(mock_db, agent_data)
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=Exception("tool fail"))):
+            with pytest.raises(A2ARegistrationToolError, match="could not create its tool") as raised:
+                await service.register_agent(mock_db, agent_data, created_by="alice")
 
-        service.convert_agent_to_read.assert_called_once()
+        assert not isinstance(raised.value, A2ARegistrationCleanupError)
+        assert "tool fail" not in str(raised.value)
+        mock_db.delete.assert_called_once_with(stored_agent)
+        service.convert_agent_to_read.assert_not_called()
+        audit.log_action.assert_called_once()
+        kwargs = audit.log_action.call_args.kwargs
+        assert kwargs["success"] is False
+        assert kwargs["resource_type"] == "a2a_agent"
+        assert kwargs["user_id"] == "alice"
+        assert "tool fail" in kwargs["error_message"]
+        assert "db" not in kwargs
+
+    async def test_abort_registration_survives_cleanup_and_cache_failures(self, service, mock_db, monkeypatch):
+        """A failed removal or cache invalidation does not stop the audit entry."""
+        agent = SimpleNamespace(id="a1", name="ag", team_id="team-1", owner_email="owner@example.com")
+        mock_db.get.return_value = MagicMock()
+        mock_db.commit.side_effect = Exception("db down")
+        monkeypatch.setattr("mcpgateway.services.a2a_service.a2a_stats_cache", SimpleNamespace(invalidate=MagicMock(side_effect=Exception("cache down"))))
+        monkeypatch.setattr("mcpgateway.services.a2a_service._schedule_a2a_invalidation", MagicMock())
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+
+        removed = await service._abort_registration_without_tool(mock_db, agent, "a1", "ag", Exception("tool fail"), created_by=None, created_from_ip=None, created_user_agent=None)
+
+        assert removed is False
+        audit.log_action.assert_called_once()
+        assert "stays registered without a tool" in audit.log_action.call_args.kwargs["error_message"]
+        assert audit.log_action.call_args.kwargs["user_id"] == "system"
+        assert audit.log_action.call_args.kwargs["team_id"] == "team-1"
+
+    @pytest.mark.parametrize(
+        ("enabled", "visibility"),
+        [(False, "team"), (True, "team"), (False, "private"), (True, "public")],
+        ids=["inactive-team", "active-team", "inactive-private", "active-public"],
+    )
+    async def test_register_tool_failure_never_leaks_another_teams_tool(self, service, mock_db, agent_data, monkeypatch, enabled, visibility):
+        """A name conflict with a tool of another team returns one fixed message, and the audit entry keeps the detail."""
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
+        mock_db.add = MagicMock()
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        mock_db.get.return_value = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+        conflict = ToolNameConflictError("a2a_agent", enabled=enabled, tool_id="secret-tool-id", visibility=visibility)
+
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=conflict)):
+            with pytest.raises(A2ARegistrationToolConflictError) as raised:
+                await service.register_agent(mock_db, agent_data, created_by="alice")
+
+        assert not isinstance(raised.value, A2ARegistrationCleanupError)
+        assert str(raised.value) == f"Agent '{agent_data.name}' was not registered because its tool name conflicts with an existing tool. Change the agent name."
+        assert "Tool already exists with name" in audit.log_action.call_args.kwargs["error_message"]
+
+    async def test_register_other_tool_failure_is_not_a_name_conflict(self, service, mock_db, agent_data, monkeypatch):
+        """A tool failure that is not a name conflict does not tell the caller to rename the agent."""
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
+        mock_db.add = MagicMock()
+        mock_db.commit = MagicMock()
+        mock_db.refresh = MagicMock()
+        mock_db.get.return_value = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", MagicMock)
+
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=RuntimeError("db outage"))):
+            with pytest.raises(A2ARegistrationToolError) as raised:
+                await service.register_agent(mock_db, agent_data, created_by="alice")
+
+        assert not isinstance(raised.value, (A2ARegistrationToolConflictError, A2ARegistrationCleanupError))
+        assert "name" not in str(raised.value).lower().replace(agent_data.name.lower(), "")
+
+    async def test_register_reports_a_failed_cleanup_to_the_caller(self, service, mock_db, agent_data, monkeypatch):
+        """When the agent cannot be removed, the caller gets its ID and the way to repair it."""
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: None)
+        mock_db.add = MagicMock()
+        mock_db.refresh = MagicMock()
+        mock_db.commit = MagicMock(side_effect=[None, Exception("db down")])
+        mock_db.get.return_value = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.metrics_cache.metrics_cache", SimpleNamespace(invalidate=MagicMock()))
+        audit = MagicMock()
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_audit_trail_service", lambda: audit)
+        added = []
+        mock_db.add = MagicMock(side_effect=added.append)
+
+        with patch("mcpgateway.services.tool_service.tool_service.create_tool_from_a2a_agent", AsyncMock(side_effect=Exception("tool fail"))):
+            with pytest.raises(A2ARegistrationCleanupError, match="could not remove it") as raised:
+                await service.register_agent(mock_db, agent_data, created_by="alice")
+
+        assert f"(ID: {added[0].id})" in str(raised.value)
+        audit.log_action.assert_called_once()
+        assert audit.log_action.call_args.kwargs["success"] is False
+        assert "stays registered without a tool" in audit.log_action.call_args.kwargs["error_message"]
 
     async def test_register_query_param_disabled(self, service, mock_db, monkeypatch):
         """Query param auth disabled raises ValueError."""
@@ -2340,7 +2658,7 @@ class TestRegisterAgentEdgeCases:
                 auth_query_param_value=secret_val,
             )
             with patch("mcpgateway.services.tool_service.tool_service") as ts:
-                ts.create_tool_from_a2a_agent = AsyncMock(return_value=None)
+                ts.create_tool_from_a2a_agent = AsyncMock(return_value=MagicMock(id="tool-1"))
                 service.convert_agent_to_read = MagicMock(return_value=MagicMock())
                 await service.register_agent(mock_db, agent_data)
 
@@ -2380,7 +2698,7 @@ class TestRegisterAgentEdgeCases:
                 auth_query_param_value=123,
             )
             with patch("mcpgateway.services.tool_service.tool_service") as ts:
-                ts.create_tool_from_a2a_agent = AsyncMock(return_value=None)
+                ts.create_tool_from_a2a_agent = AsyncMock(return_value=MagicMock(id="tool-1"))
                 service.convert_agent_to_read = MagicMock(return_value=MagicMock())
                 await service.register_agent(mock_db, agent_data)
 
@@ -2417,7 +2735,7 @@ class TestRegisterAgentEdgeCases:
                 auth_query_param_value=None,
             )
             with patch("mcpgateway.services.tool_service.tool_service") as ts:
-                ts.create_tool_from_a2a_agent = AsyncMock(return_value=None)
+                ts.create_tool_from_a2a_agent = AsyncMock(return_value=MagicMock(id="tool-1"))
                 service.convert_agent_to_read = MagicMock(return_value=MagicMock())
                 await service.register_agent(mock_db, agent_data)
 
@@ -2798,8 +3116,10 @@ class TestUpdateAgentAdvanced:
         assert agent.modified_user_agent == "test/1.0"
 
     async def test_tool_sync_error_doesnt_fail(self, service, mock_db, monkeypatch):
-        """Tool sync failure logs warning but agent update succeeds."""
+        """A failure to sync the existing tool of an agent logs a warning, and the agent update succeeds."""
         agent = self._make_agent()
+        agent.tool_id = "tool-1"
+        mock_db.get.return_value = MagicMock()
         with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent):
             mock_db.commit = MagicMock()
             mock_db.refresh = MagicMock()
@@ -2815,6 +3135,22 @@ class TestUpdateAgentAdvanced:
                 result = await service.update_agent(mock_db, "a1", update)
 
         assert result is not None
+
+    async def test_tool_creation_failure_reaches_the_caller_of_an_agent_without_a_tool(self, service, mock_db, monkeypatch):
+        """An agent without a tool gets an error when the update cannot create the tool, with no tool detail in it."""
+        agent = self._make_agent()
+        agent.tool_id = None
+        with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent):
+            mock_db.commit = MagicMock()
+            mock_db.refresh = MagicMock()
+            monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
+            monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+
+            with patch("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(side_effect=ToolNameConflictError("a2a_ag", enabled=False, tool_id="secret-tool-id", visibility="team"))):
+                with pytest.raises(A2AAgentToolSyncError) as raised:
+                    await service.update_agent(mock_db, "a1", A2AAgentUpdate(description="updated"))
+
+        assert "secret-tool-id" not in str(raised.value)
 
     async def test_integrity_error(self, service, mock_db, monkeypatch):
         """IntegrityError from DB is re-raised."""
@@ -3136,6 +3472,104 @@ class TestInvokeAgentEdgeCases:
         result = await service.invoke_agent(mock_db, "ag", {})
         assert result["ok"] is True
         mock_ts_db.commit.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("response", "transport_error", "expected_reachable", "raises"),
+        [
+            (MagicMock(status_code=200, json=MagicMock(return_value={"ok": True})), None, True, None),
+            (MagicMock(status_code=200, json=MagicMock(return_value={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})), None, True, None),
+            (MagicMock(status_code=500, text="server error"), None, True, A2AAgentError),
+            (None, httpx.ConnectError("refused"), False, A2AAgentError),
+            (None, httpx.ReadTimeout("slow"), False, A2AAgentError),
+            (None, ValueError("Out of range float values are not JSON compliant"), None, A2AAgentError),
+            (None, httpx.LocalProtocolError("Illegal header value"), None, A2AAgentError),
+            (None, httpx.RemoteProtocolError("Server disconnected"), None, A2AAgentError),
+            (None, httpx.ReadError("connection reset"), None, A2AAgentError),
+        ],
+        ids=["success", "jsonrpc-error", "http-500", "connect-failure", "timeout", "local-serialization-error", "local-protocol-error", "remote-protocol-error", "read-error"],
+    )
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    async def test_invoke_records_reachability(self, mock_get_client, mock_fresh_db, mock_metrics_fn, response, transport_error, expected_reachable, raises, service, mock_db, monkeypatch):
+        """An answer of any kind marks the agent reachable. A transport failure marks it unreachable. A local failure records nothing."""
+        mock_client = AsyncMock()
+        if transport_error is not None:
+            mock_client.post.side_effect = transport_error
+        else:
+            mock_client.post.return_value = response
+        mock_get_client.return_value = mock_client
+
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=None,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        if raises:
+            with pytest.raises(raises):
+                await service.invoke_agent(mock_db, "ag", {})
+        else:
+            await service.invoke_agent(mock_db, "ag", {})
+
+        assert agent.reachable is expected_reachable
+        assert (agent.last_seen is not None) is (expected_reachable is not None)
+
+    @patch("mcpgateway.services.a2a_service.prepare_pinned_a2a_invocation")
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    async def test_invoke_policy_block_leaves_reachability_unchanged(self, mock_fresh_db, mock_metrics_fn, mock_prepare, service, mock_db, monkeypatch):
+        """A request the gateway blocks before sending says nothing about the agent."""
+        mock_prepare.side_effect = ValueError("blocked")
+        agent = SimpleNamespace(
+            id="a1",
+            name="ag",
+            enabled=True,
+            endpoint_url="https://x.com/",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+            agent_type="generic",
+            protocol_version="1.0",
+            reachable=True,
+            last_seen=None,
+            last_interaction=None,
+        )
+        mock_db.execute.return_value.scalar_one_or_none.return_value = "a1"
+        monkeypatch.setattr("mcpgateway.services.a2a_service.get_for_update", lambda *a, **kw: agent)
+        mock_db.commit = MagicMock()
+        mock_db.close = MagicMock()
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+        mock_fresh_db.return_value.__exit__.return_value = None
+        mock_metrics_fn.return_value = MagicMock()
+
+        with pytest.raises(A2AAgentError):
+            await service.invoke_agent(mock_db, "ag", {})
+
+        assert agent.reachable is True
+        assert agent.last_seen is None
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -4013,30 +4447,206 @@ class TestA2ATaskWireAndUpsert:
 
         assert result["status"]["message"]["parts"][0]["text"] == "boom"
 
-    def test_upsert_task_creates_and_marks_completed(self, service, mock_db):
-        mock_query = MagicMock()
-        mock_query.filter.return_value = mock_query
-        mock_query.first.return_value = None
-        mock_db.query.return_value = mock_query
-        mock_db.add = MagicMock()
-        mock_db.commit = MagicMock()
-        mock_db.refresh = MagicMock()
+    def test_task_to_wire_emits_times_and_severity(self, service):
+        """The wire task carries the state time, the creation and completion times, and the severity."""
+        created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        updated = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        done = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="completed", latest_message=None, last_error=None, payload=None, created_at=created, updated_at=updated, completed_at=done)
 
-        result = service.upsert_task(
-            mock_db,
-            "agent-1",
-            "task-1",
-            "completed",
-            context_id="ctx",
-            latest_message={"role": "agent"},
-            payload={"history": [1]},
-            last_error="ignored",
-        )
+        result = service._task_to_wire(task)
 
-        assert result["id"] == "task-1"
-        mock_db.add.assert_called_once()
-        mock_db.commit.assert_called_once()
-        mock_db.refresh.assert_called_once()
+        assert result["status"]["timestamp"] == updated.isoformat()
+        assert result["metadata"] == {"severity": "success", "createdAt": created.isoformat(), "completedAt": done.isoformat()}
+
+    def test_task_to_wire_marks_naive_times_as_utc(self, service):
+        """A naive database datetime is emitted as UTC."""
+        naive = datetime(2026, 1, 1, 12, 0, 0)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="working", latest_message=None, last_error=None, payload=None, created_at=naive, updated_at=naive, completed_at=None)
+
+        result = service._task_to_wire(task)
+
+        assert result["status"]["timestamp"] == "2026-01-01T12:00:00+00:00"
+        assert result["metadata"]["createdAt"] == "2026-01-01T12:00:00+00:00"
+
+    def test_task_to_wire_omits_completed_at_for_non_terminal_task(self, service):
+        """A task that is not terminal has no completion time."""
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        task = SimpleNamespace(task_id="t1", context_id=None, state="input-required", latest_message=None, last_error=None, payload=None, created_at=now, updated_at=now, completed_at=None)
+
+        result = service._task_to_wire(task, include_details=False)
+
+        assert "completedAt" not in result["metadata"]
+        assert result["metadata"]["severity"] == "warning"
+
+
+@pytest.fixture
+def real_task_db():
+    """A real in-memory SQLite session with one public agent, so the owner rules run against the real constraint."""
+    # Third-Party
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, expire_on_commit=False)()
+    db.add(DbA2AAgent(id="agent-1", name="agent", slug="agent", endpoint_url="https://agent.example.com", owner_email="agent-owner@test.com", visibility="public"))
+    db.commit()
+    yield db
+    db.close()
+    engine.dispose()
+
+
+class TestUpsertTaskOwner:
+    """upsert_task decides who may write a row from one read of that row (#7790)."""
+
+    @pytest.fixture
+    def service(self):
+        return A2AAgentService()
+
+    @staticmethod
+    def _row(db, owner, state="working", task_id="task-1"):
+        row = A2ATask(a2a_agent_id="agent-1", task_id=task_id, state=state, owner_email=owner)
+        db.add(row)
+        db.commit()
+        return row
+
+    @pytest.mark.asyncio
+    async def test_creates_the_row_with_the_caller_as_owner_and_marks_a_terminal_task_completed(self, service, real_task_db):
+        manage = AsyncMock(return_value=False)
+        with patch.object(service, "check_agent_manage_access", manage):
+            wire = await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx", latest_message={"role": "agent"}, payload={"history": [1]}, owner_email="creator@test.com")
+
+        row = real_task_db.query(A2ATask).one()
+        assert (row.owner_email, row.state, row.context_id, row.completed_at is not None) == ("creator@test.com", "completed", "ctx", True)
+        assert wire["id"] == "task-1"
+        manage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_owner_updates_their_own_row_without_the_manage_check(self, service, real_task_db):
+        row = self._row(real_task_db, "creator@test.com")
+        manage = AsyncMock(return_value=False)
+
+        with patch.object(service, "check_agent_manage_access", manage):
+            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="creator@test.com")
+
+        assert row.state == "completed"
+        manage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored_owner", "caller"),
+        [("creator@test.com", "other@test.com"), ("creator@test.com", None), (None, "other@test.com"), (None, None)],
+        ids=["other-caller", "caller-without-email", "ownerless-row", "ownerless-row-and-no-email"],
+    )
+    async def test_refuses_a_caller_who_is_not_the_owner_and_does_not_manage(self, service, real_task_db, stored_owner, caller):
+        """None and None never count as a match: a missing owner on either side needs the manage check."""
+        row = self._row(real_task_db, stored_owner)
+
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=False)) as manage:
+            with pytest.raises(A2ATaskOwnerError, match="another caller created"):
+                await service.upsert_task(real_task_db, "agent-1", "task-1", "failed", latest_message={"x": 1}, payload={"history": []}, owner_email=caller)
+
+        manage.assert_awaited_once()
+        real_task_db.refresh(row)
+        assert (row.state, row.latest_message, row.payload, row.owner_email) == ("working", None, None, stored_owner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_owner", ["creator@test.com", None], ids=["owned-row", "ownerless-row"])
+    async def test_a_manager_updates_the_row_and_the_owner_stays(self, service, real_task_db, stored_owner):
+        row = self._row(real_task_db, stored_owner)
+
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=True)) as manage:
+            await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="manager@test.com", token_teams=["team-1"])
+
+        manage.assert_awaited_once_with(real_task_db, "agent-1", "manager@test.com", ["team-1"])
+        assert (row.state, row.owner_email) == ("completed", stored_owner)
+
+    @pytest.mark.asyncio
+    async def test_does_not_create_a_row_when_the_request_cannot_create_one(self, service, real_task_db):
+        result = await service.upsert_task(real_task_db, "agent-1", "never-stored", "working", owner_email="caller@test.com", create=False)
+
+        assert result is None
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_second_insert_for_the_same_new_task_is_rejected_and_the_first_owner_stays(self, service, real_task_db):
+        """Two callers whose first replies name the same new task can both find no row. The unique constraint rejects the second insert."""
+        # Third-Party
+        from sqlalchemy.exc import IntegrityError
+
+        row = self._row(real_task_db, "first@test.com")
+        with patch.object(real_task_db, "query") as stale_query:
+            stale_query.return_value.filter.return_value.first.return_value = None
+            with pytest.raises(IntegrityError):
+                await service.upsert_task(real_task_db, "agent-1", "task-1", "working", owner_email="second@test.com")
+        real_task_db.rollback()
+
+        real_task_db.refresh(row)
+        assert (row.owner_email, real_task_db.query(A2ATask).count()) == ("first@test.com", 1)
+
+
+class TestTaskOwnerFilters:
+    """The owner filter limits what a caller who only created tasks reads, cancels, continues and lists (#7790)."""
+
+    @pytest.fixture
+    def service(self):
+        service = A2AAgentService()
+        service._check_agent_access = AsyncMock(return_value=True)
+        return service
+
+    @staticmethod
+    def _seed(db):
+        stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for task_id, owner in [("mine-1", "creator@test.com"), ("mine-2", "creator@test.com"), ("mine-3", "creator@test.com"), ("theirs", "other@test.com"), ("legacy", None)]:
+            db.add(A2ATask(id=f"row-{task_id}", a2a_agent_id="agent-1", task_id=task_id, state="input-required", owner_email=owner, updated_at=stamp))
+        db.commit()
+
+    @pytest.mark.asyncio
+    async def test_get_task_returns_it_to_the_creator_and_a_manager_only(self, service, real_task_db):
+        self._seed(real_task_db)
+
+        assert (await service.get_task(real_task_db, "mine-1", agent_id="agent-1", owner_email="creator@test.com"))["id"] == "mine-1"
+        assert await service.get_task(real_task_db, "theirs", agent_id="agent-1", owner_email="creator@test.com") is None
+        assert await service.get_task(real_task_db, "legacy", agent_id="agent-1", owner_email="creator@test.com") is None
+        assert (await service.get_task(real_task_db, "theirs", agent_id="agent-1", owner_email=None))["id"] == "theirs", "no owner filter is the manager view"
+
+    @pytest.mark.asyncio
+    async def test_cancel_task_leaves_a_task_the_caller_did_not_create_untouched(self, service, real_task_db):
+        self._seed(real_task_db)
+
+        assert await service.cancel_task(real_task_db, "theirs", agent_id="agent-1", owner_email="creator@test.com") is None
+        assert real_task_db.query(A2ATask).filter_by(task_id="theirs").one().state == "input-required"
+        assert (await service.cancel_task(real_task_db, "mine-1", agent_id="agent-1", owner_email="creator@test.com"))["status"]["state"] == "canceled"
+
+    @pytest.mark.asyncio
+    async def test_continue_task_hides_a_task_another_caller_created_and_never_calls_the_agent(self, service, real_task_db):
+        self._seed(real_task_db)
+        service.invoke_agent = AsyncMock(return_value={"result": {"id": "mine-1", "status": {"state": "completed"}}})
+        service._record_task_event = MagicMock()
+
+        for task_id in ("theirs", "legacy"):
+            with pytest.raises(A2AAgentNotFoundError):
+                await service.continue_task(real_task_db, "agent-1", task_id, {"parts": [{"text": "x"}]}, user_email="creator@test.com", owner_email="creator@test.com")
+        service.invoke_agent.assert_not_awaited()
+
+        await service.continue_task(real_task_db, "agent-1", "mine-1", {"parts": [{"text": "x"}]}, user_email="creator@test.com", owner_email="creator@test.com")
+        service.invoke_agent.assert_awaited_once()
+
+    def test_list_returns_only_the_callers_tasks_across_pages_with_a_state_filter(self, service, real_task_db):
+        self._seed(real_task_db)
+        seen, after = [], None
+        for _ in range(4):
+            rows = service.list_tasks_page(real_task_db, "agent-1", state="input-required", limit=2, after=after, owner_email="creator@test.com")
+            seen += [wire["id"] for wire, _, _ in rows]
+            if len(rows) < 2:
+                break
+            after = (rows[-1][1], rows[-1][2])
+
+        assert sorted(seen) == ["mine-1", "mine-2", "mine-3"] and len(seen) == 3
+        assert service.list_tasks_page(real_task_db, "agent-1", state="completed", owner_email="creator@test.com") == []
+        assert len(service.list_tasks_page(real_task_db, "agent-1")) == 5, "no owner filter lists every task, legacy rows included"
 
 
 class TestConvertAgentToRead:
@@ -5953,6 +6563,52 @@ class TestGetTask:
         assert result is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_task", "cancel_task"])
+    async def test_owner_filter_hides_a_task_another_caller_created(self, service, mock_db, method):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await getattr(service, method)(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com")
+
+        assert result is None
+        mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_returns_the_creators_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        result = await service.get_task(mock_db, "t1", user_email="creator@test.com", token_teams=[], owner_email="creator@test.com")
+
+        assert result["id"] == "t1"
+
+    @pytest.mark.asyncio
+    async def test_owner_filter_hides_a_task_without_an_owner(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = None
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert await service.get_task(mock_db, "t1", user_email="other@test.com", token_teams=[], owner_email="other@test.com") is None
+
+    @pytest.mark.asyncio
+    async def test_no_owner_filter_reads_any_task(self, service, mock_db):
+        task = self._wire_task()
+        task.owner_email = "creator@test.com"
+        agent = MagicMock()
+        agent.visibility = "public"
+        self._setup_task_query(mock_db, task, agent)
+
+        assert (await service.get_task(mock_db, "t1", user_email="manager@test.com", token_teams=[]))["id"] == "t1"
+
+    @pytest.mark.asyncio
     async def test_task_visible_to_admin_for_team(self, service, mock_db):
         """Admin bypass sees tasks on team agents (only private is denied)."""
         task = self._wire_task()
@@ -6077,7 +6733,7 @@ class TestListTasks:
         with patch.object(service, "_visible_agent_ids", return_value=["agent-1"]):
             result = service.list_tasks(mock_db, user_email="user@test.com", token_teams=["team-a"])
 
-        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}}]
+        assert result == [{"id": "t1", "contextId": None, "status": {"state": "completed"}, "metadata": {"severity": "success"}}]
 
     def test_state_filter_applied(self, service, mock_db):
         """State parameter adds a filter clause."""

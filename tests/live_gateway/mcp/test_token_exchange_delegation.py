@@ -121,7 +121,7 @@ def _upstream(store: _Store) -> Any:
         if method in _LIST_METHODS or not body:
             allowed = token == _SERVICE_TOKEN or delegated
         else:
-            store.record(method=method, act=claims.get("act"), sub=claims.get("sub"))
+            store.record(method=method, act=claims.get("act"), sub=claims.get("sub"), ordinary_cookie_only=headers.get("cookie") == "theme=light")
             allowed = delegated
         if not allowed:
             await JSONResponse({"error": "token not allowed for this method"}, status_code=401)(scope, receive, send)
@@ -161,6 +161,10 @@ def delegation_stack(tmp_path: Path) -> Iterator[dict[str, Any]]:
             "PYTHONPATH": os.pathsep.join([str(_REPO_ROOT), *[str(Path(p).resolve()) for p in os.getenv("PYTHONPATH", "").split(os.pathsep) if p]]),
             "DATABASE_URL": f"sqlite:///{tmp_path / 'gateway.db'}",
             "CACHE_TYPE": "memory",
+            "ENABLE_HEADER_PASSTHROUGH": "true",
+            "ENABLE_SENSITIVE_HEADER_PASSTHROUGH": "true",
+            "PASSTHROUGH_HEADERS_SOURCE": "env",
+            "DEFAULT_PASSTHROUGH_HEADERS": '["Cookie"]',
             "REDIS_URL": "",
             "JWT_SECRET_KEY": signing_key,
             "JWT_ISSUER": issuer,
@@ -277,7 +281,7 @@ def test_delegation_tool_call_carries_act_claim(delegation_stack: dict[str, Any]
     assert tools, delegation_stack["log_path"].read_text()[-3000:]
     call = api.post(
         "/rpc",
-        headers={"Authorization": f"Bearer {session_jwt}"},
+        headers={"Authorization": f"Bearer {session_jwt}", "Cookie": "theme=light; jwt_token=fixture; access_token=fixture; sso_session_id=fixture; sso_id_token_hint=fixture"},
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tools[0]["name"], "arguments": {}}},
     )
     assert call.status_code == 200, call.text[:1000]
@@ -288,7 +292,9 @@ def test_delegation_tool_call_carries_act_claim(delegation_stack: dict[str, Any]
     assert exchanges and all(row["actor_token"] == _ACTOR_TOKEN for row in exchanges), exchanges
     assert all(row["actor_token_type"] == "urn:ietf:params:oauth:token-type:access_token" for row in exchanges)
     assert any(row["subject_token"] == session_jwt for row in exchanges)
-    assert [row for row in upstream_store.snapshot() if row["method"] == "tools/call"] == [{"method": "tools/call", "act": {"sub": _CLIENT_ID}, "sub": jwt.decode(session_jwt, options={"verify_signature": False})["sub"]}]
+    assert [row for row in upstream_store.snapshot() if row["method"] == "tools/call"] == [
+        {"method": "tools/call", "act": {"sub": _CLIENT_ID}, "sub": jwt.decode(session_jwt, options={"verify_signature": False})["sub"], "ordinary_cookie_only": True}
+    ]
 
     # A second call reuses the cached exchanged token: no new actor or exchange request.
     before = len(as_store.snapshot())

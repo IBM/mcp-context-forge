@@ -67,7 +67,7 @@ from sqlalchemy.pool import NullPool, QueuePool
 from sqlalchemy.types import TypeDecorator
 
 # First-Party
-from mcpgateway.common.validators import SecurityValidator
+from mcpgateway.common.validators import A2A_ENDPOINT_URL_MAX_LENGTH, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.db_isready import wait_for_db_ready
@@ -3335,7 +3335,7 @@ class Tool(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: uuid.uuid4().hex)
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    url: Mapped[str] = mapped_column(String(767), nullable=True)
+    url: Mapped[str] = mapped_column(String(A2A_ENDPOINT_URL_MAX_LENGTH), nullable=True)  # holds the endpoint of an A2A agent, which the A2A validator caps at this length
     original_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     integration_type: Mapped[str] = mapped_column(String(20), default="MCP")
@@ -5016,7 +5016,7 @@ class A2AAgent(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
-    endpoint_url: Mapped[str] = mapped_column(String(767), nullable=False)
+    endpoint_url: Mapped[str] = mapped_column(String(A2A_ENDPOINT_URL_MAX_LENGTH), nullable=False)  # the A2A validator caps URLs at this length
     agent_type: Mapped[str] = mapped_column(String(50), nullable=False, default="generic")  # e.g., "openai", "anthropic", "custom"
     protocol_binding: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default=None)  # "jsonrpc" or "http_json"; NULL uses the URL heuristic
     protocol_version: Mapped[str] = mapped_column(String(10), nullable=False, default="1.0")
@@ -5043,7 +5043,8 @@ class A2AAgent(Base):
 
     # Status and metadata
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    reachable: Mapped[bool] = mapped_column(Boolean, default=True)
+    reachable: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, default=None)
+    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     drifted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     unverified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -5200,7 +5201,10 @@ class A2AAgent(Base):
 
 
 class A2ATask(Base):
-    """Persists task state snapshots from A2A agent interactions."""
+    """Persists task state snapshots from A2A agent interactions.
+
+    ``owner_email`` is the caller whose call created the task. Rows from before the column have no owner.
+    """
 
     __tablename__ = "a2a_tasks"
 
@@ -5208,6 +5212,7 @@ class A2ATask(Base):
     a2a_agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("a2a_agents.id", ondelete="CASCADE"), nullable=False, index=True)
     task_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     context_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    owner_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     state: Mapped[str] = mapped_column(String(50), nullable=False, default="submitted", index=True)
     payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     latest_message: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)

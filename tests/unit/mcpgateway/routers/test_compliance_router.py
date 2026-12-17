@@ -350,10 +350,10 @@ def test_compliance_non_admin_forbidden():
 
     app.dependency_overrides[get_current_user_with_permissions] = non_admin_user
 
-    # Patch PermissionService to deny admin access
+    # Patch PermissionService to deny admin.security_audit
     with patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps:
         instance = mock_ps.return_value
-        instance.check_admin_permission = AsyncMock(return_value=False)
+        instance.check_permission = AsyncMock(return_value=False)
         client = TestClient(app)
         response = client.get("/compliance/frameworks")
         assert response.status_code == 403

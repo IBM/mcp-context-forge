@@ -10,6 +10,7 @@ server_id filtering paths in prompt_service, resource_service, and tool_service.
 
 # Standard
 from contextlib import contextmanager
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ from mcpgateway.common.models import Tool as PydanticTool
 from mcpgateway.services.prompt_service import PromptService
 from mcpgateway.services.resource_service import ResourceService
 from mcpgateway.services.tool_service import ToolService
+from mcpgateway.utils import prompt_renderer
 
 
 @contextmanager
@@ -81,8 +83,13 @@ class TestPromptServiceMetricsException:
         return PromptService()
 
     @pytest.mark.asyncio
-    async def test_get_prompt_server_metric_recording_failure(self, prompt_service):
+    async def test_get_prompt_server_metric_recording_failure(self, prompt_service, monkeypatch, request):
         """Test that metrics recording failure is caught and logged (lines 1705-1706)."""
+        if sys.platform == "darwin":
+            request.addfinalizer(prompt_renderer.shutdown_prompt_pool)
+            monkeypatch.setattr(prompt_renderer.settings, "environment", "development")
+            monkeypatch.setattr(prompt_renderer.settings, "prompt_render_allow_inprocess_dev", True)
+
         db = MagicMock()
 
         # Mock prompt in database with proper string values

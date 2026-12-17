@@ -147,7 +147,7 @@ class TestGetUserActionPermissions:
         db = Mock()
 
         # Mock permission service to grant only teams.create and tools.create
-        def check_permission_side_effect(user_email, permission, token_teams, allow_admin_bypass, check_any_team):
+        def check_permission_side_effect(user_email, permission, token_teams, token_use, allow_admin_bypass, check_any_team):
             return permission in ["teams.create", "tools.create"]
 
         with patch("mcpgateway.admin.PermissionService") as mock_service_class:
@@ -160,7 +160,9 @@ class TestGetUserActionPermissions:
                 user_email="user@example.com",
                 is_admin=False,
                 token_teams=["team1"],
+                token_use="api",
             )
+            assert all(call.kwargs["token_use"] == "api" for call in mock_service.check_permission.await_args_list)
 
             assert result["can_create_team"] is True
             assert result["can_create_tool"] is True
@@ -250,7 +252,7 @@ class TestGetUserActionPermissions:
 
             checked_permissions = []
 
-            async def track_permission(user_email, permission, token_teams, allow_admin_bypass, check_any_team):
+            async def track_permission(user_email, permission, token_teams, token_use, allow_admin_bypass, check_any_team):
                 checked_permissions.append(permission)
                 return True
 
@@ -261,7 +263,9 @@ class TestGetUserActionPermissions:
                 user_email="user@example.com",
                 is_admin=False,
                 token_teams=["team1"],
+                token_use="session",
             )
+            assert all(call.kwargs["token_use"] == "session" for call in mock_service.check_permission.await_args_list)
 
             # Verify all expected permissions were checked
             expected_permissions = {
@@ -285,7 +289,7 @@ class TestGetUserActionPermissions:
 
         call_count = 0
 
-        async def mixed_results(user_email, permission, token_teams, allow_admin_bypass, check_any_team):
+        async def mixed_results(user_email, permission, token_teams, token_use, allow_admin_bypass, check_any_team):
             nonlocal call_count
             call_count += 1
             if call_count % 3 == 0:
@@ -302,7 +306,9 @@ class TestGetUserActionPermissions:
                 user_email="user@example.com",
                 is_admin=False,
                 token_teams=["team1"],
+                token_use="api",
             )
+            assert all(call.kwargs["token_use"] == "api" for call in mock_service.check_permission.await_args_list)
 
             # Should have results for all 9 permissions
             assert len(result) == 9

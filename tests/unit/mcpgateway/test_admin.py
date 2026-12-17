@@ -302,7 +302,7 @@ from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationErr
 
 
 # Local
-from tests.helpers.auth import make_test_scope_request
+from tests.helpers.auth import make_test_jwt, make_test_scope_request
 
 
 class FakeForm(dict):
@@ -1895,6 +1895,28 @@ class TestAdminToolRoutes:
         tool_update = call_args[2]
         assert tool_update.headers == {}
         assert tool_update.input_schema == {"type": "object", "properties": {}}
+
+    @pytest.mark.parametrize("token_teams", [[], ["t1"], None])
+    @patch.object(ToolService, "update_tool")
+    async def test_admin_edit_tool_passes_token_teams(self, mock_update_tool, mock_request, mock_db, token_teams):
+        """The edit form passes the token team scope that drives the gateway bind check."""
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "Updated_Tool", "customName": "Updated_Tool", "url": "http://updated.com", "requestType": "GET", "integrationType": "REST"}))
+
+        with patch("mcpgateway.admin.get_scoped_resource_access_context", return_value=("test-user", token_teams)):
+            result = await admin_edit_tool("550e8400e29b41d4a7164466554400b1", mock_request, mock_db, user={"email": "test-user", "db": mock_db})  # pragma: allowlist secret
+
+        assert result.status_code == 200
+        assert mock_update_tool.call_args.kwargs["token_teams"] == token_teams
+
+    @patch.object(ToolService, "update_tool", side_effect=PermissionError("Only the owner of the gateway can bind tools to it"))
+    async def test_admin_edit_tool_gateway_bind_denied_returns_403(self, _mock_update_tool, mock_request, mock_db):
+        """A gateway bind denial from the service is a 403 for the edit form."""
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "Updated_Tool", "customName": "Updated_Tool", "url": "http://other.com", "requestType": "GET", "integrationType": "REST"}))
+
+        result = await admin_edit_tool("550e8400e29b41d4a7164466554400b1", mock_request, mock_db, user={"email": "test-user", "db": mock_db})  # pragma: allowlist secret
+
+        assert result.status_code == 403
+        assert "owner of the gateway" in json.loads(result.body.decode())["message"]
 
     @patch.object(ToolService, "register_tool")
     async def test_admin_add_tool_passes_team_and_owner(self, mock_register_tool, mock_request, mock_db, monkeypatch):
@@ -6297,7 +6319,9 @@ class TestAdminUIRoute:
         grpc_service.model_dump.return_value = {"id": "svc-1", "team_id": "team-1"}
         monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
         monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
-        monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", MagicMock(list_services=AsyncMock(return_value=[grpc_service])))
+        grpc_manager = MagicMock(list_services=AsyncMock(return_value=([grpc_service], None)))
+        monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", grpc_manager)
+        monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: ("dashboard@example.com", ["team-1"]))
 
         response = await admin_ui(
             request=mock_request,
@@ -6320,6 +6344,9 @@ class TestAdminUIRoute:
             db=mock_db,
             user={"email": "admin@example.com", "db": mock_db},
         )
+
+        assert grpc_manager.list_services.await_args.kwargs["user_email"] == "dashboard@example.com"
+        assert grpc_manager.list_services.await_args.kwargs["token_teams"] == ["team-1"]
 
     @patch.object(ServerService, "list_servers", new_callable=AsyncMock)
     @patch.object(ToolService, "list_tools", new_callable=AsyncMock)
@@ -6752,6 +6779,31 @@ class TestA2AAgentManagement:
         data = json.loads(payload)
         assert data["success"] is False
         assert "agent name already exists" in data["message"].lower()
+
+    @pytest.mark.parametrize(
+        ("error_name", "status_code"),
+        [("tool_conflict", 409), ("tool_failure", 500), ("cleanup_failure", 500)],
+    )
+    @patch.object(A2AAgentService, "register_agent")
+    async def test_admin_add_a2a_agent_registration_tool_failures(self, mock_register_agent, error_name, status_code, mock_request, mock_db):
+        """The Admin UI uses the REST status codes and returns the service message for a tool failure."""
+        # First-Party
+        from mcpgateway.services.a2a_service import A2ARegistrationCleanupError, A2ARegistrationToolConflictError, A2ARegistrationToolError
+
+        errors = {
+            "tool_conflict": A2ARegistrationToolConflictError("Agent 'a' was not registered because its tool name conflicts with an existing tool. Change the agent name."),
+            "tool_failure": A2ARegistrationToolError("Agent 'a' was not registered because the gateway could not create its tool. Try again or contact an administrator."),
+            "cleanup_failure": A2ARegistrationCleanupError("Agent 'a' (ID: 1) was registered without a tool and the gateway could not remove it."),
+        }
+        mock_register_agent.side_effect = errors[error_name]
+        mock_request.form = AsyncMock(return_value=FakeForm({"name": "a", "endpoint_url": "http://example.com"}))
+        mock_request.scope = {"root_path": ""}
+
+        result = await admin_add_a2a_agent(mock_request, mock_db, user={"is_admin": True, "email": "test-user", "db": mock_db})
+
+        assert result.status_code == status_code
+        data = json.loads(result.body.decode())
+        assert data == {"message": str(errors[error_name]), "success": False}
 
     @patch.object(A2AAgentService, "set_agent_state")
     async def test_admin_set_a2a_agent_state_success(self, mock_toggle_status, mock_request, mock_db):
@@ -9714,7 +9766,7 @@ class TestAdminNonMemberTeamBanner:
     @patch.object(PromptService, "list_prompts", new_callable=AsyncMock)
     @patch.object(GatewayService, "list_gateways", new_callable=AsyncMock)
     @patch.object(RootService, "list_roots", new_callable=AsyncMock)
-    async def test_admin_viewing_non_member_team_flag_true(
+    async def test_team_scoped_admin_cannot_select_non_member_team(
         self,
         mock_roots,
         mock_gateways,
@@ -9726,7 +9778,7 @@ class TestAdminNonMemberTeamBanner:
         mock_db,
         monkeypatch,
     ):
-        """Test that admin_viewing_non_member_team flag is True when admin selects non-member team."""
+        """Deny a foreign team even when the scoped caller is a database admin."""
 
         class _Team:
             def __init__(self, team_id: str, name: str):
@@ -9753,24 +9805,16 @@ class TestAdminNonMemberTeamBanner:
         mock_gateways.return_value = []
         mock_roots.return_value = []
 
-        # Admin user with team-scoped token selecting team-2 (which they are NOT a member of)
-        # token_teams must be set (non-None) so the unrestricted-admin bypass does NOT skip the check
-        response = await admin_ui(
-            request=mock_request,
-            team_id="team-2",
-            include_inactive=False,
-            db=mock_db,
-            user={"email": "admin@example.com", "is_admin": True, "token_teams": ["team-1"], "db": mock_db},
-        )
-
-        assert isinstance(response, HTMLResponse)
-        template_call = mock_request.app.state.templates.TemplateResponse.call_args
-        context = template_call[0][2]
-
-        # Verify the flag is True (admin viewing non-member team) and content defaults to All Teams
-        assert context["admin_viewing_non_member_team"] is True
-        assert context["is_admin"] is True
-        assert context["selected_team_id"] is None
+        with pytest.raises(HTTPException) as exc:
+            await admin_ui(
+                request=mock_request,
+                team_id="team-2",
+                include_inactive=False,
+                db=mock_db,
+                user={"email": "admin@example.com", "is_admin": True, "token_teams": ["team-1"], "token_use": "api", "db": mock_db},
+            )
+        assert exc.value.status_code == 403
+        mock_request.app.state.templates.TemplateResponse.assert_not_called()
 
     @patch.object(ServerService, "list_servers", new_callable=AsyncMock)
     @patch.object(ToolService, "list_tools", new_callable=AsyncMock)
@@ -12411,6 +12455,27 @@ async def test_admin_search_users(monkeypatch, mock_db, allow_permission):
     result = await admin_search_users(q="a", limit=5, db=mock_db, user={"email": "admin@example.com", "db": mock_db})
     assert result["count"] == 1
     assert result["users"][0]["email"] == "a@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_use,allowed", [(None, False), ("api", False), ("session", True)])
+async def test_platform_user_search_requires_eligible_membership_permission(monkeypatch, mock_db, mock_permission_service, token_use, allowed):
+    """Check the platform scope before running the user query."""
+    monkeypatch.setattr(settings, "email_auth_enabled", True)
+    auth_service = MagicMock()
+    auth_service.list_users = AsyncMock(return_value=SimpleNamespace(data=[]))
+    monkeypatch.setattr("mcpgateway.admin.EmailAuthService", lambda db: auth_service)
+    mock_permission_service.check_permission.side_effect = lambda **kwargs: kwargs["permission"] == "teams.manage_members"
+    user = {"email": "u@example.com", "db": mock_db, "token_teams": ["team-a"], "token_use": token_use}
+    if allowed:
+        assert (await admin_search_users(q="person", limit=5, db=mock_db, user=user))["count"] == 0
+        auth_service.list_users.assert_awaited_once_with(search="person", limit=5)
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await admin_search_users(q="person", limit=5, db=mock_db, user=user)
+        assert exc.value.status_code == 403
+        auth_service.list_users.assert_not_awaited()
+    assert mock_permission_service.check_permission.await_args.kwargs["permission"] == "teams.manage_members"
 
 
 @pytest.mark.asyncio
@@ -17441,10 +17506,11 @@ async def test_admin_generate_support_bundle_exception_raises_http_500(monkeypat
 
 @pytest.mark.asyncio
 async def test_admin_grpc_endpoints_disabled(monkeypatch, mock_db):
+    request = MagicMock(spec=Request)
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", False)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
     with pytest.raises(HTTPException) as excinfo:
-        await admin_list_grpc_services(include_inactive=False, team_id=None, db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_list_grpc_services(include_inactive=False, team_id=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
 
@@ -17463,12 +17529,12 @@ async def test_admin_grpc_endpoints_disabled_all_routes(monkeypatch, mock_db):
 
     coros = [
         admin_create_grpc_service(service, request, db=mock_db, user={"email": "user@example.com", "db": mock_db}),
-        admin_get_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}),
+        admin_get_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request),
         admin_update_grpc_service("svc-1", update, request, db=mock_db, user={"email": "user@example.com", "db": mock_db}),
-        admin_set_grpc_service_state("svc-1", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}),
-        admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}),
-        admin_get_grpc_methods("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}),
-        admin_delete_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}),
+        admin_set_grpc_service_state("svc-1", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request),
+        admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request),
+        admin_get_grpc_methods("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request),
+        admin_delete_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request),
     ]
 
     for c in coros:
@@ -17478,15 +17544,14 @@ async def test_admin_grpc_endpoints_disabled_all_routes(monkeypatch, mock_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("verified_team, expected_status", [([], 403), ("team-b", 201)])
-async def test_admin_create_grpc_service_checks_team_membership(monkeypatch, mock_db, verified_team, expected_status):
-    """A payload team_id the caller does not belong to returns 403 and registers nothing."""
+@pytest.mark.parametrize("expected_status", [403, 201])
+async def test_admin_create_grpc_service_maps_registration_result(monkeypatch, mock_db, expected_status):
+    """Return 403 for denied service registration and 201 for successful registration."""
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
     mgr = MagicMock()
-    mgr.register_service = AsyncMock(return_value={"id": "svc-1"})
+    mgr.register_service = AsyncMock(side_effect=PermissionError("denied")) if expected_status == 403 else AsyncMock(return_value={"id": "svc-1"})
     monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
-    monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: SimpleNamespace(verify_team_for_user=AsyncMock(return_value=verified_team)))
 
     request = MagicMock(spec=Request)
     request.client = SimpleNamespace(host="10.0.0.2")
@@ -17497,11 +17562,37 @@ async def test_admin_create_grpc_service_checks_team_membership(monkeypatch, moc
         with pytest.raises(HTTPException) as excinfo:
             await admin_create_grpc_service(service, request, db=mock_db, user={"email": "user@example.com", "db": mock_db})
         assert excinfo.value.status_code == 403
-        mgr.register_service.assert_not_awaited()
+        mgr.register_service.assert_awaited_once()
     else:
         response = await admin_create_grpc_service(service, request, db=mock_db, user={"email": "user@example.com", "db": mock_db})
         assert response.status_code == 201
         mgr.register_service.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_team, expected_status", [("team-a", 422), (None, 200)])
+async def test_admin_grpc_public_update_checks_stored_team(monkeypatch, mock_db, stored_team, expected_status):
+    """Apply the public visibility policy to the stored team within the caller's scope."""
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr(settings, "allow_public_visibility", False)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: (user["email"], ["team-a"]))
+    mgr = SimpleNamespace(get_service=AsyncMock(return_value=SimpleNamespace(team_id=stored_team)), update_service=AsyncMock(return_value={"id": "svc-1"}))
+    monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
+    request = MagicMock(spec=Request)
+    request.scope = {"root_path": ""}
+    user = {"email": "user@example.com", "db": mock_db}
+    update = GrpcServiceUpdate(visibility="public")
+    if expected_status == 422:
+        with pytest.raises(HTTPException) as excinfo:
+            await admin_update_grpc_service("svc-1", update, request, db=mock_db, user=user)
+        assert excinfo.value.status_code == 422
+        mgr.update_service.assert_not_awaited()
+    else:
+        response = await admin_update_grpc_service("svc-1", update, request, db=mock_db, user=user)
+        assert response.status_code == 200
+        mgr.update_service.assert_awaited_once()
+    mgr.get_service.assert_awaited_once_with(mock_db, "svc-1", user_email=user["email"], token_teams=["team-a"])
 
 
 @pytest.mark.asyncio
@@ -17556,7 +17647,7 @@ async def test_admin_grpc_endpoints_enabled(monkeypatch, mock_db):
     service = GrpcServiceCreate(name="grpc-service", target="localhost:50051")
     update = GrpcServiceUpdate(name="grpc-service-updated")
 
-    result = await admin_list_grpc_services(page=1, per_page=50, include_inactive=False, team_id=None, db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    result = await admin_list_grpc_services(page=1, per_page=50, include_inactive=False, team_id=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert "data" in result
     assert len(result["data"]) == 1
     assert result["data"][0]["id"] == "svc-1"
@@ -17566,22 +17657,22 @@ async def test_admin_grpc_endpoints_enabled(monkeypatch, mock_db):
     assert response.media_type == "application/json"
     assert response.status_code == 201
 
-    result = await admin_get_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    result = await admin_get_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert result.enabled is True
 
     response = await admin_update_grpc_service("svc-1", update, request, db=mock_db, user={"email": "user@example.com", "db": mock_db})
     assert response.media_type == "application/json"
 
-    response = await admin_set_grpc_service_state("svc-1", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    response = await admin_set_grpc_service_state("svc-1", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert response.media_type == "application/json"
 
-    response = await admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    response = await admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert response.media_type == "application/json"
 
-    response = await admin_get_grpc_methods("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    response = await admin_get_grpc_methods("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert response.media_type == "application/json"
 
-    response = await admin_delete_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+    response = await admin_delete_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert response.status_code == 204
 
 
@@ -17613,6 +17704,8 @@ async def test_admin_update_grpc_service_error_handlers(monkeypatch, mock_db):
         (admin_mod.GrpcServiceNotFoundError("missing"), 404),
         (admin_mod.GrpcServiceNameConflictError("conflict"), 409),
         (admin_mod.GrpcServiceError("boom"), 500),
+        (admin_mod.GrpcServiceValidationError("invalid target"), 400),
+        (PermissionError("denied"), 403),
     ]
 
     for exc, status_code in cases:
@@ -17657,6 +17750,8 @@ async def test_admin_create_grpc_service_error_handlers(monkeypatch, mock_db):
     cases = [
         (admin_mod.GrpcServiceNameConflictError("conflict"), 409),
         (admin_mod.GrpcServiceError("boom"), 500),
+        (admin_mod.GrpcServiceValidationError("invalid target"), 400),
+        (PermissionError("denied"), 403),
     ]
     for exc, status_code in cases:
         mgr.register_service = AsyncMock(side_effect=exc)
@@ -17666,11 +17761,109 @@ async def test_admin_create_grpc_service_error_handlers(monkeypatch, mock_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,method,extra",
+    [
+        (admin_get_grpc_service, "get_service", {}),
+        (admin_set_grpc_service_state, "set_service_state", {"activate": False}),
+        (admin_delete_grpc_service, "delete_service", {}),
+        (admin_reflect_grpc_service, "reflect_service", {}),
+        (admin_get_grpc_methods, "get_service_methods", {}),
+    ],
+)
+async def test_admin_grpc_permission_error_is_generic(monkeypatch, mock_db, endpoint, method, extra):
+    """Translate service authorization failures to 403 without exposing the underlying detail."""
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: (user["email"], ["team-a"]))
+    denied = AsyncMock(side_effect=PermissionError("private service detail"))
+    monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", SimpleNamespace(**{method: denied}))
+    request = MagicMock(spec=Request)
+    user = {"email": "user@example.com", "db": mock_db}
+    with pytest.raises(HTTPException) as excinfo:
+        await endpoint(service_id="svc-1", request=request, db=mock_db, user=user, **extra)
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.detail == "Access denied"
+    assert isinstance(excinfo.value.__cause__, PermissionError)
+    denied.assert_awaited_once()
+    assert denied.await_args.kwargs["user_email"] == user["email"]
+    assert denied.await_args.kwargs["token_teams"] == ["team-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint,method", [(admin_create_grpc_service, "register_service"), (admin_update_grpc_service, "update_service"), (admin_reflect_grpc_service, "reflect_service")])
+async def test_admin_grpc_validation_and_runtime_errors(monkeypatch, mock_db, endpoint, method):
+    """Return actionable validation errors while keeping runtime and conflict details private."""
+    # First-Party
+    from mcpgateway import admin as admin_mod
+
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: (user["email"], ["team-a"]))
+    request = MagicMock(spec=Request)
+    request.scope = {"root_path": ""}
+    kwargs = {"request": request, "db": mock_db, "user": {"email": "user@example.com", "db": mock_db}}
+    if method == "register_service":
+        kwargs["service"] = GrpcServiceCreate(name="grpc-test", target="93.184.215.14:443")
+    else:
+        kwargs["service_id"] = "svc-1"
+        if method == "update_service":
+            kwargs["service"] = GrpcServiceUpdate()
+    for error, status, detail in (
+        (admin_mod.GrpcServiceValidationError("TLS cert path is outside allowed certificate directories"), 400, "TLS cert path is outside allowed certificate directories"),
+        (admin_mod.GrpcServiceError("private runtime detail"), 500, "gRPC service error"),
+        (admin_mod.GrpcServiceNameConflictError("private-service", is_active=False, service_id="hidden-id"), 409, "gRPC service name is already in use"),
+    ):
+        monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", SimpleNamespace(**{method: AsyncMock(side_effect=error)}))
+        with pytest.raises(HTTPException) as excinfo:
+            await endpoint(**kwargs)
+        assert excinfo.value.status_code == status
+        assert excinfo.value.detail == detail
+        assert excinfo.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,method",
+    [(admin_create_grpc_service, "register_service"), (admin_get_grpc_service, "get_service"), (admin_update_grpc_service, "update_service"), (admin_set_grpc_service_state, "set_service_state"), (admin_delete_grpc_service, "delete_service"), (admin_reflect_grpc_service, "reflect_service"), (admin_get_grpc_methods, "get_service_methods")],
+)
+async def test_admin_grpc_forwards_canonical_context(monkeypatch, mock_db, endpoint, method):
+    """Forward visibility scope and verified mutation context to each service operation."""
+    monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
+    monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
+    monkeypatch.setattr("mcpgateway.admin.get_scoped_resource_access_context", lambda request, user: ("canonical@example.com", ["team-a"]))
+    operation = AsyncMock(return_value={"id": "svc-1"})
+    monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", SimpleNamespace(**{method: operation}))
+    request = MagicMock(spec=Request)
+    request.scope = {"root_path": ""}
+    user = {"email": "user@example.com", "db": mock_db}
+    kwargs = {"request": request, "db": mock_db, "user": user}
+    if method == "register_service":
+        kwargs["service"] = GrpcServiceCreate(name="grpc-test", target="93.184.215.14:443")
+    else:
+        kwargs["service_id"] = "svc-1"
+        if method == "update_service":
+            kwargs["service"] = GrpcServiceUpdate()
+        if method == "set_service_state":
+            kwargs["activate"] = False
+    await endpoint(**kwargs)
+    assert operation.await_args.kwargs["token_teams"] == ["team-a"]
+    if method in ("register_service", "update_service"):
+        identity_position = 3 if method == "update_service" else 2
+        assert operation.await_args.args[identity_position] == "canonical@example.com"
+    else:
+        assert operation.await_args.kwargs["user_email"] == "canonical@example.com"
+    if method not in ("get_service", "get_service_methods"):
+        assert operation.await_args.kwargs["user_context"] is user
+
+
+@pytest.mark.asyncio
 async def test_admin_get_grpc_service_not_found(monkeypatch, mock_db):
     """Cover GrpcServiceNotFoundError translation in admin_get_grpc_service."""
     # First-Party
     from mcpgateway import admin as admin_mod
 
+    request = MagicMock(spec=Request)
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
 
@@ -17679,7 +17872,7 @@ async def test_admin_get_grpc_service_not_found(monkeypatch, mock_db):
     monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
 
     with pytest.raises(HTTPException) as excinfo:
-        await admin_get_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_get_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
 
@@ -17689,25 +17882,27 @@ async def test_admin_grpc_state_delete_methods_not_found(monkeypatch, mock_db):
     # First-Party
     from mcpgateway import admin as admin_mod
 
+    request = MagicMock(spec=Request)
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
 
     mgr = MagicMock()
     mgr.get_service = AsyncMock(side_effect=admin_mod.GrpcServiceNotFoundError("missing"))
+    mgr.set_service_state = AsyncMock(side_effect=admin_mod.GrpcServiceNotFoundError("missing"))
     mgr.delete_service = AsyncMock(side_effect=admin_mod.GrpcServiceNotFoundError("missing"))
     mgr.get_service_methods = AsyncMock(side_effect=admin_mod.GrpcServiceNotFoundError("missing"))
     monkeypatch.setattr("mcpgateway.admin.grpc_service_mgr", mgr)
 
     with pytest.raises(HTTPException) as excinfo:
-        await admin_set_grpc_service_state("svc-missing", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_set_grpc_service_state("svc-missing", activate=None, db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
     with pytest.raises(HTTPException) as excinfo:
-        await admin_delete_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_delete_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
     with pytest.raises(HTTPException) as excinfo:
-        await admin_get_grpc_methods("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_get_grpc_methods("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
 
@@ -17717,6 +17912,7 @@ async def test_admin_reflect_grpc_service_error_handlers(monkeypatch, mock_db):
     # First-Party
     from mcpgateway import admin as admin_mod
 
+    request = MagicMock(spec=Request)
     monkeypatch.setattr("mcpgateway.admin.GRPC_AVAILABLE", True)
     monkeypatch.setattr(settings, "mcpgateway_grpc_enabled", True)
 
@@ -17725,12 +17921,12 @@ async def test_admin_reflect_grpc_service_error_handlers(monkeypatch, mock_db):
 
     mgr.reflect_service = AsyncMock(side_effect=admin_mod.GrpcServiceNotFoundError("missing"))
     with pytest.raises(HTTPException) as excinfo:
-        await admin_reflect_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_reflect_grpc_service("svc-missing", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 404
 
     mgr.reflect_service = AsyncMock(side_effect=admin_mod.GrpcServiceError("boom"))
     with pytest.raises(HTTPException) as excinfo:
-        await admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db})
+        await admin_reflect_grpc_service("svc-1", db=mock_db, user={"email": "user@example.com", "db": mock_db}, request=request)
     assert excinfo.value.status_code == 500
 
 
@@ -17930,10 +18126,12 @@ async def test_admin_team_non_members_partial_html_success(monkeypatch, mock_req
     monkeypatch.setattr("mcpgateway.admin.TeamManagementService", lambda db: team_service)
 
     mock_request.state.token_teams = [team_id.replace("-", "")]
-    response = await admin_team_non_members_partial_html(team_id, request=mock_request, page=1, per_page=5, search="test", db=mock_db, user={"email": "u@example.com", "db": mock_db})
+    user = {"email": "u@example.com", "db": mock_db, "token_teams": [normalized_id], "token_use": "api"}
+    response = await admin_team_non_members_partial_html(team_id, request=mock_request, page=1, per_page=5, search="test", db=mock_db, user=user)
     assert isinstance(response, HTMLResponse)
     template_call = mock_request.app.state.templates.TemplateResponse.call_args
     assert template_call[0][1] == "team_users_selector.html"
+    auth_service.list_users_not_in_team.assert_awaited_once_with(normalized_id, page=1, per_page=5, search="test")
 
 
 @pytest.mark.asyncio
@@ -20753,10 +20951,10 @@ async def test_admin_add_a2a_agent_oauth_assembled_minimal_fields_covers_false_b
     )
 
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
-    assert response.status_code == 200
-    agent_data = service.register_agent.call_args.args[1]
-    assert agent_data.auth_type == "oauth"
-    assert agent_data.oauth_config == {"grant_type": "client_credentials"}
+    # The assembled config has no client credentials, so create rejects it instead of registering an agent that cannot invoke.
+    assert response.status_code == 422
+    assert "oauth_config.client_id is required" in response.body.decode()
+    service.register_agent.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -20791,15 +20989,15 @@ async def test_admin_add_a2a_agent_oauth_scopes_parse_empty_and_missing_client_i
     )
 
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
-    assert response.status_code == 200
-    agent_data = service.register_agent.call_args.args[1]
-    assert agent_data.auth_type == "oauth"
-    assert agent_data.oauth_config == {"grant_type": "client_credentials"}
+    # The assembled config has no client credentials, so create rejects it instead of registering an agent that cannot invoke.
+    assert response.status_code == 422
+    assert "oauth_config.client_id is required" in response.body.decode()
+    service.register_agent.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_admin_add_a2a_agent_oauth_config_without_client_secret(monkeypatch, mock_db):
-    """Cover Option 1 parsing when oauth_config has no client_secret."""
+    """Option 1 parsing rejects an oauth_config with no client_secret."""
     oauth_config = {"client_id": "cid", "grant_type": "client_credentials"}
     form_data = FakeForm(
         {
@@ -20827,10 +21025,9 @@ async def test_admin_add_a2a_agent_oauth_config_without_client_secret(monkeypatc
     )
 
     response = await admin_add_a2a_agent(request, mock_db, user={"is_admin": True, "email": "user@example.com", "db": mock_db})
-    assert response.status_code == 200
-    agent_data = service.register_agent.call_args.args[1]
-    assert agent_data.auth_type == "oauth"
-    assert agent_data.oauth_config == oauth_config
+    assert response.status_code == 422
+    assert "oauth_config.client_secret is required" in response.body.decode()
+    service.register_agent.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -24746,6 +24943,26 @@ class TestTemplateButtonGating:
         assert "editA2AAgent" not in html
         assert "/delete" not in html
 
+    @pytest.mark.parametrize(("reachable", "label"), [(None, "Not checked"), (True, "Reachable"), (False, "Unreachable")])
+    def test_agents_partial_reachability_label(self, jinja_env, reachable, label):
+        """An agent the gateway has not observed shows Not checked, not Unreachable."""
+        agent_data = {
+            "id": "agent-1",
+            "name": "Test Agent",
+            "ownerEmail": "owner@example.com",
+            "teamId": "team-1",
+            "visibility": "public",
+            "enabled": True,
+            "reachable": reachable,
+            "description": "An agent",
+            "endpointUrl": "http://example.com/agent",
+            "agentType": "a2a",
+            "tags": [],
+            "team": None,
+        }
+        html = self._render_agents_partial(jinja_env, agent_data, current_user_email="owner@example.com")
+        assert f">{label}</span>" in html
+
     # -- tokens_partial.html button tests --
 
     def _render_tokens_partial(self, jinja_env, token_data_list, current_user_email="user@example.com", is_admin=False, user_team_roles=None):
@@ -26325,7 +26542,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "x-csrf-token": "expected",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
 
@@ -26394,7 +26611,7 @@ class TestAdminCsrfProtection:
         request = self._make_request(
             method="POST",
             headers={"origin": "https://example.com", "host": "example.com", "x-csrf-token": "expected"},
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
 
@@ -26410,7 +26627,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26452,7 +26669,7 @@ class TestAdminCsrfProtection:
                 "x-forwarded-host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26558,7 +26775,7 @@ class TestAdminCsrfProtection:
                 "x-forwarded-host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26599,7 +26816,7 @@ class TestAdminCsrfProtection:
                 "host": "internal:4444",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -26697,7 +26914,7 @@ class TestAdminCsrfProtection:
                 "host": "example.com",
                 "content-type": "application/x-www-form-urlencoded",
             },
-            cookies={"jwt_token": "jwt", admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
+            cookies={"jwt_token": make_test_jwt(token_use="session"), admin_mod.ADMIN_CSRF_COOKIE_NAME: "expected"},
             form_data={admin_mod.ADMIN_CSRF_FORM_FIELD: "expected"},
         )
         await admin_mod.enforce_admin_csrf(request)
@@ -28923,7 +29140,6 @@ class TestTransferGatewayOwnership:
     def allow_permission(self, monkeypatch):
         mock_perm_service = MagicMock()
         mock_perm_service.check_permission = AsyncMock(return_value=True)
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=True)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=True))
@@ -28948,8 +29164,8 @@ class TestTransferGatewayOwnership:
         assert result is expected
 
     @pytest.mark.asyncio
-    async def test_transfer_gateway_ownership_passes_token_team_scope(self, monkeypatch, allow_permission, mock_db):
-        """Transfer route forwards the normalized token-team scope to the service."""
+    async def test_transfer_gateway_ownership_passes_session_team_scope(self, monkeypatch, allow_permission, mock_db):
+        """Forward a delegated session's team scope to the transfer service."""
         expected = MagicMock(spec=GatewayRead)
         transfer_service = AsyncMock(return_value=expected)
         monkeypatch.setattr("mcpgateway.admin.gateway_service.transfer_gateway_ownership", transfer_service)
@@ -28959,7 +29175,7 @@ class TestTransferGatewayOwnership:
             gateway_id="gw-1",
             transfer=GatewayOwnershipTransferRequest(target_owner_email="new@x.com", target_team_id="team-1"),
             db=mock_db,
-            _user={"email": "admin@x.com", "is_admin": True, "token_teams": ["team-1"]},
+            _user={"email": "admin@x.com", "is_admin": False, "token_teams": ["team-1"], "token_use": "session"},
         )
 
         assert result is expected
@@ -28972,6 +29188,24 @@ class TestTransferGatewayOwnership:
             token_teams=["team-1"],
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token_use", ["api", None])
+    async def test_transfer_gateway_ownership_denies_team_scoped_tokens(self, monkeypatch, allow_permission, mock_db, token_use):
+        """Deny team-scoped API and legacy tokens before the transfer service runs."""
+        transfer_service = AsyncMock()
+        monkeypatch.setattr("mcpgateway.admin.gateway_service.transfer_gateway_ownership", transfer_service)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await transfer_gateway_ownership(
+                gateway_id="gw-1",
+                transfer=GatewayOwnershipTransferRequest(target_owner_email="new@x.com", target_team_id="team-1"),
+                db=mock_db,
+                _user={"email": "admin@x.com", "is_admin": True, "token_teams": ["team-1"], "token_use": token_use},
+            )
+
+        assert exc_info.value.status_code == 403
+        allow_permission.check_permission.assert_not_awaited()
+        transfer_service.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_transfer_gateway_ownership_not_found(self, monkeypatch, allow_permission, mock_db):
@@ -29009,9 +29243,9 @@ class TestTransferGatewayOwnership:
 
     @pytest.mark.asyncio
     async def test_transfer_gateway_ownership_non_admin_denied(self, monkeypatch, mock_db):
-        """require_admin_permission() must block non-admin callers with 403."""
+        """Callers without admin.user_management get 403."""
         mock_perm_service = MagicMock()
-        mock_perm_service.check_admin_permission = AsyncMock(return_value=False)
+        mock_perm_service.check_permission = AsyncMock(return_value=False)
         monkeypatch.setattr("mcpgateway.middleware.rbac.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.PermissionService", lambda db: mock_perm_service)
         monkeypatch.setattr("mcpgateway.admin.is_unrestricted_platform_admin", AsyncMock(return_value=False))
