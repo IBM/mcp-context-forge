@@ -15,6 +15,8 @@ transport:
   the URL.
 - An argument without a location returns an MCP error result, and the upstream
   receives no request.
+- A ``body_argument`` set by ``PUT /tools/{id}`` on a tool registered without
+  one is stored, and the next call sends that argument as the whole body.
 """
 
 from __future__ import annotations
@@ -135,3 +137,61 @@ def test_argument_without_location_is_rejected_without_upstream_call(isolated_ga
     with _call_body_tool(client, token, {"list_id": "L1", "items": [1], "note": "x"}, tool_name="rest_body_extra_probe") as result:
         assert result["isError"] is True
         assert not _BodyHandler.requests
+
+
+def test_put_sets_body_argument_on_a_registered_tool(isolated_gateway):  # noqa: F811
+    """A body_argument set by PUT on a tool registered without one is stored, and the next call sends it as the whole body."""
+    client, token = isolated_gateway.client, isolated_gateway.token
+    _BodyHandler.requests.clear()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _BodyHandler)
+    worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+    worker.start()
+    tool_id = None
+    server_id = None
+    try:
+        response = client.post(
+            "/tools",
+            json={
+                "tool": {
+                    "name": "rest_body_put_probe",
+                    "description": "Whole-body probe set by PUT",
+                    "integration_type": "REST",
+                    "url": f"http://127.0.0.1:{upstream.server_port}/v1/lists/{{list_id}}/items",
+                    "request_type": "POST",
+                    "visibility": "public",
+                    "input_schema": {"type": "object", "properties": {"list_id": {"type": "string"}, "items": {"type": "array"}}},
+                },
+                "team_id": None,
+            },
+        )
+        assert response.status_code == 200, response.text
+        tool = response.json()
+        tool_id = tool["id"]
+        assert tool["bodyArgument"] is None
+
+        response = client.put(f"/tools/{tool_id}", json={"body_argument": "items"})
+        assert response.status_code == 200, response.text
+        assert client.get(f"/tools/{tool_id}").json()["bodyArgument"] == "items"
+
+        server_id = create_virtual_server(client, name="rest_body_put_probe_server", tool_ids=[tool_id])
+        session_id = initialize_session(client, server_id=server_id, token=token)
+        items = [{"ip": "10.0.0.3"}]
+        call_response = client.post(
+            f"/servers/{server_id}/mcp/",
+            headers=mcp_headers(token, session_id=session_id),
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool["name"], "arguments": {"list_id": "L2", "items": items}}},
+        )
+        assert call_response.status_code == 200, call_response.text
+        result = call_response.json()["result"]
+        assert result.get("isError") is not True, result
+        assert _BodyHandler.requests == [("POST", "/v1/lists/L2/items", items)]
+    finally:
+        try:
+            if server_id:
+                client.delete(f"/servers/{server_id}")
+            if tool_id:
+                client.delete(f"/tools/{tool_id}")
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(timeout=5)

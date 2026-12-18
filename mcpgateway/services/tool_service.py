@@ -1183,6 +1183,45 @@ def _take_body_argument(payload: dict[str, Any], body_argument: str, header_mapp
     return payload[body_argument]
 
 
+def _validate_stored_body_argument(tool: DbTool) -> None:
+    """Check that a tool's stored body_argument still fits the rest of the stored tool.
+
+    An update sends only some fields, so the schema cannot check these rules. They are the
+    rules that ``ToolCreate`` applies at registration, checked on the merged state.
+
+    Args:
+        tool: Tool row after all update fields are applied.
+
+    Raises:
+        PublicValidationError: If body_argument is set and the tool is GET, has no input_schema
+            property of that name, has a query_mapping, maps the same argument to a header, or
+            sends a form body. Stored header values are decrypted before the Content-Type check.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> row = SimpleNamespace(body_argument="items", request_type="POST", input_schema={"properties": {"items": {}}}, query_mapping=None, header_mapping=None, headers=None)
+        >>> _validate_stored_body_argument(row)
+        >>> row.query_mapping = {"q": "q"}
+        >>> _validate_stored_body_argument(row)
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: body_argument cannot be combined with query_mapping
+    """
+    body_argument = tool.body_argument
+    if not isinstance(body_argument, str):
+        return
+    if tool.request_type == "GET" or body_argument not in ((tool.input_schema or {}).get("properties") or {}):
+        raise PublicValidationError(f"body_argument '{body_argument}' requires a non-GET request type and an input_schema property of that name")
+    if tool.query_mapping:
+        raise PublicValidationError("body_argument cannot be combined with query_mapping")
+    if body_argument in (tool.header_mapping or {}):
+        raise PublicValidationError(f"body_argument '{body_argument}' is also a header_mapping source")
+    stored_headers = _decrypt_tool_headers_for_runtime(tool.headers)
+    content_type = next((str(value) for key, value in stored_headers.items() if key.lower() == "content-type"), "").lower().split(";")[0].strip()
+    if content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
+        raise PublicValidationError(f"body_argument requires a JSON body, not {content_type}")
+
+
 # Result ``_meta`` key under which the gateway reports the JSON-RPC error code of the
 # failure its upstream call raised: the code the upstream answered with, or the one the
 # SDK client made up for a transport fault (the result text says which). The failure
@@ -8578,8 +8617,6 @@ class ToolService(BaseService):
                 tool.headers = _protect_tool_headers_for_storage(tool_update.headers, existing_headers=tool.headers)
             if tool_update.input_schema is not None:
                 tool.input_schema = tool_update.input_schema
-            if isinstance(tool.body_argument, str) and (tool.request_type == "GET" or tool.body_argument not in ((tool.input_schema or {}).get("properties") or {})):
-                raise PublicValidationError(f"body_argument '{tool.body_argument}' requires a non-GET request type and an input_schema property of that name")
             if tool_update.output_schema is not None:
                 tool.output_schema = tool_update.output_schema
             if tool_update.annotations is not None:
@@ -8625,6 +8662,12 @@ class ToolService(BaseService):
                 tool.modified_via = modified_via
             if modified_user_agent is not None:
                 tool.modified_user_agent = modified_user_agent
+
+            if "body_argument" in getattr(tool_update, "model_fields_set", ()):
+                if tool_update.body_argument is not None and tool.integration_type != "REST":
+                    raise PublicValidationError("Field 'body_argument' is only allowed for integration_type 'REST'.")
+                tool.body_argument = tool_update.body_argument
+            _validate_stored_body_argument(tool)
 
             # Increment version
             if hasattr(tool, "version") and tool.version is not None:
