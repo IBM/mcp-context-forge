@@ -3098,6 +3098,64 @@ class TestGatewayEndpoints:
         assert response.json()["status"] == "success"
 
 
+class TestDeprecatedToggleEndpoints:
+    """Verify each deprecated /toggle route reaches its /state handler with the caller's identity and resource."""
+
+    _RESOURCE_ID_PARAMS = ("server_id", "tool_id", "resource_id", "prompt_id", "gateway_id", "agent_id")
+    _TOGGLE_ROUTES = [
+        ("mcpgateway.main.server_service.set_server_state", "/servers/1/toggle"),
+        ("mcpgateway.main.tool_service.set_tool_state", "/tools/1/toggle"),
+        ("mcpgateway.main.resource_service.set_resource_state", "/resources/1/toggle"),
+        ("mcpgateway.main.prompt_service.set_prompt_state", "/prompts/1/toggle"),
+        ("mcpgateway.main.gateway_service.set_gateway_state", "/gateways/1/toggle"),
+        ("mcpgateway.main.a2a_service.set_agent_state", "/a2a/1/toggle"),
+    ]
+
+    @pytest.mark.parametrize("service_target,path", _TOGGLE_ROUTES)
+    def test_toggle_denied_without_permission(self, service_target, path, test_client, auth_headers, mock_permission_service):
+        """A caller without the update permission gets 403 and the service is not called."""
+        mock_permission_service.check_permission.return_value = False
+
+        with patch(service_target, new_callable=AsyncMock) as mock_set_state:
+            response = test_client.post(f"{path}?activate=false", headers=auth_headers)
+
+        assert response.status_code == 403, response.text
+        mock_set_state.assert_not_awaited()
+
+    @pytest.mark.parametrize("service_target,path", _TOGGLE_ROUTES)
+    def test_toggle_authorizes_and_deactivates(self, service_target, path, test_client, auth_headers, mock_permission_service):
+        """A session-token owner gets 200, each RBAC check uses the resource team, and the service receives activate=False."""
+        # First-Party
+        from mcpgateway.middleware.rbac import get_current_user_with_permissions
+
+        service_result = MagicMock()
+        service_result.model_dump.return_value = {"id": "1", "enabled": False}
+        if path.startswith("/servers/"):
+            service_result = ServerRead(**{**MOCK_SERVER_READ, "enabled": False})
+        elif path.startswith("/a2a/"):
+            service_result = _make_a2a_agent_read(enabled=False)
+
+        owner = {"email": "owner@example.com", "full_name": "Owner", "is_admin": False, "token_use": "session", "ip_address": "127.0.0.1", "user_agent": "test"}
+        test_client.app.dependency_overrides[get_current_user_with_permissions] = lambda: owner
+
+        def derive_team_from_resource(kwargs, _db):
+            return "owner-team" if any(kwargs.get(name) for name in self._RESOURCE_ID_PARAMS) else None
+
+        with (
+            patch("mcpgateway.middleware.rbac._derive_team_from_resource", side_effect=derive_team_from_resource),
+            patch(service_target, new_callable=AsyncMock, return_value=service_result) as mock_set_state,
+            pytest.warns(DeprecationWarning),
+        ):
+            response = test_client.post(f"{path}?activate=false", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        mock_set_state.assert_awaited_once()
+        assert mock_set_state.await_args.args[2] is False
+        permission_checks = mock_permission_service.check_permission.await_args_list
+        assert permission_checks
+        assert [(check.kwargs["team_id"], check.kwargs["check_any_team"]) for check in permission_checks] == [("owner-team", False)] * len(permission_checks)
+
+
 class TestProductAliasResponseParity:
     """Verify every product-language alias matches its legacy HTTP response."""
 
