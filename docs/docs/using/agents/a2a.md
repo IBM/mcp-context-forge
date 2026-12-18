@@ -873,6 +873,84 @@ curl -X POST "http://localhost:8000/a2a/demo-calculator-agent/invoke" \
   -d '{"parameters": {"query": "calc: 15*4+10"}}'
 ```
 
+### Authenticated Demo Agents
+
+`scripts/demo_a2a_agent_auth.py` runs demo agents for each auth type that ContextForge supports for outbound agent
+calls, plus one agent without authentication. Each agent answers `calc:`, `weather:` and `echo:` queries.
+
+| Auth type | Port | Make target | Credentials |
+|-----------|------|-------------|-------------|
+| None | 9005 | `make demo-a2a-none` | None |
+| Basic | 9001 | `make demo-a2a-basic` | Username `admin`, random password |
+| Bearer token | 9002 | `make demo-a2a-bearer` | Random token |
+| `X-API-Key` header | 9003 | `make demo-a2a-apikey` | Random API key |
+| OAuth 2.0 `client_credentials` | 9004 | `make demo-a2a-oauth` | Client ID `demo-a2a-client`, random client secret |
+
+Start all five agents with `make demo-a2a-up`. Stop them with `make demo-a2a-down`, and list them with
+`make demo-a2a-status`. `make demo-a2a-up` writes one log file per agent, for example `/tmp/demo-a2a-oauth.log`.
+
+The agents print their credentials when they start. The credentials are random and change on every start. Read them
+from the log:
+
+```bash
+grep -A6 "Configuration" /tmp/demo-a2a-*.log
+```
+
+The make targets start each agent with `--auto-register`, which registers it with ContextForge. The script signs its
+admin token with `JWT_SECRET_KEY` and uses `PLATFORM_ADMIN_EMAIL` as the user. It reads both from the environment, then
+from the `.env` file in the repository root. Pass `--jwt-secret` to override the secret. If the log shows
+`Failed to register agent`, add the agent in the UI with the printed credentials.
+
+#### Endpoint URL
+
+The demo agents accept calls only on `POST /run`. ContextForge sends each call to the exact endpoint URL you save and
+does not add a path. The endpoint URL must therefore end in `/run`:
+
+| Agent | Endpoint URL |
+|-------|--------------|
+| None | `http://localhost:9005/run` |
+| Basic | `http://localhost:9001/run` |
+| Bearer token | `http://localhost:9002/run` |
+| `X-API-Key` header | `http://localhost:9003/run` |
+| OAuth | `http://localhost:9004/run` |
+
+The UI reads the Agent Card and fills in the endpoint URL when the card needs no login. This applies to the no-auth
+agent on port 9005 and to the OAuth agent on port 9004. The cards of the Basic, Bearer and `X-API-Key` agents need
+credentials, so the UI cannot read them. Enter `/run` yourself for those three agents.
+
+A missing `/run` returns `405 Method Not Allowed` from the agent. The UI shows this as a `502` in **Try it**.
+
+!!! note
+    Set `SSRF_ALLOW_LOCALHOST=true` in `.env` and restart ContextForge. The gateway blocks loopback addresses by default.
+
+#### OAuth demo agent
+
+The OAuth agent contains a mock token endpoint at `http://localhost:9004/oauth/token`. In the UI, choose **OAuth** as
+the authentication type and enter:
+
+| Field | Value |
+|-------|-------|
+| Token URL | `http://localhost:9004/oauth/token` |
+| Scopes | `a2a.invoke` |
+| Client ID | `demo-a2a-client` |
+| Client secret | The secret in `/tmp/demo-a2a-oauth.log` |
+
+ContextForge shows a warning that the token URL uses `http`. This is expected for a local demo. Never enter a real
+secret over `http`.
+
+The client secret changes on every start, so an agent registered earlier fails with `invalid_client` after a restart.
+To keep one secret, set it when you start the agent:
+
+```bash
+make demo-a2a-oauth DEMO_A2A_OAUTH_CLIENT_SECRET=my-local-secret  # pragma: allowlist secret
+```
+
+Enter the same value in the agent in the UI. The agent then keeps working across restarts.
+
+The mock endpoint signs tokens with the issuer `http://localhost:<port>`. ContextForge expects the token issuer to
+match the origin of the token URL, and refuses to forward a token that does not match. See
+[OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents).
+
 ### A2A SDK HelloWorld Sample
 
 Test with the official A2A Python SDK sample:
