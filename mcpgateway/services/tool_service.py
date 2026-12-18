@@ -565,6 +565,48 @@ def _protect_tool_headers_for_storage(headers: Optional[Dict[str, Any]], existin
     return protected
 
 
+_REST_PASSTHROUGH_FIELDS = ("base_url", "path_template", "query_mapping", "header_mapping", "timeout_ms", "expose_passthrough", "allowlist", "plugin_chain_pre", "plugin_chain_post")
+_REST_PASSTHROUGH_FIELDS_WITHOUT_NULL = ("timeout_ms", "expose_passthrough")
+
+
+def _apply_rest_passthrough_update(tool: DbTool, tool_update: ToolUpdate) -> None:
+    """Store the REST passthrough fields that an update request carries.
+
+    A field is stored only when the request sent it, so an omitted field keeps its value.
+    An explicit null, ``{}`` or ``[]`` clears the field, except ``timeout_ms`` and
+    ``expose_passthrough``, which keep their value on a null.
+
+    Args:
+        tool: Tool row to change. Its ``integration_type`` must already reflect the update.
+        tool_update: Update request.
+
+    Raises:
+        PublicValidationError: If a non-empty value is sent for a tool that is not REST.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> from mcpgateway.schemas import ToolUpdate
+        >>> row = SimpleNamespace(integration_type="REST", base_url="http://a.example.com", expose_passthrough=False)
+        >>> _apply_rest_passthrough_update(row, ToolUpdate(base_url="http://b.example.com"))
+        >>> (row.base_url, row.expose_passthrough)
+        ('http://b.example.com', False)
+        >>> _apply_rest_passthrough_update(SimpleNamespace(integration_type="MCP"), ToolUpdate(base_url="http://b.example.com"))
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: Field 'base_url' is only allowed for integration_type 'REST'.
+    """
+    sent = [name for name in _REST_PASSTHROUGH_FIELDS if name in getattr(tool_update, "model_fields_set", ())]
+    if tool.integration_type != "REST":
+        for name in sent:
+            if getattr(tool_update, name) not in (None, [], {}):
+                raise PublicValidationError(f"Field '{name}' is only allowed for integration_type 'REST'.")
+    for name in sent:
+        value = getattr(tool_update, name)
+        if value is None and name in _REST_PASSTHROUGH_FIELDS_WITHOUT_NULL:
+            continue
+        setattr(tool, name, value)
+
+
 def _decrypt_tool_header_value(value: Any) -> Any:
     """Decrypt a single tool header envelope when possible.
 
@@ -8570,6 +8612,8 @@ class ToolService(BaseService):
             # Update tags if provided
             if tool_update.tags is not None:
                 tool.tags = tool_update.tags
+
+            _apply_rest_passthrough_update(tool, tool_update)
 
             # Update modification metadata
             if modified_by is not None:

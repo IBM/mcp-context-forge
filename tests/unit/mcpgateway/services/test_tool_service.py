@@ -2192,6 +2192,121 @@ class TestToolService:
         assert result.annotations == {"key3": "value3"}
         assert result.jsonpath_filter == "response.test"
 
+    REST_PASSTHROUGH_FIELDS = ("base_url", "path_template", "query_mapping", "header_mapping", "timeout_ms", "expose_passthrough", "allowlist", "plugin_chain_pre", "plugin_chain_post")
+
+    def _unbound_rest_tool(self, mock_tool, test_db):
+        """Return ``mock_tool`` as an unbound REST tool with stored passthrough settings."""
+        mock_tool.gateway_id = None
+        mock_tool.integration_type = "REST"
+        mock_tool.base_url = "http://old.example.com"
+        mock_tool.path_template = "/old"
+        mock_tool.query_mapping = {"old": "old"}
+        mock_tool.header_mapping = {"old": "X-Old"}
+        mock_tool.timeout_ms = 20000
+        mock_tool.expose_passthrough = False
+        mock_tool.allowlist = ["old.example.com"]
+        mock_tool.plugin_chain_pre = ["deny_filter"]
+        mock_tool.plugin_chain_post = ["pii_filter"]
+        test_db.get = Mock(return_value=mock_tool)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        return mock_tool
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("base_url", "http://new.example.com"),
+            ("path_template", "/v1/items/{id}"),
+            ("query_mapping", {"q": "query"}),
+            ("header_mapping", {"trace": "X-Trace"}),
+            ("timeout_ms", 5000),
+            ("expose_passthrough", True),
+            ("allowlist", ["new.example.com"]),
+            ("plugin_chain_pre", ["rate_limit"]),
+            ("plugin_chain_post", ["regex_filter"]),
+        ],
+    )
+    async def test_update_tool_stores_rest_passthrough_field(self, tool_service, mock_tool, test_db, field, value):
+        """An update stores the REST passthrough field it carries and leaves the other eight as they were."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+        before = {name: getattr(tool, name) for name in self.REST_PASSTHROUGH_FIELDS}
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(**{field: value}))
+
+        assert getattr(tool, field) == value
+        for name in self.REST_PASSTHROUGH_FIELDS:
+            if name != field:
+                assert getattr(tool, name) == before[name], name
+
+    @pytest.mark.asyncio
+    async def test_update_tool_keeps_rest_passthrough_fields_when_omitted(self, tool_service, mock_tool, test_db):
+        """An update without REST fields keeps all of them, including a stored ``expose_passthrough`` of False."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+        before = {name: getattr(tool, name) for name in self.REST_PASSTHROUGH_FIELDS}
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(description="new description"))
+
+        assert {name: getattr(tool, name) for name in self.REST_PASSTHROUGH_FIELDS} == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field,value",
+        [("base_url", None), ("path_template", None), ("query_mapping", {}), ("header_mapping", None), ("allowlist", []), ("plugin_chain_pre", None), ("plugin_chain_post", [])],
+    )
+    async def test_update_tool_clears_rest_passthrough_field(self, tool_service, mock_tool, test_db, field, value):
+        """An explicit empty value clears the stored field."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(**{field: value}))
+
+        assert getattr(tool, field) == value
+
+    @pytest.mark.asyncio
+    async def test_update_tool_ignores_null_expose_passthrough_and_timeout(self, tool_service, mock_tool, test_db):
+        """A null ``expose_passthrough`` or ``timeout_ms`` keeps the stored value, because neither can be empty."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(expose_passthrough=None, timeout_ms=None))
+
+        assert tool.expose_passthrough is False
+        assert tool.timeout_ms == 20000
+
+    @pytest.mark.asyncio
+    async def test_update_tool_rejects_rest_field_for_non_rest_tool(self, tool_service, mock_tool, test_db):
+        """A REST passthrough value is rejected for a tool that stays non-REST, and nothing is stored."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+        tool.integration_type = "MCP"
+
+        with pytest.raises(ToolError, match="only allowed for integration_type 'REST'"):
+            await tool_service.update_tool(test_db, "1", ToolUpdate(base_url="http://new.example.com"))
+
+        test_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_tool_accepts_rest_field_when_the_same_update_makes_the_tool_rest(self, tool_service, mock_tool, test_db):
+        """The REST check uses the integration type that the update sets, so MCP to REST with a REST field is accepted."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+        tool.integration_type = "MCP"
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(integration_type="REST", base_url="http://new.example.com"))
+
+        assert tool.base_url == "http://new.example.com"
+
+    @pytest.mark.asyncio
+    async def test_update_tool_non_owner_cannot_change_rest_fields(self, tool_service, mock_tool, test_db):
+        """A caller who does not own the tool gets a permission error and no REST field changes."""
+        tool = self._unbound_rest_tool(mock_tool, test_db)
+        before = {name: getattr(tool, name) for name in self.REST_PASSTHROUGH_FIELDS}
+        test_db.rollback = Mock()
+
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=False)):
+            with pytest.raises(PermissionError):
+                await tool_service.update_tool(test_db, "1", ToolUpdate(base_url="http://evil.example.com", allowlist=["evil.example.com"]), user_email="other@example.com")
+
+        assert {name: getattr(tool, name) for name in self.REST_PASSTHROUGH_FIELDS} == before
+        test_db.commit.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
