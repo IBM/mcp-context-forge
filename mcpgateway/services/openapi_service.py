@@ -16,7 +16,7 @@ from typing import Optional, Tuple
 import urllib.parse
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.common.validators import SecurityValidator, pin_url_to_resolved_ip

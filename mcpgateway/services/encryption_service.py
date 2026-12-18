@@ -88,7 +88,7 @@ from typing import Any, Optional, Union
 # Third-Party
 from argon2.low_level import hash_secret_raw, Type
 from cryptography.fernet import Fernet, InvalidToken
-import orjson
+import meteorjson as orjson
 from pydantic import SecretStr
 
 # First-Party

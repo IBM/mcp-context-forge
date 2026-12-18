@@ -865,7 +865,7 @@ def test_normalize_env_list_vars_csv():
     with patch.dict(os.environ, {"SSO_TRUSTED_DOMAINS": "a.com, b.com"}, clear=False):
         _normalize_env_list_vars()
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         result = orjson.loads(os.environ["SSO_TRUSTED_DOMAINS"])
         assert result == ["a.com", "b.com"]
@@ -879,7 +879,7 @@ def test_normalize_env_list_vars_invalid_json_bracket():
     with patch.dict(os.environ, {"SSO_TRUSTED_DOMAINS": "[not-valid-json"}, clear=False):
         _normalize_env_list_vars()
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         result = orjson.loads(os.environ["SSO_TRUSTED_DOMAINS"])
         assert result == ["[not-valid-json"]

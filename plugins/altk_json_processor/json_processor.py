@@ -13,7 +13,7 @@ import os
 from typing import cast, TYPE_CHECKING
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # ALTK imports - optional dependency
 ALTK_AVAILABLE = False

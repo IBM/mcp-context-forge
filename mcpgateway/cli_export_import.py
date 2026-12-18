@@ -25,7 +25,7 @@ from typing import Any, Dict, Optional
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway import __version__

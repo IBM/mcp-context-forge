@@ -17,7 +17,7 @@ import sys
 from typing import Any, Dict, List
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 
 def load_json_log(filepath: Path) -> List[Dict[str, Any]]:

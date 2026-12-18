@@ -61,7 +61,7 @@ from urllib.parse import urlparse, urlsplit
 # Third-Party
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
-import orjson
+import meteorjson as orjson
 from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, field_validator, HttpUrl, model_validator, SecretStr, ValidationInfo
 from pydantic_settings import NoDecode

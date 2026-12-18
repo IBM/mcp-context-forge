@@ -46,7 +46,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 import mcp_types as types
 from mcp_types import PromptArgument
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -9907,7 +9907,7 @@ async def test_forwarded_post_injects_server_id_from_url(monkeypatch):
     injected into newly-created params dict before forwarding to /rpc.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -9962,7 +9962,7 @@ async def test_forwarded_post_injects_server_id_with_existing_params(monkeypatch
     in without overwriting existing values.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10024,7 +10024,7 @@ async def test_forwarded_post_injects_server_id_with_non_dict_params(monkeypatch
     instead of crashing with TypeError and falling through to the SDK path.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10077,7 +10077,7 @@ async def test_forwarded_post_no_server_id_in_url_no_injection(monkeypatch):
     server_id injection, ensuring the fix only applies to the correct URL pattern.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10201,7 +10201,7 @@ async def test_local_affinity_post_injects_server_id_regression(monkeypatch):
     (lines 1565-1572) continues to work after the internally-forwarded fix.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10269,7 +10269,7 @@ async def test_local_affinity_post_dispatches_to_internal_endpoint_with_auth_con
     Authorization header is preserved for the CSRF bearer short-circuit.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10332,7 +10332,7 @@ async def test_local_affinity_post_preserves_custom_auth_header(monkeypatch):
     the CSRF short-circuit keys on it, so hardcoding ``authorization`` would drop it.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10399,7 +10399,7 @@ async def test_local_affinity_post_injects_server_id_with_non_dict_params(monkey
     Mirrors the forwarded-branch test to ensure parity between both injection paths.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -13901,7 +13901,7 @@ async def test_get_request_context_auth_failure(monkeypatch, caplog):
 async def test_local_affinity_post_injects_server_id(monkeypatch):
     """Test handle_streamable_http injects server_id into params for local affinity (lines 1956-1960)."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -13963,7 +13963,7 @@ async def test_local_affinity_post_injects_server_id(monkeypatch):
 async def test_handle_streamable_http_server_scope_requires_servers_use(monkeypatch):
     """Server-scoped Streamable HTTP requests must enforce servers.use before dispatch."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -14007,7 +14007,7 @@ async def test_handle_streamable_http_server_scope_requires_servers_use(monkeypa
 async def test_denied_caller_never_reaches_the_instructions_resolver(monkeypatch):
     """A caller without permission on the virtual server gets 403 before any handshake answer or text lookup."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -14055,7 +14055,7 @@ async def test_handle_streamable_http_server_scope_rbac_forbidden_on_get(monkeyp
     would silently pass every existing 405 test while breaking this invariant.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -14103,7 +14103,7 @@ async def test_handle_streamable_http_server_scope_rbac_forbidden_on_get(monkeyp
 async def test_handle_streamable_http_server_scope_checks_any_team_for_team_api_token(monkeypatch):
     """Server-scoped MCP requests should check RBAC across token teams for API tokens."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -15106,7 +15106,7 @@ async def test_call_tool_uses_recovered_email_not_stale_contextvar(monkeypatch):
 async def test_local_affinity_post_injects_server_id_when_params_missing(monkeypatch):
     """server_id injection creates params dict when absent from JSON-RPC body."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -15167,7 +15167,7 @@ async def test_local_affinity_post_injects_server_id_when_params_missing(monkeyp
 async def test_local_affinity_post_no_injection_without_server_url(monkeypatch):
     """No server_id injection when URL does not match /servers/{id}/mcp pattern."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -17740,7 +17740,7 @@ async def test_handle_streamable_http_server_not_found_returns_404(monkeypatch):
     from contextlib import asynccontextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -17802,7 +17802,7 @@ async def test_handle_streamable_http_server_validation_db_error_returns_503(mon
     from contextlib import asynccontextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -17912,7 +17912,7 @@ class TestServerIdDenyPaths:
     async def _run_request(path: str) -> tuple:
         """Fire a request at the given path and return (status, body_dict)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -21083,7 +21083,7 @@ async def test_affinity_span_attributes_owner_is_different_worker(monkeypatch):
     from contextlib import asynccontextmanager, contextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper

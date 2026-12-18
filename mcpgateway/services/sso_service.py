@@ -27,7 +27,7 @@ import urllib.parse
 
 # Third-Party
 import jwt
-import orjson
+import meteorjson as orjson
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 

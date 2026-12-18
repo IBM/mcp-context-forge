@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 # Third-Party
 from fastapi import HTTPException, Request
 import httpx
-import orjson
+import meteorjson as orjson
 from pydantic import ValidationError
 import pytest
 

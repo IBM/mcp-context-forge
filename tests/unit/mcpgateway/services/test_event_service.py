@@ -13,7 +13,7 @@ import asyncio
 import importlib
 from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock, Mock, patch, call
-import orjson
+import meteorjson as orjson
 import pytest
 import sys
 

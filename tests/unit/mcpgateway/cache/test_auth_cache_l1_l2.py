@@ -130,7 +130,7 @@ class TestGetAuthContextL1L2:
 
         # Mock Redis to return data
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -189,7 +189,7 @@ class TestGetAuthContextL1L2:
 
         # First request: L1 miss, L2 hit
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -309,7 +309,7 @@ class TestGetUserTeamsL1L2:
 
         # Mock Redis to return teams
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         mock_redis.get = AsyncMock(return_value=orjson.dumps(teams))
 
@@ -504,7 +504,7 @@ class TestPerformanceMetrics:
     async def test_redis_hit_count_l2(self, auth_cache, mock_redis):
         """Test Redis hit count increments on L2 cache hit."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -754,7 +754,7 @@ class TestUserTeamObjectsL1L2:
     @pytest.mark.asyncio
     async def test_get_user_team_objects_l2_hit_write_through(self, auth_cache, mock_redis):
         """Redis hit populates L1 (write-through)."""
-        import orjson
+        import meteorjson as orjson
 
         auth_cache._teams_list_enabled = True
         cache_key = "user@example.com:True"

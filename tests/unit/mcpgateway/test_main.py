@@ -32,7 +32,7 @@ def _make_test_jwt() -> str:
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import jwt
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, SecretStr, ValidationError
 import pytest
 import sqlalchemy as sa

@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 # Third-Party
 import httpx
 import jsonschema
-import orjson
+import meteorjson as orjson
 import pytest
 from mcp.shared.exceptions import MCPError
 from sqlalchemy.exc import IntegrityError, OperationalError
