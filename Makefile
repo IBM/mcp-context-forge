@@ -1822,14 +1822,14 @@ inspector-status:                          ## Show status of MCP Inspector
 # help: demo-a2a-up           - Start all 5 A2A demo agents (none, basic, bearer, apikey, oauth) with auto-registration
 # help: demo-a2a-down         - Stop all A2A demo agents
 # help: demo-a2a-status       - Show status of A2A demo agents
-# help: demo-a2a-none         - Start only the no-auth demo agent (port 9100)
+# help: demo-a2a-none         - Start only the no-auth demo agent (port 9005)
 # help: demo-a2a-basic        - Start only Basic Auth demo agent (port 9001)
 # help: demo-a2a-bearer       - Start only Bearer Token demo agent (port 9002)
 # help: demo-a2a-apikey       - Start only X-API-Key demo agent (port 9003)
 # help: demo-a2a-oauth        - Start only OAuth client_credentials demo agent (port 9004; set DEMO_A2A_OAUTH_CLIENT_SECRET to keep one secret)
 
 # A2A Demo Agent configuration
-DEMO_A2A_NONE_PORT ?= 9100
+DEMO_A2A_NONE_PORT ?= 9005
 DEMO_A2A_BASIC_PORT ?= 9001
 DEMO_A2A_BEARER_PORT ?= 9002
 DEMO_A2A_APIKEY_PORT ?= 9003

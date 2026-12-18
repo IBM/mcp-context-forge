@@ -881,7 +881,7 @@ calls, plus one agent without authentication. Each agent answers `calc:`, `weath
 
 | Auth type | Port | Make target | Credentials |
 |-----------|------|-------------|-------------|
-| None | 9100 | `make demo-a2a-none` | None |
+| None | 9005 | `make demo-a2a-none` | None |
 | Basic | 9001 | `make demo-a2a-basic` | Username `admin`, random password |
 | Bearer token | 9002 | `make demo-a2a-bearer` | Random token |
 | `X-API-Key` header | 9003 | `make demo-a2a-apikey` | Random API key |
@@ -909,14 +909,14 @@ does not add a path. The endpoint URL must therefore end in `/run`:
 
 | Agent | Endpoint URL |
 |-------|--------------|
-| None | `http://localhost:9100/run` |
+| None | `http://localhost:9005/run` |
 | Basic | `http://localhost:9001/run` |
 | Bearer token | `http://localhost:9002/run` |
 | `X-API-Key` header | `http://localhost:9003/run` |
 | OAuth | `http://localhost:9004/run` |
 
 The UI reads the Agent Card and fills in the endpoint URL when the card needs no login. This applies to the no-auth
-agent on port 9100 and to the OAuth agent on port 9004. The cards of the Basic, Bearer and `X-API-Key` agents need
+agent on port 9005 and to the OAuth agent on port 9004. The cards of the Basic, Bearer and `X-API-Key` agents need
 credentials, so the UI cannot read them. Enter `/run` yourself for those three agents.
 
 A missing `/run` returns `405 Method Not Allowed` from the agent. The UI shows this as a `502` in **Try it**.
