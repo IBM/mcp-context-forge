@@ -309,3 +309,20 @@ def test_team_scoped_role_must_not_change_global_passthrough_headers(env, attack
     r = env.client.put(f"{prefix}/config/passthrough-headers{q}", headers=attacker, json={"passthrough_headers": [PT_NEW]})
     after = env.passthrough()
     assert r.status_code == 403 and after == ["X-Original"], f"status={r.status_code} GlobalConfig.passthrough_headers={after}"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/config/settings"),
+        ("GET", "/config/passthrough-headers"),
+        ("GET", "/config/passthrough-headers/cache-stats"),
+        ("POST", "/config/passthrough-headers/invalidate-cache"),
+        ("POST", "/import/preview"),
+        ("POST", "/import/configuration"),
+    ],
+)
+def test_team_role_cannot_manage_global_configuration(env, attacker, method, path):
+    """Reject team permissions before the handler reads configuration or processes an import."""
+    response = env.client.request(method, f"/admin{path}", headers=attacker)
+    assert response.status_code == 403, response.status_code

@@ -237,3 +237,14 @@ def test_global_log_routes_reject_team_scoped_readers(
         assert isinstance(body["audit_trails"], list)
     else:
         assert isinstance(body, list)
+
+
+def test_team_scoped_system_config_cannot_manage_global_configuration(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """A team grant cannot authorize global configuration or imports."""
+    actor = _Actor(isolated_gateway)
+    actor.grant(["admin.system_config"], scope="team")
+    with actor.client(session=True) as client:
+        for path in ("/admin/config/settings", "/admin/config/passthrough-headers", "/admin/config/passthrough-headers/cache-stats"):
+            _api(client, "GET", path, expected=(403,))
+        for path in ("/admin/config/passthrough-headers/invalidate-cache", "/admin/import/preview", "/admin/import/configuration"):
+            _api(client, "POST", path, expected=(403,))
