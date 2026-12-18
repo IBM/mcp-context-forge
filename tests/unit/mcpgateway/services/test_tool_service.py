@@ -2236,6 +2236,54 @@ class TestToolService:
 
         test_db.commit.assert_not_called()
 
+    def _unbound_body_argument_tool(self, mock_tool, test_db):
+        """Return ``mock_tool`` as an unbound REST POST tool whose input_schema has an ``items`` property."""
+        mock_tool.gateway_id = None
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.headers = {"Content-Type": "application/json"}
+        mock_tool.input_schema = {"type": "object", "properties": {"items": {"type": "array"}}}
+        mock_tool.body_argument = None
+        mock_tool.query_mapping = None
+        mock_tool.header_mapping = None
+        test_db.get = Mock(return_value=mock_tool)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        return mock_tool
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored,update,expected", [(None, {"body_argument": "items"}, "items"), ("items", {"body_argument": None}, None), ("items", {"description": "other text"}, "items")])
+    async def test_update_tool_stores_body_argument(self, tool_service, mock_tool, test_db, stored, update, expected):
+        """An update stores a sent body_argument, clears it on an explicit null, and keeps it when omitted."""
+        tool = self._unbound_body_argument_tool(mock_tool, test_db)
+        tool.body_argument = stored
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(**update))
+
+        assert tool.body_argument == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored,update,message",
+        [
+            ({"query_mapping": {"q": "q"}}, {"body_argument": "items"}, "cannot be combined with query_mapping"),
+            ({"header_mapping": {"items": "X-Items"}}, {"body_argument": "items"}, "'items' is also a header_mapping source"),
+            ({}, {"body_argument": "missing"}, "body_argument 'missing' requires a non-GET request type"),
+            ({"body_argument": "items"}, {"headers": {"Content-Type": "application/x-www-form-urlencoded"}}, "requires a JSON body, not application/x-www-form-urlencoded"),
+            ({"integration_type": "MCP"}, {"body_argument": "items"}, "Field 'body_argument' is only allowed for integration_type 'REST'"),
+        ],
+    )
+    async def test_update_tool_rejects_body_argument_that_does_not_fit_the_stored_tool(self, tool_service, mock_tool, test_db, stored, update, message):
+        """The merged tool is checked with the registration rules for body_argument, and nothing is committed."""
+        tool = self._unbound_body_argument_tool(mock_tool, test_db)
+        for name, value in stored.items():
+            setattr(tool, name, value)
+
+        with pytest.raises(ToolError, match=message):
+            await tool_service.update_tool(test_db, "1", ToolUpdate(**update))
+
+        test_db.commit.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_update_tool_basic_auth(self, tool_service, mock_tool, test_db):
         """Test updating auth in an existing tool."""
