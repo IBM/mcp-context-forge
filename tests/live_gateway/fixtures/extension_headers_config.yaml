@@ -1,0 +1,24 @@
+# tests/live_gateway/fixtures/extension_headers_config.yaml
+# Plugin config for tests/live_gateway/mcp/test_resource_prompt_extension_headers.py.
+# Start the gateway with PLUGINS_ENABLED=true and PLUGINS_CONFIG_FILE pointing to this file.
+
+plugin_settings:
+  parallel_execution_within_band: true
+  plugin_timeout: 30
+  fail_on_plugin_error: true
+  enable_plugin_api: true
+  plugin_health_check_interval: 120
+
+plugins:
+  - name: "ExtensionHeadersE2E"
+    kind: "tests.live_gateway.fixtures.extension_headers.ExtensionHeadersE2EPlugin"
+    description: "E2E: sets X-Live-Caller through extensions.http on extheaders reads; refuses extheaders refuse reads"
+    version: "0.0.1"
+    author: "tests"
+    hooks: ["resource_pre_fetch", "prompt_pre_fetch"]
+    capabilities: ["write_headers"]
+    tags: ["test", "e2e"]
+    mode: "sequential"
+    priority: 50
+    conditions: []
+    config: {}
