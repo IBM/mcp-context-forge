@@ -27,7 +27,7 @@ from collections.abc import Callable, Coroutine
 from typing import cast, Any
 
 # First-Party
-from mcpgateway.translate import _build_fastapi, _PubSub, _run_stdio_to_sse, StdIOEndpoint
+from mcpgateway.translate import _build_fastapi, _PubSub, _run_multi_protocol_server, _run_stdio_to_sse, StdIOEndpoint
 
 # Test configuration
 TEST_HOST = "127.0.0.1"
@@ -572,3 +572,124 @@ async def test_long_running_session():
     for i in range(message_count):
         expected_msg = f'{{"message": {i}}}'
         assert expected_msg in received
+
+
+SLOW_STDIO_SERVER = """
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    time.sleep(float(msg.get("params", {}).get("arguments", {}).get("delay", 0)))
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "slept"}]}}), flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("response_timeout", "delay"),
+    [
+        (5.0, 1.5),  # answer arrives inside the configured wait
+        (0.5, 2.0),  # answer arrives after the configured wait
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamable_http_post_honours_response_timeout(tmp_path, unused_tcp_port, response_timeout, delay):
+    """POST /mcp waits for the stdio reply for the configured response timeout, not a fixed 10 s."""
+    script = tmp_path / "slow_server.py"
+    script.write_text(SLOW_STDIO_SERVER)
+    server_task = asyncio.create_task(
+        _run_multi_protocol_server(
+            cmd=f"{sys.executable} {script}",
+            port=unused_tcp_port,
+            log_level="error",
+            host=TEST_HOST,
+            expose_streamable_http=True,
+            response_timeout=response_timeout,
+        )
+    )
+    try:
+        await asyncio.sleep(1)  # let uvicorn bind
+        payload = {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "slow", "arguments": {"delay": delay}}}
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(f"http://{TEST_HOST}:{unused_tcp_port}/mcp", json=payload)
+        # A request is never answered with 202: either the result or a correlated error.
+        assert response.status_code == 200
+        body = response.json()
+        if delay <= response_timeout:
+            assert body["result"]["content"][0]["text"] == "slept"
+        else:
+            assert body["id"] == 42
+            assert body["error"]["code"] == -32603
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_default_wait_serves_a_12s_tool(tmp_path, unused_tcp_port):
+    """The reporter's acceptance case: a 12 s tool succeeds under the default wait."""
+    script = tmp_path / "slow_server.py"
+    script.write_text(SLOW_STDIO_SERVER)
+    server_task = asyncio.create_task(
+        _run_multi_protocol_server(
+            cmd=f"{sys.executable} {script}",
+            port=unused_tcp_port,
+            log_level="error",
+            host=TEST_HOST,
+            expose_streamable_http=True,
+        )
+    )
+    try:
+        await asyncio.sleep(1)  # let uvicorn bind
+        payload = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "slow", "arguments": {"delay": 12}}}
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(f"http://{TEST_HOST}:{unused_tcp_port}/mcp", json=payload)
+        assert response.status_code == 200
+        assert response.json()["result"]["content"][0]["text"] == "slept"
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_post_subscribes_before_it_sends(tmp_path, unused_tcp_port, monkeypatch):
+    """A reply published while send() is still running must reach the waiter.
+
+    The stub answers in microseconds; the patched send() yields for 0.3 s the way
+    drain() can once the write buffer passes its high-water mark. With the old
+    subscribe-after-send order the pump published into an empty subscriber list,
+    the line was gone, and the request waited out the full timeout.
+    """
+    script = tmp_path / "slow_server.py"
+    script.write_text(SLOW_STDIO_SERVER)
+    original_send = StdIOEndpoint.send
+
+    async def send_then_yield(self, raw):
+        await original_send(self, raw)
+        await asyncio.sleep(0.3)  # the pump reads and publishes the instant reply here
+
+    monkeypatch.setattr(StdIOEndpoint, "send", send_then_yield)
+    server_task = asyncio.create_task(
+        _run_multi_protocol_server(
+            cmd=f"{sys.executable} {script}",
+            port=unused_tcp_port,
+            log_level="error",
+            host=TEST_HOST,
+            expose_streamable_http=True,
+            response_timeout=1.0,
+        )
+    )
+    try:
+        await asyncio.sleep(1)  # let uvicorn bind
+        payload = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "slow", "arguments": {"delay": 0}}}
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(f"http://{TEST_HOST}:{unused_tcp_port}/mcp", json=payload)
+        assert response.status_code == 200
+        assert response.json()["id"] == 7
+        assert response.json()["result"]["content"][0]["text"] == "slept"
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
