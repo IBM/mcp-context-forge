@@ -550,6 +550,8 @@ Set `A2A_CARD_SYNC_ENABLED=true` to re-fetch the card of every enabled agent wit
 
 Every distinct card the agent serves is stored as a version. Applied versions stay. `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10) sets how many versions each agent keeps. Each agent keeps its newest superseded versions, its newest rejected versions and its newest extended cards, up to that number each, and deletes older ones. Applied and pending public versions are never deleted. The extended card is outside the pending flow: the gateway stores a changed extended card at once and never applies it to the agent. A value outside the range stops the gateway at startup.
 
+The gateway deletes old task and task event rows on a schedule, so `tasks/get`, `tasks/list` and the task event route return not found for a terminal task after its retention window. See [A2A Task Retention](../../manage/configuration.md#a2a-task-retention).
+
 ### Unverified agents
 
 An agent saved with a `basic`, `bearer` or `authheaders` credential has `unverified` set to `true`. A card re-fetch clears it only when the agent accepts the credential on the extended card request. A public card endpoint ignores credentials, so a fetch that only reads the public card does not clear it, and neither does a rejected request. An agent whose card declares no extended card stays `unverified`. Changing the credential sets it again.
