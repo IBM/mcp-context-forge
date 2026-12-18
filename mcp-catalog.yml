@@ -736,6 +736,24 @@ catalog_servers:
       supports_dcr: true
 
   # Design & Content
+  - id: mint
+    name: "Mint"
+    category: "Design"
+    url: "https://mcp.mint.gg/mcp"
+    logo_url: "https://mcp.mint.gg/brand/mint_icon_mint.png"
+    auth_type: "OAuth2.1"
+    provider: "Mint"
+    description: "Generate and revise textured 3D models (GLB), playable 3D worlds, PBR materials, asset packs, animations, and audio from AI agents"
+    requires_api_key: false
+    tags: ["3d", "glb", "models", "worlds", "pbr", "materials", "design", "game-dev"]
+    oauth:
+      issuer: "https://mcp.mint.gg"
+      authorization_url: "https://mcp.mint.gg/oauth/authorize"
+      token_url: "https://mcp.mint.gg/oauth/token"
+      scopes: ["mint:read", "mint:projects:write", "mint:generate:start", "mint:generate:approve", "offline_access"]
+      supports_dcr: true
+      resource: "https://mcp.mint.gg/mcp"
+
   - id: canva
     name: "Canva"
     category: "Design"
