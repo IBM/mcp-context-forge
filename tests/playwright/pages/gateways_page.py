@@ -75,6 +75,11 @@ class GatewaysPage(BasePage):
         return self.page.locator("#gateways-table-body")
 
     @property
+    def gateway_items(self) -> Locator:
+        """Gateway data rows only."""
+        return self.gateways_table_body.locator('tr[id^="gateway-row-"]')
+
+    @property
     def gateway_rows(self) -> Locator:
         """All gateway table rows."""
         return self.gateways_table_body.locator("tr")
@@ -410,119 +415,19 @@ class GatewaysPage(BasePage):
         self.click_locator(self.add_gateway_btn)
 
     def search_gateways(self, query: str) -> None:
-        """Search for gateways using the search input.
-
-        Search is server-side via HTMX with a debounce. Avoid Playwright
-        ``networkidle`` because the admin UI can keep long-lived requests open.
-        Wait for table/indicator state instead.
+        """Search gateways server-side and wait until the filtered table is swapped in.
 
         Args:
-            query: Search query string
+            query: Search query string; an empty string clears the search.
         """
         if query == "":
             self.clear_search()
             return
-
-        # Searches are debounced in admin.js (250ms) and search inputs are
-        # occasionally re-initialized on tab switches (cloned/replaced). That
-        # can create a short window where filling doesn't trigger a request.
-        self.search_input.fill(query)
-
-        try:
-            self.page.wait_for_selector("#gateways-loading.htmx-request", timeout=5000)
-        except PlaywrightTimeoutError:
-            # Fallback: explicitly trigger the server-side reload.
-            self.page.evaluate(
-                "(q) => { const el = document.getElementById('gateways-search-input'); if (el) { el.value = q; } if (window.loadSearchablePanel) { window.loadSearchablePanel('gateways'); } }",
-                query,
-            )
-            try:
-                self.page.wait_for_selector("#gateways-loading.htmx-request", timeout=5000)
-            except PlaywrightTimeoutError:
-                pass
-
-        self.page.wait_for_function(
-            "() => !document.querySelector('#gateways-loading.htmx-request')",
-            timeout=15000,
-        )
-        try:
-            self.page.wait_for_selector(
-                "#gateways-table-body",
-                state="attached",
-                timeout=15000,
-            )
-        except PlaywrightTimeoutError:
-            # Recovery path: if the partial response did not restore the table
-            # structure, hard-reload and reopen gateways.
-            self.page.reload(wait_until="domcontentloaded")
-            self.navigate_to_gateways_tab()
-            self.wait_for_gateways_table_loaded()
-            return
-
-        # In some environments the clear action can leave the table in a stale
-        # empty state (e.g., after a zero-result search). Recover by reloading
-        # and re-opening the gateways tab so subsequent assertions see the
-        # canonical gateway list.
-        if self.get_gateway_count() == 0:
-            # Clear URL search params before reloading so the x-init HTMX load
-            # does not re-apply the search term and leave the table empty again.
-            self.page.evaluate("window.history.replaceState({}, '', window.location.pathname + window.location.hash)")
-            self.page.reload(wait_until="domcontentloaded")
-            self.navigate_to_gateways_tab()
-            self.wait_for_gateways_table_loaded()
+        self.search_panel(self.search_input, "gateways", "#gateways-loading", query)
 
     def clear_search(self) -> None:
-        """Clear the gateway search by clicking the dedicated clear button.
-
-        Drains any in-flight HTMX requests first, then uses expect_response to
-        capture the HTMX GET response triggered by Admin.clearSearch so we know
-        the outerHTML swap has completed before returning.
-        """
-        # Drain any in-flight HTMX load so a stale response can't race with
-        # the clear request and overwrite the table back to 0 rows.
-        self.page.wait_for_function(
-            "() => !document.querySelector('#gateways-loading.htmx-request')",
-            timeout=15000,
-        )
-
-        # Click the button inside expect_response so we reliably capture the
-        # HTMX GET request that Admin.clearSearch triggers via htmx.ajax.
-        try:
-            with self.page.expect_response(
-                lambda r: "/admin/gateways/partial" in r.url and r.request.method == "GET",
-                timeout=15000,
-            ):
-                self.click_locator(self.clear_search_btn)
-        except PlaywrightTimeoutError:
-            # Fallback: indicator-based wait if the response wasn't captured.
-            try:
-                self.page.wait_for_selector("#gateways-loading.htmx-request", timeout=3000)
-            except PlaywrightTimeoutError:
-                pass
-
-        # expect_response resolves when the network response is received, but HTMX
-        # processes the response and does the outerHTML swap asynchronously. Wait for
-        # the loading indicator to clear, which confirms the swap has completed.
-        try:
-            self.page.wait_for_selector("#gateways-loading.htmx-request", timeout=2000)
-        except PlaywrightTimeoutError:
-            pass  # Request may have already finished before we checked
-        self.page.wait_for_function(
-            "() => !document.querySelector('#gateways-loading.htmx-request')",
-            timeout=15000,
-        )
-        try:
-            # Wait for the new #gateways-table-body to be attached after the swap.
-            self.page.wait_for_selector("#gateways-table-body", state="attached", timeout=15000)
-        except PlaywrightTimeoutError:
-            # Zero-result states or partial-swap races can leave the canonical
-            # table structure missing after a clear. Recover by reopening the
-            # gateways tab from a fresh admin navigation.
-            self.page.goto("/admin#gateways", wait_until="domcontentloaded")
-            if "/admin/login" in self.page.url:
-                return
-            self.navigate_to_gateways_tab()
-            self.wait_for_gateways_table_loaded()
+        """Clear the gateway search and wait until the unfiltered table is swapped in."""
+        self.clear_panel_search(self.clear_search_btn, "gateways", "#gateways-loading")
 
     def toggle_show_inactive(self, show: bool = True) -> None:
         """Toggle the show inactive gateways checkbox.
@@ -587,8 +492,7 @@ class GatewaysPage(BasePage):
             Number of visible gateway rows
         """
         self.page.wait_for_selector("#gateways-table-body", state="attached")
-        # Use more specific selector to count only actual gateway rows (not pagination or other elements)
-        return self.page.locator('#gateways-table-body tr[id*="gateway-row"]').count()
+        return self.gateway_items.count()
 
     # ==================== Gateway Row Actions ====================
 

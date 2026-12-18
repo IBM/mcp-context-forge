@@ -592,21 +592,13 @@ class AgentsPage(BasePage):
         row.first.wait_for(state="visible", timeout=timeout)
 
     def search_agents(self, query: str) -> None:
-        """Search for agents using the search input.
+        """Search agents server-side and wait until the filtered table is swapped in.
 
         Args:
             query: Search query
         """
-        self.fill_locator(self.agents_search_input, query)
-        self.page.wait_for_function(
-            "() => !document.querySelector('#agents-loading.htmx-request')",
-            timeout=15000,
-        )
+        self.search_panel(self.agents_search_input, "a2a", "#agents-loading", query)
 
     def clear_search(self) -> None:
-        """Clear the search input by clicking the clear button."""
-        self.click_locator(self.agents_clear_search_btn)
-        self.page.wait_for_function(
-            "() => !document.querySelector('#agents-loading.htmx-request')",
-            timeout=15000,
-        )
+        """Clear the agent search and wait until the unfiltered table is swapped in."""
+        self.clear_panel_search(self.agents_clear_search_btn, "a2a", "#agents-loading")

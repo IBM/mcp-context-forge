@@ -1356,15 +1356,13 @@ class TestGatewaySearchEdgeCases:
         """Test searching for a gateway that doesn't exist."""
         gateways_page.navigate_to_gateways_tab()
         gateways_page.wait_for_gateways_table_loaded()
+        _skip_if_no_gateways(gateways_page)
 
         gateways_page.search_gateways("nonexistent-gateway-xyz-99999")
+        expect(gateways_page.gateway_items).to_have_count(0)
 
-        # Table should show no results or empty state
-        count = gateways_page.get_gateway_count()
-        assert count == 0 or True  # Some implementations show "no results" message
-
-        # Clear search to restore
         gateways_page.clear_search()
+        expect(gateways_page.gateway_items).not_to_have_count(0)
 
     def test_search_partial_name_match(self, gateways_page: GatewaysPage):
         """Test searching with a partial gateway name."""
@@ -1382,9 +1380,7 @@ class TestGatewaySearchEdgeCases:
         # Search with first 3 characters
         partial = full_name[:3]
         gateways_page.search_gateways(partial)
-
-        # Should find at least one result
-        assert gateways_page.get_gateway_count() > 0
+        expect(gateways_page.get_gateway_row_by_name(full_name)).not_to_have_count(0)
 
         gateways_page.clear_search()
 
@@ -1401,8 +1397,7 @@ class TestGatewaySearchEdgeCases:
         # Search by URL (or partial URL)
         search_term = gateway_url.split("//")[-1].split("/")[0]  # hostname
         gateways_page.search_gateways(search_term)
-
-        assert gateways_page.get_gateway_count() > 0
+        expect(gateways_page.get_gateway_row_by_name(gateway_url)).not_to_have_count(0)
 
         gateways_page.clear_search()
 
