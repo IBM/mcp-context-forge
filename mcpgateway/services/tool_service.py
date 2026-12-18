@@ -30,7 +30,7 @@ import re
 import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, Collection, Dict, Iterable, List, Optional, Tuple, Union
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
 import uuid
 
 # Third-Party
@@ -393,7 +393,7 @@ def _log_tool_pre_invoke_result(tool_name: str, original_args: Any, original_hea
             pass
 
 
-def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type: Optional[str]) -> bool:
+def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type: Optional[str], endpoint: Optional[str] = None) -> bool:
     """Return True when a change to a gateway-bound tool must pass the gateway bind check again.
 
     Args:
@@ -401,9 +401,10 @@ def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type:
         url: New URL, or None when unchanged.
         auth: New auth, or None when unchanged.
         integration_type: New integration type, or None when unchanged.
+        endpoint: New gateway-relative endpoint, or None when unchanged.
 
     Returns:
-        True when the change sets the auth, changes the URL, or changes the integration type.
+        True when the change sets the auth, changes the URL, changes the endpoint, or changes the integration type.
 
     Examples:
         >>> from types import SimpleNamespace
@@ -414,8 +415,39 @@ def _gateway_bind_check_needed(tool: Any, url: Any, auth: Any, integration_type:
         True
         >>> _gateway_bind_check_needed(stored, None, None, "MCP")
         True
+        >>> _gateway_bind_check_needed(SimpleNamespace(url=None, endpoint="/a", integration_type="REST"), None, None, None, "/b")
+        True
     """
-    return (url is not None and str(url) != tool.url) or auth is not None or (integration_type is not None and integration_type != tool.integration_type)
+    return (
+        (url is not None and str(url) != tool.url)
+        or (endpoint is not None and endpoint != getattr(tool, "endpoint", None))
+        or auth is not None
+        or (integration_type is not None and integration_type != tool.integration_type)
+    )
+
+
+def _delegation_bind_flags(inherits_credential: bool, uses_endpoint: bool) -> Dict[str, bool]:
+    """Return the gateway bind check flags that a delegating tool sets.
+
+    Args:
+        inherits_credential: The tool inherits the credential of its gateway.
+        uses_endpoint: The tool resolves a relative endpoint against its gateway URL.
+
+    Returns:
+        The ``require_inheritable`` and ``require_url`` flags that apply. Flags that do not apply are omitted.
+
+    Examples:
+        >>> _delegation_bind_flags(False, False)
+        {}
+        >>> _delegation_bind_flags(True, True)
+        {'require_inheritable': True, 'require_url': True}
+    """
+    flags: Dict[str, bool] = {}
+    if inherits_credential:
+        flags["require_inheritable"] = True
+    if uses_endpoint:
+        flags["require_url"] = True
+    return flags
 
 
 def _inherits_gateway_sigv4(tool_auth_type: Optional[str], tool_sigv4_config: Any, gateway_auth_type: Optional[str]) -> bool:
@@ -1111,6 +1143,108 @@ def _substitute_url_template(tool_url: str, payload: dict[str, Any]) -> str:
     return final_url
 
 
+_INHERITABLE_GATEWAY_AUTH_TYPES = frozenset({"basic", "bearer", "authheaders", "oauth"})
+_INHERITABLE_OAUTH_GRANT_TYPES = frozenset({"client_credentials", "password"})
+
+
+def gateway_supports_credential_inheritance(auth_type: Optional[str], oauth_config: Optional[dict]) -> bool:
+    """Tell whether a REST tool can inherit the credential of a gateway.
+
+    A tool inherits a static header credential or an OAuth token that the gateway fetches
+    without a user. Query-parameter, SigV4, token-exchange and authorization-code
+    credentials are not inheritable.
+
+    Args:
+        auth_type: Authentication type of the gateway.
+        oauth_config: OAuth configuration of the gateway.
+
+    Returns:
+        True when the gateway credential can serve a REST tool.
+
+    Examples:
+        >>> gateway_supports_credential_inheritance("bearer", None)
+        True
+        >>> gateway_supports_credential_inheritance("oauth", {"grant_type": "client_credentials"})
+        True
+        >>> gateway_supports_credential_inheritance("oauth", {})
+        True
+        >>> gateway_supports_credential_inheritance("oauth", {"grant_type": "authorization_code"})
+        False
+        >>> gateway_supports_credential_inheritance("sigv4", None)
+        False
+        >>> gateway_supports_credential_inheritance(None, None)
+        False
+    """
+    if auth_type not in _INHERITABLE_GATEWAY_AUTH_TYPES:
+        return False
+    if auth_type == "oauth":
+        grant_type = oauth_config.get("grant_type", "client_credentials") if isinstance(oauth_config, dict) else "client_credentials"
+        return grant_type in _INHERITABLE_OAUTH_GRANT_TYPES
+    return True
+
+
+def _resolve_gateway_endpoint(gateway_url: Optional[str], endpoint: str) -> str:
+    """Join a gateway-relative tool endpoint to the gateway URL.
+
+    The gateway path stays as a prefix. The endpoint query stays on the result.
+
+    Args:
+        gateway_url: URL of the gateway that owns the tool.
+        endpoint: Validated endpoint path, with an optional query.
+
+    Returns:
+        The absolute tool URL.
+
+    Raises:
+        ToolInvocationError: If the gateway URL is missing, relative, or holds a query or fragment.
+
+    Examples:
+        >>> _resolve_gateway_endpoint("https://api.example.com", "/v1/items/{id}")
+        'https://api.example.com/v1/items/{id}'
+        >>> _resolve_gateway_endpoint("https://api.example.com/base/", "/v1/items?expand=true")
+        'https://api.example.com/base/v1/items?expand=true'
+        >>> _resolve_gateway_endpoint("https://api.example.com/?k=v", "/v1")
+        Traceback (most recent call last):
+            ...
+        mcpgateway.services.tool_service.ToolInvocationError: The gateway URL must not hold a query or fragment when a tool uses an endpoint
+        >>> _resolve_gateway_endpoint(None, "/v1")
+        Traceback (most recent call last):
+            ...
+        mcpgateway.services.tool_service.ToolInvocationError: The gateway has no URL to resolve the tool endpoint against
+    """
+    if not gateway_url:
+        raise ToolInvocationError("The gateway has no URL to resolve the tool endpoint against")
+    base = urlsplit(gateway_url)
+    if not base.scheme or not base.netloc:
+        raise ToolInvocationError("The gateway URL is not absolute")
+    if base.query or base.fragment:
+        raise ToolInvocationError("The gateway URL must not hold a query or fragment when a tool uses an endpoint")
+    endpoint_path, _, endpoint_query = endpoint.partition("?")
+    return urlunsplit((base.scheme, base.netloc, base.path.rstrip("/") + endpoint_path, endpoint_query, ""))
+
+
+def _declared_endpoint(tool: Any) -> Optional[str]:
+    """Return the gateway-relative endpoint that a tool payload declares.
+
+    Args:
+        tool: Tool create or update payload.
+
+    Returns:
+        The endpoint when it is a string, otherwise None.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> _declared_endpoint(SimpleNamespace(endpoint="/v1/items"))
+        '/v1/items'
+        >>> _declared_endpoint(SimpleNamespace(endpoint=None)) is None
+        True
+        >>> _declared_endpoint(object()) is None
+        True
+    """
+    endpoint = getattr(tool, "endpoint", None)
+    return endpoint if isinstance(endpoint, str) else None
+
+
 def _validate_header_mapping_targets(mapping: dict[str, str], tool_name: str) -> None:
     """Validate that header mapping target names are safe and well-formed.
 
@@ -1691,6 +1825,7 @@ class ToolService(BaseService):
             "name": tool.name,
             "original_name": tool.original_name,
             "url": tool.url,
+            "endpoint": getattr(tool, "endpoint", None),
             "description": tool.description,
             "original_description": tool.original_description,
             "integration_type": tool.integration_type,
@@ -1986,6 +2121,8 @@ class ToolService(BaseService):
         # Only decode auth if include_auth=True AND we have encrypted credentials
         if has_sigv4_auth:
             tool_dict["auth"] = {"auth_type": "sigv4"}
+        elif tool.auth_type == "inherit":
+            tool_dict["auth"] = {"auth_type": "inherit"}
         elif include_auth and has_encrypted_auth:
             decoded_auth_value = decode_auth(tool.auth_value)
             if tool.auth_type == "basic":
@@ -2571,6 +2708,8 @@ class ToolService(BaseService):
         requester_email: Optional[str],
         token_teams: Optional[List[str]] = None,
         require_sigv4: bool = False,
+        require_inheritable: bool = False,
+        require_url: bool = False,
     ) -> None:
         """Reject a tool binding to a gateway whose credentials the requester cannot use.
 
@@ -2582,16 +2721,22 @@ class ToolService(BaseService):
 
         Args:
             db: Database session.
-            gateway_id: Gateway the tool binds to. Without one, the check passes.
+            gateway_id: Gateway the tool binds to. Without one, the check passes unless a delegation flag is set.
             requester_email: Identity that creates or changes the tool. Without one, the check fails closed.
             token_teams: Token team scope of the requester. None means admin bypass, [] means public-only.
             require_sigv4: The tool inherits the SigV4 credential of the gateway, so the gateway must use SigV4.
+            require_inheritable: The tool inherits the credential of the gateway, so the gateway must use an inheritable authentication type.
+            require_url: The tool resolves its endpoint against the gateway URL, so the gateway must have one.
 
         Raises:
-            ToolError: If ``require_sigv4`` is set and the gateway does not use SigV4.
+            ToolError: If a delegation flag is set and the tool has no gateway, or the gateway cannot serve the delegation.
             PermissionError: If the requester is unknown, cannot access the gateway, or does not own it.
         """
         if not gateway_id:
+            if require_inheritable:
+                raise ToolError("A tool must belong to a gateway to inherit its credential")
+            if require_url:
+                raise ToolError("A tool must belong to a gateway to use an endpoint")
             return
         if not requester_email:
             raise PermissionError("A requester identity is required to bind a tool to a gateway")
@@ -2605,6 +2750,10 @@ class ToolService(BaseService):
 
         if not await PermissionService(db).check_resource_ownership(requester_email, gateway):
             raise PermissionError("Only the owner of the gateway can bind tools to it")
+        if require_inheritable and not gateway_supports_credential_inheritance(gateway.auth_type, gateway.oauth_config):
+            raise ToolError("The gateway does not use an authentication type that tools can inherit")
+        if require_url and not gateway.url:
+            raise ToolError("The gateway has no URL to resolve the tool endpoint against")
 
     async def owner_may_use_gateway_credential(self, db: Session, owner_email: Optional[str], gateway: GatewayAccessTarget) -> bool:
         """Decide whether the owner of a tool may use the credentials of its gateway.
@@ -2689,7 +2838,23 @@ class ToolService(BaseService):
         return tool_ids
 
     @staticmethod
-    def _update_inherits_sigv4(tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> bool:
+    def _update_auth_type(tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> Optional[str]:
+        """Return the ``auth_type`` of the tool after the update.
+
+        Args:
+            tool: Stored tool, before the update.
+            tool_update: Requested changes.
+            clear_credentials: The update clears the stored credentials first.
+
+        Returns:
+            The requested auth type, else the stored one, else None when the update clears credentials.
+        """
+        if tool_update.auth is not None and tool_update.auth.auth_type is not None:
+            return tool_update.auth.auth_type
+        return None if clear_credentials else tool.auth_type
+
+    @classmethod
+    def _update_inherits_sigv4(cls, tool: DbTool, tool_update: ToolUpdate, clear_credentials: bool) -> bool:
         """Return True when the tool signs with the gateway SigV4 credential after the update.
 
         Args:
@@ -2700,12 +2865,58 @@ class ToolService(BaseService):
         Returns:
             True when the updated tool has ``auth_type`` sigv4 and no ``sigv4_config`` of its own.
         """
-        auth_type = None if clear_credentials else tool.auth_type
-        if tool_update.auth is not None and tool_update.auth.auth_type is not None:
-            auth_type = tool_update.auth.auth_type
+        auth_type = cls._update_auth_type(tool, tool_update, clear_credentials)
         update_sigv4_config = getattr(tool_update, "sigv4_config", None)
         sigv4_config = update_sigv4_config if isinstance(update_sigv4_config, dict) else (None if clear_credentials else tool.sigv4_config)
         return auth_type == "sigv4" and not sigv4_config
+
+    async def _build_inherited_gateway_auth_headers(
+        self,
+        *,
+        has_gateway: bool,
+        gateway_name: Optional[str],
+        gateway_auth_type: Optional[str],
+        gateway_auth_value: Optional[str],
+        gateway_oauth_config: Optional[dict],
+        gateway_ca_cert: Optional[str],
+        gateway_client_cert: Optional[str],
+        gateway_client_key: Optional[str],
+    ) -> Dict[str, str]:
+        """Build the request headers of a REST tool that inherits the credential of its gateway.
+
+        Args:
+            has_gateway: Whether the tool belongs to a gateway.
+            gateway_name: Gateway name, for error text.
+            gateway_auth_type: Authentication type of the gateway.
+            gateway_auth_value: Encoded credential of the gateway.
+            gateway_oauth_config: OAuth configuration of the gateway.
+            gateway_ca_cert: CA certificate of the gateway.
+            gateway_client_cert: Client certificate of the gateway.
+            gateway_client_key: Client key of the gateway.
+
+        Returns:
+            Headers that carry the gateway credential.
+
+        Raises:
+            ToolInvocationError: If the gateway has no credential that a tool can inherit, or the OAuth token request fails.
+        """
+        if not has_gateway or not gateway_supports_credential_inheritance(gateway_auth_type, gateway_oauth_config):
+            raise ToolInvocationError("The tool cannot inherit a credential from its gateway")
+        if gateway_auth_type == "oauth":
+            try:
+                access_token = await self.oauth_manager.get_access_token(
+                    gateway_oauth_config,
+                    ca_certificate=gateway_ca_cert,
+                    client_cert=gateway_client_cert,
+                    client_key=gateway_client_key,
+                )
+            except Exception as e:
+                logger.error("Failed to obtain OAuth access token from gateway %s for an inheriting tool: %s", SecurityValidator.sanitize_log_message(gateway_name or ""), e)
+                raise ToolInvocationError(f"OAuth authentication failed: {unexpected_error_detail(e)}")
+            return {"Authorization": f"Bearer {access_token}"}
+        credentials = decode_auth(gateway_auth_value) if gateway_auth_value else {}
+        credentials = {k: SecurityValidator.sanitize_credential_value(v) for k, v in credentials.items()}
+        return {k: v for k, v in credentials.items() if k and v}
 
     async def register_tool(
         self,
@@ -2795,7 +3006,15 @@ class ToolService(BaseService):
                 auth_type = tool.auth.auth_type
                 auth_value = tool.auth.auth_value
             tool_sigv4_config = protect_sigv4_config_sync(tool.sigv4_config) if auth_type == "sigv4" and tool.sigv4_config else None
-            await self._require_gateway_bind_access(db, tool.gateway_id, owner_email or created_by, token_teams, require_sigv4=auth_type == "sigv4" and not tool_sigv4_config)
+            tool_endpoint = _declared_endpoint(tool)
+            await self._require_gateway_bind_access(
+                db,
+                tool.gateway_id,
+                owner_email or created_by,
+                token_teams,
+                require_sigv4=auth_type == "sigv4" and not tool_sigv4_config,
+                **_delegation_bind_flags(auth_type == "inherit", bool(tool_endpoint)),
+            )
 
             if visibility is None:
                 visibility = tool.visibility or "public"
@@ -2867,7 +3086,8 @@ class ToolService(BaseService):
                 custom_name_slug=slugify(tool.name),
                 display_name=tool.displayName or tool.name,
                 title=tool.title,
-                url=str(tool.url),
+                url=str(tool.url) if tool.url is not None else None,
+                endpoint=tool_endpoint,
                 description=tool.description,
                 original_description=tool.description,
                 integration_type=tool.integration_type,
@@ -3193,7 +3413,8 @@ class ToolService(BaseService):
 
         A tool with a ``gateway_id`` needs the gateway bind check. A tool with ``auth_type`` sigv4,
         a ``gateway_id`` and no ``sigv4_config`` inherits the gateway credential and also needs a SigV4 gateway.
-        Each gateway and SigV4 requirement pair is checked once per chunk.
+        A tool with ``auth_type`` inherit needs a gateway with an inheritable credential. A tool with an
+        ``endpoint`` needs a gateway with a URL. Each distinct check is run once per chunk.
 
         Args:
             db: Database session.
@@ -3206,15 +3427,19 @@ class ToolService(BaseService):
         """
         allowed: List[ToolCreate] = []
         errors: List[str] = []
-        decisions: Dict[Tuple[str, bool], Optional[Exception]] = {}
+        decisions: Dict[Tuple[Optional[str], bool, bool, bool], Optional[Exception]] = {}
         for tool in chunk:
-            if not tool.gateway_id:
+            auth_type = tool.auth.auth_type if tool.auth is not None else None
+            inherits_sigv4 = auth_type == "sigv4" and not tool.sigv4_config
+            inherits_credential = auth_type == "inherit"
+            uses_endpoint = bool(_declared_endpoint(tool))
+            if not tool.gateway_id and not (inherits_credential or uses_endpoint):
                 allowed.append(tool)
                 continue
-            key = (tool.gateway_id, tool.auth is not None and tool.auth.auth_type == "sigv4" and not tool.sigv4_config)
+            key = (tool.gateway_id, inherits_sigv4, inherits_credential, uses_endpoint)
             if key not in decisions:
                 try:
-                    await self._require_gateway_bind_access(db, key[0], requester_email, token_teams, require_sigv4=key[1])
+                    await self._require_gateway_bind_access(db, key[0], requester_email, token_teams, require_sigv4=key[1], **_delegation_bind_flags(key[2], key[3]))
                     decisions[key] = None
                 except (PermissionError, ToolError) as exc:
                     decisions[key] = exc
@@ -3295,7 +3520,9 @@ class ToolService(BaseService):
                 unowned.append(name)
                 continue
             # A chunk can repeat a name, and every item with that name updates the same row.
-            if not tool.gateway_id or not any(_gateway_bind_check_needed(tool, incoming.url, incoming.auth, incoming.integration_type) for incoming in chunk if incoming.name == name):
+            if not tool.gateway_id or not any(
+                _gateway_bind_check_needed(tool, incoming.url, incoming.auth, incoming.integration_type, _declared_endpoint(incoming)) for incoming in chunk if incoming.name == name
+            ):
                 continue
             if tool.gateway_id not in bind_allowed:
                 try:
@@ -3579,11 +3806,14 @@ class ToolService(BaseService):
                         return {"status": "fail", "error": f"Permission denied: cannot update tool {tool.name}"}
                     if existing_tool.integration_type == "A2A":
                         return {"status": "fail", "error": f"Cannot overwrite A2A tool {tool.name}"}
+                    if (auth_type == "inherit" or _declared_endpoint(tool)) and existing_tool.gateway_id != tool.gateway_id:
+                        return {"status": "fail", "error": f"Tool {tool.name!r} belongs to a different gateway than the imported tool"}
                     previous_sigv4_config = getattr(existing_tool, "sigv4_config", None)
                     # Update existing tool
                     existing_tool.display_name = tool.displayName or tool.name
                     existing_tool.title = tool.title
-                    existing_tool.url = str(tool.url)
+                    existing_tool.url = str(tool.url) if tool.url is not None else None
+                    existing_tool.endpoint = _declared_endpoint(tool)
                     existing_tool.description = tool.description
                     if getattr(existing_tool, "original_description", None) is None:
                         existing_tool.original_description = tool.description
@@ -3708,7 +3938,8 @@ class ToolService(BaseService):
             custom_name_slug=slugify(name),
             display_name=tool.displayName or name,
             title=tool.title,
-            url=str(tool.url),
+            url=str(tool.url) if tool.url is not None else None,
+            endpoint=_declared_endpoint(tool),
             description=tool.description,
             original_description=tool.description,
             integration_type=tool.integration_type,
@@ -6088,6 +6319,7 @@ class ToolService(BaseService):
         tool_name_original = tool_payload.get("original_name") or tool_payload.get("name") or name
         tool_name_computed = tool_payload.get("name") or name
         tool_url = tool_payload.get("url")
+        tool_endpoint = tool_payload.get("endpoint")
         tool_integration_type = tool_payload.get("integration_type")
         tool_request_type = tool_payload.get("request_type")
         tool_headers = _decrypt_tool_headers_for_runtime(tool_payload.get("headers") or {})
@@ -6195,6 +6427,9 @@ class ToolService(BaseService):
                             if isinstance(hydrated_gateway_sigv4_config, dict):
                                 gateway_sigv4_config = hydrated_gateway_sigv4_config
 
+        if tool_integration_type == "REST" and not tool_url and tool_endpoint:
+            tool_url = _resolve_gateway_endpoint(gateway_url if has_gateway else None, tool_endpoint)
+
         # Decrypt and apply query param auth to URL if applicable
         gateway_auth_query_params_decrypted: Optional[Dict[str, str]] = None
         if gateway_auth_type == "query_param" and gateway_auth_query_params:
@@ -6225,7 +6460,7 @@ class ToolService(BaseService):
         inherits_gateway_sigv4 = _inherits_gateway_sigv4(tool_auth_type, tool_sigv4_config, gateway_auth_type)
         rest_gateway_credentials_allowed = has_gateway and (
             tool_integration_type != "REST"
-            or not _gateway_credential_at_stake(gateway_auth_type, gateway_oauth_config, inherits_gateway_sigv4, gateway_identity_propagation)
+            or not (tool_auth_type == "inherit" or _gateway_credential_at_stake(gateway_auth_type, gateway_oauth_config, inherits_gateway_sigv4, gateway_identity_propagation))
             or bool(tool_payload.get("owner_email") and tool_payload.get("owner_email") == gateway_payload.get("owner_email"))
             or await self._invocation_owner_may_use_gateway_credential(
                 db,
@@ -6237,6 +6472,8 @@ class ToolService(BaseService):
         )
         if has_gateway and not rest_gateway_credentials_allowed:
             _log_gateway_credential_withheld(tool_id, gateway_id_str)
+            if tool_integration_type == "REST" and tool_auth_type == "inherit":
+                raise ToolInvocationError("Gateway credential withheld: the tool owner may not use the gateway")
 
         # Only a REST tool with auth_type "sigv4" signs. It uses its own sigv4_config first, then the gateway sigv4_config.
         rest_sigv4_auth = None
@@ -6441,8 +6678,21 @@ class ToolService(BaseService):
                     gateway_grant_type = gateway_oauth_config.get("grant_type", "client_credentials")
 
                 if tool_integration_type == "REST":
+                    if tool_auth_type == "inherit":
+                        headers.update(
+                            await self._build_inherited_gateway_auth_headers(
+                                has_gateway=has_gateway,
+                                gateway_name=gateway_name,
+                                gateway_auth_type=gateway_auth_type,
+                                gateway_auth_value=gateway_auth_value,
+                                gateway_oauth_config=gateway_oauth_config,
+                                gateway_ca_cert=gateway_ca_cert,
+                                gateway_client_cert=gateway_client_cert,
+                                gateway_client_key=gateway_client_key,
+                            )
+                        )
                     # Handle OAuth authentication for REST tools
-                    if tool_auth_type == "oauth" and isinstance(tool_oauth_config, dict) and tool_oauth_config:
+                    elif tool_auth_type == "oauth" and isinstance(tool_oauth_config, dict) and tool_oauth_config:
                         try:
                             # REST invoke path: gateway ORM object is still attached to the
                             # active session, so attribute access is safe here.
@@ -6468,13 +6718,17 @@ class ToolService(BaseService):
 
                     # Use cached passthrough headers (no DB query needed)
                     if request_headers:
-                        # Pass tool_auth_type so X-Upstream-Authorization cannot override
+                        # Pass the effective auth type so X-Upstream-Authorization cannot override
                         # a credential already set in headers for managed auth types.
+                        if tool_auth_type == "inherit":
+                            passthrough_auth_type = gateway_auth_type
+                        else:
+                            passthrough_auth_type = "sigv4" if rest_sigv4_auth is not None else tool_auth_type
                         headers = compute_passthrough_headers_cached(
                             request_headers,
                             headers,
                             passthrough_allowed,
-                            gateway_auth_type="sigv4" if rest_sigv4_auth is not None else tool_auth_type,
+                            gateway_auth_type=passthrough_auth_type,
                             gateway_passthrough_headers=None,  # REST tools don't use gateway auth here
                         )
                         # Read MCP-Session-Id from downstream client (MCP protocol header)
@@ -8426,9 +8680,15 @@ class ToolService(BaseService):
 
             tool_update = guard_a2a_tool_update(tool, tool_update, agent=a2a_sync_agent, clear_credentials=import_clear_credentials)
             # The bind check commits through its team lookups, so it runs before any field changes.
-            if _gateway_bind_check_needed(tool, tool_update.url, tool_update.auth, tool_update.integration_type):
+            update_endpoint = _declared_endpoint(tool_update)
+            if _gateway_bind_check_needed(tool, tool_update.url, tool_update.auth, tool_update.integration_type, update_endpoint):
                 await self._require_gateway_bind_access(
-                    db, tool.gateway_id, user_email or modified_by, token_teams, require_sigv4=self._update_inherits_sigv4(tool, tool_update, import_clear_credentials)
+                    db,
+                    tool.gateway_id,
+                    user_email or modified_by,
+                    token_teams,
+                    require_sigv4=self._update_inherits_sigv4(tool, tool_update, import_clear_credentials),
+                    **_delegation_bind_flags(self._update_auth_type(tool, tool_update, import_clear_credentials) == "inherit", update_endpoint is not None),
                 )
 
             # Validate tool content for malicious patterns (CWE-20 fix - Issue #6)
@@ -8509,6 +8769,12 @@ class ToolService(BaseService):
                 tool.display_name = tool_update.displayName
             if tool_update.url is not None:
                 tool.url = str(tool_update.url)
+                tool.endpoint = None
+            if update_endpoint is not None:
+                if tool.integration_type != "REST":
+                    raise PublicValidationError("endpoint requires a REST tool")
+                tool.endpoint = update_endpoint
+                tool.url = None
             if tool_update.description is not None:
                 tool.description = tool_update.description
             old_policy = tool.tool_validation_policy
@@ -8555,7 +8821,7 @@ class ToolService(BaseService):
                     tool.auth_type = tool_update.auth.auth_type
                 if tool_update.auth.auth_value is not None:
                     tool.auth_value = tool_update.auth.auth_value
-                if tool.auth_type == "sigv4":
+                if tool.auth_type in ("sigv4", "inherit"):
                     tool.auth_value = None
             update_sigv4_config = getattr(tool_update, "sigv4_config", None)
             if isinstance(update_sigv4_config, dict):
@@ -8566,6 +8832,8 @@ class ToolService(BaseService):
                 raise PublicValidationError("auth_type 'sigv4' requires sigv4_config when the tool has no gateway")
             if tool.auth_type == "sigv4" and has_query_signature(tool.url):
                 raise PublicValidationError("A presigned URL cannot be combined with auth_type 'sigv4'")
+            if tool.auth_type == "inherit" and tool.integration_type != "REST":
+                raise PublicValidationError("auth_type 'inherit' requires a REST tool")
 
             # Update tags if provided
             if tool_update.tags is not None:

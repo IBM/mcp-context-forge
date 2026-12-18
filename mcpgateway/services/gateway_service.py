@@ -584,7 +584,7 @@ def _refresh_backoff_seconds(failures: int, tick: float, cap: float, rand: Calla
 
 
 # Only delete MCP-discovered items (not user-created entries)
-MCP_SYNC_CREATED_VIA_VALUES = {"MCP", "federation", "health_check", "manual_refresh", "notification_service", "oauth", "update"}
+MCP_SYNC_CREATED_VIA_VALUES = {"MCP", "federation", "health_check", "manual_refresh", "notification_service", "oauth", "rediscovery", "update"}
 
 
 _DISCOVERY_PURPOSE = "discovery"
@@ -4552,12 +4552,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         created_via="update",
                         update_visibility=_vis_changed,
                         project_gateway_rename=gateway_name_changed,
+                        stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
                     )
                     self._reconcile_gateway_catalog(
                         db,
                         gateway=gateway,
                         catalog_sync=catalog_sync,
                         log_context="gateway update",
+                        stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
                         skip_stale_cleanup=self._discovery_result_is_unusable(gateway, tools, resources, prompts),
                     )
 
@@ -5151,6 +5153,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             resources=resources,
                             prompts=prompts,
                             created_via="rediscovery",
+                            stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
                         )
 
                         # For authorization_code OAuth gateways, empty responses may indicate
@@ -5167,6 +5170,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             gateway=gateway,
                             catalog_sync=catalog_sync,
                             log_context="gateway reactivation",
+                            stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
                             skip_stale_cleanup=skip_stale_cleanup,
                         )
 
@@ -5868,12 +5872,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 resources=resources,
                 prompts=prompts,
                 created_via=created_via,
+                stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
             )
             self._reconcile_gateway_catalog(
                 db,
                 gateway=gateway,
                 catalog_sync=catalog_sync,
                 log_context="gateway lifecycle worker",
+                stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
                 skip_stale_cleanup=self._discovery_result_is_unusable(gateway, tools, resources, prompts),
             )
 
