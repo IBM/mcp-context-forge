@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 # First-Party
-from mcpgateway.db import EmailTeamMember, Gateway
+from mcpgateway.db import EmailTeamMember, Gateway, get_db
 from mcpgateway.middleware.token_scoping import ResourceOwnershipResult
 from mcpgateway.routers.oauth_router import (
     ADMIN_CSRF_COOKIE_NAME,
@@ -6904,3 +6904,67 @@ class TestCimdIntegration:
             iss=None,
             validated_state={"gateway_id": "gateway_cimd_int", "state": "mock_state_456", "code_verifier": "verifier", "app_user_email": "user@example.com", "team_id": None},
         )
+
+
+class TestOAuthCallbackCodeLengthValidation:
+    """Regression tests for issue #7068: long authorization codes must reach the handler.
+
+    Some providers (for example Atlassian Cloud 3LO) issue JWT-shaped
+    authorization codes longer than 2048 characters. The callback accepts
+    codes up to 4096 characters, the same cap the SSO callback already
+    uses. It must not reject a long code with 422 before the handler runs.
+
+    These tests go through FastAPI query validation with a TestClient.
+    The direct-call tests above cannot see a ``max_length`` regression,
+    because a direct call skips query validation.
+    """
+
+    @pytest.fixture
+    def client(self):
+        """Build a TestClient for the OAuth router with state resolution stubbed out.
+
+        Yields:
+            A TestClient whose callback handler always sees an unknown
+            state token, so a request that passes query validation ends
+            at the 400 invalid-state response.
+        """
+        # Third-Party
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        # First-Party
+        from mcpgateway.routers.oauth_router import oauth_router
+
+        def mock_db():
+            """Return a mock database session for the callback handler."""
+            return MagicMock()
+
+        app = FastAPI()
+        app.include_router(oauth_router)
+        app.dependency_overrides[get_db] = mock_db
+        with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_manager:
+            mock_manager.return_value.resolve_gateway_id_from_state = AsyncMock(return_value=None)
+            with TestClient(app) as test_client:
+                yield test_client
+
+    def test_long_authorization_code_reaches_handler(self, client):
+        """A 3000-character code passes validation and reaches the handler."""
+        response = client.get("/oauth/callback", params={"code": "a" * 3000, "state": "garbage-state"})
+
+        assert response.status_code == 400
+        assert "Invalid OAuth state parameter" in response.text
+
+    def test_code_at_4096_limit_reaches_handler(self, client):
+        """A code at the 4096-character limit passes validation."""
+        response = client.get("/oauth/callback", params={"code": "a" * 4096, "state": "garbage-state"})
+
+        assert response.status_code == 400
+        assert "Invalid OAuth state parameter" in response.text
+
+    def test_code_over_4096_limit_is_rejected(self, client):
+        """A code over the 4096-character limit fails query validation."""
+        response = client.get("/oauth/callback", params={"code": "a" * 4097, "state": "garbage-state"})
+
+        assert response.status_code == 422
+        errors = response.json()["detail"]
+        assert any(error["loc"] == ["query", "code"] and error["type"] == "string_too_long" for error in errors)
