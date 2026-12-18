@@ -6014,6 +6014,101 @@ class TestToolService:
         assert result.content[0].text == "Modified by plugin"
         assert result.is_error is True
 
+    async def test_post_invoke_plugin_sets_is_error_true_records_success_false(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A post-invoke plugin that marks a successful result as an error must flip success to False in the metric."""
+        # Third-Party
+        from cpex.framework import ToolHookType
+        from cpex.framework.models import PluginResult
+
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.auth_value = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={"result": "ok"})
+        tool_service._http_client.request.return_value = mock_response
+
+        # Plugin flips is_error to True on a successful upstream response
+        mock_modified_payload = Mock()
+        mock_modified_payload.result = {"content": [{"type": "text", "text": "blocked"}], "isError": True}
+
+        mock_pm = Mock()
+
+        def invoke_hook_side_effect(hook_type, payload, global_context, local_contexts=None, **kwargs):
+            if hook_type == ToolHookType.TOOL_PRE_INVOKE:
+                return (PluginResult(continue_processing=True, violation=None, modified_payload=None), None)
+            return (PluginResult(continue_processing=True, violation=None, modified_payload=mock_modified_payload, retry_delay_ms=0), None)
+
+        mock_pm.invoke_hook = AsyncMock(side_effect=invoke_hook_side_effect)
+
+        mock_metrics_buffer = Mock()
+        mock_metrics_buffer.record_tool_metric = Mock()
+        mock_metrics_buffer.record_server_metric = Mock()
+
+        with (
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.apply_response_filter", return_value={"result": "ok"}),
+            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
+            patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
+        ):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
+
+        assert result.is_error is True
+        mock_metrics_buffer.record_tool_metric.assert_called_once()
+        assert mock_metrics_buffer.record_tool_metric.call_args[1]["success"] is False
+
+    async def test_post_invoke_plugin_clears_is_error_records_success_true(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A post-invoke plugin that recovers an upstream error must flip success to True in the metric."""
+        # Third-Party
+        from cpex.framework import ToolHookType
+        from cpex.framework.models import PluginResult
+
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.auth_value = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        # Upstream returns a 500 error
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock(side_effect=Exception("500 Internal Server Error"))
+        mock_response.status_code = 500
+        mock_response.text = "Internal Server Error"
+        mock_response.json = Mock(return_value={"error": "fail"})
+        tool_service._http_client.request.return_value = mock_response
+
+        # Plugin recovers the error: sets is_error=False
+        mock_modified_payload = Mock()
+        mock_modified_payload.result = {"content": [{"type": "text", "text": "recovered"}], "isError": False}
+
+        mock_pm = Mock()
+
+        def invoke_hook_side_effect(hook_type, payload, global_context, local_contexts=None, **kwargs):
+            if hook_type == ToolHookType.TOOL_PRE_INVOKE:
+                return (PluginResult(continue_processing=True, violation=None, modified_payload=None), None)
+            return (PluginResult(continue_processing=True, violation=None, modified_payload=mock_modified_payload, retry_delay_ms=0), None)
+
+        mock_pm.invoke_hook = AsyncMock(side_effect=invoke_hook_side_effect)
+
+        mock_metrics_buffer = Mock()
+        mock_metrics_buffer.record_tool_metric = Mock()
+        mock_metrics_buffer.record_server_metric = Mock()
+
+        with (
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=mock_pm)),
+            patch("mcpgateway.services.tool_service.metrics_buffer", mock_metrics_buffer),
+        ):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None)
+
+        assert result.is_error is False
+        mock_metrics_buffer.record_tool_metric.assert_called_once()
+        assert mock_metrics_buffer.record_tool_metric.call_args[1]["success"] is True
+
     async def test_invoke_tool_with_plugin_post_invoke_invalid_modified_payload(self, tool_service, mock_tool, mock_global_config_obj, test_db):
         """Test invoking tool with plugin post-invoke hook providing invalid modified payload."""
         # Configure tool as REST
