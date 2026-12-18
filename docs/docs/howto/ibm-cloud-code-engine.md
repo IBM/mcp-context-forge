@@ -593,7 +593,7 @@ If you need to change worker counts, ports, or time-outs, edit this file **befor
 # -*- coding: utf-8 -*-
 """
 Gunicorn configuration
-Docs: https://docs.gunicorn.org/en/stable/settings.html
+Docs: https://gunicorn.org/reference/settings/
 """
 
 # Network interface / port ──────────────────────────────────────────────
