@@ -64,6 +64,7 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
+from mcpgateway.common.models import BlobResourceContents, EmbeddedResource
 from mcpgateway.common.models import Gateway as PydanticGateway
 from mcpgateway.common.models import TextContent, ToolAnnotations, ToolResult
 from mcpgateway.common.models import Tool as PydanticTool
@@ -744,6 +745,42 @@ def _safe_text_repr(obj: Any, fallback_type: str) -> str:
     # ``fallback_type`` came from ``_safe_type_name`` so it's
     # guaranteed to be a ``str`` already.
     return f"<{fallback_type} object (unrepresentable)>"
+
+
+_BINARY_MIME_PREFIXES: Tuple[str, ...] = ("image/", "audio/", "video/")
+_BINARY_MIME_TYPES: frozenset[str] = frozenset({"application/octet-stream", "application/pdf", "application/zip", "application/gzip"})
+
+
+def _binary_rest_content(response: Any, tool_name: str, has_response_filter: bool) -> Optional[Tuple[List[Union[TextContent, EmbeddedResource]], bool]]:
+    """Build MCP content for a REST response with a binary body.
+
+    Call this only after the body failed to parse as JSON. Decoding binary bytes as text replaces
+    every invalid UTF-8 byte, so the payload is lost. This function base64-encodes the bytes instead.
+
+    Only a known binary ``Content-Type`` (``image/*``, ``audio/*``, ``video/*``, octet-stream, PDF, ZIP or
+    gzip) takes this path. The body passes through unchanged as an ``EmbeddedResource`` blob with that type
+    and a random ``urn:uuid`` URI. Any other type, or no type, keeps the text path.
+
+    Args:
+        response: The HTTP response. Only ``content`` (bytes) and the ``content-type`` header are read.
+        tool_name: The tool name, used in the error message.
+        has_response_filter: True when the tool has a response filter. A filter cannot apply to bytes.
+
+    Returns:
+        ``(content, is_error)``, or ``None`` when the caller must use the text path.
+        A tool with a response filter gives an error.
+    """
+    data = getattr(response, "content", None)
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return None
+    headers = getattr(response, "headers", None)
+    mime = str(headers.get("content-type", "")).split(";", 1)[0].strip().lower() if hasattr(headers, "get") else ""
+    if not mime.startswith(_BINARY_MIME_PREFIXES) and mime not in _BINARY_MIME_TYPES:
+        return None
+    if has_response_filter:
+        return [TextContent(type="text", text=f"The response filter of tool {tool_name} cannot apply to a binary response ({mime})")], True
+    encoded = base64.b64encode(bytes(data)).decode("ascii")
+    return [EmbeddedResource(type="resource", resource=BlobResourceContents(uri=f"urn:uuid:{uuid.uuid4()}", mime_type=mime, blob=encoded))], False
 
 
 def _handle_json_parse_error(response, error, is_error_response: bool = False) -> list[TextContent]:
@@ -6811,14 +6848,20 @@ class ToolService(BaseService):
                             # Don't mark as successful for error responses - success remains False
                         else:
                             parse_error = None
+                            binary_result = None
                             try:
                                 result = response.json()
                             except (json.JSONDecodeError, orjson.JSONDecodeError, UnicodeDecodeError, AttributeError) as e:
-                                parse_error = _handle_json_parse_error(response, e, is_error_response=False)
-                                # Without an outputSchema, a non-JSON body is still a valid result.
-                                # Pass the truncated raw text through as the tool output.
-                                result = {"response_text": response.text[: settings.rest_response_text_max_length]} if response.text else {"error": "Empty response body"}
-                            if parse_error is not None and tool_output_schema:
+                                binary_result = None if tool_output_schema else _binary_rest_content(response, name, bool(tool_jsonpath_filter))
+                                if binary_result is None:
+                                    parse_error = _handle_json_parse_error(response, e, is_error_response=False)
+                                    # Without an outputSchema, a non-JSON body is still a valid result.
+                                    # Pass the truncated raw text through as the tool output.
+                                    result = {"response_text": response.text[: settings.rest_response_text_max_length]} if response.text else {"error": "Empty response body"}
+                            if binary_result is not None:
+                                binary_content, binary_is_error = binary_result
+                                tool_result = ToolResult(content=binary_content, is_error=binary_is_error)
+                            elif parse_error is not None and tool_output_schema:
                                 # A non-JSON body cannot satisfy outputSchema, so report the parse error.
                                 # Skip the filter here: TextContent is not JSON-serializable.
                                 tool_result = ToolResult(content=parse_error, is_error=True)
