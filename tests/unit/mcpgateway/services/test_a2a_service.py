@@ -28,7 +28,6 @@ from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import A2ATask, Base
-from mcpgateway.services.a2a_protocol import SENSITIVE_INPUT_EXTENSION_URI
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
 from mcpgateway.services.a2a_service import (
@@ -1405,9 +1404,9 @@ class TestA2AAgentService:
         return outcome, seen
 
     @staticmethod
-    def _waiting(state="auth-required", auth_sensitive=False):
+    def _waiting(state="auth-required", owner_email=None):
         """Return the stored task row for a task in ``state``."""
-        return SimpleNamespace(state=state, auth_sensitive=auth_sensitive, payload=None, owner_email=None)
+        return SimpleNamespace(state=state, payload=None, owner_email=owner_email)
 
     async def test_auth_required_answer_saves_only_the_state_and_the_context(self, service, mock_db, sample_db_agent):
         """An answer to an auth-required task is a credential turn: no message, history or artifacts go to the save, and the context ID does."""
@@ -1442,10 +1441,10 @@ class TestA2AAgentService:
         assert SECRET_ANSWER not in repr(seen.span_attributes)
 
     async def test_a_turn_after_authentication_on_the_same_task_saves_normally(self, service, mock_db, sample_db_agent):
-        """The auth_sensitive flag records a withheld turn. It does not withhold the next turn."""
+        """Only the turn that answers an auth-required task is withheld. The next turn saves in full."""
         reply = _task_reply_echoing("The report is ready")
 
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required", auth_sensitive=True))
+        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required"))
 
         saved = seen.upsert_task.call_args.kwargs
         assert saved["credential_turn"] is False
@@ -1453,36 +1452,36 @@ class TestA2AAgentService:
         assert saved["payload"]["history"] == reply["result"]["history"] and saved["payload"]["artifacts"] == reply["result"]["artifacts"]
         seen.record_event.assert_not_called()
 
-    @pytest.mark.parametrize("stored", [None, "working"], ids=["no-task", "task-not-auth-required"])
-    async def test_a_part_marked_sensitive_is_a_credential_turn_without_the_auth_required_state(self, service, mock_db, sample_db_agent, stored):
-        """The Try it screen has no task state. A part with the sensitive-input mark in its metadata withholds the turn."""
-        message = {"messageId": "m-1", "parts": [{"text": SECRET_ANSWER, "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}]}
-        reply = _task_reply_echoing(SECRET_ANSWER)
+    @pytest.mark.parametrize("stored", [None, "working"], ids=["no-row", "state-working"])
+    async def test_a_message_for_a_task_that_is_not_auth_required_is_saved_in_full(self, service, mock_db, sample_db_agent, stored):
+        """Deny path: with no stored row, or a task in another state, the gateway has no signal and saves as before."""
+        reply = _task_reply_echoing("ok")
 
         _, seen = await self._invoke_capturing_task_save(
-            service, mock_db, sample_db_agent, reply, stored_task=self._waiting(stored) if stored else None, parameters={"message": message}
+            service, mock_db, sample_db_agent, reply, stored_task=self._waiting(stored) if stored else None, parameters={"message": {"taskId": "t1", "parts": [{"text": SECRET_ANSWER}]}}
         )
 
-        assert seen.upsert_task.call_args.kwargs["credential_turn"] is True
-        assert seen.upsert_task.call_args.kwargs["latest_message"] is None and seen.upsert_task.call_args.kwargs["payload"] is None
-        assert SECRET_ANSWER not in seen.telemetry
-
-    async def test_a_message_without_the_mark_or_the_state_is_not_a_credential_turn(self, service, mock_db, sample_db_agent):
-        """A mark set to false or in another namespace does not withhold the turn."""
-        message = {"parts": [{"text": SECRET_ANSWER, "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": False}, "other": {"sensitive": True}, "contextforge": {"sensitive": True}}}]}
-
-        _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=None, parameters={"message": message})
-
         assert seen.upsert_task.call_args.kwargs["credential_turn"] is False
+        seen.record_event.assert_not_called()
+
+    async def test_another_owners_auth_required_task_gets_a_state_only_save(self, service, mock_db, sample_db_agent):
+        """The lookup has no owner scope. A match only adds protection, and the caller receives only its own reply."""
+        reply = _task_reply_echoing("ok")
+
+        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting(owner_email="other-team-user@test.com"))
+
+        kwargs = seen.upsert_task.call_args.kwargs
+        assert kwargs["credential_turn"] is True and kwargs["latest_message"] is None and kwargs["payload"] is None
+        assert result == reply
 
     async def test_a_withheld_turn_is_written_to_the_event_log_without_its_content(self, service, mock_db, sample_db_agent):
-        """The log gets the message ID and the kind and size of each part, so a reader sees the gap in order."""
+        """The log gets the message ID and the kind of each part, so a reader sees the gap in order. A part length would disclose the size of a secret."""
         message = {"messageId": "m-9", "taskId": "t1", "parts": [{"text": SECRET_ANSWER}, {"kind": "data", "data": {"otp": "482915"}}]}
 
         _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, _task_reply_echoing("ok"), stored_task=self._waiting(), parameters={"message": message})
 
         seen.record_event.assert_called_once_with(
-            mock_db, sample_db_agent.id, "t1", "task_content_withheld", {"message_id": "m-9", "parts": [{"kind": "text", "length": len(SECRET_ANSWER)}, {"kind": "data", "length": len("{'otp': '482915'}")}]}
+            mock_db, sample_db_agent.id, "t1", "task_content_withheld", {"message_id": "m-9", "parts": [{"kind": "text"}, {"kind": "data"}]}
         )
         assert SECRET_ANSWER not in repr(seen.record_event.call_args) and "482915" not in repr(seen.record_event.call_args)
 
@@ -1493,7 +1492,7 @@ class TestA2AAgentService:
         seen.record_event.assert_not_called()
 
     async def test_auth_required_answer_stays_out_of_the_trace(self, service, mock_db, sample_db_agent):
-        """The trace holds the kind and size of each part, never message fields such as metadata, and no reply text."""
+        """The trace holds the kind of each part, never message fields such as metadata, and no reply text."""
         message = {"parts": [{"text": SECRET_ANSWER}], "taskId": "t1", "metadata": {"otp": "482915"}, "extensions": ["urn:otp:482915"]}
         reply = _task_reply_echoing("Code 482913 accepted")
 
@@ -1502,7 +1501,7 @@ class TestA2AAgentService:
         attributes = seen.span_attributes
         for secret in (SECRET_ANSWER, "482915", "482913"):
             assert secret not in attributes["langfuse.observation.input"] + attributes["langfuse.observation.output"]
-        assert '"kind":"text"' in attributes["langfuse.observation.input"], "the trace keeps the kind and size of each part"
+        assert '"kind":"text"' in attributes["langfuse.observation.input"] and "length" not in attributes["langfuse.observation.input"]
 
     @pytest.mark.parametrize(
         "kind,kwargs",
@@ -1513,16 +1512,14 @@ class TestA2AAgentService:
         ],
     )
     async def test_agent_error_that_repeats_the_answer_reaches_no_telemetry_sink(self, service, mock_db, sample_db_agent, kind, kwargs):
-        """The span, structured logs, logs, metrics and the raised error carry no error text from the agent."""
+        """The span, structured logs, logs and metrics carry no agent error text. The caller still receives it."""
         kwargs = {"reply": {}, **kwargs}
 
         outcome, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, kwargs.pop("reply"), stored_task=self._waiting(), **kwargs)
 
         assert SECRET_ANSWER not in seen.telemetry, kind
-        if isinstance(outcome, A2AAgentError):
-            assert SECRET_ANSWER not in str(outcome)
-        else:
-            assert SECRET_ANSWER in json.dumps(outcome), "a JSON-RPC error still reaches the caller in full"
+        caller_view = str(outcome) if isinstance(outcome, A2AAgentError) else json.dumps(outcome)
+        assert SECRET_ANSWER in caller_view, "the caller sees why the agent rejected the credential"
 
     async def test_an_echoed_multi_word_prompt_is_kept_in_the_saved_task(self, service, mock_db, sample_db_agent):
         """The agent echo is the only record of what the user sent, so a reply to an input-required task saves it in full."""
@@ -1540,22 +1537,8 @@ class TestA2AAgentService:
         assert saved["payload"]["history"][0]["parts"][1]["text"] == f"Stored {prompt} for you"
         assert result == reply
 
-    async def test_saved_data_and_metadata_hide_secret_fields_and_keep_their_keys(self, service, mock_db, sample_db_agent):
-        """A data part with api_key or password is saved with the value replaced. Keys, text and protocol fields stay."""
-        reply = _task_reply_echoing("ok")
-        task = reply["result"]
-        task["history"][0]["parts"].append({"kind": "data", "data": {"api_key": "abc123", "city": "Paris"}, "metadata": {"password": "hunter2"}})  # pragma: allowlist secret
-        task["contextId"] = "order-1"
-
-        result, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=self._waiting("input-required"), parameters={"message": {"taskId": "t1", "parts": [{"text": "hi"}]}})
-
-        saved = seen.upsert_task.call_args.kwargs
-        assert saved["payload"]["history"][0]["parts"][2] == {"kind": "data", "data": {"api_key": "***", "city": "Paris"}, "metadata": {"password": "***"}}  # pragma: allowlist secret
-        assert saved["context_id"] == "order-1" and saved["payload"]["history"][0]["role"] == "agent"
-        assert "abc123" in json.dumps(result), "the caller still receives the full reply"
-
     async def test_a_reply_that_asks_for_authentication_is_saved_with_its_prompt(self, service, mock_db, sample_db_agent):
-        """The turn that asks for the credential carries no credential, so the prompt is saved and the flag stays unset."""
+        """The turn that asks for the credential carries no credential, so the prompt is saved."""
         reply = {"jsonrpc": "2.0", "id": "1", "result": {"id": "t1", "status": {"state": "auth-required", "message": {"role": "agent", "parts": [{"text": "Send your token"}]}}}}
 
         _, seen = await self._invoke_capturing_task_save(service, mock_db, sample_db_agent, reply, stored_task=None, parameters={"message": {"parts": [{"text": "hi"}]}})
@@ -1563,8 +1546,8 @@ class TestA2AAgentService:
         saved = seen.upsert_task.call_args.kwargs
         assert saved["credential_turn"] is False and saved["latest_message"]["parts"][0]["text"] == "Send your token"
 
-    async def test_upsert_credential_turn_clears_stale_details_keeps_the_context_and_sets_the_flag(self, service, mock_db):
-        """A credential turn leaves no older prompt, history, artifacts or error, and sets auth_sensitive."""
+    async def test_upsert_credential_turn_clears_stale_details_and_keeps_the_context(self, service, mock_db):
+        """A credential turn leaves no older prompt, history, artifacts or error."""
         task = SimpleNamespace(
             a2a_agent_id="a1",
             task_id="t1",
@@ -1575,27 +1558,24 @@ class TestA2AAgentService:
             last_error="old",
             completed_at=None,
             owner_email="creator@test.com",
-            auth_sensitive=False,
         )
         mock_db.query.return_value.filter.return_value.first.return_value = task
 
         wire = await service.upsert_task(mock_db, "a1", "t1", "completed", context_id="ctx-2", latest_message={"parts": [{"text": "leak"}]}, payload={"history": ["leak"]}, owner_email="creator@test.com", credential_turn=True)
 
-        assert (task.latest_message, task.payload, task.last_error, task.context_id, task.auth_sensitive) == (None, None, None, "ctx-2", True)
+        assert (task.latest_message, task.payload, task.last_error, task.context_id) == (None, None, None, "ctx-2")
         assert "message" not in wire["status"] and "history" not in wire and "artifacts" not in wire
-        assert "auth_sensitive" not in json.dumps(wire)
 
-    async def test_upsert_normal_turn_saves_the_content_and_keeps_the_flag(self, service, mock_db):
-        """A turn after a withheld turn saves its content. Assigning payload does not drop the flag, because it is a column."""
+    async def test_upsert_normal_turn_saves_the_content(self, service, mock_db):
+        """A turn after a withheld turn saves its content."""
         task = SimpleNamespace(
-            a2a_agent_id="a1", task_id="t1", state="input-required", context_id=None, latest_message=None, payload=None, last_error=None, completed_at=None, owner_email="creator@test.com", auth_sensitive=True
+            a2a_agent_id="a1", task_id="t1", state="input-required", context_id=None, latest_message=None, payload=None, last_error=None, completed_at=None, owner_email="creator@test.com"
         )
         mock_db.query.return_value.filter.return_value.first.return_value = task
 
         await service.upsert_task(mock_db, "a1", "t1", "working", payload={"history": [1]}, latest_message={"parts": [{"text": "ok"}]}, owner_email="creator@test.com", credential_turn=False)
 
         assert task.payload == {"history": [1]} and task.latest_message == {"parts": [{"text": "ok"}]}
-        assert task.auth_sensitive is True
 
     async def test_upsert_requires_the_credential_turn_argument(self, service, mock_db):
         """No default: a new call site cannot omit the classification."""
@@ -4808,23 +4788,17 @@ class TestUpsertTaskOwner:
         manage.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_credential_turn_survives_a_reload_and_a_later_payload_write_keeps_the_flag(self, service, real_task_db):
-        """The flag is a column: a credential turn stores it, and a later turn that assigns payload leaves it set."""
+    async def test_a_credential_turn_clears_the_stored_details_and_a_later_turn_saves_in_full(self, service, real_task_db):
         self._row(real_task_db, "creator@test.com", state="auth-required")
         await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx-9", latest_message={"role": "agent"}, payload={"history": ["leak"]}, owner_email="creator@test.com", credential_turn=True)
         real_task_db.expire_all()
         row = real_task_db.query(A2ATask).one()
-        assert (row.auth_sensitive, row.latest_message, row.payload, row.context_id, row.state) == (True, None, None, "ctx-9", "completed")
+        assert (row.latest_message, row.payload, row.context_id, row.state) == (None, None, "ctx-9", "completed")
 
         await service.upsert_task(real_task_db, "agent-1", "task-1", "working", payload={"history": ["kept"]}, latest_message={"role": "agent"}, owner_email="creator@test.com", credential_turn=False)
         real_task_db.expire_all()
         row = real_task_db.query(A2ATask).one()
-        assert (row.auth_sensitive, row.payload, row.latest_message) == (True, {"history": ["kept"]}, {"role": "agent"})
-
-    @pytest.mark.asyncio
-    async def test_a_normal_turn_on_a_new_task_leaves_the_flag_unset(self, service, real_task_db):
-        await service.upsert_task(real_task_db, "agent-1", "task-1", "working", owner_email="creator@test.com", credential_turn=False)
-        assert real_task_db.query(A2ATask).one().auth_sensitive is False
+        assert (row.payload, row.latest_message) == ({"history": ["kept"]}, {"role": "agent"})
 
     @pytest.mark.asyncio
     async def test_the_owner_updates_their_own_row_without_the_manage_check(self, service, real_task_db):
@@ -8295,22 +8269,3 @@ class TestListAgentsForUserTypeValidation:
             # Should call get_user_teams with empty string
             mock_team_service.return_value.get_user_teams.assert_called_once_with("")
             assert result == []
-
-
-class TestFollowUpMessageDeclaresTheSensitiveInputExtension:
-    """The gateway builds the follow-up message, so it declares the extension that the marked parts use (#7906)."""
-
-    task = {"id": "t1", "contextId": "ctx-1"}
-
-    def test_a_marked_part_adds_the_uri_to_extensions_of_the_message(self):
-        message = {"parts": [{"text": "secret", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}], "extensions": ["urn:other"]}
-
-        follow_up = A2AAgentService._bind_follow_up_message(self.task, "t1", message)  # pylint: disable=protected-access
-
-        assert follow_up["extensions"] == ["urn:other", SENSITIVE_INPUT_EXTENSION_URI]
-        assert (follow_up["taskId"], follow_up["contextId"], follow_up["role"]) == ("t1", "ctx-1", "user")
-
-    def test_a_message_without_a_mark_gets_no_extensions(self):
-        follow_up = A2AAgentService._bind_follow_up_message(self.task, "t1", {"parts": [{"text": "hello"}]})  # pylint: disable=protected-access
-
-        assert "extensions" not in follow_up

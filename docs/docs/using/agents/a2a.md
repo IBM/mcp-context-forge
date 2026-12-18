@@ -684,13 +684,16 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 - The gateway sets `taskId` and `contextId` from the stored task, sets `role` to the user role, and generates `messageId`. It converts the message for 0.3 and 1.0 agents.
 - `message` accepts only `parts`, `metadata`, `extensions`, `referenceTaskIds`, and the identity fields `messageId`, `role`, `taskId`, `contextId` and `kind`. A message holds at most 50 parts. A text part and `text` hold at most 65536 characters.
 - The `task_continued` event stores the message ID and the kind and length of each part. It never stores the content.
-- The agent reply returns to the caller unchanged. The gateway saves a different copy of the task.
-  - The gateway withholds the content of a turn that carries a credential. A turn carries a credential when the stored task is in the `auth-required` state, or when a message part has `{"https://ibm.github.io/mcp-context-forge/extensions/sensitive-input/v1": {"sensitive": true}}` in its `metadata`. A2A keys extension data by a versioned URI, so the mark cannot collide with the keys of another implementation. The mark lets a screen that collects a credential protect a message that has no task state. When the gateway builds a follow-up message that holds a marked part, it adds the same URI to `extensions` of the message, because a part has no `extensions` field. This holds for `/invoke`, `/jsonrpc` and the task routes alike.
-  - A withheld turn saves only the new state and the `contextId`. The gateway clears the status message, history, artifacts and error of the task, sets `auth_sensitive` on the row, and writes a `task_content_withheld` event with the message ID and the kind and length of each part.
-  - The decision covers one turn. The next turn on the same task saves in full. `auth_sensitive` records that a turn was withheld and never changes how the gateway saves a later turn.
-  - Every other turn saves in full, with one change: in part `data` and `metadata`, the value of a secret field such as `api_key` or `password` becomes `***`, and a secret pattern in a string value is hidden. Keys, part text and identifiers such as `contextId` and `role` stay as the agent sent them.
-- For a withheld turn, traces carry only the kind and length of each message part and no output text. Structured logs, logs and metrics carry no agent error text. A failed call returns `HTTP <status>` without the agent body.
-- For every other turn, trace output replaces a text you sent when it is 16 or more characters long and has no whitespace. A shorter text or a text with whitespace stays, so a prompt such as `Summarize the Q3 revenue report` is not changed.
+- The agent reply and the agent error return to the caller unchanged. The gateway saves a different copy of the task for a turn that answers an `auth-required` task.
+  - A turn answers an `auth-required` task when the stored task has that state at the time of the request. The task ID comes from `message.taskId`, `params.taskId` or `taskId`. This holds for `/invoke`, `/jsonrpc` and the task routes alike.
+  - A withheld turn saves only the new state and the `contextId`. The gateway clears the status message, history, artifacts and error of the task, and writes a `task_content_withheld` event with the message ID and the kind of each part. The event stores no part length, because the length of a secret is a secret.
+  - The decision covers one turn. The next turn on the same task saves in full.
+  - Every other turn saves in full, as the agent sent it.
+- For a withheld turn, traces carry only the kind of each message part and no output text. Spans, structured logs, logs and metrics carry no agent error text.
+- Limits of the protection:
+  - The gateway reads the stored state before the call. A task with no row, a task in another state such as `working`, a message that names only a `contextId`, and a stale row get no protection.
+  - The lookup has no owner or team scope. A match only adds protection, so a caller who names another team's `auth-required` task ID gets a state-only save and no data.
+  - When payload logging is on, `RequestLoggingMiddleware` masks keys by name only. It logs `parts[].text` in clear text on the A2A routes. Keep payload logging off in production.
 - Tasks saved before this change keep the data they have. Delete such a task to remove it.
 - Two follow-ups sent at the same moment can both pass the state check.
 

@@ -14,11 +14,6 @@ import pytest
 
 # First-Party
 from mcpgateway.services.a2a_protocol import (
-    declare_sensitive_input_extension,
-    SENSITIVE_INPUT_EXTENSION_URI,
-    answer_texts,
-    marked_sensitive,
-    redact_task_part_fields,
     request_message,
     request_task_id,
     _build_default_message,
@@ -38,7 +33,6 @@ from mcpgateway.services.a2a_protocol import (
     normalize_a2a_version_header,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
-    remove_answer_texts,
     resolve_a2a_headers,
     task_state_severity,
 )
@@ -1225,57 +1219,6 @@ class TestAnswerHelpers:
     def test_other_states_are_not_auth_required(self, state):
         assert is_auth_required_state(state) is False
 
-    def test_answer_texts_reads_text_parts_in_both_shapes(self):
-        message = {"parts": [{"kind": "text", "text": "one"}, {"text": " two "}, {"kind": "data", "data": {"x": 1}}, {"text": ""}, "odd"]}
-        assert answer_texts(message) == ["one", "two"]
-        assert answer_texts({}) == []
-        assert answer_texts(None) == []
-
-    def test_remove_answer_texts_redacts_whole_strings_and_credential_like_substrings(self):
-        value = {"a": "token-1234567890abcdef", "b": ["got token-1234567890abcdef ok"], "c": 1, "d": None}
-        assert remove_answer_texts(value, ["token-1234567890abcdef"]) == {"a": "[redacted]", "b": ["got [redacted] ok"], "c": 1, "d": None}
-
-    def test_remove_answer_texts_keeps_object_keys_as_the_agent_sent_them(self):
-        value = {"token-1234567890abcdef": 1, "[redacted]": 2, "n": {"token-1234567890abcdef": "token-1234567890abcdef"}}
-        assert remove_answer_texts(value, ["token-1234567890abcdef"]) == {"token-1234567890abcdef": 1, "[redacted]": 2, "n": {"token-1234567890abcdef": "[redacted]"}}
-
-    @pytest.mark.parametrize("answer", ["Summarize the Q3 revenue report", "482913", "yes", "a-token-with-15", "tab\tseparated-credential-value"])
-    def test_remove_answer_texts_keeps_text_that_does_not_look_like_a_credential(self, answer):
-        """A multi-word prompt, a short code and a short word are not removed, in the equal and in the substring case."""
-        value = {"whole": answer, "inside": f"echo: {answer} done"}
-        assert remove_answer_texts(value, [answer]) == value
-
-    def test_remove_answer_texts_removes_the_credential_when_other_answers_are_prompts(self):
-        value = ["Summarize the Q3 revenue report", "FAKE-TOKEN-not-a-real-secret-0000"]
-        assert remove_answer_texts(value, ["Summarize the Q3 revenue report", "FAKE-TOKEN-not-a-real-secret-0000"]) == ["Summarize the Q3 revenue report", "[redacted]"]
-
-    def test_marked_sensitive_reads_the_contextforge_mark_on_any_part(self):
-        marked = {"parts": [{"text": "a"}, {"text": "b", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}]}
-        assert marked_sensitive(marked) is True
-        assert marked_sensitive({"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": "yes"}}}]}) is False, "only a true value counts"
-        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"other": {"sensitive": True}}}]}) is False
-        assert marked_sensitive({"parts": "odd"}) is False and marked_sensitive({}) is False and marked_sensitive("odd") is False
-
-    def test_redact_task_part_fields_hides_secret_values_and_keeps_keys_and_protocol_fields(self):
-        task = {
-            "id": "t",
-            "contextId": "ctx-1",
-            "status": {"state": "working", "message": {"role": "agent", "parts": [{"kind": "data", "data": {"password": "hunter2", "city": "Paris"}, "metadata": {"api_key": "abc"}}]}},  # pragma: allowlist secret
-            "history": [{"role": "agent", "parts": [{"data": {"api_key": "abc"}}, {"text": "api_key=abc stays in text"}]}],
-            "artifacts": [{"artifactId": "a1", "parts": [{"data": {"nested": {"client_secret": "x"}}}]}],  # pragma: allowlist secret
-        }
-        redacted = redact_task_part_fields(task)
-        assert redacted["contextId"] == "ctx-1" and redacted["status"]["state"] == "working"
-        assert redacted["status"]["message"]["parts"] == [{"kind": "data", "data": {"password": "***", "city": "Paris"}, "metadata": {"api_key": "***"}}]  # pragma: allowlist secret
-        assert redacted["history"][0]["parts"] == [{"data": {"api_key": "***"}}, {"text": "api_key=abc stays in text"}]  # pragma: allowlist secret
-        assert redacted["history"][0]["role"] == "agent" and redacted["artifacts"][0]["artifactId"] == "a1"
-        assert redacted["artifacts"][0]["parts"][0]["data"]["nested"]["client_secret"] == "***"
-        assert task["history"][0]["parts"][0]["data"] == {"api_key": "abc"}, "the input stays as it was"
-
-    def test_redact_task_part_fields_leaves_odd_shapes_alone(self):
-        task = {"id": "t", "status": "working", "history": ["odd", {"parts": "odd"}, {"parts": ["odd"]}], "artifacts": "odd"}
-        assert redact_task_part_fields(task) == task
-
     def test_request_message_and_task_id_read_every_accepted_shape(self):
         assert request_message({"message": {"a": 1}}) == {"a": 1}
         assert request_message({"params": {"message": {"b": 2}}}) == {"b": 2}
@@ -1284,29 +1227,3 @@ class TestAnswerHelpers:
         assert request_task_id({"message": {"taskId": "m"}, "taskId": "p"}) == "m"
         assert request_task_id({"params": {"taskId": "q"}}) == "q"
         assert request_task_id({"taskId": ""}) is None and request_task_id(None) is None
-
-    def test_remove_answer_texts_does_not_change_its_input(self):
-        value = {"a": ["token-1234567890abcdef"]}
-        remove_answer_texts(value, ["token-1234567890abcdef"])
-        assert value == {"a": ["token-1234567890abcdef"]}
-
-    def test_remove_answer_texts_without_answers_returns_equal_value(self):
-        value = {"a": ["x", {"b": "y"}]}
-        assert remove_answer_texts(value, []) == value
-
-
-class TestSensitiveInputExtension:
-    def test_the_old_contextforge_key_is_not_a_mark(self):
-        assert marked_sensitive({"parts": [{"text": "a", "metadata": {"contextforge": {"sensitive": True}}}]}) is False
-
-    def test_the_uri_is_added_once_to_a_message_with_a_marked_part(self):
-        message = {"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": True}}}], "extensions": ["urn:other", 5]}
-
-        declared = declare_sensitive_input_extension(declare_sensitive_input_extension(message))
-
-        assert declared["extensions"] == ["urn:other", SENSITIVE_INPUT_EXTENSION_URI]
-        assert message["extensions"] == ["urn:other", 5], "the input message stays unchanged"
-
-    @pytest.mark.parametrize("message", [{"parts": [{"text": "a"}]}, {"parts": [{"text": "a", "metadata": {SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": False}}}]}])
-    def test_a_message_without_a_mark_is_unchanged(self, message):
-        assert declare_sensitive_input_extension(message) is message

@@ -13,7 +13,7 @@ from __future__ import annotations
 import binascii
 from dataclasses import dataclass
 import logging
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 import uuid
 
 # Third-Party
@@ -24,7 +24,6 @@ import orjson
 from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.utils.services_auth import decode_auth
-from mcpgateway.utils.trace_redaction import redact_sensitive_fields
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_url_for_logging
 
 logger = logging.getLogger(__name__)
@@ -87,10 +86,6 @@ def is_terminal_task_state(state: Any) -> bool:
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
 
 
-_MIN_CREDENTIAL_ANSWER_LENGTH = 16
-ANSWER_REDACTION = "[redacted]"
-
-
 def is_auth_required_state(state: Any) -> bool:
     """Return True for the ``auth-required`` task state in the 0.3 or 1.0 spelling.
 
@@ -100,163 +95,6 @@ def is_auth_required_state(state: Any) -> bool:
     """
     normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("_", "-")
     return normalized == "auth-required"
-
-
-def answer_texts(message: Any) -> List[str]:
-    """Return the non-empty text of each text part in a message the user sent.
-
-    Examples:
-        >>> answer_texts({"parts": [{"text": " s3cret "}, {"kind": "data", "data": {}}, {"text": ""}, "odd"]})
-        ['s3cret']
-    """
-    parts = message.get("parts") if isinstance(message, dict) else None
-    texts = [part["text"].strip() for part in parts or [] if isinstance(part, dict) and isinstance(part.get("text"), str)]
-    return [text for text in texts if text]
-
-
-def _is_credential_like(text: str) -> bool:
-    """Return True for a text that looks like a credential: long, and without whitespace.
-
-    Examples:
-        >>> _is_credential_like("FAKE-TOKEN-not-a-real-secret-0000"), _is_credential_like("Summarize the Q3 revenue report"), _is_credential_like("482913")
-        (True, False, False)
-    """
-    return len(text) >= _MIN_CREDENTIAL_ANSWER_LENGTH and not any(char.isspace() for char in text)
-
-
-def remove_answer_texts(value: Any, texts: List[str]) -> Any:
-    """Return a copy of a JSON value without exact copies of a credential-like text the user sent.
-
-    A string equal to such a text becomes ``[redacted]``, and a string that contains it has it replaced.
-    A text with whitespace or fewer than 16 characters stays, because a sentence or a word such as
-    ``yes`` would otherwise change unrelated text. Object keys stay as they are.
-
-    Args:
-        value: JSON-like value from the agent reply.
-        texts: Texts the user sent, from :func:`answer_texts`.
-
-    Returns:
-        The value with the credential-like texts removed. The input is not changed.
-
-    Examples:
-        >>> remove_answer_texts({"a": "tok-1234567890abcdef", "b": ["got tok-1234567890abcdef ok", "yes, I got it"], "c": 1}, ["tok-1234567890abcdef", "yes"])
-        {'a': '[redacted]', 'b': ['got [redacted] ok', 'yes, I got it'], 'c': 1}
-        >>> remove_answer_texts("Summarize the Q3 revenue report", ["Summarize the Q3 revenue report"])
-        'Summarize the Q3 revenue report'
-    """
-    credentials = [text for text in texts if _is_credential_like(text)]
-    if not credentials:
-        return value
-    if isinstance(value, str):
-        if value.strip() in credentials:
-            return ANSWER_REDACTION
-        for text in credentials:
-            value = value.replace(text, ANSWER_REDACTION)
-        return value
-    if isinstance(value, dict):
-        return {key: remove_answer_texts(item, credentials) for key, item in value.items()}
-    if isinstance(value, list):
-        return [remove_answer_texts(item, credentials) for item in value]
-    return value
-
-
-SENSITIVE_INPUT_EXTENSION_URI = "https://ibm.github.io/mcp-context-forge/extensions/sensitive-input/v1"
-
-
-def marked_sensitive(message: Any) -> bool:
-    """Return True when a message part carries the sensitive-input mark in its ``metadata``.
-
-    The mark is ``{SENSITIVE_INPUT_EXTENSION_URI: {"sensitive": true}}``. A2A keys extension data by a
-    versioned URI, so the mark cannot collide with the keys of another implementation. The screen that
-    collected a credential sets it, so the gateway withholds the turn even when the task is not in the
-    ``auth-required`` state.
-
-    Args:
-        message: A2A message object from the caller.
-
-    Returns:
-        Whether a part of the message carries the mark with a true value.
-
-    Examples:
-        >>> uri = SENSITIVE_INPUT_EXTENSION_URI
-        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}]})
-        True
-        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {uri: {"sensitive": False}}}, "odd", {"text": "y"}]})
-        False
-        >>> marked_sensitive({"parts": [{"text": "x", "metadata": {"contextforge": {"sensitive": True}}}]})
-        False
-        >>> marked_sensitive(None)
-        False
-    """
-    parts = message.get("parts") if isinstance(message, dict) else None
-    for part in parts if isinstance(parts, list) else []:
-        metadata = part.get("metadata") if isinstance(part, dict) else None
-        marker = metadata.get(SENSITIVE_INPUT_EXTENSION_URI) if isinstance(metadata, dict) else None
-        if isinstance(marker, dict) and marker.get("sensitive") is True:
-            return True
-    return False
-
-
-def declare_sensitive_input_extension(message: Dict[str, Any]) -> Dict[str, Any]:
-    """Return the message with the sensitive-input extension URI in ``extensions`` when a part carries the mark.
-
-    A part has no ``extensions`` field, so the message declares the extension that its parts use.
-
-    Args:
-        message: A2A message object that the gateway builds.
-
-    Returns:
-        The message, with the URI added once to ``extensions`` when a part is marked. Any other message is returned unchanged.
-
-    Examples:
-        >>> uri = SENSITIVE_INPUT_EXTENSION_URI
-        >>> declare_sensitive_input_extension({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}], "extensions": ["urn:other"]})["extensions"] == ["urn:other", uri]
-        True
-        >>> declare_sensitive_input_extension({"parts": [{"text": "x", "metadata": {uri: {"sensitive": True}}}], "extensions": [uri]})["extensions"] == [uri]
-        True
-        >>> declare_sensitive_input_extension({"parts": [{"text": "x"}]})
-        {'parts': [{'text': 'x'}]}
-    """
-    if not marked_sensitive(message):
-        return message
-    extensions = message.get("extensions")
-    declared = [item for item in extensions if isinstance(item, str)] if isinstance(extensions, list) else []
-    if SENSITIVE_INPUT_EXTENSION_URI not in declared:
-        declared.append(SENSITIVE_INPUT_EXTENSION_URI)
-    return {**message, "extensions": declared}
-
-
-def _redact_part_fields(holder: Any) -> Any:
-    """Return a message or an artifact with its part ``data`` and ``metadata`` redacted by field name and secret pattern."""
-    if not isinstance(holder, dict) or not isinstance(holder.get("parts"), list):
-        return holder
-    parts = []
-    for part in holder["parts"]:
-        if isinstance(part, dict):
-            part = {key: redact_sensitive_fields(value) if key in ("data", "metadata") else value for key, value in part.items()}
-        parts.append(part)
-    return {**holder, "parts": parts}
-
-
-def redact_task_part_fields(task: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a copy of a task whose part ``data`` and ``metadata`` hide secret fields before the gateway saves them.
-
-    A key such as ``api_key`` or ``password`` keeps its name and gets the value ``***``. Part ``text`` and every
-    protocol field stay as the agent sent them.
-
-    Examples:
-        >>> task = {"id": "t", "history": [{"role": "agent", "parts": [{"kind": "data", "data": {"api_key": "abc", "city": "Paris"}}, {"text": "hi"}]}]}
-        >>> redact_task_part_fields(task)["history"][0]["parts"]
-        [{'kind': 'data', 'data': {'api_key': '***', 'city': 'Paris'}}, {'text': 'hi'}]
-    """
-    redacted = dict(task)
-    status = redacted.get("status")
-    if isinstance(status, dict) and "message" in status:
-        redacted["status"] = {**status, "message": _redact_part_fields(status["message"])}
-    for field in ("history", "artifacts"):
-        if isinstance(redacted.get(field), list):
-            redacted[field] = [_redact_part_fields(item) for item in redacted[field]]
-    return redacted
 
 
 def request_message(parameters: Any) -> Optional[Dict[str, Any]]:
