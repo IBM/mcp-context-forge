@@ -2845,14 +2845,29 @@ async def _resolve_request_context() -> Tuple[str, dict[str, Any], dict[str, Any
 
 
 async def _get_request_context_or_default() -> Tuple[str, dict[str, Any], dict[str, Any]]:
-    """Resolve the request context and remember its server scope for the modern-path adapters.
+    """Resolve the request context and remember its server scope for modern-path adapters.
+
+    A server-scoped token supplies the server id when the path has none.
 
     Returns:
         Tuple[str, dict[str, Any], dict[str, Any]]: ``(server_id, request_headers, user_context)``.
+
+    Raises:
+        PermissionError: If the path server differs from the token's scoped server.
     """
+    # First-Party
+    from mcpgateway.auth_context import INVALID_SERVER_ID_SENTINEL  # pylint: disable=import-outside-toplevel
+
     server_id, request_headers, user_context = await _resolve_request_context()
+    path_server_id = server_id if server_id and server_id != "default_server_id" else None
+    scoped_server_id = user_context.get("scoped_server_id")
+    if scoped_server_id:
+        if scoped_server_id == INVALID_SERVER_ID_SENTINEL or (path_server_id and path_server_id != scoped_server_id):
+            raise PermissionError(_ACCESS_DENIED_MSG)
+        server_id = scoped_server_id
+        path_server_id = server_id
     await _validate_server_oauth_context(server_id, user_context)
-    _request_server_id_var.set(server_id if server_id and server_id != "default_server_id" else None)
+    _request_server_id_var.set(path_server_id)
     return server_id, request_headers, user_context
 
 
@@ -3057,10 +3072,16 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("exp") is not None:
         user_ctx["exp"] = payload.get("exp")
     # Extract scoped permissions from JWT for per-method enforcement
+    # First-Party
+    from mcpgateway.auth_context import extract_scoped_server_id_from_payload  # pylint: disable=import-outside-toplevel
+
     scopes = payload.get("scopes") or {}
     scoped_perms = scopes.get("permissions") or [] if isinstance(scopes, dict) else []
     if scoped_perms:
         user_ctx["scoped_permissions"] = scoped_perms
+    scoped_server = extract_scoped_server_id_from_payload(payload)
+    if scoped_server is not None:
+        user_ctx["scoped_server_id"] = scoped_server
     return user_ctx
 
 
@@ -6874,12 +6895,15 @@ class _StreamableHttpAuthHandler:
             if trace_team_name:
                 auth_user_ctx["team_name"] = trace_team_name
             # Extract scoped permissions from JWT for per-method enforcement
+            # First-Party
+            from mcpgateway.auth_context import extract_scoped_server_id_from_payload  # pylint: disable=import-outside-toplevel
+
             jwt_scopes = user_payload.get("scopes") or {}
             jwt_scoped_perms = jwt_scopes.get("permissions") or [] if isinstance(jwt_scopes, dict) else []
             if jwt_scoped_perms:
                 auth_user_ctx["scoped_permissions"] = jwt_scoped_perms
-            scoped_server_id = jwt_scopes.get("server_id") if isinstance(jwt_scopes, dict) else None
-            if isinstance(scoped_server_id, str) and scoped_server_id:
+            scoped_server_id = extract_scoped_server_id_from_payload(user_payload)
+            if scoped_server_id is not None:
                 auth_user_ctx["scoped_server_id"] = scoped_server_id
             user_context_var.set(auth_user_ctx)
             _set_user_identity_from_dict(auth_user_ctx)

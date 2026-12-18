@@ -89,15 +89,28 @@ def _rpc_request(payload=None):
     return req
 
 
-def test_rpc_builder_authenticated_shape_passes_validator():
+@pytest.mark.parametrize(
+    ("jwt_payload", "expected_server_id"),
+    [
+        ({"scopes": {"server_id": "srv-1"}}, "srv-1"),
+        ({"scopes": {"server_id": ""}}, "__INVALID_SERVER_SCOPE_DENIED__"),
+        ({"scopes": {"server_id": 123}}, "__INVALID_SERVER_SCOPE_DENIED__"),
+        ({"scopes": {"permissions": ["tools.read"]}}, None),
+        ({}, None),
+    ],
+)
+def test_rpc_builder_authenticated_shape_passes_validator(jwt_payload, expected_server_id):
     """An authenticated /rpc context carries email/teams/scopes and satisfies the validator."""
     with patch("mcpgateway.main.get_rpc_filter_context", return_value=("u@example.com", ["t1"], False)), patch("mcpgateway.main._extract_scoped_permissions", return_value={"tools.read"}):
-        ctx = _build_internal_mcp_auth_context_for_rpc(_rpc_request({"scopes": {"server_id": "srv-1"}}), {"email": "u@example.com"})
+        ctx = _build_internal_mcp_auth_context_for_rpc(_rpc_request(jwt_payload), {"email": "u@example.com"})
     assert ctx["email"] == "u@example.com"
     assert ctx["is_authenticated"] is True
     assert ctx["teams"] == ["t1"]
     assert ctx["scoped_permissions"] == ["tools.read"]
-    assert ctx["scoped_server_id"] == "srv-1"
+    if expected_server_id is not None:
+        assert ctx["scoped_server_id"] == expected_server_id
+    else:
+        assert "scoped_server_id" not in ctx
     _validate_internal_mcp_auth_context(ctx)  # must not raise
 
 

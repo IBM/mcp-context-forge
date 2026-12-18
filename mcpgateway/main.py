@@ -77,6 +77,7 @@ from mcpgateway.auth_context import (
     configuration_export_includes_roots,
     decode_internal_mcp_auth_context,
     encode_internal_mcp_auth_context,
+    extract_scoped_server_id,
     get_import_request_scope,
     get_internal_mcp_auth_context,
     get_request_identity,
@@ -85,6 +86,7 @@ from mcpgateway.auth_context import (
     get_token_teams_from_request,
     get_user_email,
     get_user_id,
+    get_verified_jwt_payload,
     import_envelope_includes_roots,
     is_trusted_internal_mcp_request,
     is_unrestricted_platform_admin,
@@ -561,10 +563,8 @@ def _build_internal_mcp_auth_context_for_rpc(request: Request, user: Any) -> Dic
     scoped = _extract_scoped_permissions(request)
     scoped_permissions = sorted(scoped) if scoped else None
 
-    cached = getattr(request.state, "_jwt_verified_payload", None)
-    payload = cached[1] if (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict)) else {}
-    scopes = payload.get("scopes") if isinstance(payload.get("scopes"), dict) else {}
-    scoped_server_id = scopes.get("server_id")
+    payload = get_verified_jwt_payload(request) or {}
+    scoped_server_id = extract_scoped_server_id(request)
 
     context: Dict[str, Any] = {
         "user_id": email,
@@ -659,11 +659,8 @@ def _extract_scoped_permissions(request: Request) -> set[str] | None:
             return None
         return set(permissions)
 
-    cached = getattr(request.state, "_jwt_verified_payload", None)
-    if not cached or not isinstance(cached, tuple) or len(cached) != 2:
-        return None
-    _, payload = cached
-    if not payload or not isinstance(payload, dict):
+    payload = get_verified_jwt_payload(request)
+    if not payload:
         return None
     scopes = payload.get("scopes")
     if not scopes or not isinstance(scopes, dict):
@@ -10629,7 +10626,7 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
         user_with_token["_passthrough_headers"] = safe_extract_headers_for_loopback(dict(request.headers), "SSE")
 
         # Create respond task and register for cancellation on disconnect
-        respond_task = asyncio.create_task(session_registry.respond(None, user_with_token, session_id=transport.session_id))
+        respond_task = asyncio.create_task(session_registry.respond(extract_scoped_server_id(request), user_with_token, session_id=transport.session_id))
         session_registry.register_respond_task(transport.session_id, respond_task)
 
         try:

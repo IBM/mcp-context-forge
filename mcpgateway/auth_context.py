@@ -994,6 +994,66 @@ def import_envelope_includes_roots(import_data: Any) -> bool:
     return isinstance(roots, list) and bool(roots)
 
 
+INVALID_SERVER_ID_SENTINEL: str = "__INVALID_SERVER_SCOPE_DENIED__"
+
+
+def get_verified_jwt_payload(request: Request) -> Optional[Dict[str, Any]]:
+    """Return cached verified JWT payload dictionary from request state.
+
+    Args:
+        request: Incoming request context.
+
+    Returns:
+        The verified JWT payload dictionary if present, otherwise ``None``.
+    """
+    cached = getattr(request.state, "_jwt_verified_payload", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], dict):
+        return cached[1]
+    return None
+
+
+def extract_scoped_server_id_from_payload(payload: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Extract and validate scopes.server_id from a JWT payload dictionary.
+
+    Args:
+        payload: Decoded JWT payload dictionary.
+
+    Returns:
+        str: Non-empty server ID string when properly scoped.
+        INVALID_SERVER_ID_SENTINEL: When scopes dict contains an invalid/malformed server_id.
+        None: When the token is not server-scoped (no scopes dict or no server_id key).
+    """
+    if not isinstance(payload, dict):
+        return None
+    scopes = payload.get("scopes")
+    if not isinstance(scopes, dict) or "server_id" not in scopes:
+        return None
+    server_id = scopes.get("server_id")
+    if isinstance(server_id, str) and server_id.strip():
+        return server_id.strip()
+    return INVALID_SERVER_ID_SENTINEL
+
+
+def extract_scoped_server_id(request: Request) -> Optional[str]:
+    """Extract token scopes.server_id from internal auth context or cached JWT payload.
+
+    Args:
+        request: Incoming request context.
+
+    Returns:
+        The server id the token is restricted to, or None when the token is not server-scoped.
+    """
+    internal_auth_context = get_internal_mcp_auth_context(request)
+    if isinstance(internal_auth_context, dict) and "scoped_server_id" in internal_auth_context:
+        server_id = internal_auth_context.get("scoped_server_id")
+        if isinstance(server_id, str) and server_id.strip():
+            return server_id.strip()
+        return INVALID_SERVER_ID_SENTINEL
+
+    payload = get_verified_jwt_payload(request)
+    return extract_scoped_server_id_from_payload(payload)
+
+
 def _has_verified_jwt_payload(request: Request) -> bool:
     """Return whether request has a verified JWT payload cached in request state.
 
