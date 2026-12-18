@@ -56,7 +56,6 @@ OAUTH_SCOPES = ["a2a.invoke"]
 OAUTH_TOKEN_TTL = 3600
 # Signing key for tokens minted by the mock issuer; random per process so tokens do not survive a restart.
 OAUTH_SIGNING_KEY = secrets.token_urlsafe(48)
-OAUTH_ISSUER = "demo-a2a-agent"
 PORT = 0
 CONTEXTFORGE_URL = "http://localhost:8000"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -279,8 +278,7 @@ async def verify_auth(
                     bearer_credentials.credentials,
                     OAUTH_SIGNING_KEY,
                     algorithms=["HS256"],
-                    issuer=OAUTH_ISSUER,
-                    options={"verify_aud": False},
+                    options={"verify_aud": False, "verify_iss": False},
                 )
                 logger.info(f"OAuth token accepted for client: {claims.get('client_id')}")
                 return f"oauth:{claims.get('client_id')}"
@@ -542,7 +540,10 @@ async def oauth_token(request: Request):
 
     if form.get("grant_type") != "client_credentials":
         return error("unsupported_grant_type")
-    if not (client_id and client_secret and secrets.compare_digest(client_id, OAUTH_CLIENT_ID) and secrets.compare_digest(client_secret, OAUTH_CLIENT_SECRET)):
+    credentials_match = bool(client_id and client_secret) and (
+        secrets.compare_digest(client_id.encode(), OAUTH_CLIENT_ID.encode()) & secrets.compare_digest(client_secret.encode(), OAUTH_CLIENT_SECRET.encode())
+    )
+    if not credentials_match:
         return error("invalid_client", 401)
 
     requested = form.get("scope", "").split()
@@ -552,7 +553,7 @@ async def oauth_token(request: Request):
 
     now = int(time.time())
     claims = {
-        "iss": OAUTH_ISSUER,
+        "iss": _base_url(request),
         "sub": client_id,
         "client_id": client_id,
         "scope": " ".join(granted),
@@ -603,7 +604,7 @@ async def get_agent_card(request: Request, identity: str = Depends(card_auth)):
         "name": "Demo A2A Agent with Auth",
         "description": "Demo agent for testing A2A authentication (Issue #2002)",
         "version": "1.0.0",
-        "url": base_url,
+        "url": f"{base_url}/run",
         "auth_type": AUTH_TYPE,
         "capabilities": [
             {
@@ -858,7 +859,7 @@ def _bind_sockets(host: str, port: int) -> list[socket.socket]:
 def main():
     """Run the demo A2A agent with authentication."""
     global AUTH_TYPE, AUTH_USERNAME, AUTH_PASSWORD, AUTH_TOKEN, AUTH_API_KEY
-    global OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_ISSUER, OAUTH_SCOPES, OAUTH_TOKEN_TTL
+    global OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_SCOPES, OAUTH_TOKEN_TTL
     global PORT, CONTEXTFORGE_URL, JWT_SECRET, AUTO_REGISTER, AGENT_NAME
 
     # Parse command line arguments
@@ -924,9 +925,6 @@ def main():
     # Find available port if not specified
     if PORT == 0:
         PORT = find_available_port()
-
-    # The gateway expects the token issuer to match the origin of the token URL.
-    OAUTH_ISSUER = f"http://localhost:{PORT}"
 
     print(f"\n{'='*60}")
     print("Demo A2A Agent with Authentication (Issue #2002)")
