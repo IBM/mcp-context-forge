@@ -851,3 +851,22 @@ def test_cursor_rejection_logs_category_without_payload(caplog):
     assert cursor not in caplog.text
     assert "sensitive-scope-value" not in caplog.text
     assert "sensitive-row-id" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_resource_list_defers_content_columns(catalog_db):
+    """resources/list selects only descriptor columns, not the stored bodies."""
+    catalog_db.add(_row("resources/list", 0, text_content="hello", binary_content=None))
+    catalog_db.commit()
+    catalog_db.expunge_all()
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().startswith("SELECT") and "FROM resources" in statement:
+            statements.append(statement)
+
+    event.listen(catalog_db.get_bind(), "before_cursor_execute", capture)
+    page = await catalog.list_catalog_page(catalog_db, "resources/list", user_email="admin@example.com", token_teams=None)
+    assert len(page["resources"]) == 1
+    assert statements
+    assert all("text_content" not in s and "binary_content" not in s for s in statements)
