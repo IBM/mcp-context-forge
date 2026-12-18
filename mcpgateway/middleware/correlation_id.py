@@ -32,6 +32,7 @@ from mcpgateway.utils.correlation_id import (
     extract_correlation_id_from_headers,
     generate_correlation_id,
     set_correlation_id,
+    validate_correlation_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,11 @@ class CorrelationIDMiddleware(BaseHTTPMiddleware):
         correlation_id = None
         if self.preserve_incoming:
             correlation_id = extract_correlation_id_from_headers(dict(request.headers), self.header_name)
+
+        # Reject client-supplied IDs with unsafe characters or excessive length
+        if correlation_id and not validate_correlation_id(correlation_id):
+            logger.warning("Rejected client-supplied correlation ID (invalid format), generating a new one")
+            correlation_id = None
 
         # Generate new correlation ID if none was provided
         if not correlation_id:
