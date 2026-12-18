@@ -276,7 +276,17 @@ def extract_schemas_from_openapi(
     if request_body:
         json_content = request_body.get("content", {}).get("application/json", {})
         if "schema" in json_content:
-            input_schema = _resolve_schema(json_content["schema"], components_schemas)
+            raw_schema = _resolve_schema(json_content["schema"], components_schemas)
+            if raw_schema is not None and raw_schema.get("type") != "object":
+                # MCP requires inputSchema.type == "object"; wrap non-object bodies
+                input_schema = {
+                    "type": "object",
+                    "properties": {"body": raw_schema},
+                    "required": ["body"],
+                    "x-body-argument": "body",
+                }
+            else:
+                input_schema = raw_schema
 
     # Extract output schema from responses (200, 201, or default)
     output_schema = None
