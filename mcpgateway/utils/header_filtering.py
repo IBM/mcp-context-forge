@@ -17,19 +17,6 @@ even when the operator lists these headers in a passthrough allowlist.
 import re
 from typing import Dict
 
-_SENSITIVE_REQUEST_HEADER_PATTERNS = (
-    re.compile(r"^authorization$", re.IGNORECASE),
-    re.compile(r"^proxy-authorization$", re.IGNORECASE),
-    re.compile(r"^x-api-key$", re.IGNORECASE),
-    re.compile(r"^api-key$", re.IGNORECASE),
-    re.compile(r"^apikey$", re.IGNORECASE),
-    re.compile(r"^x-(?:auth|api|access|refresh|client|bearer|session|security)[-_]?(?:token|secret|key)$", re.IGNORECASE),
-    re.compile(r"^x-amz-(?:security-token|signature|credential)$", re.IGNORECASE),
-    re.compile(r"^cookie$", re.IGNORECASE),
-    re.compile(r"^set-cookie$", re.IGNORECASE),
-    re.compile(r"^host$", re.IGNORECASE),
-)
-
 
 def filter_sensitive_headers(headers: Dict[str, str]) -> Dict[str, str]:
     """Strip sensitive/credential headers from a dict before passing to plugins.
@@ -40,7 +27,11 @@ def filter_sensitive_headers(headers: Dict[str, str]) -> Dict[str, str]:
     Returns:
         Filtered dictionary with sensitive headers removed.
     """
-    return {k: v for k, v in headers.items() if not any(p.match(k) for p in _SENSITIVE_REQUEST_HEADER_PATTERNS)}
+    return {
+        k: v
+        for k, v in headers.items()
+        if not (is_tool_credential_header_name(k) or str(k).strip().lower() == "host")
+    }
 
 
 _TOOL_CREDENTIAL_HEADER_PATTERNS = (
