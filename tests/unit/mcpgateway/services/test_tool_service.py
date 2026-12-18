@@ -6356,6 +6356,80 @@ class TestToolService:
         for headers in (plugin_headers, upstream_headers):
             assert {key.lower(): value for key, value in headers.items() if key.lower() in {"authorization", "x-safe"}} == {"x-safe": "safe"}
 
+    async def test_invoke_tool_a2a_injects_identity_propagation_headers_and_strips_spoofed(self, tool_service, test_db, monkeypatch):
+        """A2A tool invocations strip caller identity headers and inject gateway identity headers."""
+        # First-Party
+        from mcpgateway.services.tool_service import ResolvedTool
+        from mcpgateway.utils.identity_propagation import UserContext
+
+        tool_payload = {
+            "id": "a2a-tool",
+            "name": "a2a-tool",
+            "original_name": "a2a-tool",
+            "url": "",
+            "integration_type": "A2A",
+            "request_type": "POST",
+            "headers": {},
+            "input_schema": {"type": "object"},
+            "annotations": {"a2a_agent_id": "agent-1"},
+            "enabled": True,
+            "reachable": True,
+            "gateway_id": None,
+        }
+        resolved = ResolvedTool(is_direct_proxy=False, tool=None, gateway=None, tool_payload=tool_payload, gateway_payload=None)
+        agent = SimpleNamespace(
+            enabled=True,
+            id="agent-1",
+            tool_id="a2a-tool",
+            visibility="public",
+            name="agent-one",
+            endpoint_url="http://agent.example/a2a/",
+            agent_type="generic",
+            protocol_version="1.0.0",
+            protocol_binding="http_json",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            oauth_config=None,
+            passthrough_headers=["X-Mcp-Identity-Id", "X-Mcp-Identity-Admin", "X-Safe"],
+        )
+        agent_query = MagicMock()
+        agent_query.scalar_one_or_none.return_value = agent
+        test_db.execute = MagicMock(return_value=agent_query)
+        monkeypatch.setattr(settings, "enable_header_passthrough", True)
+        monkeypatch.setattr(settings, "identity_propagation_enabled", True)
+        monkeypatch.setattr(settings, "identity_propagation_headers_prefix", "X-Mcp-Identity")
+        monkeypatch.setattr(settings, "identity_sign_claims", False)
+
+        client = AsyncMock()
+        client.post.return_value = Mock(status_code=200, json=Mock(return_value={"response": "ok"}), text='{"response":"ok"}')
+        client_context = AsyncMock()
+        client_context.__aenter__.return_value = client
+        pin = AsyncMock(side_effect=lambda prepared: SimpleNamespace(endpoint_url=prepared.endpoint_url, headers=prepared.headers, extensions={}))
+        global_context = SimpleNamespace(user_context=UserContext(user_id="alice", is_admin=False), metadata={})
+
+        with (
+            patch.object(tool_service, "_resolve_tool_for_invocation", AsyncMock(return_value=resolved)),
+            patch.object(tool_service, "_pydantic_tool_from_payload", return_value=None),
+            patch("mcpgateway.services.tool_service.global_config_cache", MagicMock(get_passthrough_headers=MagicMock(return_value=[]))),
+            patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)),
+            patch("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", pin),
+            patch("mcpgateway.services.tool_service.get_isolated_http_client", return_value=client_context),
+        ):
+            result = await tool_service.invoke_tool(
+                test_db,
+                "a2a-tool",
+                {"query": "value"},
+                request_headers={"x-mcp-identity-id": "spoofed", "x-mcp-identity-admin": "true", "x-safe": "safe"},
+                global_context=global_context,
+            )
+
+        assert not result.is_error
+        upstream_headers = {k.lower(): v for k, v in client.post.call_args.kwargs["headers"].items()}
+        assert upstream_headers["x-safe"] == "safe"
+        assert upstream_headers["x-mcp-identity-id"] == "alice"
+        assert upstream_headers["x-mcp-identity-admin"] == "false"
+
     async def test_invoke_tool_post_invoke_violation_emits_control_telemetry(self, tool_service, mock_tool, mock_global_config_obj, test_db):
         """Post-invoke policy denials flush a denied control result before raising."""
         # Third-Party
