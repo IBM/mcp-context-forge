@@ -11,6 +11,7 @@ a private SQLite DB. Authentication, RBAC, token scoping and visibility run as i
 """
 
 # Standard
+import contextlib
 import os
 from pathlib import Path
 import secrets
@@ -21,10 +22,11 @@ import time
 
 # Third-Party
 import httpx
+import psutil
 import pytest
 
 # First-Party
-from tests.helpers.auth import make_auth_headers, make_test_jwt
+from tests.helpers.auth import make_auth_headers, make_test_jwt, make_test_password
 
 pytestmark = pytest.mark.e2e
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -76,6 +78,8 @@ def scope_gateway(tmp_path_factory):
         "OBSERVABILITY_ENABLED": "false",
         "LOG_LEVEL": "ERROR",
         "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
+        **{key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ},
     }
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log_file:
@@ -109,12 +113,25 @@ def scope_gateway(tmp_path_factory):
 
             yield {"base_url": base_url, "key": signing_key, "team_a": team_ids["a"], "team_b": team_ids["b"]}
         finally:
+            children = []
+            if os.name == "nt":
+                # TerminateProcess does not stop multiprocessing workers on Windows.
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    children = psutil.Process(process.pid).children(recursive=True)
             process.terminate()
             try:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            for child in children:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    child.terminate()
+            _, alive = psutil.wait_procs(children, timeout=5)
+            for child in alive:
+                child.kill()
+            _, alive = psutil.wait_procs(alive, timeout=5)
+            assert not alive, "Gateway workers did not exit"
 
 
 @pytest.fixture
@@ -189,3 +206,58 @@ def test_read_outside_token_team_scope_keeps_not_found(scope_gateway, team_b_age
     missing = _request(scope_gateway, "GET", f"/a2a/{'0' * 32}", [scope_gateway["team_a"]])
 
     assert hidden.status_code == missing.status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+def test_nested_private_agent_is_hidden_from_second_user(scope_gateway, path):
+    suffix = secrets.token_hex(4)
+    email = f"visibility-reader-{suffix}@example.com"
+    with httpx.Client(base_url=scope_gateway["base_url"], headers=_bearer(scope_gateway["key"], None), timeout=15, trust_env=False) as owner:
+        user = owner.post(
+            "/auth/email/admin/users",
+            json={"email": email, "password": make_test_password(), "full_name": "Visibility Reader", "is_admin": False, "is_active": True, "password_change_required": False},
+        )
+        assert user.status_code == 201, user.text
+        role = owner.post("/rbac/roles", json={"name": f"visibility-reader-{suffix}", "scope": "global", "permissions": ["a2a.read"]})
+        assert role.status_code in (200, 201), role.text
+        assigned = owner.post(f"/rbac/users/{email}/roles", json={"role_id": role.json()["id"], "scope": "global"})
+        assert assigned.status_code in (200, 201), assigned.text
+        created = owner.post(path, json={"agent": {"name": f"nested-private-{suffix}", "endpoint_url": ORIGINAL_ENDPOINT, "visibility": "private"}})
+        assert created.status_code == 201, created.text
+        agent = created.json()
+        assert agent["visibility"] == "private"
+        stored = owner.get(f"{path}/{agent['id']}")
+        assert stored.status_code == 200, stored.text
+        assert stored.json()["visibility"] == "private"
+
+    token = make_test_jwt(email, secret=scope_gateway["key"], algorithm="HS256", teams=[], include_email_claim=True)
+    with httpx.Client(base_url=scope_gateway["base_url"], headers=make_auth_headers(token), timeout=15, trust_env=False) as reader:
+        public = reader.get(path)
+        assert public.status_code == 200, public.text
+        hidden = reader.get(f"{path}/{agent['id']}")
+        assert hidden.status_code == 404, hidden.text
+
+
+@pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+def test_nested_team_without_team_is_rejected(scope_gateway, path):
+    response = _request(
+        scope_gateway,
+        "POST",
+        path,
+        None,
+        json={"agent": {"name": f"nested-team-{secrets.token_hex(4)}", "endpoint_url": ORIGINAL_ENDPOINT, "visibility": "team"}},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Team visibility requires a team"
+
+
+@pytest.mark.parametrize("path", ["/a2a", "/v1/a2a"])
+def test_nested_private_with_public_only_token_is_rejected(scope_gateway, path):
+    response = _request(
+        scope_gateway,
+        "POST",
+        path,
+        [],
+        json={"agent": {"name": f"denied-private-{secrets.token_hex(4)}", "endpoint_url": ORIGINAL_ENDPOINT, "visibility": "private"}},
+    )
+    assert response.status_code == 403, response.text

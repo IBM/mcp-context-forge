@@ -17,6 +17,8 @@
 
 ### Security
 
+- **`POST /a2a` and `POST /v1/a2a` honor nested `agent.visibility`** ([#7819](https://github.com/IBM/mcp-context-forge/issues/7819)) - A request that set `visibility` only inside `agent` created a public agent, even for `private` or `team`. The route now reads the nested value when the top-level field is absent. A top-level value still takes precedence. Nested `team` with no team returns HTTP 400, as top-level `team` does. Agents already stored as `public` stay unchanged. Set their visibility again if they should not be public.
+
 - **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
   Team membership alone cannot authorize writes. Tool pruning preserves bindings in other teams that share a reference ID.
   Removing a team from an upsert preserves that team's bindings. Delete those bindings explicitly with an authorized token.

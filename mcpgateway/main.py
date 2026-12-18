@@ -5453,7 +5453,7 @@ async def create_a2a_agent(
     agent: A2AAgentCreate,
     request: Request,
     team_id: Optional[str] = Body(None, description="Team ID to assign agent to"),
-    visibility: Optional[str] = Body("public", description="Agent visibility: private, team, public"),
+    visibility: Optional[str] = Body(None, description="Agent visibility: private, team, public"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
 ) -> A2AAgentRead:
@@ -5464,7 +5464,7 @@ async def create_a2a_agent(
         agent (A2AAgentCreate): The data for the new agent.
         request (Request): The FastAPI request object for metadata extraction.
         team_id (Optional[str]): Team ID to assign the agent to.
-        visibility (str): Agent visibility level (private, team, public).
+        visibility (Optional[str]): Overrides agent.visibility. Omission uses the nested value.
         db (Session): The database session used to interact with the data store.
         user (str): The authenticated user making the request.
 
@@ -5481,7 +5481,9 @@ async def create_a2a_agent(
         scoped_email, token_teams = get_scoped_resource_access_context(request, user)
         user_email = scoped_email or get_user_email(user)
         token_team_id = getattr(request.state, "team_id", None)
-        visibility = visibility or agent.visibility
+        if visibility is None and agent.visibility is None and (await request.json()).get("visibility", "public") is None:
+            raise PublicValidationError("Invalid A2A agent visibility")
+        visibility = visibility or agent.visibility or "public"
 
         # SECURITY: Public-only tokens (teams == []) cannot create team/private resources
         is_public_only_token = token_teams is not None and len(token_teams) == 0
