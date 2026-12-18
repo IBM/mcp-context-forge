@@ -23,6 +23,7 @@ import uuid
 
 # Third-Party
 from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 # First-Party
@@ -31,6 +32,7 @@ from mcpgateway.config import settings
 from mcpgateway.db import EmailApiToken, EmailTeam, EmailUser, Permissions, TokenRevocation, TokenUsageLog, utc_now
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.utils.create_jwt_token import create_jwt_token
+from mcpgateway.utils.error_formatter import PublicValidationError
 
 # Initialize logging
 logging_service = LoggingService()
@@ -326,6 +328,41 @@ class TokenCatalogService:
         """
         return hashlib.sha256(token.encode()).hexdigest()
 
+    @staticmethod
+    def _scope_differs(token: EmailApiToken, scope: TokenScope) -> bool:
+        """Check whether a requested scope differs from the scope stored on a token.
+
+        ``permissions`` and ``ip_restrictions`` are compared as sets, because the order of their
+        entries carries no meaning.
+
+        Args:
+            token: Stored token record
+            scope: Requested scope
+
+        Returns:
+            bool: True if any scope field differs from the stored value
+
+        Examples:
+            >>> from types import SimpleNamespace
+            >>> stored = SimpleNamespace(server_id=None, resource_scopes=["tools.read"], ip_restrictions=[], time_restrictions={}, usage_limits={})
+            >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.read"]))
+            False
+            >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.read", "tools.execute"]))
+            True
+            >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.read"], ip_restrictions=["10.0.0.0/8"]))
+            True
+            >>> stored.resource_scopes = ["tools.read", "tools.execute"]
+            >>> TokenCatalogService._scope_differs(stored, TokenScope(permissions=["tools.execute", "tools.read"]))
+            False
+        """
+        return (
+            scope.server_id != token.server_id
+            or set(scope.permissions) != set(token.resource_scopes or [])
+            or set(scope.ip_restrictions) != set(token.ip_restrictions or [])
+            or scope.time_restrictions != (token.time_restrictions or {})
+            or scope.usage_limits != (token.usage_limits or {})
+        )
+
     def _validate_scope_containment(
         self,
         requested_permissions: Optional[List[str]],
@@ -426,7 +463,7 @@ class TokenCatalogService:
                 authenticated session. Defaults to ``False``: callers that did not opt in cannot satisfy the
                 admin bypass, even if they pass ``is_admin=True`` and ``caller_permissions=["*"]``. Routers
                 that intend to allow the bypass must set this to ``True`` (default is False).
-            is_active (bool): Whether the token should be created as active (default is True).
+            is_active (bool): Must be True (default). A token cannot be issued in an inactive state.
             caller_email (Optional[str]): The email of the caller creating the token. When admin delegation
                 is used (``user_email != caller_email``), team membership checks are enforced even for
                 unrestricted admins to prevent privilege escalation.
@@ -438,6 +475,7 @@ class TokenCatalogService:
 
         Raises:
             ValueError: If any of the following validation checks fail:
+                - `is_active` is False (a token cannot be issued in an inactive state).
                 - The `user_email` does not correspond to an existing user.
                 - The `team_id` is missing or the user is not an active member of the specified team.
                 - A token with the same name already exists for the given user and team.
@@ -452,6 +490,9 @@ class TokenCatalogService:
         # # Enforce team-level scoping requirement
         # if not team_id:
         #     raise ValueError("team_id is required for token creation. " "Please select a specific team before creating a token. " "You cannot create tokens while viewing 'All Teams'.")
+
+        if not is_active:
+            raise PublicValidationError("A token cannot be created in an inactive state. Create the token as active and revoke it when it is no longer needed.")
 
         # Validate user exists
         user = self.db.execute(select(EmailUser).where(EmailUser.email == user_email)).scalar_one_or_none()
@@ -846,26 +887,32 @@ class TokenCatalogService:
         description: Optional[str] = None,
         scope: Optional[TokenScope] = None,
         tags: Optional[List[str]] = None,
-        caller_permissions: Optional[List[str]] = None,
         is_active: Optional[bool] = None,
     ) -> Optional[EmailApiToken]:
-        """Update an existing token with scope containment validation.
+        """Update the name, description, tags or active state of a token.
+
+        The scope of an issued token is fixed. ``scope`` is accepted only so a client can resend
+        the scope it was issued with.
 
         Args:
             token_id: Token ID to update
             user_email: Owner's email for security
             name: New token name
             description: New description
-            scope: New scoping configuration
+            scope: Scope to compare with the issued scope. It must match, and a different scope
+                raises ``PublicValidationError``
             tags: New tags
-            caller_permissions: Caller's effective permissions for scope containment
-            is_active: New token active status
+            is_active: ``False`` deactivates and revokes the token. ``True`` is accepted only for a
+                token that is still active
 
         Returns:
             Optional[EmailApiToken]: Updated token if found
 
         Raises:
             ValueError: If token not found or name conflicts
+            PublicValidationError: If ``is_active`` is True for a deactivated token (a deactivated token
+                is revoked and cannot be reactivated), or if ``scope`` differs from the scope the token
+                was issued with. Every scope field, including ``usage_limits``, is fixed once issued.
 
         Examples:
             >>> service = TokenCatalogService(None)  # Would use real DB session
@@ -875,9 +922,15 @@ class TokenCatalogService:
         if not token:
             raise ValueError("Token not found or not authorized")
 
-        # Validate scope containment for scope changes
-        if scope and scope.permissions:
-            self._validate_scope_containment(scope.permissions, caller_permissions)
+        # A disabled token is revoked, and a revoked JTI stays revoked.
+        if is_active and not token.is_active:
+            raise PublicValidationError("A deactivated token cannot be reactivated. Create a new token instead.")
+
+        # Every scope field is fixed once issued, so a caller can only resend the scope it has.
+        # Permissions, server and the IP and time restrictions are signed into the JWT. Usage limits
+        # are stored on the record only, and are held fixed by policy.
+        if scope and self._scope_differs(token, scope):
+            raise PublicValidationError("The scope of an issued token cannot be changed. Create a new token with the required scope and revoke this one.")
 
         # Check for duplicate name if changing
         if name and name != token.name:
@@ -896,22 +949,57 @@ class TokenCatalogService:
         if tags is not None:
             token.tags = tags
 
-        if is_active is not None:
-            token.is_active = is_active
-
-        if scope:
-            token.server_id = scope.server_id
-            token.resource_scopes = scope.permissions
-            token.ip_restrictions = scope.ip_restrictions
-            token.time_restrictions = scope.time_restrictions
-            token.usage_limits = scope.usage_limits
-
-        self.db.commit()
+        if is_active is False and token.is_active:
+            # Disabling revokes the JTI so the issued bearer stops working immediately.
+            await self._revoke_token_record(token, revoked_by=user_email, reason="Deactivated via token update")
+        else:
+            self.db.commit()
         self.db.refresh(token)
 
         logger.info("Updated token '%s' for user %s", token.name, SecurityValidator.sanitize_log_message(user_email))
 
         return token
+
+    async def _revoke_token_record(self, token: EmailApiToken, revoked_by: str, reason: Optional[str]) -> None:
+        """Mark a token inactive, blacklist its JTI and invalidate the auth cache.
+
+        Idempotent, including under concurrency: a JTI that is already blacklisted is not added again,
+        and a racing insert that loses on the ``TokenRevocation.jti`` primary key is treated as already
+        revoked. The insert runs in a savepoint, so losing the race does not discard the token's own
+        pending changes. The cache is invalidated on every call. Commits the session, including any
+        other pending changes on the session.
+
+        Args:
+            token: Token record to revoke
+            revoked_by: Email of user performing revocation (for audit)
+            reason: Optional reason for revocation
+
+        Examples:
+            >>> service = TokenCatalogService(None)  # Would use real DB session
+            >>> # await service._revoke_token_record(token, "admin@example.com", "reason")
+        """
+        token.is_active = False
+        if self.db.get(TokenRevocation, token.jti) is None:
+            try:
+                # begin_nested() flushes the pending token changes first, then a conflicting insert
+                # rolls back only the savepoint.
+                with self.db.begin_nested():
+                    self.db.add(TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason, token_expiry=token.expires_at))
+            except IntegrityError:
+                logger.info("Token %s was revoked concurrently", SecurityValidator.sanitize_log_message(token.jti))
+        self.db.commit()
+
+        # Invalidate auth cache synchronously so revoked tokens are rejected immediately
+        # (fire-and-forget via create_task risks a race where the next request arrives
+        # before the invalidation task runs, allowing the revoked token through).
+        try:
+            # First-Party
+            from mcpgateway.cache.auth_cache import auth_cache  # pylint: disable=import-outside-toplevel
+
+            await auth_cache.invalidate_revocation(token.jti)
+        except Exception as cache_error:
+            # The revocation is committed, but a cached "not revoked" result can outlive it until its TTL.
+            logger.warning("Failed to invalidate auth cache for revoked token %s: %s", SecurityValidator.sanitize_log_message(token.jti), SecurityValidator.sanitize_log_message(str(cache_error)))
 
     async def revoke_token(self, token_id: str, user_email: str, revoked_by: str, reason: Optional[str] = None) -> bool:
         """Revoke a token owned by the specified user or in a team the user belongs to.
@@ -946,25 +1034,7 @@ class TokenCatalogService:
             if role != "owner":
                 return False
 
-        # Mark token as inactive
-        token.is_active = False
-
-        # Add to blacklist
-        revocation = TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason)
-
-        self.db.add(revocation)
-        self.db.commit()
-
-        # Invalidate auth cache synchronously so revoked tokens are rejected immediately
-        # (fire-and-forget via create_task risks a race where the next request arrives
-        # before the invalidation task runs, allowing the revoked token through).
-        try:
-            # First-Party
-            from mcpgateway.cache.auth_cache import auth_cache  # pylint: disable=import-outside-toplevel
-
-            await auth_cache.invalidate_revocation(token.jti)
-        except Exception as cache_error:
-            logger.debug("Failed to invalidate auth cache for revoked token: %s", cache_error)
+        await self._revoke_token_record(token, revoked_by, reason)
 
         logger.info(
             "Revoked token '%s' (JTI: %s) by %s",
@@ -998,18 +1068,7 @@ class TokenCatalogService:
         if not token:
             return False
 
-        token.is_active = False
-        revocation = TokenRevocation(jti=token.jti, revoked_by=revoked_by, reason=reason)
-        self.db.add(revocation)
-        self.db.commit()
-
-        try:
-            # First-Party
-            from mcpgateway.cache.auth_cache import auth_cache  # pylint: disable=import-outside-toplevel
-
-            await auth_cache.invalidate_revocation(token.jti)
-        except Exception as cache_error:
-            logger.debug("Failed to invalidate auth cache: %s", cache_error)
+        await self._revoke_token_record(token, revoked_by, reason)
 
         logger.info(
             "Admin revoked token '%s' (JTI: %s) by %s",

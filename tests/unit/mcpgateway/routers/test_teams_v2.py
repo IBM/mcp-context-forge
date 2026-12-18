@@ -32,29 +32,19 @@ def mock_require_permission_decorator(permission: str, resource_type=None):
     return decorator
 
 
-def mock_require_admin_permission():
-    """Mock decorator that bypasses admin permission checks."""
-
-    def decorator(func):
-        return func
-
-    return decorator
-
-
 # Apply the patches before importing mcpgateway modules
 with patch("mcpgateway.middleware.rbac.require_permission", mock_require_permission_decorator):
-    with patch("mcpgateway.middleware.rbac.require_admin_permission", mock_require_admin_permission):
-        # Now import mcpgateway modules with mocked decorators
-        from mcpgateway.db import EmailTeam, EmailTeamMember, EmailUser
-        from mcpgateway.routers import teams
-        from mcpgateway.schemas import (
-            EmailUserResponse,
-            TeamCreateRequest,
-            TeamMemberAddRequest,
-            TeamMemberUpdateRequest,
-            TeamUpdateRequest,
-        )
-        from mcpgateway.services.team_management_service import TeamManagementService, TeamSeedResult
+    # Now import mcpgateway modules with mocked decorators
+    from mcpgateway.db import EmailTeam, EmailTeamMember, EmailUser
+    from mcpgateway.routers import teams
+    from mcpgateway.schemas import (
+        EmailUserResponse,
+        TeamCreateRequest,
+        TeamMemberAddRequest,
+        TeamMemberUpdateRequest,
+        TeamUpdateRequest,
+    )
+    from mcpgateway.services.team_management_service import TeamManagementService, TeamSeedResult
 
 
 def mock_permission_check(is_admin=False):

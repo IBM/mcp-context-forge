@@ -467,13 +467,13 @@ dev:
 	@trap 'echo "🛑 Stopping background processes..."; jobs -p | xargs $(XARGS_FLAGS) kill 2>/dev/null || true' EXIT; \
 	$(MAKE) js-build watch-css & \
 	WATCH_CSS_PID=$$!; \
-	TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/' || { kill $$WATCH_CSS_PID 2>/dev/null || true; exit 1; }
+	TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/' || { kill $$WATCH_CSS_PID 2>/dev/null || true; exit 1; }
 
 .PHONY: dev-echo
 dev-echo: js-build               ## Run dev server with SQL query logging enabled
 	@echo "🔍 Starting dev server with SQL query logging (N+1 detection)"
 	@echo "   Docs: docs/docs/development/db-performance.md"
-	@SQLALCHEMY_ECHO=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
+	@SQLALCHEMY_ECHO=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 dev-remote: DEBUG_IP = 127.0.0.1
 dev-remote: DEBUG_WAIT = --wait-for-client
@@ -481,7 +481,7 @@ dev-remote: js-build             ## Run dev server with remote debugging (debugp
 	@TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/python -m debugpy \
 		--listen $(DEBUG_IP):5678 \
 		$(DEBUG_WAIT) \
-		$(VENV_DIR)/bin/uvicorn mcpgateway.main:app \
+		$(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers \
 		--host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 stop:                            ## Stop all mcpgateway server processes
@@ -876,7 +876,7 @@ clean:
 
 .PHONY: smoketest test-e2e test-mcp-cli test-mcp-protocol-e2e test-mcp-rbac test-mcp-plugin-parity \
 	test-mcp-session-isolation-load test-e2e-sso test-oauth-status-live \
-	test-private-key-jwt-live test-sigv4-live \
+	test-private-key-jwt-live test-sigv4-live test-dns-pinning-live \
 	test-live-gateway test test-verbose test-profile coverage test-docs pytest-examples \
 	test-curl htmlcov doctest doctest-verbose doctest-coverage doctest-check test-db-perf \
 	test-db-perf-verbose dev-query-log query-log-tail query-log-analyze query-log-clear \
@@ -982,6 +982,15 @@ test-sigv4-live: uv  ## Black-box test for AWS SigV4 (auth_type=sigv4) gateways 
 	@LIVE_GATEWAY_REQUIRED=1 $(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_sigv4_gateway_e2e.py -v -s --tb=short \
 		|| { echo "❌ SigV4 live tests failed!"; exit 1; }
 	@echo "✅ SigV4 live tests passed!"
+
+# help: test-dns-pinning-live  - Black-box regression for outbound DNS pinning (no Docker stack required; spins up an isolated gateway)
+test-dns-pinning-live: uv  ## Black-box regression for outbound DNS pinning — spins up an isolated gateway subprocess with SSRF on
+	@echo "🧪 Running DNS pinning live tests (self-contained; no Docker required)..."
+	@echo "   The tests boot their own ephemeral gateway subprocess with SSRF_PROTECTION_ENABLED=true."
+	@echo "   The tests verify that 169.254.169.254 (metadata) is refused and that a hostname rebound to a blocked address is refused for prompt and resource reads."
+	@$(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_dns_pinning_live.py -v -s --tb=short \
+		|| { echo "❌ DNS pinning live tests failed!"; exit 1; }
+	@echo "✅ DNS pinning live tests passed!"
 
 test-e2e-sso: uv  ## E2E tests requiring a live Keycloak SSO identity provider
 	@echo "🔐 Running SSO-dependent E2E tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
@@ -1171,7 +1180,7 @@ dev-query-log:                   ## Run dev server with query logging to file
 	@echo "   Use 'make query-log-tail' in another terminal to watch queries"
 	@echo "   Docs: docs/docs/development/db-performance.md"
 	@mkdir -p logs
-	@DB_QUERY_LOG_ENABLED=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
+	@DB_QUERY_LOG_ENABLED=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 query-log-tail:                  ## Tail the database query log file
 	@echo "📊 Tailing logs/db-queries.log (Ctrl+C to stop)"
@@ -5333,7 +5342,7 @@ container-dev: container-check-image container-validate
 		-p 8000:8000 \
 		--memory=$(CONTAINER_MEMORY) --cpus=$(CONTAINER_CPUS) \
 		-it --rm $(call get_image_name) \
-		uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload
+		uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload
 
 # Debug mode with verbose logging
 .PHONY: container-debug

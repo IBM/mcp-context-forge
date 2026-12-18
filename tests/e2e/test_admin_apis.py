@@ -2041,10 +2041,10 @@ class TestAdminListingGracefulErrorHandling:
         corrupted_agent_id = corrupted_agent.id
         original_convert = A2AAgentService.convert_agent_to_read
 
-        def mock_convert(self, agent, include_metrics=False, db=None, team_map=None):
+        def mock_convert(self, agent, include_metrics=False, db=None, team_map=None, card_version_map=None):
             if agent.id == corrupted_agent_id:
                 raise ValueError("Simulated corrupted data")
-            return original_convert(self, agent, include_metrics=include_metrics, db=db, team_map=team_map)
+            return original_convert(self, agent, include_metrics=include_metrics, db=db, team_map=team_map, card_version_map=card_version_map)
 
         with patch.object(A2AAgentService, "convert_agent_to_read", mock_convert):
             response = await client.get("/admin/a2a", headers=TEST_AUTH_HEADER)
