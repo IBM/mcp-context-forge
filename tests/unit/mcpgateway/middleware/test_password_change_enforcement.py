@@ -7,13 +7,11 @@ Unit tests for PasswordChangeEnforcementMiddleware.
 """
 
 # Standard
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 # Third-Party
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
-from starlette.middleware.base import BaseHTTPMiddleware
 
 # First-Party
 from mcpgateway.db import EmailUser
@@ -32,6 +30,26 @@ def app():
     @app.get("/admin/change-password-required")
     async def change_password_page():
         return {"message": "Change password page"}
+
+    @app.get("/v1/admin/overview")
+    async def v1_admin_overview():
+        return {"message": "Versioned admin overview"}
+
+    @app.post("/v1/admin/servers")
+    async def v1_admin_create_server():
+        return {"success": True}
+
+    @app.get("/v1/admin/change-password-required")
+    async def v1_change_password_page():
+        return {"message": "Versioned change password page"}
+
+    @app.get("/app/v1/admin/overview")
+    async def prefixed_v1_admin_overview():
+        return {"message": "Prefixed versioned admin overview"}
+
+    @app.get("/administrator")
+    async def administrator():
+        return {"message": "Not an admin route"}
 
     @app.post("/auth/email/change-password")
     async def change_password():
@@ -305,3 +323,103 @@ async def test_middleware_logs_api_token_skip(middleware, mock_user, caplog):
 
                 # Check that log message was created
                 assert any("skipping password change enforcement for api token" in record.message.lower() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("get", "/v1/admin/overview"),
+        ("post", "/v1/admin/servers"),
+    ],
+)
+def test_middleware_redirects_versioned_admin_routes(middleware, mock_user, method, path):
+    """Versioned admin routes get the same enforcement as /admin routes."""
+    from starlette.testclient import TestClient
+
+    mock_user.password_change_required = True
+
+    with patch("mcpgateway.config.settings.password_change_enforcement_enabled", True):
+        client = TestClient(middleware)
+
+        with patch.object(Request, "state", create=True) as mock_state:
+            mock_state.user = mock_user
+            mock_state.auth_method = "jwt"
+
+            response = getattr(client, method)(path, follow_redirects=False)
+            assert response.status_code == 303
+            assert response.headers["location"] == "/v1/admin/change-password-required"
+
+
+def test_middleware_allows_versioned_exempt_path(middleware, mock_user):
+    """The versioned change-password page stays reachable for flagged users."""
+    from starlette.testclient import TestClient
+
+    mock_user.password_change_required = True
+
+    with patch("mcpgateway.config.settings.password_change_enforcement_enabled", True):
+        client = TestClient(middleware)
+
+        with patch.object(Request, "state", create=True) as mock_state:
+            mock_state.user = mock_user
+            mock_state.auth_method = "jwt"
+
+            response = client.get("/v1/admin/change-password-required", follow_redirects=False)
+            assert response.status_code == 200
+
+
+def test_middleware_redirects_versioned_admin_route_under_root_path(middleware, mock_user):
+    """The configured root path is stripped before the admin path match."""
+    from starlette.testclient import TestClient
+
+    mock_user.password_change_required = True
+
+    with patch("mcpgateway.config.settings.password_change_enforcement_enabled", True), patch("mcpgateway.config.settings.app_root_path", "/app"):
+        client = TestClient(middleware)
+
+        with patch.object(Request, "state", create=True) as mock_state:
+            mock_state.user = mock_user
+            mock_state.auth_method = "jwt"
+
+            response = client.get("/app/v1/admin/overview", follow_redirects=False)
+            assert response.status_code == 303
+            assert response.headers["location"] == "/app/v1/admin/change-password-required"
+
+
+@pytest.mark.parametrize("prefix", ["", "/v1"])
+def test_mounted_admin_redirect_preserves_root_and_version(middleware, mock_user, prefix):
+    """The ASGI mount takes precedence over the configured root for both admin routes."""
+    from starlette.testclient import TestClient
+
+    parent = FastAPI()
+    parent.mount("/app", middleware)
+    mock_user.password_change_required = True
+
+    @parent.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.user = mock_user
+        request.state.auth_method = "jwt"
+        return await call_next(request)
+
+    with patch("mcpgateway.config.settings.password_change_enforcement_enabled", True), patch("mcpgateway.config.settings.app_root_path", "/other"):
+        client = TestClient(parent)
+        response = client.get(f"/app{prefix}/admin/overview", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == f"/app{prefix}/admin/change-password-required"
+        assert client.get(response.headers["location"], follow_redirects=False).status_code == 200
+
+
+def test_middleware_matches_admin_on_segment_boundary(middleware, mock_user):
+    """A path that only shares the /admin text prefix is not an admin route."""
+    from starlette.testclient import TestClient
+
+    mock_user.password_change_required = True
+
+    with patch("mcpgateway.config.settings.password_change_enforcement_enabled", True):
+        client = TestClient(middleware)
+
+        with patch.object(Request, "state", create=True) as mock_state:
+            mock_state.user = mock_user
+            mock_state.auth_method = "jwt"
+
+            response = client.get("/administrator", follow_redirects=False)
+            assert response.status_code == 200
