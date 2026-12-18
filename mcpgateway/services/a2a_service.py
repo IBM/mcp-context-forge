@@ -18,6 +18,7 @@ import binascii
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
@@ -61,6 +62,7 @@ from mcpgateway.schemas import (
     A2AFetchCardResponse,
     A2AStoredCardRead,
     A2ATestError,
+    first_missing_a2a_oauth_credential,
 )
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
@@ -456,6 +458,46 @@ def _require_secret_reentry_on_token_url_change(new_config: Optional[Dict[str, A
         raise PublicValidationError("Send the OAuth client secret again when you change the token URL or the discovery URL.")
 
 
+_TASK_CREATING_METHODS = frozenset({"messagesend", "messagestream", "sendmessage", "sendstreamingmessage"})
+
+
+def _request_may_create_task(parameters: Any) -> bool:
+    """Return True when a request can create a task, so the gateway may store the task of the reply and set its owner.
+
+    A raw JSON-RPC request creates a task only through a send method. A request that names a task, in the
+    message or beside it, continues or reads a task and never creates one. Every other shape, such as ``{"query": ...}``
+    or ``{"message": ...}`` without a task ID, sends a new message.
+
+    Args:
+        parameters: Invoke parameters in any shape the gateway accepts.
+
+    Returns:
+        bool: Whether the gateway may create the task row for the reply.
+
+    Examples:
+        >>> _request_may_create_task({"query": "hi"})
+        True
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"parts": []}}})
+        True
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "t1"}})
+        False
+        >>> _request_may_create_task({"jsonrpc": "2.0", "method": "SendMessage", "params": {"message": {"taskId": "t1"}}})
+        False
+        >>> _request_may_create_task({"message": {"parts": []}, "taskId": "t1"})
+        False
+    """
+    if not isinstance(parameters, dict):
+        return True
+    method = parameters.get("method")
+    if isinstance(method, str) and method and re.sub(r"[^a-z]", "", method.lower()) not in _TASK_CREATING_METHODS:
+        return False
+    params = parameters.get("params") if isinstance(parameters.get("params"), dict) else {}
+    for holder in (parameters, params):
+        if holder.get("taskId") or (isinstance(holder.get("message"), dict) and holder["message"].get("taskId")):
+            return False
+    return True
+
+
 def _credential_changed(current: Optional[str], original: Optional[str]) -> bool:
     """Return whether two stored credentials hold different values.
 
@@ -600,8 +642,20 @@ class A2ATestOutcome:
     body: Dict[str, Any]
 
 
+class A2ATaskOwnerError(A2AAgentError):
+    """Raised when an agent reply names a task that another caller created."""
+
+
 class A2ATaskStateError(A2AAgentError):
     """Raised when an A2A task is in a state that does not allow the requested operation."""
+
+
+# JSON-RPC methods that act on one existing task, in both protocol spellings.
+# The lookup methods carry the task ID in their params. The message methods
+# carry it in the message, or beside the message. A message call without a
+# task ID creates a new task and names nothing.
+_TASK_LOOKUP_METHODS = frozenset({"tasks/get", "tasks/cancel", "GetTask", "CancelTask"})
+_TASK_MESSAGE_METHODS = frozenset({"message/send", "message/stream", "SendMessage", "SendStreamingMessage"})
 
 
 class A2AAgentNameConflictError(A2AAgentError):
@@ -2879,6 +2933,12 @@ class A2AAgentService(BaseService):
             if agent_data.auth_type is not None and agent_data.auth_type == "":
                 agent.auth_value = ""
 
+            # An update that sets auth_type or oauth_config must leave an OAuth agent with the credentials its token method needs.
+            if agent.auth_type == "oauth" and ("auth_type" in update_data or "oauth_config" in update_data):
+                missing_credential = first_missing_a2a_oauth_credential(agent.oauth_config)
+                if missing_credential:
+                    raise PublicValidationError(f"oauth_config.{missing_credential} is required for an agent that uses OAuth. Send it with this update.")
+
             # Persist basic/bearer/legacy-single-header credential updates.
             # `auth_value` is built by A2AAgentUpdate.create_auth_value from the component
             # fields. The Admin UI form also submits it (as "") so it can be in
@@ -3550,6 +3610,7 @@ class A2AAgentService(BaseService):
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
             A2AAgentError: If the agent is disabled or invocation fails.
+            A2ATaskOwnerError: If the request or the agent reply names a task that another caller created and the caller does not manage the agent.
         """
         # Use agent_id if provided, otherwise use agent_name
         identifier = agent_id if agent_id else agent_name
@@ -3666,6 +3727,13 @@ class A2AAgentService(BaseService):
         agent_tags = getattr(agent, "tags", [])
         agent_oauth_config = getattr(agent, "oauth_config", None)
         agent_passthrough_headers = getattr(agent, "passthrough_headers", None)
+
+        # SECURITY: Task isolation for raw JSON-RPC calls (#7912). A payload
+        # that names a stored task must come from the caller who created the
+        # task or from a caller who manages the agent. The task routes enforce
+        # this scope (#7790); the invoke routes check here, before the call is
+        # forwarded, because the remote agent cannot be trusted to enforce it.
+        await self._enforce_invoke_task_access(db, agent_id, parameters, user_email, token_teams)
 
         # SECURITY: Split header flows for plugin hooks vs downstream agent
         # Plugin hooks ALWAYS receive sanitized headers (prevents credential leaks)
@@ -3982,13 +4050,16 @@ class A2AAgentService(BaseService):
                             elif isinstance(task_data.get("state"), str):
                                 resp_state = task_data["state"]
                             if resp_task_id and resp_state:
-                                self.upsert_task(
+                                await self.upsert_task(
                                     db,
                                     agent_id,
                                     str(resp_task_id),
                                     resp_state,
                                     context_id=task_data.get("contextId"),
                                     latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
+                                    owner_email=user_email,
+                                    token_teams=token_teams,
+                                    create=_request_may_create_task(parameters),
                                     payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
                                 )
                             else:
@@ -3997,6 +4068,12 @@ class A2AAgentService(BaseService):
                                     agent_name,
                                     list(task_data.keys()),
                                 )
+                    except A2ATaskOwnerError as owner_error:
+                        db.rollback()
+                        # The agent ran, but the gateway refuses the reply. Record the call as a failure.
+                        success = False
+                        error_message = str(owner_error)
+                        raise
                     except Exception:
                         # Rollback the failed persistence attempt; if rollback
                         # itself fails, mark the connection invalid so the
@@ -4875,7 +4952,104 @@ class A2AAgentService(BaseService):
                 wire["artifacts"] = task.payload["artifacts"]
         return wire
 
-    def upsert_task(
+    @staticmethod
+    def _invoked_task_id(parameters: Dict[str, Any]) -> Optional[str]:
+        """Return the task ID that a raw JSON-RPC invoke payload references, or None.
+
+        Both protocol spellings are covered. The lookup methods (``tasks/get``,
+        ``tasks/cancel``, ``GetTask``, ``CancelTask``) carry the ID in their
+        params, as ``id`` or as ``taskId``. The message methods (``message/send``,
+        ``message/stream``, ``SendMessage``, ``SendStreamingMessage``) carry it
+        in the message, or beside the message. A payload with no method defaults
+        to a message send. A message call without a task ID creates a new task
+        and returns None.
+
+        Args:
+            parameters: The invoke payload, as passed to ``invoke_agent``.
+
+        Returns:
+            Optional[str]: The referenced task ID, or None when the payload names no task.
+
+        Examples:
+            >>> A2AAgentService._invoked_task_id({"method": "tasks/get", "params": {"id": "t-1"}})
+            't-1'
+            >>> A2AAgentService._invoked_task_id({"method": "GetTask", "params": {"id": "t-2"}})
+            't-2'
+            >>> A2AAgentService._invoked_task_id({"method": "message/send", "params": {"message": {"taskId": "t-3"}}})
+            't-3'
+            >>> A2AAgentService._invoked_task_id({"method": "SendMessage", "params": {"message": {"text": "hi"}}}) is None
+            True
+            >>> A2AAgentService._invoked_task_id({"query": "hello"}) is None
+            True
+        """
+        if not isinstance(parameters, dict):
+            return None
+        method = str(parameters.get("method") or "").strip()
+        raw_params = parameters.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
+
+        if method in _TASK_LOOKUP_METHODS:
+            sources = [params]
+            if "jsonrpc" not in parameters:
+                # A flattened payload puts the ID beside the method. In a raw
+                # JSON-RPC envelope the top-level ``id`` is the request ID, not
+                # a task ID, so the envelope itself is never a source.
+                sources.append(parameters)
+            for source in sources:
+                for key in ("id", "taskId"):
+                    value = source.get(key)
+                    if isinstance(value, str) and value:
+                        return value
+            return None
+
+        if method and method not in _TASK_MESSAGE_METHODS:
+            return None
+        message = params.get("message")
+        if not isinstance(message, dict):
+            message = parameters.get("message")
+        if isinstance(message, dict):
+            value = message.get("taskId")
+            if isinstance(value, str) and value:
+                return value
+        for source in (params, parameters):
+            value = source.get("taskId")
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    async def _enforce_invoke_task_access(self, db: Session, agent_id: str, parameters: Dict[str, Any], user_email: Optional[str], token_teams: Optional[List[str]]) -> None:
+        """Refuse an invoke that names a stored task the caller may not touch.
+
+        The task routes scope a task to its creator and to callers who manage
+        the agent. The raw invoke routes forward the call to the agent, so the
+        same scope is checked here, before the call leaves the gateway.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent being invoked.
+            parameters: The invoke payload, as passed to ``invoke_agent``.
+            user_email: Email of the user initiating the call.
+            token_teams: Teams from the caller's token, for the manage check.
+
+        Raises:
+            A2ATaskOwnerError: If the payload names a stored task that another
+                caller created and the caller does not manage the agent. A task
+                with no stored row, and a payload that names no task, pass. A
+                stored row without an owner counts as owned by nobody, so only
+                a manager passes.
+        """
+        task_id = self._invoked_task_id(parameters)
+        if task_id is None:
+            return
+        existing = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
+        if existing is None or existing.owner_email == user_email:
+            return
+        if await self.check_agent_manage_access(db, agent_id, user_email, token_teams):
+            return
+        logger.warning("A2A invoke refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
+        raise A2ATaskOwnerError(f"Task '{task_id}' was created by another caller")
+
+    async def upsert_task(
         self,
         db: Session,
         agent_id: str,
@@ -4886,16 +5060,53 @@ class A2AAgentService(BaseService):
         latest_message: Optional[Dict[str, Any]] = None,
         payload: Optional[Dict[str, Any]] = None,
         last_error: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        owner_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        create: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Create or update a task row and return the wire-format dict.
 
         Called after SendMessage / streaming calls to persist task state
         so that GetTask, ListTasks, and CancelTask have data to read back.
+
+        The method reads the row once. ``owner_email`` is the caller whose call creates the row, and a later update never changes
+        the owner. An update from a caller who is not the owner needs the manage check of the agent. A row without an owner,
+        stored before the owner column existed, and a caller without an email both count as "no owner", so only a manager updates
+        such a row.
+
+        Two callers whose first replies name the same new task can both find no row. The unique constraint on the agent and the
+        task rejects the second insert, so the first owner stays and the second caller's reply is not saved.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent that owns the task.
+            task_id: Agent-side task ID.
+            state: New task state.
+            context_id: Context ID to store. The stored ID stays when this is ``None``.
+            latest_message: Status message to store.
+            payload: History and artifacts to store.
+            last_error: Error text to store.
+            owner_email: Email of the caller whose call produced the reply.
+            token_teams: Teams of the caller, for the manage check.
+            create: Create the row when none exists. A request that only reads or changes a task passes ``False``,
+                so a caller cannot take a task ID that the gateway never stored.
+
+        Returns:
+            The task in wire format, or ``None`` when no row exists and ``create`` is false.
+
+        Raises:
+            A2ATaskOwnerError: If the row has another owner, or none, and the caller does not manage the agent.
         """
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
         if task is None:
-            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id)
+            if not create:
+                logger.info("A2A task not stored: the request does not create a task, task_id=%s agent=%s", task_id, agent_id)
+                return None
+            task = A2ATask(a2a_agent_id=agent_id, task_id=task_id, state=state, context_id=context_id, owner_email=owner_email)
             db.add(task)
+        elif (not task.owner_email or task.owner_email != owner_email) and not await self.check_agent_manage_access(db, agent_id, owner_email, token_teams):
+            logger.warning("A2A task update refused: caller is not the owner of task_id=%s agent=%s", task_id, agent_id)
+            raise A2ATaskOwnerError(f"The agent returned task '{task_id}', which another caller created")
         task.state = state
         if context_id is not None:
             task.context_id = context_id
@@ -4918,6 +5129,7 @@ class A2AAgentService(BaseService):
         agent_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Retrieve an A2A task by its task_id.
 
@@ -4928,6 +5140,7 @@ class A2AAgentService(BaseService):
             user_email: Caller's email for visibility scoping.
             token_teams: Caller's teams for visibility scoping.
                 None = admin bypass ONLY when user_email is also None; [] = public-only.
+            owner_email: When set, return only a task that this caller created.
 
         Returns:
             Task data as a dict, or None if not found or not visible.
@@ -4939,6 +5152,8 @@ class A2AAgentService(BaseService):
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == task.a2a_agent_id).first()
         if agent is None or not await self._check_agent_access(db, agent, user_email, token_teams):
             return None
+        if owner_email is not None and task.owner_email != owner_email:
+            return None
         return self._task_to_wire(task)
 
     async def cancel_task(
@@ -4948,6 +5163,7 @@ class A2AAgentService(BaseService):
         agent_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Cancel an A2A task by setting its state to 'canceled'.
 
@@ -4957,6 +5173,7 @@ class A2AAgentService(BaseService):
             agent_id: Optional agent ID filter.
             user_email: Caller's email for visibility scoping.
             token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, cancel only a task that this caller created.
 
         Returns:
             Task data as a dict after cancellation, or None if not found/not visible.
@@ -4968,6 +5185,8 @@ class A2AAgentService(BaseService):
             return None
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == task.a2a_agent_id).first()
         if agent is None or not await self._check_agent_access(db, agent, user_email, token_teams):
+            return None
+        if owner_email is not None and task.owner_email != owner_email:
             return None
         if is_terminal_task_state(task.state):
             return self._task_to_wire(task)
@@ -4987,6 +5206,7 @@ class A2AAgentService(BaseService):
         user_id: Optional[str] = None,
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
         hop_count: int = 0,
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
@@ -5011,6 +5231,7 @@ class A2AAgentService(BaseService):
             user_id: Identifier of the user initiating the call.
             user_email: Email of the user initiating the call.
             token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, continue only a task that this caller created.
             hop_count: Federation hop counter from the inbound request.
             bearer_token: Bearer token to forward for cross-gateway RBAC.
             content_type: Content-Type of the inbound request.
@@ -5025,7 +5246,7 @@ class A2AAgentService(BaseService):
             A2AAgentError: If ``message.taskId`` or ``message.contextId`` differs from the stored task,
                 or ``message.role`` is not a user role.
         """
-        task = await self.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams)
+        task = await self.get_task(db, task_id, agent_id=agent_id, user_email=user_email, token_teams=token_teams, owner_email=owner_email)
         if task is None:
             raise A2AAgentNotFoundError(f"Task '{task_id}' not found")
         previous_state = task["status"]["state"]
@@ -5199,6 +5420,7 @@ class A2AAgentService(BaseService):
         state: Optional[str] = None,
         limit: int = 50,
         after: Optional[Tuple[datetime, str]] = None,
+        owner_email: Optional[str] = None,
     ) -> List[Tuple[Dict[str, Any], datetime, str]]:
         """List one agent's tasks with keyset pagination, newest first.
 
@@ -5211,11 +5433,14 @@ class A2AAgentService(BaseService):
             state: Optional task state filter.
             limit: Maximum number of rows to return.
             after: ``(updated_at, id)`` of the last row of the previous page.
+            owner_email: When set, return only tasks that this caller created.
 
         Returns:
             Tuples of ``(summary wire dict, updated_at, row id)``. The wire dict omits ``history`` and ``artifacts``.
         """
         query = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id)
+        if owner_email is not None:
+            query = query.filter(A2ATask.owner_email == owner_email)
         if state is not None:
             query = query.filter(A2ATask.state == state)
         if after is not None:
@@ -5223,6 +5448,21 @@ class A2AAgentService(BaseService):
             query = query.filter(or_(A2ATask.updated_at < after_updated_at, and_(A2ATask.updated_at == after_updated_at, A2ATask.id < after_id)))
         rows = query.order_by(desc(A2ATask.updated_at), desc(A2ATask.id)).limit(limit).all()
         return [(self._task_to_wire(t, include_details=False), t.updated_at, t.id) for t in rows]
+
+    async def check_agent_visible(self, db: Session, agent_id: str, user_email: Optional[str], token_teams: Optional[List[str]]) -> bool:
+        """Check that the agent exists and the caller can see it.
+
+        Args:
+            db: Database session.
+            agent_id: Agent ID.
+            user_email: Caller's email.
+            token_teams: Caller's token teams (Layer 1 visibility scope).
+
+        Returns:
+            True when the agent exists and is visible to the caller.
+        """
+        agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == agent_id).first()
+        return agent is not None and await self._check_agent_access(db, agent, user_email, token_teams)
 
     async def check_agent_manage_access(
         self,
@@ -5233,9 +5473,9 @@ class A2AAgentService(BaseService):
     ) -> bool:
         """Check that the caller can see the agent and may manage its tasks and webhooks.
 
-        Tasks carry no owner of their own, so task and push config access
-        follows agent ownership: the agent owner, a team owner for team
-        agents, or a platform admin.
+        A caller who manages the agent reads every task on it: the agent owner,
+        a team owner for team agents, or a platform admin. Any other caller
+        reads only the tasks they created.
 
         Args:
             db: Database session.
