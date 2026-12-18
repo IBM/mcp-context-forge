@@ -231,6 +231,19 @@ describe("eventDelegation", () => {
 
       expect(mockAdminFunction).toHaveBeenCalledWith("option1", expect.any(Event));
     });
+
+    it("handles change event on file input without injecting the fake file path", () => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.setAttribute("data-action-change", "testFunction");
+      container.appendChild(input);
+
+      const event = new Event("change", { bubbles: true });
+      input.dispatchEvent(event);
+
+      expect(mockAdminFunction).toHaveBeenCalledTimes(1);
+      expect(mockAdminFunction).toHaveBeenCalledWith(event);
+    });
   });
 
   describe("submit events", () => {

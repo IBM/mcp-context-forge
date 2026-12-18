@@ -14,6 +14,10 @@ import {
   initializeCACertUpload,
   validateCACertFiles,
 } from "../../../mcpgateway/admin_ui/caCertificate.js";
+import {
+  initializeEventDelegation,
+  resetEventDelegation,
+} from "../../../mcpgateway/admin_ui/eventDelegation.js";
 
 import { isValidBase64 } from "../../../mcpgateway/admin_ui/utils.js";
 
@@ -552,5 +556,41 @@ describe("validateCACertFiles", () => {
     await validateCACertFiles(event);
 
     expect(feedback.innerHTML).toContain("Some certificates failed validation");
+  });
+
+  test("change event on file input through the event delegation layer attaches the certificate", async () => {
+    const { feedback, form } = setupDOM({ withDropZone: true });
+    const input = document.getElementById("upload-ca-certificate");
+    input.setAttribute("data-action-change", "validateCACertFiles");
+    mockFileReader({ "chain.cer": VALID_PEM_ROOT });
+
+    const file = makeFile("chain.cer");
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    Object.defineProperty(input, "value", {
+      value: "C:\\fakepath\\chain.cer",
+      writable: true,
+      configurable: true,
+    });
+
+    window.Admin = { validateCACertFiles };
+    resetEventDelegation();
+    initializeEventDelegation();
+
+    try {
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+
+      await vi.waitFor(() => {
+        expect(feedback.innerHTML).toContain(
+          "All certificates validated successfully"
+        );
+      });
+
+      const hiddenInput = document.getElementById("ca_certificate_concatenated");
+      expect(hiddenInput).toBeTruthy();
+      expect(hiddenInput.value).toContain(LONG_BASE64);
+      expect(form.contains(hiddenInput)).toBe(true);
+    } finally {
+      delete window.Admin;
+    }
   });
 });

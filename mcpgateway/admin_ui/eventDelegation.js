@@ -186,7 +186,7 @@ function handleDelegatedChange(event) {
   if (args.length === 0) {
     if (target.type === 'checkbox') {
       args.push(target.checked);
-    } else {
+    } else if (target.type !== 'file') {
       args.push(target.value);
     }
   }
