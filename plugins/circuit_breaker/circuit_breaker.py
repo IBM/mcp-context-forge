@@ -294,7 +294,11 @@ class CircuitBreakerPlugin(Plugin):
                 st.half_open = False
                 st.half_open_in_flight = False  # Clear probe in-flight flag
                 st.half_open_started = 0.0  # Clear probe start time
-                # Don't reset the window - keep tracking for ongoing health
+                # Start a fresh window so failures recorded before the trip
+                # cannot immediately re-trip the now-closed circuit
+                st.calls.clear()
+                st.failures.clear()
+                st.calls.append(start_time)
 
         # Evaluate breaker (only if not already open from half-open failure)
         calls = len(st.calls)
