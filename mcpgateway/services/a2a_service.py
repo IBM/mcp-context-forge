@@ -5301,6 +5301,24 @@ class A2AAgentService(BaseService):
         query = query.limit(limit).offset(offset)
         return [self._task_to_wire(t) for t in query.all()]
 
+    @staticmethod
+    def _agent_task_filters(agent_id: str, owner_email: Optional[str]) -> List[Any]:
+        """Return the row filters that scope task reads to one agent and, optionally, one creator.
+
+        The task page and the state counts share this rule, so they always show the same rows.
+
+        Args:
+            agent_id: Agent whose tasks are read.
+            owner_email: When not ``None``, keep only tasks that this caller created. An empty string matches no task.
+
+        Returns:
+            SQLAlchemy filter expressions to pass to ``Query.filter``.
+        """
+        filters = [A2ATask.a2a_agent_id == agent_id]
+        if owner_email is not None:
+            filters.append(A2ATask.owner_email == owner_email)
+        return filters
+
     def list_tasks_page(
         self,
         db: Session,
@@ -5326,9 +5344,7 @@ class A2AAgentService(BaseService):
         Returns:
             Tuples of ``(summary wire dict, updated_at, row id)``. The wire dict omits ``history`` and ``artifacts``.
         """
-        query = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id)
-        if owner_email is not None:
-            query = query.filter(A2ATask.owner_email == owner_email)
+        query = db.query(A2ATask).filter(*self._agent_task_filters(agent_id, owner_email))
         if state is not None:
             query = query.filter(A2ATask.state == state)
         if after is not None:
@@ -5351,6 +5367,22 @@ class A2AAgentService(BaseService):
         """
         agent = db.query(DbA2AAgent).filter(DbA2AAgent.id == agent_id).first()
         return agent is not None and await self._check_agent_access(db, agent, user_email, token_teams)
+
+    def count_tasks_by_state(self, db: Session, agent_id: str, owner_email: Optional[str] = None) -> Dict[str, int]:
+        """Count one agent's tasks per stored state across all pages.
+
+        The caller must have authorized access to ``agent_id`` before calling.
+
+        Args:
+            db: Database session.
+            agent_id: Agent whose tasks are counted.
+            owner_email: When set, count only tasks that this caller created.
+
+        Returns:
+            Map from stored task state to task count. A state without tasks has no key.
+        """
+        query = db.query(A2ATask.state, func.count(A2ATask.id)).filter(*self._agent_task_filters(agent_id, owner_email))  # pylint: disable=not-callable
+        return dict(query.group_by(A2ATask.state).all())
 
     async def check_agent_manage_access(
         self,

@@ -199,12 +199,21 @@ def task_gateway(tmp_path_factory, stub_agent):
                         "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, payload, created_at, updated_at) VALUES ('row-wait', ?, 'task-wait', 'input-required', NULL, ?, ?)",
                         (agent_id, stamp, stamp),
                     )
-                    for row_id, task_id, state in (("stub-row-0", "ask-1", "input-required"), ("stub-row-1", "ask-2", "input-required"), ("stub-row-2", "ask-3", "input-required"), ("stub-row-3", "done-1", "completed")):
+                    for row_id, task_id, state in (
+                        ("stub-row-0", "ask-1", "input-required"),
+                        ("stub-row-1", "ask-2", "input-required"),
+                        ("stub-row-2", "ask-3", "input-required"),
+                        ("stub-row-3", "done-1", "completed"),
+                    ):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
                         )
-                    for row_id, task_id, state in (("creator-row-0", "creator-task", "input-required"), ("creator-row-1", "creator-cancel", "working"), ("creator-row-2", "creator-manager", "input-required")):
+                    for row_id, task_id, state in (
+                        ("creator-row-0", "creator-task", "input-required"),
+                        ("creator-row-1", "creator-cancel", "working"),
+                        ("creator-row-2", "creator-manager", "input-required"),
+                    ):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, owner_email, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-2', 'creator@example.com', ?, ?)",
                             (row_id, stub_agent_id, task_id, state, stamp, stamp),
@@ -236,6 +245,40 @@ def test_list_paginates_without_history(task_gateway):
         if not token:
             break
     assert sorted(seen) == sorted(SEEDED_TASK_IDS)
+
+
+def test_list_returns_state_counts_on_every_page(task_gateway):
+    """stateCounts matches a direct row count and does not change with the page or the state filter."""
+    admin, _other, agent_id = task_gateway
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        direct = dict(conn.execute("SELECT state, COUNT(*) FROM a2a_tasks WHERE a2a_agent_id = ? GROUP BY state", (agent_id,)).fetchall())
+
+    first = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"pageSize": 2})
+    assert first.status_code == 200, first.text
+    assert first.json()["stateCounts"] == direct
+    second = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"pageSize": 2, "pageToken": first.json()["nextPageToken"]})
+    assert second.json()["stateCounts"] == direct
+    filtered = admin.get(f"/v1/a2a/{agent_id}/tasks", params={"state": "input-required"})
+    assert filtered.json()["stateCounts"] == direct
+    assert len(filtered.json()["tasks"]) == direct.get("input-required", 0)
+
+
+def test_creator_state_counts_exclude_other_callers_tasks(task_gateway):
+    """A creator who does not manage the agent gets counts of their own tasks only, and the admin gets the counts of all tasks."""
+    admin, creator, stub_agent_id = task_gateway[0], task_gateway.creator, task_gateway.stub_agent_id
+    base = f"/v1/a2a/{stub_agent_id}/tasks"
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        query = "SELECT state, COUNT(*) FROM a2a_tasks WHERE a2a_agent_id = ?{} GROUP BY state"
+        own = dict(conn.execute(query.format(" AND owner_email = 'creator@example.com'"), (stub_agent_id,)).fetchall())
+        everyone = dict(conn.execute(query.format(""), (stub_agent_id,)).fetchall())
+
+    creator_counts = creator.get(base, params={"pageSize": 1}).json()["stateCounts"]
+    admin_counts = admin.get(base, params={"pageSize": 1}).json()["stateCounts"]
+
+    assert sum(own.values()) == 3
+    assert creator_counts == own
+    assert admin_counts == everyone
+    assert sum(admin_counts.values()) > sum(creator_counts.values())
 
 
 def test_bad_page_token_is_400(task_gateway):
@@ -449,7 +492,7 @@ def test_reader_cannot_read_or_list_the_creators_tasks(task_gateway):
     listed = reader.get(base, params={"pageSize": 100})
 
     assert listed.status_code == 200, listed.text
-    assert listed.json() == {"tasks": [], "nextPageToken": ""}
+    assert listed.json() == {"tasks": [], "nextPageToken": "", "stateCounts": {}}
     assert reader.get(f"{base}/creator-task").status_code == 404
     assert reader.get(f"{base}/ask-3").status_code == 404
 

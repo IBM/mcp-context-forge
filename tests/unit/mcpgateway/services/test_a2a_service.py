@@ -234,6 +234,7 @@ class TestA2AAgentService:
 
     async def test_register_agent_removes_agent_and_unfinished_tool_after_tool_failure(self, service, monkeypatch):
         """Roll back an unfinished tool write, remove the committed agent, and fail the registration."""
+
         async def failed_tool_creation(db, **_kwargs):
             tool = DbTool(original_name="pending-tool", url="https://agent.example.com", integration_type="A2A", request_type="POST", input_schema={})
             db.add(tool)
@@ -1314,7 +1315,9 @@ class TestA2AAgentService:
         """The owner's tasks/get refreshes the row of the owner's own task."""
         stored = self._stored("caller@test.com")
 
-        outcome, _, _ = await self._invoke_with_task_reply(service, mock_db, sample_db_agent, self._task_reply("completed"), stored, parameters={"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}})
+        outcome, _, _ = await self._invoke_with_task_reply(
+            service, mock_db, sample_db_agent, self._task_reply("completed"), stored, parameters={"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}}
+        )
 
         assert not isinstance(outcome, Exception) and stored.state == "completed"
 
@@ -1322,9 +1325,7 @@ class TestA2AAgentService:
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")
     @patch("mcpgateway.services.a2a_service.get_for_update")
-    async def test_invoke_agent_jsonrpc_error_sanitization_and_truncation(
-        self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent
-    ):
+    async def test_invoke_agent_jsonrpc_error_sanitization_and_truncation(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent):
         """JSON-RPC error messages in metrics are sanitized and truncated to max length."""
         # First-Party
         from mcpgateway.config import settings
@@ -3146,7 +3147,10 @@ class TestUpdateAgentAdvanced:
             monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: SimpleNamespace(invalidate_agents=AsyncMock()))
             monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
 
-            with patch("mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent", AsyncMock(side_effect=ToolNameConflictError("a2a_ag", enabled=False, tool_id="secret-tool-id", visibility="team"))):
+            with patch(
+                "mcpgateway.services.tool_service.tool_service.update_tool_from_a2a_agent",
+                AsyncMock(side_effect=ToolNameConflictError("a2a_ag", enabled=False, tool_id="secret-tool-id", visibility="team")),
+            ):
                 with pytest.raises(A2AAgentToolSyncError) as raised:
                     await service.update_agent(mock_db, "a1", A2AAgentUpdate(description="updated"))
 
@@ -4479,6 +4483,47 @@ class TestA2ATaskWireAndUpsert:
         assert "completedAt" not in result["metadata"]
         assert result["metadata"]["severity"] == "warning"
 
+    @pytest.fixture
+    def task_engine(self):
+        """In-memory SQLite engine with the task table, disposed after the test."""
+        engine = create_engine("sqlite://")
+        A2ATask.__table__.create(engine)
+        yield engine
+        engine.dispose()
+
+    def test_count_tasks_by_state_matches_a_direct_count(self, service, task_engine):
+        """The aggregate counts one agent's rows per stored state and ignores other agents."""
+        stored = [("agent-1", "working"), ("agent-1", "input-required"), ("agent-1", "input-required"), ("agent-1", "TASK_STATE_INPUT_REQUIRED"), ("agent-2", "working")]
+        with Session(task_engine) as session:
+            session.add_all(A2ATask(a2a_agent_id=agent, task_id=f"t{i}", state=state) for i, (agent, state) in enumerate(stored))
+            session.commit()
+
+            counts = service.count_tasks_by_state(session, "agent-1")
+            assert counts == {"working": 1, "input-required": 2, "TASK_STATE_INPUT_REQUIRED": 1}
+            assert sum(counts.values()) == session.query(A2ATask).filter(A2ATask.a2a_agent_id == "agent-1").count()
+            assert service.count_tasks_by_state(session, "agent-none") == {}
+
+    def test_count_tasks_by_state_limits_to_the_owner(self, service, task_engine):
+        """With an owner, the aggregate counts only the tasks that caller created."""
+        stored = [("alice@example.com", "working"), ("alice@example.com", "completed"), ("bob@example.com", "working"), (None, "working")]
+        with Session(task_engine) as session:
+            session.add_all(A2ATask(a2a_agent_id="agent-1", task_id=f"t{i}", state=state, owner_email=owner) for i, (owner, state) in enumerate(stored))
+            session.commit()
+
+            assert service.count_tasks_by_state(session, "agent-1", owner_email="alice@example.com") == {"working": 1, "completed": 1}
+            assert service.count_tasks_by_state(session, "agent-1", owner_email="nobody@example.com") == {}
+            assert service.count_tasks_by_state(session, "agent-1") == {"working": 3, "completed": 1}
+
+    def test_count_tasks_by_state_with_empty_owner_counts_nothing(self, service, task_engine):
+        """An empty owner string is a scope that matches no task, the same as in the task page, and never means unscoped."""
+        stored = [("alice@example.com", "working"), (None, "working")]
+        with Session(task_engine) as session:
+            session.add_all(A2ATask(a2a_agent_id="agent-1", task_id=f"t{i}", state=state, owner_email=owner) for i, (owner, state) in enumerate(stored))
+            session.commit()
+
+            assert service.count_tasks_by_state(session, "agent-1", owner_email="") == {}
+            assert service.list_tasks_page(session, "agent-1", owner_email="") == []
+
 
 @pytest.fixture
 def real_task_db():
@@ -4516,7 +4561,9 @@ class TestUpsertTaskOwner:
     async def test_creates_the_row_with_the_caller_as_owner_and_marks_a_terminal_task_completed(self, service, real_task_db):
         manage = AsyncMock(return_value=False)
         with patch.object(service, "check_agent_manage_access", manage):
-            wire = await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", context_id="ctx", latest_message={"role": "agent"}, payload={"history": [1]}, owner_email="creator@test.com")
+            wire = await service.upsert_task(
+                real_task_db, "agent-1", "task-1", "completed", context_id="ctx", latest_message={"role": "agent"}, payload={"history": [1]}, owner_email="creator@test.com"
+            )
 
         row = real_task_db.query(A2ATask).one()
         assert (row.owner_email, row.state, row.context_id, row.completed_at is not None) == ("creator@test.com", "completed", "ctx", True)

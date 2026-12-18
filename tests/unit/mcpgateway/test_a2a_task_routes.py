@@ -53,6 +53,7 @@ def service():
         svc.check_agent_manage_access = AsyncMock(return_value=True)
         svc.check_agent_visible = AsyncMock(return_value=True)
         svc.list_tasks_page = MagicMock(return_value=[])
+        svc.count_tasks_by_state = MagicMock(return_value={})
         svc.has_push_config = MagicMock(return_value=False)
         svc.find_push_config = MagicMock(return_value=CONFIG)
         svc.list_push_configs = MagicMock(return_value=[CONFIG])
@@ -124,8 +125,30 @@ class TestTasks:
         ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
         service.list_tasks_page.return_value = [(_wire("t0"), ts, "r0")]
         body = client.get(BASE, params={"pageSize": 2, "pageToken": _encode_a2a_page_token(ts, "r9")}, headers=HEADERS).json()
-        assert body == {"tasks": [_wire("t0")], "nextPageToken": ""}
+        assert body == {"tasks": [_wire("t0")], "nextPageToken": "", "stateCounts": {}}
         assert service.list_tasks_page.call_args.kwargs["after"] == (ts, "r9")
+
+    def test_list_returns_state_counts_for_every_page_and_filter(self, service, client):
+        """stateCounts comes from the aggregate, not from the page, and ignores the state filter."""
+        service.count_tasks_by_state.return_value = {"input-required": 3, "completed": 41}
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        service.list_tasks_page.return_value = [(_wire("t0"), ts, "r0")]
+        for params in ({"pageSize": 1}, {"pageSize": 1, "state": "completed"}, {"pageToken": _encode_a2a_page_token(ts, "r9")}):
+            body = client.get(BASE, params=params, headers=HEADERS).json()
+            assert body["stateCounts"] == {"input-required": 3, "completed": 41}
+            assert service.count_tasks_by_state.call_args.kwargs == {"owner_email": None}
+
+    @pytest.mark.usefixtures("allow_rbac")
+    def test_list_state_counts_use_the_callers_email_when_the_caller_does_not_manage_the_agent(self, service):
+        """A caller who does not manage the agent gets counts and a page limited to their own email."""
+        service.check_agent_manage_access.return_value = False
+        try:
+            response = _as("creator@example.com", []).get(BASE, headers=HEADERS)
+        finally:
+            app.dependency_overrides.clear()
+        assert response.status_code == 200
+        assert service.count_tasks_by_state.call_args.kwargs == {"owner_email": "creator@example.com"}
+        assert service.list_tasks_page.call_args.kwargs["owner_email"] == "creator@example.com"
 
     def test_list_bad_state_422(self, service, client):
         """An unknown state filter is rejected."""
@@ -347,7 +370,19 @@ class TestOwnershipDenyPaths:
         assert [t["id"] for t in _as(OTHER, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t3"]
         assert [t["id"] for t in _as(THIRD, []).get(BASE, headers=HEADERS).json()["tasks"]] == ["t4"]
         stranger = _as("stranger@example.com", []).get(BASE, headers=HEADERS)
-        assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": ""}
+        assert stranger.status_code == 200 and stranger.json() == {"tasks": [], "nextPageToken": "", "stateCounts": {}}
+
+    def test_list_state_counts_only_count_the_callers_own_tasks(self, real_db):
+        """Each caller sees counts of the tasks they created, and the agent manager sees the counts of all tasks."""
+        real_db.query(A2ATask).filter(A2ATask.task_id == "t3").one().state = "input-required"
+        real_db.commit()
+
+        assert _as(OTHER, []).get(BASE, headers=HEADERS).json()["stateCounts"] == {"input-required": 1}
+        assert _as(THIRD, []).get(BASE, headers=HEADERS).json()["stateCounts"] == {"working": 1}
+        assert _as("stranger@example.com", []).get(BASE, headers=HEADERS).json()["stateCounts"] == {}
+        manager_counts = _as(OWNER, ["team-1"]).get(BASE, headers=HEADERS).json()["stateCounts"]
+        assert manager_counts == {"working": 4, "input-required": 1}
+        assert sum(manager_counts.values()) == 5
 
     def test_creator_cannot_reach_webhooks_on_their_own_task(self, real_db):
         """Push config rows store no creator, so a caller who only created the task cannot create, list, read or delete configs."""
@@ -518,6 +553,8 @@ class TestOpenApiTypes:
             return schema["paths"][route][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
 
         assert ref(path, "get").endswith("/A2ATaskListResponse")
+        counts = schema["components"]["schemas"]["A2ATaskListResponse"]["properties"]["stateCounts"]
+        assert counts["type"] == "object" and counts["additionalProperties"] == {"type": "integer"}
         assert ref(f"{path}/{{task_id}}", "get").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/cancel", "post").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs", "get").endswith("/A2APushNotificationConfigListResponse")

@@ -12,6 +12,7 @@
 ### Added
 
 - **Virtual-server associations respect visibility** ([#7684](https://github.com/IBM/mcp-context-forge/issues/7684)) - Creating or updating a virtual server can attach only the tools, resources and prompts the caller can see. A missing ID and an invisible ID return the same not-found error, so the response does not reveal whether the item exists. An item already on the server stays allowed when a client sends back a read. The Admin UI and configuration import use the caller's token scope. Admin UI form submissions with unavailable IDs return HTTP 400; the error lists only the unavailable IDs supplied in the request.
+- **A2A task list returns per-state counts** ([#7905](https://github.com/IBM/mcp-context-forge/issues/7905)) - `GET /v1/a2a/{agent_id}/tasks` includes `stateCounts`, the number of the agent's tasks in each stored state across all pages. A caller who does not manage the agent gets the counts of only the tasks they created. The counts ignore `pageSize`, `pageToken` and the `state` filter. Clients no longer count tasks on the loaded pages only.
 - **Feature flags report query parameter authentication** ([#7670](https://github.com/IBM/mcp-context-forge/issues/7670)) - `GET /auth/email/me` includes `features.query_param_auth`, reflecting `INSECURE_ALLOW_QUERYPARAM_AUTH`. Clients can hide the Query parameter authentication option on deployments where it cannot succeed.
 
 ### Security

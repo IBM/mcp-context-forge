@@ -6000,7 +6000,9 @@ async def list_a2a_tasks(
         user: Authenticated user.
 
     Returns:
-        Dict with ``tasks`` and ``nextPageToken`` (empty string on the last page).
+        Dict with ``tasks``, ``nextPageToken`` (empty string on the last page) and ``stateCounts``,
+        the task count per stored state across all pages, limited to the caller's own tasks
+        when the caller does not manage the agent.
     """
     service = _require_a2a_service()
     _, _, owner_email = await _resolve_a2a_task_scope(service, db, request, user, agent_id)
@@ -6008,7 +6010,7 @@ async def list_a2a_tasks(
     rows = service.list_tasks_page(db, agent_id, state=state.value if state else None, limit=page_size + 1, after=cursor, owner_email=owner_email)
     page = rows[:page_size]
     next_token = _encode_a2a_page_token(page[-1][1], page[-1][2]) if len(rows) > page_size else ""
-    return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token}
+    return {"tasks": [wire for wire, _, _ in page], "nextPageToken": next_token, "stateCounts": service.count_tasks_by_state(db, agent_id, owner_email=owner_email)}
 
 
 @a2a_router.get("/{agent_id}/tasks/{task_id}", response_model=A2ATaskResponse, response_model_exclude_unset=True)

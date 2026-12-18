@@ -8035,6 +8035,10 @@ class A2ATaskListResponse(BaseModel):
 
     tasks: List[A2ATaskResponse]
     nextPageToken: str = ""
+    stateCounts: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Number of the agent's tasks in each state across all pages, keyed by the stored state without normalization, so a legacy value such as TASK_STATE_INPUT_REQUIRED has its own key. A caller who does not manage the agent gets only the tasks they created. The counts ignore pageSize, pageToken and the state filter.",
+    )
 
 
 class A2ATaskUpdate(BaseModel):
