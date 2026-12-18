@@ -486,3 +486,45 @@ class TestPersonalTeamService:
                 await service.create_personal_team(mock_user)
 
             mock_db.rollback.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_create_personal_team_non_ascii_display_names_avoid_slug_collision(self, service, mock_db):
+        """Non-ASCII display names that slugify to empty must produce distinct slugs <= 255 chars."""
+        user_a = MagicMock(spec=EmailUser)
+        user_a.email = "zhangsan@example.com"
+        user_a.get_display_name.return_value = "张三"
+
+        user_b = MagicMock(spec=EmailUser)
+        user_b.email = "lisi@example.com"
+        user_b.get_display_name.return_value = "李四"
+
+        mock_db.query.return_value.filter.return_value.first.return_value = None
+
+        slugs = []
+        with patch("mcpgateway.services.personal_team_service.EmailTeam") as MockTeam, patch("mcpgateway.services.personal_team_service.EmailTeamMember"):
+            MockTeam.side_effect = lambda **kw: MagicMock(id=f"id-{len(slugs)}", name=kw["name"], slug=kw["slug"])
+            for user in (user_a, user_b):
+                await service.create_personal_team(user)
+                slugs.append(MockTeam.call_args[1]["slug"])
+
+        assert len(set(slugs)) == 2
+        for slug in slugs:
+            assert slug.startswith("s-team-")
+            assert len(slug) <= 255
+
+    @pytest.mark.asyncio
+    async def test_create_personal_team_long_non_ascii_display_name_respects_max_length(self, service, mock_db):
+        """Generated unique slug must never exceed the 255-character database column limit."""
+        user = MagicMock(spec=EmailUser)
+        user.email = "long@example.com"
+        user.get_display_name.return_value = "张" * 300
+
+        mock_db.query.return_value.filter.return_value.first.return_value = None
+
+        with patch("mcpgateway.services.personal_team_service.EmailTeam") as MockTeam, patch("mcpgateway.services.personal_team_service.EmailTeamMember"):
+            MockTeam.return_value = MagicMock(id="team-long")
+            await service.create_personal_team(user)
+            slug = MockTeam.call_args[1]["slug"]
+
+        assert len(slug) <= 255
+        assert slug.startswith("s-team-")

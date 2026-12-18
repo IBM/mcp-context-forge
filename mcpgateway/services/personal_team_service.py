@@ -18,6 +18,7 @@ Examples:
 
 # Standard
 from typing import Optional
+import uuid
 
 # Third-Party
 from sqlalchemy.orm import Session
@@ -31,6 +32,19 @@ from mcpgateway.utils.create_slug import slugify
 # Initialize logging
 logging_service = LoggingService()
 logger = logging_service.get_logger(__name__)
+
+_MAX_TEAM_SLUG_LENGTH = 255
+
+
+def _append_unique_slug_suffix(base_slug: str, separator: str = "-", max_length: int = _MAX_TEAM_SLUG_LENGTH) -> str:
+    """Append a short random hex suffix to base_slug while respecting max_length."""
+    sep = separator or "-"
+    suffix = uuid.uuid4().hex[:8]
+    if not base_slug:
+        return f"team{sep}{suffix}"[:max_length]
+    max_base_len = max_length - len(suffix) - len(sep)
+    trimmed_base = base_slug[:max_base_len].rstrip(sep)
+    return f"{trimmed_base}{sep}{suffix}" if trimmed_base else f"team{sep}{suffix}"[:max_length]
 
 
 class PersonalTeamService:
@@ -107,9 +121,15 @@ class PersonalTeamService:
             prefix = slugify(settings.personal_team_prefix.strip()) if settings.personal_team_prefix.strip() else ""
             if prefix:
                 email_slug = user.email.replace("@", "-").replace(".", "-").lower()
-                team_slug = f"{prefix}-{email_slug}"
+                team_slug = f"{prefix}-{email_slug}"[:_MAX_TEAM_SLUG_LENGTH].rstrip("-")
             else:
-                team_slug = slugify(team_name)
+                base_slug = slugify(team_name)
+                display_slug = slugify(display_name)
+                sep = getattr(settings, "gateway_tool_name_separator", "-") or "-"
+                if not display_slug or not base_slug:
+                    team_slug = _append_unique_slug_suffix(base_slug, separator=sep)
+                else:
+                    team_slug = base_slug[:_MAX_TEAM_SLUG_LENGTH].rstrip(sep)
 
             # Create the personal team
             team = EmailTeam(
