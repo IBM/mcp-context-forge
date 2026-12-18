@@ -8,13 +8,18 @@ Unit tests for Redis leadership election and heartbeat in GatewayService.
 
 # Standard
 import asyncio
+from collections import Counter
+from copy import copy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
 import pytest
 
 # First-Party
+from mcpgateway.config import settings
 from mcpgateway.services.gateway_service import GatewayService
+
+_LEADERSHIP_LOOPS = ("_run_health_checks", "_run_leader_heartbeat", "_run_follower_election")
 
 
 def _make_service(**overrides):
@@ -269,11 +274,38 @@ class TestInitializeFollowerElection:
     """Tests for follower election task creation in initialize()."""
 
     @pytest.mark.asyncio
+    async def test_preloaded_workers_do_not_renew_each_others_lease(self, monkeypatch):
+        """Sibling workers elect with distinct IDs. The old leader stops renewing when its sibling holds the lease."""
+        redis = AsyncMock()
+        redis.set.return_value = True
+        monkeypatch.setattr(settings, "cache_type", "redis")
+        monkeypatch.setattr(settings, "redis_url", "redis://localhost:6379")
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_redis_client", AsyncMock(return_value=redis))
+        preloaded = GatewayService()
+        preloaded._event_service = AsyncMock()
+        old_leader, sibling = copy(preloaded), copy(preloaded)
+
+        with patch.object(GatewayService, "_run_health_checks", new_callable=AsyncMock), patch.object(GatewayService, "_run_leader_heartbeat", new_callable=AsyncMock):
+            for pid, worker in enumerate((old_leader, sibling), start=1):
+                with patch("os.getpid", return_value=pid):
+                    await worker.initialize()
+                await asyncio.gather(worker._health_check_task, worker._leader_heartbeat_task)
+
+        old_id, sibling_id = (call.args[1] for call in redis.set.await_args_list)
+        assert old_id != sibling_id
+        redis.get = _leader_reads(sibling_id)
+        with patch("asyncio.sleep", new_callable=AsyncMock), patch.object(old_leader, "_start_follower_election") as start_election:
+            await old_leader._run_leader_heartbeat()
+
+        start_election.assert_called_once_with()
+        redis.expire.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_initialize_starts_follower_when_not_leader(self):
         """initialize() creates a follower election task when leadership is not acquired."""
         service = GatewayService()
         service._leader_key = "test:leader"  # pylint: disable=protected-access
-        service._instance_id = "test-instance"  # pylint: disable=protected-access
+        owner_id = service._instance_id  # pylint: disable=protected-access
         service._leader_ttl = 10  # pylint: disable=protected-access
         service._leader_heartbeat_interval = 5  # pylint: disable=protected-access
         service._follower_election_task = None  # pylint: disable=protected-access
@@ -288,6 +320,7 @@ class TestInitializeFollowerElection:
                 with patch("mcpgateway.services.gateway_service.get_redis_client", return_value=redis_mock):
                     await service.initialize()
 
+        redis_mock.set.assert_awaited_once_with("test:leader", owner_id, ex=10, nx=True)
         assert service._follower_election_task is not None  # pylint: disable=protected-access
 
         # Clean up
@@ -456,3 +489,116 @@ class TestFollowerElectionCancelsStale:
                     await service._run_follower_election("test@example.com")  # pylint: disable=protected-access
 
         done_task.cancel.assert_not_called()
+
+
+class _UnboundedPolling(BaseException):
+    """Raised by a fake leader-key read when the health-check loop keeps polling after it lost leadership."""
+
+
+def _leader_reads(*values):
+    """Return the given leader-key reads in order, then fail on any extra read.
+
+    Args:
+        values: Successive results for ``GET`` on the leader key.
+
+    Returns:
+        An ``AsyncMock`` to use as ``redis_client.get``.
+    """
+    return AsyncMock(side_effect=[*values, _UnboundedPolling("health-check loop kept polling the leader key")])
+
+
+class _FakeLeaderRedis:
+    """In-memory leader-key store. Each command yields to the event loop, like a network call."""
+
+    def __init__(self):
+        self.values = {}
+
+    async def get(self, key):
+        await asyncio.sleep(0)
+        return self.values.get(key)
+
+    async def set(self, key, value, ex=None, nx=False):  # pylint: disable=unused-argument
+        await asyncio.sleep(0)
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        return True
+
+    async def expire(self, key, ttl):  # pylint: disable=unused-argument
+        await asyncio.sleep(0)
+        return key in self.values
+
+
+def _live_leadership_loops():
+    """Count the live leadership tasks by coroutine name.
+
+    Returns:
+        A ``Counter`` keyed by loop method name.
+    """
+    names = (task.get_coro().__qualname__.rsplit(".", 1)[-1] for task in asyncio.all_tasks() if not task.done())
+    return Counter(name for name in names if name in _LEADERSHIP_LOOPS)
+
+
+class TestRunHealthChecksLeadershipLoss:
+    """Tests for the Redis health-check task after this instance loses the leader lease (#7772)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("current_leader", ["other-instance", None], ids=["key-owned-by-other-instance", "key-missing"])
+    async def test_returns_when_not_leader(self, monkeypatch, current_leader):
+        """The health-check task returns after one leader-key read when this instance does not hold the key."""
+        redis_mock = AsyncMock()
+        redis_mock.get = _leader_reads(current_leader)
+        service = _make_service(redis_client=redis_mock)
+        service._get_gateways = MagicMock(return_value=[])  # pylint: disable=protected-access
+        monkeypatch.setattr(settings, "cache_type", "redis")
+
+        await service._run_health_checks("admin@test.com")  # pylint: disable=protected-access
+
+        assert redis_mock.get.await_count == 1
+        service._get_gateways.assert_not_called()  # pylint: disable=protected-access
+
+    @pytest.mark.asyncio
+    async def test_leadership_loss_during_maintenance_stops_further_work(self, monkeypatch):
+        """Leadership loss during a health-check batch stops the task before the next batch."""
+        redis_mock = AsyncMock()
+        redis_mock.get = _leader_reads("test-instance", "other-instance")
+        service = _make_service(redis_client=redis_mock)
+        service._get_gateways = MagicMock(return_value=[MagicMock()])  # pylint: disable=protected-access
+        service.check_health_of_gateways = AsyncMock(return_value=True)
+        monkeypatch.setattr(settings, "cache_type", "redis")
+
+        await service._run_health_checks("admin@test.com")  # pylint: disable=protected-access
+
+        service.check_health_of_gateways.assert_awaited_once()
+        assert redis_mock.get.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_reelection_after_loss_runs_one_health_check_and_one_heartbeat(self, monkeypatch):
+        """After lease loss and re-election, exactly one health-check task and one heartbeat task run."""
+        redis = _FakeLeaderRedis()
+        service = _make_service(redis_client=redis, heartbeat_interval=0.01)
+        service._health_check_interval = 0.01  # pylint: disable=protected-access
+        service._get_gateways = MagicMock(return_value=[])  # pylint: disable=protected-access
+        monkeypatch.setattr(settings, "cache_type", "redis")
+
+        redis.values["test:leader"] = "test-instance"
+        old_health_task = asyncio.create_task(service._run_health_checks("admin@test.com"))  # pylint: disable=protected-access
+        service._health_check_task = old_health_task  # pylint: disable=protected-access
+        await asyncio.sleep(0.05)
+        assert not old_health_task.done()
+
+        redis.values["test:leader"] = "other-instance"
+        await asyncio.wait_for(old_health_task, timeout=1.0)
+
+        del redis.values["test:leader"]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await service._run_follower_election("admin@test.com")  # pylint: disable=protected-access
+        new_tasks = (service._health_check_task, service._leader_heartbeat_task)  # pylint: disable=protected-access
+        try:
+            await asyncio.sleep(0.05)
+            assert redis.values["test:leader"] == "test-instance"
+            assert _live_leadership_loops() == {"_run_health_checks": 1, "_run_leader_heartbeat": 1}
+        finally:
+            for task in new_tasks:
+                task.cancel()
+            await asyncio.gather(*new_tasks, return_exceptions=True)
