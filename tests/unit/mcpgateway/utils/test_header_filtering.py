@@ -113,6 +113,25 @@ class TestFilterSensitiveHeaders:
         assert result == {"content-type": "application/json"}
         assert "host" not in result
 
+    def test_credential_headers_without_x_prefix_and_provider_headers_filtered(self):
+        """All headers classified by is_tool_credential_header_name should be filtered."""
+        headers = {
+            "client-secret": "s1",  # pragma: allowlist secret
+            "auth-token": "t1",
+            "access-token": "t2",
+            "private-token": "t3",
+            "x-github-token": "t4",
+            "x-goog-api-key": "k1",  # pragma: allowlist secret
+            "x-vault-token": "t5",
+            "x-webhook-secret": "s2",  # pragma: allowlist secret
+            "x-custom-auth": "a1",
+            "ocp-apim-subscription-key": "k2",
+            "x-auth": "a2",
+            "content-type": "application/json",
+        }
+        result = filter_sensitive_headers(headers)
+        assert result == {"content-type": "application/json"}
+
     def test_x_auth_token_patterns_filtered(self):
         """X-Auth-Token and similar patterns should be filtered."""
         headers = {
