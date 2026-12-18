@@ -16,7 +16,7 @@ Security Note:
 # Standard
 import re
 from typing import Dict, FrozenSet, Optional
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse, urlunparse
 
 # First-Party
 from mcpgateway.utils.sigv4_names import SIGV4_WIRE_NAMES
@@ -51,6 +51,9 @@ def apply_query_param_auth(
 ) -> str:
     """Append decrypted auth query parameters to a URL.
 
+    Existing query parameters keep their order, repetitions, and encoding.
+    The function removes each existing occurrence of an auth parameter name, then appends the auth parameters.
+
     Args:
         url: The base URL to append parameters to.
         auth_query_params: Dict of {param_name: decrypted_value}.
@@ -77,19 +80,8 @@ def apply_query_param_auth(
 
     parsed = urlparse(url)
 
-    # Parse existing query params (preserving order and duplicates)
-    existing_params = parse_qs(parsed.query, keep_blank_values=True)
-
-    # Flatten existing params (parse_qs returns lists)
-    flat_params: Dict[str, str] = {}
-    for k, v in existing_params.items():
-        flat_params[k] = v[0] if v else ""
-
-    # Add auth params (these will override if same key exists)
-    flat_params.update(auth_query_params)
-
-    # Rebuild the query string
-    new_query = urlencode(flat_params)
+    kept_params = [param for param in parsed.query.split("&") if param and unquote_plus(param.split("=", 1)[0]) not in auth_query_params]
+    new_query = "&".join([*kept_params, urlencode(auth_query_params)])
 
     # Reconstruct URL
     new_parsed = parsed._replace(query=new_query)
