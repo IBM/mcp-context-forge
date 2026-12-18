@@ -4641,6 +4641,7 @@ class TestTaskOwnerFilters:
     def service(self):
         service = A2AAgentService()
         service._check_agent_access = AsyncMock(return_value=True)
+        service.invoke_agent = AsyncMock(return_value={"jsonrpc": "2.0", "error": {"code": -32002, "message": "Task cannot be canceled"}})
         return service
 
     @staticmethod
@@ -5449,7 +5450,9 @@ class TestCancelTask:
 
     @pytest.fixture
     def service(self):
-        return A2AAgentService()
+        service = A2AAgentService()
+        service._record_task_event = MagicMock()
+        return service
 
     @pytest.fixture
     def mock_db(self):
@@ -5491,6 +5494,7 @@ class TestCancelTask:
         mock_db.refresh.assert_called_once_with(task)
         assert result["id"] == "task-1"
         assert result["status"]["state"] == "canceled"
+        assert result["metadata"]["cancel"] == {"outcome": "local", "reason": "unsupported"}
 
     @pytest.mark.asyncio
     async def test_cancel_already_terminal_task(self, service, mock_db):

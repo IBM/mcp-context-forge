@@ -8001,6 +8001,20 @@ class A2ATaskStatus(BaseModel):
     timestamp: Optional[datetime] = None
 
 
+class A2ATaskCancelOutcome(BaseModel):
+    """Result of a cancel request, on the task the cancel route returns.
+
+    ``outcome`` is ``agent`` when the agent answered with the task, and ``local`` when the gateway canceled
+    the task without the agent's confirmation. ``reason`` says why for a local cancel. ``code`` holds the
+    JSON-RPC error code or HTTP status of a refusal. ``error`` holds the failure text.
+    """
+
+    outcome: Literal["agent", "local"]
+    reason: Optional[Literal["refused", "unreachable", "unsupported"]] = None
+    code: Optional[int] = None
+    error: Optional[str] = None
+
+
 class A2ATaskResponseMetadata(BaseModel):
     """Gateway metadata on an A2A task in the v1 wire format.
 
@@ -8012,6 +8026,7 @@ class A2ATaskResponseMetadata(BaseModel):
     severity: A2ATaskSeverity
     createdAt: Optional[datetime] = None
     completedAt: Optional[datetime] = None
+    cancel: Optional[A2ATaskCancelOutcome] = None
 
 
 class A2ATaskResponse(BaseModel):

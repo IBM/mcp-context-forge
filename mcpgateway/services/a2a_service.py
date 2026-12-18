@@ -70,6 +70,7 @@ from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oa
 from mcpgateway.services.a2a_protocol import (
     dump_agent_skills,
     get_agent_skills,
+    is_jsonrpc_a2a_agent,
     is_terminal_task_state,
     is_v1_a2a_protocol,
     jsonrpc_error_message,
@@ -5052,8 +5053,25 @@ class A2AAgentService(BaseService):
         user_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         owner_email: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        hop_count: int = 0,
+        bearer_token: Optional[str] = None,
+        content_type: Optional[str] = None,
+        request_headers: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Cancel an A2A task by setting its state to 'canceled'.
+        """Cancel an A2A task on the agent and in the gateway's task store.
+
+        A JSON-RPC agent receives ``tasks/cancel`` (0.3) or ``CancelTask`` (1.0) through ``invoke_agent``,
+        which stores the task state from the agent reply. When the agent refuses, does not answer, or does not
+        speak JSON-RPC, the gateway cancels the task locally and stores the failure in ``last_error``.
+        ``metadata.cancel`` on the returned task holds ``outcome`` (``agent`` or ``local``) and, for a local
+        cancel, ``reason`` (``refused``, ``unreachable`` or ``unsupported``), the JSON-RPC or HTTP ``code``
+        and the failure text in ``error``.
+        A ``task_cancel_requested`` event records each attempt.
+
+        A reply that finishes the task while the cancel is in flight wins: the local cancel only
+        changes a task that is still not terminal.
 
         Args:
             db: Database session.
@@ -5062,11 +5080,18 @@ class A2AAgentService(BaseService):
             user_email: Caller's email for visibility scoping.
             token_teams: Caller's teams for visibility scoping.
             owner_email: When set, cancel only a task that this caller created.
+            user_id: Identifier of the user initiating the call.
+            hop_count: Federation hop counter from the inbound request.
+            bearer_token: Bearer token to forward for cross-gateway RBAC.
+            content_type: Content-Type of the inbound request.
+            request_headers: Inbound request headers for plugin context.
 
         Returns:
             Task data as a dict after cancellation, or None if not found/not visible.
-            If the task is already in a terminal state (completed/failed/canceled),
-            returns it as-is without modification.
+            A task already in a terminal state is returned as stored, without a call to the agent.
+
+        Raises:
+            A2ATaskOwnerError: If the agent reply names a task the caller may not update.
         """
         task = self._resolve_unique_task(db, task_id, agent_id)
         if task is None:
@@ -5078,11 +5103,104 @@ class A2AAgentService(BaseService):
             return None
         if is_terminal_task_state(task.state):
             return self._task_to_wire(task)
-        task.state = "canceled"
-        task.completed_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(task)
-        return self._task_to_wire(task)
+
+        previous_state = task.state
+        task_agent_id = task.a2a_agent_id
+        cancel: Dict[str, Any] = {"outcome": "local", "reason": "unsupported"}
+        error_text: Optional[str] = None
+        if is_jsonrpc_a2a_agent(agent.agent_type, agent.endpoint_url, agent.protocol_binding):
+            try:
+                response = await self.invoke_agent(
+                    db,
+                    "",
+                    {"method": "tasks/cancel", "params": {"id": task_id}},
+                    "query",
+                    agent_id=task_agent_id,
+                    user_id=user_id,
+                    user_email=user_email,
+                    token_teams=token_teams,
+                    hop_count=hop_count,
+                    bearer_token=bearer_token,
+                    content_type=content_type,
+                    request_headers=request_headers,
+                )
+                cancel, error_text = self._cancel_outcome(response)
+            except A2ATaskOwnerError:
+                raise
+            except A2AAgentError as exc:
+                cancel, error_text = self._cancel_outcome(error=exc)
+            # invoke_agent closed the session; read the row again.
+            task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == task_agent_id, A2ATask.task_id == task_id).first()
+            if task is None:
+                return None
+
+        if cancel["outcome"] == "local":
+            if not is_terminal_task_state(task.state):
+                task.state = "canceled"
+                task.completed_at = datetime.now(timezone.utc)
+            task.last_error = error_text
+            db.commit()
+            db.refresh(task)
+
+        if error_text:
+            cancel["error"] = error_text
+        event = {"previous_state": previous_state, "state": task.state, **cancel}
+        try:
+            self._record_task_event(db, task_agent_id, task_id, "task_cancel_requested", event)
+        except Exception:
+            db.rollback()
+            logger.warning("Failed to record task_cancel_requested event for task_id=%s", task_id, exc_info=True)
+
+        wire = self._task_to_wire(task)
+        wire["metadata"]["cancel"] = cancel
+        return wire
+
+    @staticmethod
+    def _cancel_outcome(response: Any = None, error: Optional[Exception] = None) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Classify the agent's answer to a cancel request.
+
+        The failure text keeps the JSON-RPC ``message`` without ``data``, cut to ``rest_response_text_max_length``.
+
+        Args:
+            response: The agent response returned by ``invoke_agent``.
+            error: The error ``invoke_agent`` raised instead of returning.
+
+        Returns:
+            The ``metadata.cancel`` value and the failure text, or ``None`` when the agent accepted.
+
+        Examples:
+            >>> A2AAgentService._cancel_outcome({"jsonrpc": "2.0", "result": {"id": "t1", "status": {"state": "canceled"}}})
+            ({'outcome': 'agent'}, None)
+            >>> A2AAgentService._cancel_outcome({"jsonrpc": "2.0", "error": {"code": -32002, "message": "Task cannot be canceled", "data": {"token": "s"}}})
+            ({'outcome': 'local', 'reason': 'refused', 'code': -32002}, 'Task cannot be canceled')
+            >>> A2AAgentService._cancel_outcome({"jsonrpc": "2.0", "result": {}})
+            ({'outcome': 'local', 'reason': 'refused'}, 'The agent reply named no task state')
+            >>> A2AAgentService._cancel_outcome(error=A2AAgentError("HTTP 503: down"))
+            ({'outcome': 'local', 'reason': 'refused', 'code': 503}, 'HTTP 503: down')
+            >>> A2AAgentService._cancel_outcome(error=A2AAgentError("Failed to invoke A2A agent: timed out"))
+            ({'outcome': 'local', 'reason': 'unreachable'}, 'Failed to invoke A2A agent: timed out')
+        """
+        if error is not None:
+            text = str(error)
+            http_status = re.match(r"HTTP (\d{3}):", text)
+            outcome: Dict[str, Any] = {"outcome": "local", "reason": "refused", "code": int(http_status.group(1))} if http_status else {"outcome": "local", "reason": "unreachable"}
+            return outcome, text[: settings.rest_response_text_max_length]
+        body = response if isinstance(response, dict) else {}
+        rpc_error = body.get("error")
+        if rpc_error:
+            outcome = {"outcome": "local", "reason": "refused"}
+            message = rpc_error
+            if isinstance(rpc_error, dict):
+                message = rpc_error.get("message") or "JSON-RPC error"
+                if isinstance(rpc_error.get("code"), int):
+                    outcome["code"] = rpc_error["code"]
+            return outcome, str(message)[: settings.rest_response_text_max_length]
+        result = body.get("result", body)
+        status = result.get("status") if isinstance(result, dict) else None
+        state = status.get("state") if isinstance(status, dict) else (result.get("state") if isinstance(result, dict) else None)
+        if state:
+            return {"outcome": "agent"}, None
+        return {"outcome": "local", "reason": "refused"}, "The agent reply named no task state"
 
     async def continue_task(
         self,
