@@ -9,6 +9,10 @@ Tests for the killable worker pool shared by jq and schema validation.
 # Standard
 import os
 import re
+import signal
+import socket
+import subprocess
+import sys
 import threading
 import time
 
@@ -43,6 +47,60 @@ def _runaway(pattern: str, text: str) -> bool:
         True when the pattern matches.
     """
     return re.compile(pattern).search(text) is not None
+
+
+def _parent_pid() -> int:
+    """Return the parent PID this worker process sees.
+
+    Returns:
+        The worker's parent process ID.
+    """
+    return os.getppid()
+
+
+_INITIALIZED = False
+
+
+def _mark_initialized() -> None:
+    """Set the module flag the initializer test reads back from the worker."""
+    global _INITIALIZED  # pylint: disable=global-statement
+    _INITIALIZED = True
+
+
+def _initialized_flag() -> bool:
+    """Return whether the caller initializer ran in this worker.
+
+    Returns:
+        True when _mark_initialized ran in this process.
+    """
+    return _INITIALIZED
+
+
+def _listening_socket_count() -> int:
+    """Count listening sockets held by this worker process.
+
+    Returns:
+        The number of socket file descriptors in TCP_LISTEN state.
+    """
+    listening = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="ascii") as handle:
+                for line in handle.readlines()[1:]:
+                    fields = line.split()
+                    if len(fields) > 9 and fields[3] == "0A":
+                        listening.add(fields[9])
+        except OSError:
+            continue
+    count = 0
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target[8:-1] in listening:
+            count += 1
+    return count
 
 
 @pytest.fixture(name="pool")
@@ -524,3 +582,78 @@ def test_submit_does_not_double_wrap_a_sandbox_error():
         instance.submit(_echo, "x")
 
     assert excinfo.value is original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="parent-PID watching needs POSIX reparenting")
+def test_worker_watches_the_process_that_built_its_pool(pool):
+    """The watchdog must bind to this process, the one that built the pool.
+
+    Args:
+        pool: A started one-worker sandbox pool.
+    """
+    assert pool.submit(_parent_pid) == os.getpid()
+
+
+def test_caller_initializer_still_runs_in_worker():
+    """Binding the worker life to its parent must not drop the caller initializer."""
+    instance = SandboxPool(name="test-init", workers_fn=lambda: 1, timeout_fn=lambda: 5.0, initializer=_mark_initialized)
+    instance.start()
+    try:
+        assert instance.submit(_initialized_flag) is True
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="parent-PID watching needs POSIX reparenting")
+def test_worker_does_not_outlive_its_parent(tmp_path):
+    """A worker orphaned by a parent death must exit, not hold inherited sockets.
+
+    Args:
+        tmp_path: Pytest temporary directory for the child script.
+    """
+    script = tmp_path / "orphan_probe.py"
+    script.write_text(
+        "import os\n"
+        "from mcpgateway.utils.sandbox_pool import SandboxPool\n"
+        "\n"
+        "def _pid():\n"
+        "    return os.getpid()\n"
+        "\n"
+        "pool = SandboxPool(name='orphan', workers_fn=lambda: 1, timeout_fn=lambda: 5.0)\n"
+        "pool.start()\n"
+        "print(pool.submit(_pid), flush=True)\n"
+        "os._exit(0)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    try:
+        worker_pid = int(proc.stdout.readline().strip())
+        assert proc.wait(timeout=15) == 0
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(worker_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(worker_pid, signal.SIGKILL)
+            pytest.fail(f"sandbox worker {worker_pid} outlived its parent")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="listener scan reads /proc/net/tcp")
+def test_worker_closes_inherited_listening_sockets():
+    """A worker must not hold a listen socket inherited from its parent."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    instance = SandboxPool(name="test-listeners", workers_fn=lambda: 1, timeout_fn=lambda: 5.0)
+    instance.start()
+    try:
+        assert instance.submit(_listening_socket_count) == 0
+    finally:
+        instance.shutdown()
+        listener.close()
