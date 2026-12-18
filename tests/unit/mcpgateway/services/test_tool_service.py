@@ -11159,6 +11159,47 @@ class TestConvertToolToReadHeaderMasking:
         # When requesting_user_email is None, headers are masked as safe default
         assert result.headers["Authorization"] == "*****"
 
+    @pytest.mark.parametrize(
+        ("owner_email", "requesting_user_email"),
+        [
+            pytest.param(None, None, id="null-owner-null-requester"),
+            pytest.param(None, "", id="null-owner-empty-requester"),
+            pytest.param("", "", id="empty-owner-empty-requester"),
+            pytest.param("", None, id="empty-owner-null-requester"),
+        ],
+    )
+    def test_headers_masked_when_owner_and_requester_both_unidentified(
+        self, service, tool_with_headers, owner_email, requesting_user_email
+    ):
+        """A tool with no owner must not expose headers to an unidentified caller.
+
+        ``owner_email == requesting_user_email`` is ``None == None`` (or ``"" == ""``) here,
+        which is True, so the owner check alone would hand the decrypted headers to anyone.
+        This is the path export uses (no requester), and it leaked readable header values for
+        every tool whose owner_email is null.
+        """
+        tool_with_headers.owner_email = owner_email
+        result = service.convert_tool_to_read(
+            tool_with_headers,
+            requesting_user_email=requesting_user_email,
+            requesting_user_is_admin=False,
+            requesting_user_team_roles={},
+        )
+        for v in result.headers.values():
+            assert v == settings.masked_auth_value
+
+    def test_headers_masked_when_owner_unidentified_but_requester_known(self, service, tool_with_headers):
+        """A known caller who does not own an ownerless tool still sees masked values."""
+        tool_with_headers.owner_email = None
+        result = service.convert_tool_to_read(
+            tool_with_headers,
+            requesting_user_email="someone@example.com",
+            requesting_user_is_admin=False,
+            requesting_user_team_roles={},
+        )
+        for v in result.headers.values():
+            assert v == settings.masked_auth_value
+
     def test_encrypted_headers_decrypted_for_owner(self, service, tool_with_headers):
         """Owners/admins should see decrypted header values even when stored encrypted."""
         tool_with_headers.headers = {
