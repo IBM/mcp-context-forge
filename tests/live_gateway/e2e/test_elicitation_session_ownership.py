@@ -27,7 +27,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [pytest.mark.e2e]
 
@@ -91,7 +91,7 @@ def _open_session_id(stream: httpx.Response) -> str:
     raise AssertionError("SSE stream closed before the endpoint event")
 
 
-def test_elicitation_create_is_limited_to_owned_sessions(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_elicitation_create_is_limited_to_owned_sessions(isolated_gateway: GatewayFixture) -> None:
     """A non-admin user cannot deliver an elicitation request to another user's session."""
     admin, _token, base_url, _key = isolated_gateway
     tokens = _create_users(admin, base_url)

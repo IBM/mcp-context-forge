@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 # Local
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 from tests.live_gateway.e2e.test_global_only_admin_permissions import _Actor, _api
 
 pytest.importorskip("grpc")
@@ -44,7 +44,7 @@ def _service(team_id: str, *, visibility: str = "team") -> dict:
     }
 
 
-def test_grpc_delegate_cannot_manage_another_team(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_grpc_delegate_cannot_manage_another_team(isolated_gateway: GatewayFixture) -> None:
     """Reject every cross-team operation and preserve the victim's configuration."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.grpc"], scope="team")
@@ -93,7 +93,7 @@ def test_grpc_delegate_cannot_manage_another_team(isolated_gateway: _GatewayFixt
 
 @pytest.mark.parametrize("gateway_environment", [{"MCPGATEWAY_GRPC_ENABLED": "false"}], indirect=True)
 @pytest.mark.usefixtures("gateway_environment")
-def test_disabled_grpc_rejects_management(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_disabled_grpc_rejects_management(isolated_gateway: GatewayFixture) -> None:
     """Keep every gRPC route unavailable when the feature is disabled."""
     admin, _token, _base_url, _key = isolated_gateway
     for method, path, kwargs in (
@@ -110,7 +110,7 @@ def test_disabled_grpc_rejects_management(isolated_gateway: _GatewayFixture) -> 
 
 
 @pytest.mark.parametrize("mutation", ["team", "private", "delete", "reflection"])
-def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixture, mutation: str) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_authorized_tool_invocation_keeps_working(isolated_gateway: GatewayFixture, mutation: str) -> None:
     """Allow public tool execution and revoke cached access after management changes."""
     # Standard
     from concurrent.futures import ThreadPoolExecutor
@@ -182,7 +182,7 @@ def test_authorized_tool_invocation_keeps_working(isolated_gateway: _GatewayFixt
 
 @pytest.mark.parametrize("gateway_environment", [{"ALLOW_PUBLIC_VISIBILITY": "false"}], indirect=True)
 @pytest.mark.usefixtures("gateway_environment")
-def test_grpc_public_update_respects_stored_team(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_grpc_public_update_respects_stored_team(isolated_gateway: GatewayFixture) -> None:
     """Reject public visibility updates for team services when platform policy disables them."""
     actor = _Actor(isolated_gateway)
     actor.grant(["admin.grpc"], scope="team")

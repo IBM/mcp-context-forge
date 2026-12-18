@@ -20,7 +20,7 @@ import uuid
 import pytest
 
 # Local
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [
     pytest.mark.e2e,
@@ -31,7 +31,7 @@ _PASSWORD = "E2eEditEscape!42"  # pragma: allowlist secret
 _BREAKOUT = '"><b id="cfmarker">x</b><input value="'
 
 
-def test_admin_user_edit_form_encodes_self_registered_full_name(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_admin_user_edit_form_encodes_self_registered_full_name(isolated_gateway: GatewayFixture) -> None:
     """A breakout ``full_name`` from public registration stays inside the edit form attribute."""
     admin, _token, _base_url, _key = isolated_gateway
     email = f"edit-escape-{uuid.uuid4().hex[:8]}@example.com"

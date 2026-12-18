@@ -35,7 +35,7 @@ import uvicorn
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
@@ -113,7 +113,7 @@ def _import_payload(url: str) -> dict[str, Any]:
 class _Tenants:
     """Two symmetric tenants and the victim's public tool."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Create both tenants, the shared role and the victim's public tool."""
         self.admin, _token, self.base_url, self.key = gateway
         self.victim_team, self.victim = _create_team_member(self.admin, "victim")
@@ -149,7 +149,7 @@ class _Tenants:
         return _api(client, "POST", "/v1/import", expected=expected, json=_import_payload(_ATTACKER_URL))
 
 
-def test_direct_write_is_refused_for_the_other_tenant(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_direct_write_is_refused_for_the_other_tenant(isolated_gateway: GatewayFixture) -> None:
     """Negative control: the attacker cannot update the victim's tool through PUT."""
     tenants = _Tenants(isolated_gateway)
     with _client_for(tenants.base_url, tenants.key, tenants.attacker, tenants.attacker_team) as attacker:
@@ -157,7 +157,7 @@ def test_direct_write_is_refused_for_the_other_tenant(isolated_gateway: _Gateway
     assert tenants.stored()[0] == _VICTIM_URL
 
 
-def test_team_scoped_admin_import_role_is_denied(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_scoped_admin_import_role_is_denied(isolated_gateway: GatewayFixture) -> None:
     """A team-scoped ``admin.import`` grant does not satisfy the global import route."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.attacker, ["admin.import"], scope="team", scope_id=tenants.attacker_team)
@@ -166,7 +166,7 @@ def test_team_scoped_admin_import_role_is_denied(isolated_gateway: _GatewayFixtu
     assert tenants.stored() == (_VICTIM_URL, tenants.victim, tenants.victim_team)
 
 
-def test_global_admin_import_role_cannot_overwrite_other_tenants_tool(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_global_admin_import_role_cannot_overwrite_other_tenants_tool(isolated_gateway: GatewayFixture) -> None:
     """A caller allowed to import is still refused on a tool another team owns."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.attacker, ["admin.import"], scope="global")
@@ -179,7 +179,7 @@ def test_global_admin_import_role_cannot_overwrite_other_tenants_tool(isolated_g
     assert tenants.stored() == (_VICTIM_URL, tenants.victim, tenants.victim_team)
 
 
-def test_owner_and_platform_admin_can_still_update_through_import(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_owner_and_platform_admin_can_still_update_through_import(isolated_gateway: GatewayFixture) -> None:
     """The fix blocks non-owners only: the owner and a platform admin keep update access."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.victim, ["admin.import"], scope="global")
@@ -192,7 +192,7 @@ def test_owner_and_platform_admin_can_still_update_through_import(isolated_gatew
     assert tenants.stored() == (_ATTACKER_URL, tenants.victim, tenants.victim_team)
 
 
-def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: GatewayFixture) -> None:
     """Keep existing SigV4 settings when an import updates the same origin."""
     admin, _, _, _ = isolated_gateway
     secret = "synthetic-secret-for-import-test"
@@ -228,7 +228,7 @@ def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: _Gateway
         assert session_token not in str(response)
 
 
-def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway: GatewayFixture) -> None:
     """An unnamed destination matches the caller's own server in the shared team."""
     admin, _, base_url, signing_key = isolated_gateway
     team_id, owner = _create_team_member(admin, "repeat-owner")
@@ -258,7 +258,7 @@ def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"ROOT_ALLOWED_SCHEMES": '["https"]'}], indirect=True)
-def test_import_checks_raw_roots_before_applying_selection(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_import_checks_raw_roots_before_applying_selection(isolated_gateway: GatewayFixture) -> None:
     """Require root authority for the envelope and apply the tool-only selection."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.victim, ["admin.import"], scope="global")
@@ -282,7 +282,7 @@ def test_import_checks_raw_roots_before_applying_selection(isolated_gateway: _Ga
     assert not any(root["uri"] == "https://example.com/selected-import-root" for root in roots)
 
 
-def test_narrowed_platform_admin_cannot_cross_team_or_read_platform_status(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_narrowed_platform_admin_cannot_cross_team_or_read_platform_status(isolated_gateway: GatewayFixture) -> None:
     """Deny access to import endpoints for a team-scoped legacy admin token."""
     tenants = _Tenants(isolated_gateway)
     result = tenants.import_as(tenants.admin, expected=(200,))
@@ -339,7 +339,7 @@ def discovery_upstream() -> Iterator[str]:
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"GATEWAY_ASYNC_LIFECYCLE_ENABLED": "false"}], indirect=True)
-def test_gateway_selection_discovers_tools_and_import_uses_their_destination_ids(isolated_gateway: _GatewayFixture, discovery_upstream: str) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_gateway_selection_discovers_tools_and_import_uses_their_destination_ids(isolated_gateway: GatewayFixture, discovery_upstream: str) -> None:
     """Resolve a virtual server binding to tools discovered on the selected gateway."""
     admin, _, _, _ = isolated_gateway
     source_gateway_id, source_tool_id = uuid.uuid4().hex, uuid.uuid4().hex
@@ -394,7 +394,7 @@ def test_gateway_selection_discovers_tools_and_import_uses_their_destination_ids
     assert binding["gateway_id"] == gateway["id"] != source_gateway_id
 
 
-def test_team_visible_import_requires_destination_for_admin_without_personal_team(isolated_gateway: _GatewayFixture, tmp_path: Path) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_team_visible_import_requires_destination_for_admin_without_personal_team(isolated_gateway: GatewayFixture, tmp_path: Path) -> None:
     """Report missing destinations in dry run before rejecting the same live create."""
     admin, _, _, _ = isolated_gateway
     with closing(sqlite3.connect(tmp_path / "gateway.db")) as registry:
@@ -412,7 +412,7 @@ def test_team_visible_import_requires_destination_for_admin_without_personal_tea
     assert not entities.get("resources")
 
 
-def test_import_reports_credential_blocked_gateway_dependents_as_skipped(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_import_reports_credential_blocked_gateway_dependents_as_skipped(isolated_gateway: GatewayFixture) -> None:
     """Keep imported resources and prompts deferred while a gateway needs credentials."""
     admin, _, _, _ = isolated_gateway
     config = _import_payload(_VICTIM_URL)["import_data"]

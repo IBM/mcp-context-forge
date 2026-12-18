@@ -19,8 +19,8 @@ Scenarios covered:
 
 Design notes
 ------------
-The ``isolated_gateway`` fixture (copied from test_rest_non_json_output_schema_e2e.py)
-starts a private uvicorn subprocess on a random free port backed by a temporary
+The shared ``isolated_gateway`` fixture (``tests/live_gateway/helpers/isolated_gateway.py``,
+registered by ``tests/live_gateway/conftest.py``) starts a private uvicorn subprocess on a random free port backed by a temporary
 SQLite database.  This means:
 
 * No Docker / compose stack is required.
@@ -38,16 +38,10 @@ from __future__ import annotations
 # Standard
 from collections.abc import Iterator
 import contextlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
-import os
-from pathlib import Path
 import secrets
-import socket
-import subprocess
-import sys
 import threading
-import time
 from typing import Any
 import uuid
 
@@ -57,12 +51,11 @@ import pytest
 
 # First-Party
 from tests.helpers.auth import make_auth_headers, make_test_jwt
+from tests.live_gateway.helpers.isolated_gateway import DualStackThreadingHTTPServer, GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 _RecordedRequest = tuple[str, str, dict[str, str]]
-_GatewayFixture = tuple[httpx.Client, str, str, str]
 
 # ---------------------------------------------------------------------------
 # Minimal upstream MCP stub
@@ -83,18 +76,6 @@ _DISCOVER_SUCCESS_BODY = json.dumps(
         },
     }
 ).encode()
-
-
-class _DualStackThreadingHTTPServer(ThreadingHTTPServer):
-    """Accept IPv4 and IPv6 localhost connections through one test server."""
-
-    address_family = socket.AF_INET6
-
-    def server_bind(self) -> None:
-        """Enable dual-stack loopback access before binding."""
-        with contextlib.suppress(OSError):
-            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
 
 
 def _make_recording_handler(expected_candidate: str) -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
@@ -138,111 +119,6 @@ def _make_recording_handler(expected_candidate: str) -> tuple[type[BaseHTTPReque
 
 
 # ---------------------------------------------------------------------------
-# isolated_gateway fixture  (mirrors test_rest_non_json_output_schema_e2e.py)
-# ---------------------------------------------------------------------------
-@pytest.fixture
-def isolated_gateway(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_GatewayFixture]:
-    """Start a private, single-tenant gateway subprocess for this test module.
-
-    Uses SQLite + a random port so no compose stack is required. Indirect
-    parametrization may pass a dict of environment overrides as ``request.param``.
-    A module may also define a ``gateway_environment`` fixture that returns overrides.
-
-    Yields:
-        A tuple of ``(httpx.Client, admin_token_str, base_url, signing_key)``.
-    """
-    with socket.socket() as _sock:
-        _sock.bind(("127.0.0.1", 0))
-        port = _sock.getsockname()[1]
-
-    signing_key = secrets.token_urlsafe(48)
-    env = {
-        "PATH": os.environ["PATH"],
-        "PYTHONPATH": os.pathsep.join(
-            [
-                str(_REPO_ROOT),
-                *[str(Path(p).resolve()) for p in os.getenv("PYTHONPATH", "").split(os.pathsep) if p],
-            ]
-        ),
-        "DATABASE_URL": f"sqlite:///{tmp_path / 'gateway.db'}",
-        "CACHE_TYPE": "memory",
-        "REDIS_URL": "",
-        "JWT_SECRET_KEY": signing_key,
-        "AUTH_ENCRYPTION_SECRET": secrets.token_urlsafe(48),
-        "PLATFORM_ADMIN_PASSWORD": secrets.token_urlsafe(32),
-        "DEFAULT_USER_PASSWORD": secrets.token_urlsafe(32),
-        "PLATFORM_ADMIN_EMAIL": "admin@example.com",
-        "AUTH_REQUIRED": "true",
-        "REQUIRE_USER_IN_DB": "false",
-        "MCPGATEWAY_ADMIN_API_ENABLED": "true",
-        "MCPGATEWAY_UI_ENABLED": "false",
-        "MCPGATEWAY_A2A_ENABLED": "false",
-        # Restrict the isolated subprocess to localhost while permitting its test stub.
-        "SSRF_PROTECTION_ENABLED": "false",
-        "SSRF_ALLOW_LOCALHOST": "true",
-        "GATEWAY_TEST_ALLOW_REGISTERED_ONLY": "false",
-        "GATEWAY_TEST_ALLOWED_HOSTS": '["localhost"]',
-        "MCP_CLIENT_CONNECT_MODE": "auto",
-        "GATEWAY_ASYNC_LIFECYCLE_ENABLED": "true",
-        "PLUGINS_ENABLED": "false",
-        "LOG_LEVEL": "ERROR",
-        "NO_PROXY": "localhost,127.0.0.1",
-        "PYTHONUNBUFFERED": "1",
-        **getattr(request, "param", {}),
-    }
-
-    try:
-        env.update(request.getfixturevalue("gateway_environment"))
-    except pytest.FixtureLookupError:
-        pass
-
-    token = make_test_jwt(
-        "admin@example.com",
-        is_admin=True,
-        teams=None,
-        secret=signing_key,
-        algorithm="HS256",
-    )
-    log_path = tmp_path / "gateway.log"
-
-    with log_path.open("w") as log_file:
-        process = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "mcpgateway.main:app", "--host", "127.0.0.1", "--port", str(port)],
-            cwd=tmp_path,
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            base_url = f"http://127.0.0.1:{port}"
-            with httpx.Client(
-                base_url=base_url,
-                headers=make_auth_headers(token),
-                timeout=20,
-                trust_env=False,
-            ) as client:
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
-                    assert process.poll() is None, f"Gateway crashed:\n{log_path.read_text()[-5000:]}"
-                    try:
-                        if client.get("/health").status_code == 200:
-                            break
-                    except httpx.TransportError:
-                        pass
-                    time.sleep(0.1)
-                else:
-                    pytest.fail(f"Gateway startup timed out:\n{log_path.read_text()[-5000:]}")
-                yield client, token, base_url, signing_key
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-
-
-# ---------------------------------------------------------------------------
 # isolated_upstream  — ephemeral MCP stub server
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
@@ -258,7 +134,7 @@ def _isolated_upstream(expected_candidate: str = "valid-candidate") -> Iterator[
         list that accumulates ``(method, path, headers_dict)`` tuples.
     """
     handler_cls, recorded = _make_recording_handler(expected_candidate)
-    upstream = _DualStackThreadingHTTPServer(("::", 0), handler_cls)
+    upstream = DualStackThreadingHTTPServer(("::", 0), handler_cls)
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
     try:
@@ -401,7 +277,7 @@ class TestCandidateCredentialHandshake:
       needing fast_time_server.
     """
 
-    def test_candidate_only_succeeds_and_reports_form_source(self, isolated_gateway: _GatewayFixture) -> None:
+    def test_candidate_only_succeeds_and_reports_form_source(self, isolated_gateway: GatewayFixture) -> None:
         """Candidate-only handshakes succeed only with the valid supplied credential."""
         client, _token, _base_url, _secret = isolated_gateway
 
@@ -430,7 +306,7 @@ class TestCandidateCredentialHandshake:
             finally:
                 _delete_gateway(client, gw_id)
 
-    def test_hidden_gateway_denied_no_upstream_probe(self, isolated_gateway: _GatewayFixture) -> None:
+    def test_hidden_gateway_denied_no_upstream_probe(self, isolated_gateway: GatewayFixture) -> None:
         """A permitted team-A caller cannot probe a team-B gateway by ID."""
         client, _token, _base_url, signing_key = isolated_gateway
 
@@ -466,7 +342,7 @@ class TestCandidateCredentialHandshake:
                     client.delete(f"/teams/{team_a_id}", timeout=10)
                     client.delete(f"/auth/email/admin/users/{user_email}", timeout=10)
 
-    def test_url_mismatched_gateway_denied(self, isolated_gateway: _GatewayFixture) -> None:
+    def test_url_mismatched_gateway_denied(self, isolated_gateway: GatewayFixture) -> None:
         """An allowed URL paired with a different gateway ID is denied before probing."""
         client, _token, _base_url, _secret = isolated_gateway
 
@@ -561,7 +437,7 @@ def _oauth_validation_upstream(legacy: bool):
         def log_message(self, _format, *args):
             """Keep request details out of test output."""
 
-    server = _DualStackThreadingHTTPServer(("::", 0), Handler)
+    server = DualStackThreadingHTTPServer(("::", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     try:
@@ -573,7 +449,7 @@ def _oauth_validation_upstream(legacy: bool):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_post_authorization_live_stored_token_validation(isolated_gateway: _GatewayFixture, legacy: bool):
+def test_post_authorization_live_stored_token_validation(isolated_gateway: GatewayFixture, legacy: bool):
     """A real OAuth callback stores the caller token before strict validation lists tools."""
     from urllib.parse import parse_qs, urlparse
 
@@ -643,7 +519,7 @@ def test_post_authorization_live_stored_token_validation(isolated_gateway: _Gate
             _delete_gateway(client, gateway_id)
 
 
-def test_live_oauth_callback_preserves_recognized_errors(isolated_gateway: _GatewayFixture):
+def test_live_oauth_callback_preserves_recognized_errors(isolated_gateway: GatewayFixture):
     """Callback messages retain recognized codes and exclude unsafe provider descriptions."""
     client, _token, _base_url, _signing_key = isolated_gateway
     cases = [
