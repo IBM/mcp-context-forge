@@ -577,6 +577,33 @@ class TestReverseProxyClient:
         assert "/reverse-proxy" in called_url
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "gateway_url, expected",
+        [
+            ("https://host/prefix", "wss://host/prefix/reverse-proxy/ws"),
+            ("https://host/prefix/", "wss://host/prefix/reverse-proxy/ws"),
+            ("https://host/", "wss://host/reverse-proxy/ws"),
+            ("https://host", "wss://host/reverse-proxy/ws"),
+        ],
+    )
+    async def test_connect_websocket_preserves_gateway_path_prefix(self, gateway_url, expected):
+        """A path prefix in the gateway URL (APP_ROOT_PATH) is kept when adding the endpoint."""
+        client = ReverseProxyClient(gateway_url=gateway_url, local_command="echo test", token=None)
+
+        with patch("mcpgateway.reverse_proxy.websockets") as mock_ws:
+            mock_ws.connect = AsyncMock(return_value=AsyncMock())
+            with patch("asyncio.create_task") as mock_create_task:
+
+                def _create_task(coro, *args, **kwargs):
+                    coro.close()
+                    return MagicMock()
+
+                mock_create_task.side_effect = _create_task
+                await client._connect_websocket()
+
+        assert mock_ws.connect.call_args[0][0] == expected
+
+    @pytest.mark.asyncio
     async def test_send_to_gateway_websocket(self):
         """Test sending message via WebSocket."""
         self.client.connection = AsyncMock()
