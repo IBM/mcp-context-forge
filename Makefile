@@ -1959,7 +1959,7 @@ demo-a2a-apikey:                           ## Start only X-API-Key demo agent  #
 	@test -x "$(VENV_DIR)/bin/python" || $(MAKE) install-dev
 	$(VENV_DIR)/bin/python scripts/demo_a2a_agent_auth.py --auth-type apikey --port $(DEMO_A2A_APIKEY_PORT) --auto-register
 
-demo-a2a-oauth:                            ## Start only OAuth client_credentials demo agent
+demo-a2a-oauth:                            ## Start only OAuth client_credentials demo agent  # pragma: allowlist secret
 	@echo "🪪 Starting OAuth demo agent on port $(DEMO_A2A_OAUTH_PORT)..."
 	@test -x "$(VENV_DIR)/bin/python" || $(MAKE) install-dev
 	$(VENV_DIR)/bin/python scripts/demo_a2a_agent_auth.py --auth-type oauth --port $(DEMO_A2A_OAUTH_PORT) $(DEMO_A2A_OAUTH_SECRET_ARG) --auto-register
