@@ -1,0 +1,24 @@
+# tests/live_gateway/fixtures/catalog_filter_config.yaml
+# Plugin config for the catalog list hook e2e. Point the gateway at this file via
+# PLUGINS_CONFIG_FILE.
+
+plugin_settings:
+  parallel_execution_within_band: false
+  plugin_timeout: 30
+  fail_on_plugin_error: false
+  enable_plugin_api: true
+  plugin_health_check_interval: 120
+  include_user_info: false
+
+plugins:
+  - name: "CatalogFilterE2E"
+    kind: "tests.live_gateway.fixtures.catalog_filter.CatalogFilterE2EPlugin"
+    description: "E2E: hide hidden items from MCP list results"
+    version: "0.0.1"
+    author: "tests"
+    hooks: ["catalog_list_post"]
+    tags: ["test", "e2e"]
+    mode: "sequential"
+    priority: 50
+    conditions: []
+    config: {}
