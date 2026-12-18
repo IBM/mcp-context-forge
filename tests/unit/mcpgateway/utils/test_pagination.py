@@ -89,6 +89,13 @@ class TestCursorEncoding:
         with pytest.raises(ValueError, match="Invalid cursor"):
             decode_cursor(invalid_json)
 
+    @pytest.mark.parametrize("raw_json", [b"[1,2]", b"123", b"null", b"true", b'"abc"'])
+    def test_decode_cursor_non_object_json(self, raw_json: bytes):
+        """Test decoding cursor whose JSON payload is not an object raises ValueError."""
+        cursor = base64.urlsafe_b64encode(raw_json).decode()
+        with pytest.raises(ValueError, match="Invalid cursor"):
+            decode_cursor(cursor)
+
     def test_encode_decode_round_trip(self):
         """Test encoding and decoding round trip."""
         test_data = {
