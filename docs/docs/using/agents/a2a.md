@@ -942,7 +942,7 @@ The client secret changes on every start, so an agent registered earlier fails w
 To keep one secret, set it when you start the agent:
 
 ```bash
-make demo-a2a-oauth DEMO_A2A_OAUTH_CLIENT_SECRET=my-local-secret
+make demo-a2a-oauth DEMO_A2A_OAUTH_CLIENT_SECRET=my-local-secret  # pragma: allowlist secret
 ```
 
 Enter the same value in the agent in the UI. The agent then keeps working across restarts.
