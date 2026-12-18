@@ -16,6 +16,7 @@
 
 ### Security
 
+- **A2A task replies no longer save an answer sent to an `auth-required` task** ([#7906](https://github.com/IBM/mcp-context-forge/issues/7906)) - When a call carries a message for a stored task in the `auth-required` state, the gateway saves only the new task state and the `contextId`. It clears the stored status message, history, artifacts and error, and writes a `task_content_withheld` event with the message ID and the kind of each part. The next turn on the same task saves in full. `/invoke`, `/jsonrpc` and the task routes behave the same. Traces for `a2a.invoke` carry only the kind of each part and no output text for such a turn, and its logs, spans and metrics carry no agent error text. The caller still receives the full agent reply and the agent error. Tasks saved before this change keep their data. Delete such a task to remove it.
 - **Plugin binding writes require permission in each target team** ([#7767](https://github.com/IBM/mcp-context-forge/pull/7767)).
   Team membership alone cannot authorize writes. Tool pruning preserves bindings in other teams that share a reference ID.
   Removing a team from an upsert preserves that team's bindings. Delete those bindings explicitly with an authorized token.

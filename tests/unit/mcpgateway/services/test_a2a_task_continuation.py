@@ -75,6 +75,15 @@ class TestContinueTask:
         assert kwargs["agent_id"] == "agent-1" and kwargs["token_teams"] == ["team"]
 
     @pytest.mark.asyncio
+    async def test_invocation_gets_no_protection_flags(self, service):
+        """invoke_agent derives the protection from the stored task, so continue_task passes no flags."""
+        service.get_task = AsyncMock(return_value=_wire("auth-required"))
+        await service.continue_task(MagicMock(), "agent-1", "t1", {"parts": [{"text": "s3cret"}]})
+        kwargs = service.invoke_agent.call_args.kwargs
+        assert "answer_to_auth_required" not in kwargs and "answer_texts_sent" not in kwargs
+        assert service.invoke_agent.call_args.args[2]["message"]["taskId"] == "t1"
+
+    @pytest.mark.asyncio
     async def test_gateway_replaces_caller_message_id(self, service):
         """A caller messageId never reaches the agent or the event log."""
         await service.continue_task(MagicMock(), "agent-1", "t1", {"messageId": "attacker-id", "parts": [{"text": "x"}]})
@@ -247,5 +256,5 @@ class TestTerminalStatesAcrossVersions:
         task = MagicMock(task_id="t1", context_id=None, latest_message=None, last_error=None, payload=None, completed_at=None, owner_email="caller@test.com")
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = task
-        await svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED", owner_email="caller@test.com")
+        await svc.upsert_task(db, "agent-1", "t1", "TASK_STATE_COMPLETED", owner_email="caller@test.com", credential_turn=False)
         assert task.completed_at is not None
