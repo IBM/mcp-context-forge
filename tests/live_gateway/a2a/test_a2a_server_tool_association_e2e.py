@@ -47,10 +47,10 @@ def other_admin(gateway):  # noqa: F811
     return OTHER_ADMIN
 
 
-def _agent(gateway, visibility="public", endpoint_url="http://127.0.0.1:9/rpc"):  # noqa: F811
+def _agent(gateway, visibility="public", endpoint_url="http://127.0.0.1:9/rpc", *, team_id=None):  # noqa: F811
     """Register an agent and return its read body."""
     body = {"name": f"e2e-tool-{uuid.uuid4().hex[:8]}", "endpoint_url": endpoint_url, "agent_type": "generic", "protocol_version": "1.0", "capabilities": {}}
-    created = _request(gateway, "POST", "/a2a", json={"agent": body, "visibility": visibility})
+    created = _request(gateway, "POST", "/a2a", json={"agent": body, "visibility": visibility, "team_id": team_id})
     assert created.status_code == 201, created.text
     return created.json()
 
@@ -75,6 +75,26 @@ def test_agent_read_reports_the_derived_tool(gateway):  # noqa: F811
 
     assert agent["toolId"]
     assert _request(gateway, "GET", f"/a2a/{agent['id']}").json()["toolId"] == agent["toolId"]
+
+
+def test_reassignment_requires_target_team_ownership(gateway, other_admin):  # noqa: F811
+    """Return the membership error even when the caller owns the agent with the conflicting name."""
+    team = _request(gateway, "POST", "/teams/", email=other_admin, json={"name": f"reassignment-{uuid.uuid4().hex[:8]}"})
+    assert team.status_code in (200, 201), team.text
+    team_id = team.json()["id"]
+    occupied = _agent(gateway, visibility="team", team_id=team_id)
+    source = _agent(gateway)
+    path = f"/a2a/{source['id']}"
+
+    denied = _request(gateway, "PUT", path, json={"team_id": team_id, "visibility": "team", "name": occupied["name"]})
+
+    assert denied.status_code == 400, denied.text
+    assert denied.json()["detail"] == "Failed to update A2A agent: User membership in team not sufficient for this update."
+    stored = _request(gateway, "GET", path)
+    assert stored.status_code == 200, stored.text
+    after = stored.json()
+    for field in ("teamId", "visibility", "name"):
+        assert after[field] == source[field]
 
 
 def test_server_created_with_an_agent_lists_the_agent_tool(gateway):  # noqa: F811
