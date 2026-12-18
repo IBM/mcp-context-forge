@@ -3605,9 +3605,10 @@ class A2AAgentService(BaseService):
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
 
         Returns:
-            Agent response. The caller receives the reply as the agent sent it. Only the saved copy and the telemetry change.
-            A call that refers to a task in the ``auth-required`` state, or to a task that was in it, saves only the new state.
-            Its traces, logs and metrics carry no message content and no agent error text.
+            Agent response, unchanged for the caller. Only the saved copy and telemetry differ.
+            If the stored task is ``auth-required`` or a message part has the sensitive-input mark,
+            the turn saves only the new state and context ID, and its traces, logs and metrics omit
+            message content and agent error text.
 
         Raises:
             A2AAgentNotFoundError: If the agent is not found or user lacks access.
@@ -5147,10 +5148,10 @@ class A2AAgentService(BaseService):
         continuation. The event keeps the message ID and the kind and size of each part, never the
         content, because a reply to an ``auth-required`` task can carry credentials.
 
-        The agent reply returns to the caller unchanged. The gateway saves a different copy. For a task that is in,
-        or was in, the ``auth-required`` state, it saves only the new state, with no message, history or artifacts.
-        For any other task, it removes exact copies of the text the user sent from the content of the reply before
-        it saves the reply. Identifiers such as ``contextId`` stay as the agent sent them.
+        The caller receives the agent reply unchanged. If the stored task is ``auth-required`` or a
+        part has the sensitive-input mark, the gateway saves only the new state and ``contextId``,
+        and the next turn saves in full. Other turns save the reply with secret field values in part
+        ``data`` and ``metadata`` replaced. Part text and identifiers stay as sent.
 
         Two concurrent follow-ups to one task can both pass the state check, and
         ``_record_task_event`` can then assign the same sequence number to both events.
