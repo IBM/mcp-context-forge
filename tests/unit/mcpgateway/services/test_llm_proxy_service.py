@@ -1501,3 +1501,82 @@ async def test_chat_completion_stream_sets_langfuse_output_when_enabled(service,
     assert attrs["llm.stream"] is True
     output_attr = next(call.args[1] for call in span.set_attribute.call_args_list if call.args[0] == "langfuse.observation.output")
     assert "choices" in output_attr
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stop, expected",
+    [
+        ("END", ["END"]),
+        (["END", "FIN"], ["END", "FIN"]),
+        (["終わり", "\nEND"], ["終わり", "\nEND"]),
+        (None, None),
+        ([], None),
+    ],
+)
+def test_anthropic_stop_sequences_in_outbound_request(service, stop, expected, stream):
+    """Preserve custom stop sequences for both Anthropic completion modes."""
+    request = ChatCompletionRequest(
+        model="claude",
+        messages=[ChatMessage(role="user", content="Count until END")],
+        stop=stop,
+        stream=stream,
+    )
+    provider = _make_provider(provider_type=LLMProviderType.ANTHROPIC, config={})
+    model = _make_model(model_id="claude")
+
+    _, _, body = service._build_anthropic_request(request, provider, model)
+
+    assert body.get("stop_sequences") == expected
+    assert "stop" not in body
+    assert request.stop == stop
+    if expected is None:
+        assert "stop_sequences" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_stop_sequences_reach_http_client(service, monkeypatch, stream, test_db):
+    """Send custom stop sequences through the public completion methods."""
+    # First-Party
+    from mcpgateway.db import LLMModel, LLMProvider
+
+    provider = LLMProvider(name=f"Anthropic stop {stream}", slug=f"anthropic-stop-{stream}", provider_type=LLMProviderType.ANTHROPIC, api_base="http://anthropic", config={})
+    test_db.add(provider)
+    test_db.flush()
+    model = LLMModel(provider_id=provider.id, model_id="claude", model_name="Claude")
+    test_db.add(model)
+    test_db.commit()
+    request = ChatCompletionRequest(
+        model=model.id,
+        messages=[ChatMessage(role="user", content="Count until END")],
+        stop=["END", "FIN"],
+        stream=stream,
+    )
+    _patch_isolated_client(monkeypatch, service)
+    if stream:
+        service._client = MagicMock()
+        service._client.stream = MagicMock(
+            return_value=DummyStreamResponse(
+                [
+                    'data: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "one"}}',
+                    'data: {"type": "message_stop"}',
+                ]
+            )
+        )
+        chunks = [chunk async for chunk in service.chat_completion_stream(test_db, request)]
+        assert chunks
+        call = service._client.stream.call_args
+    else:
+        response = MagicMock()
+        response.json.return_value = {
+            "content": [{"type": "text", "text": "one"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        service._client = AsyncMock()
+        service._client.post = AsyncMock(return_value=response)
+        result = await service.chat_completion(test_db, request)
+        assert result.choices[0].message.content == "one"
+        call = service._client.post.call_args
+    assert call.kwargs["json"]["stop_sequences"] == ["END", "FIN"]
+    assert "stop" not in call.kwargs["json"]
