@@ -8,8 +8,6 @@ Tests for mcpgateway.__main__ startup entry point.
 
 import importlib
 
-import pytest
-
 
 class TestMainEntrypoint:
     """Verify __main__.py behaviour under different secret conditions."""
@@ -52,3 +50,15 @@ class TestMainEntrypoint:
         assert len(uvicorn_calls) == 1
         args, kwargs = uvicorn_calls[0]
         assert args[0] == "mcpgateway.main:app"
+
+    def test_main_disables_uvicorn_proxy_headers(self, monkeypatch):
+        """Leave proxy header processing to the gateway middleware."""
+        uvicorn_calls: list[dict] = []
+        monkeypatch.setattr("uvicorn.run", lambda *a, **kw: uvicorn_calls.append(kw))
+
+        import mcpgateway.__main__ as entrypoint
+
+        importlib.reload(entrypoint)
+        entrypoint.main()
+
+        assert uvicorn_calls[0]["proxy_headers"] is False

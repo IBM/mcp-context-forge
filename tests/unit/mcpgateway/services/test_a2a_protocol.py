@@ -24,12 +24,14 @@ from mcpgateway.services.a2a_protocol import (
     build_a2a_jsonrpc_request,
     is_jsonrpc_a2a_agent,
     is_v1_a2a_protocol,
+    jsonrpc_error_message,
     normalize_a2a_method,
     normalize_a2a_params,
     normalize_a2a_version_header,
     prepare_a2a_invocation,
     prepare_pinned_a2a_invocation,
     resolve_a2a_headers,
+    task_state_severity,
 )
 
 # ── is_v1_a2a_protocol ──────────────────────────────────────────────────────
@@ -138,6 +140,33 @@ class TestIsJsonrpcA2AAgent:
 
     def test_none_values(self):
         assert is_jsonrpc_a2a_agent(None, None) is False
+
+    def test_http_json_binding_ignores_trailing_slash(self):
+        assert is_jsonrpc_a2a_agent("custom", "https://x.com/", "http_json") is False
+
+    def test_http_json_binding_overrides_generic_type(self):
+        assert is_jsonrpc_a2a_agent("generic", "https://x.com", "http_json") is False
+
+    def test_jsonrpc_binding_without_trailing_slash(self):
+        assert is_jsonrpc_a2a_agent("custom", "https://x.com", "jsonrpc") is True
+
+    def test_missing_binding_keeps_url_fallback(self):
+        assert is_jsonrpc_a2a_agent("custom", "https://x.com/", None) is True
+
+
+def test_prepare_invocation_http_json_agent_with_trailing_slash_sends_plain_body():
+    prepared = prepare_a2a_invocation(
+        agent_type="custom",
+        endpoint_url="https://agent.example/a2a/",
+        protocol_version="1.0",
+        parameters={"query": "hi"},
+        interaction_type="query",
+        protocol_binding="http_json",
+    )
+
+    assert "jsonrpc" not in prepared.request_data
+    assert prepared.request_data["interaction_type"] == "query"
+    assert prepared.request_data["parameters"] == {"query": "hi"}
 
 
 # ── normalize_a2a_method ─────────────────────────────────────────────────────
@@ -258,6 +287,22 @@ class TestNormalizeTaskState:
     def test_v1_to_legacy(self):
         assert _normalize_task_state("TASK_STATE_COMPLETED", "0.3") == "completed"
         assert _normalize_task_state("TASK_STATE_WORKING", "0.3") == "working"
+
+    def test_v1_to_legacy_uses_hyphenated_v03_values(self):
+        assert _normalize_task_state("TASK_STATE_INPUT_REQUIRED", "0.3") == "input-required"
+        assert _normalize_task_state("TASK_STATE_AUTH_REQUIRED", "0.3") == "auth-required"
+
+    @pytest.mark.parametrize(
+        "legacy_state",
+        ["submitted", "working", "input-required", "completed", "canceled", "failed", "rejected", "auth-required"],
+    )
+    def test_v03_state_round_trips(self, legacy_state):
+        v1_state = _normalize_task_state(legacy_state, "1.0")
+        assert _normalize_task_state(v1_state, "0.3") == legacy_state
+
+    def test_underscore_spellings_still_accepted_on_input(self):
+        assert _normalize_task_state("input_required", "1.0") == "TASK_STATE_INPUT_REQUIRED"
+        assert _normalize_task_state("auth_required", "1.0") == "TASK_STATE_AUTH_REQUIRED"
 
     def test_unknown_state_passes_through(self):
         assert _normalize_task_state("custom_state", "1.0") == "custom_state"
@@ -1105,3 +1150,56 @@ async def test_prepare_pinned_a2a_invocation_wraps_validation_detail(monkeypatch
         await prepare_pinned_a2a_invocation(prepared)
 
     assert str(exc_info.value) == "Outbound A2A URL blocked by URL policy"
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"jsonrpc": "2.0", "error": {"message": "boom"}}, "A2A agent returned a JSON-RPC error: boom"),
+        ({"jsonrpc": "2.0", "error": "flat error"}, "A2A agent returned a JSON-RPC error: flat error"),
+        ({"jsonrpc": "2.0", "error": {"code": -1}}, "A2A agent returned a JSON-RPC error: code -1"),
+        ({"jsonrpc": "2.0", "error": {"foo": 1}}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "2.0", "error": [1]}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "2.0", "error": 42}, "A2A agent returned a JSON-RPC error: unknown error"),
+        ({"jsonrpc": "1.0", "error": {"message": "x"}}, None),
+        ([{"jsonrpc": "2.0", "error": {"message": "x"}}], None),
+        ({"jsonrpc": "2.0", "error": {}}, None),
+        ({"jsonrpc": "2.0", "error": False}, None),
+        ({"jsonrpc": "2.0", "error": ""}, None),
+        ({"jsonrpc": "2.0", "error": 0}, None),
+        ({"jsonrpc": "2.0", "error": None}, None),
+        ({"jsonrpc": "2.0", "result": "ok"}, None),
+        ({"error": {"message": "boom"}}, None),
+        ({"error": False, "result": "ok"}, None),
+        ("not-an-object", None),
+    ],
+)
+def test_jsonrpc_error_message_shapes(response, expected):
+    """Only a valid JSON-RPC 2.0 error member produces a message."""
+    message = jsonrpc_error_message(response)
+    assert message == expected
+
+
+class TestTaskStateSeverity:
+    """The one map from A2A task state to app status severity."""
+
+    @pytest.mark.parametrize(
+        ("state", "severity"),
+        [
+            ("completed", "success"),
+            ("failed", "error"),
+            ("rejected", "error"),
+            ("input-required", "warning"),
+            ("auth-required", "warning"),
+            ("submitted", "info"),
+            ("working", "info"),
+            ("canceled", "info"),
+            ("TASK_STATE_INPUT_REQUIRED", "warning"),
+            ("cancelled", "info"),
+            ("unknown-state", "info"),
+            (None, "info"),
+        ],
+    )
+    def test_maps_state(self, state, severity):
+        """Each task state maps to its severity."""
+        assert task_state_severity(state) == severity

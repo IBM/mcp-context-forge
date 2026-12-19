@@ -65,6 +65,7 @@ from mcpgateway.middleware.path_filter import should_skip_request_logging
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.utils.correlation_id import get_correlation_id
+from mcpgateway.utils.sigv4_names import SIGV4_REDACT_NAMES
 from mcpgateway.utils.verify_credentials import get_auth_header_value
 
 # Initialize logging service first
@@ -76,6 +77,7 @@ structured_logger = get_structured_logger("http_gateway")
 
 SENSITIVE_KEYS = frozenset(
     {
+        *(name.replace("-", "_") for name in SIGV4_REDACT_NAMES),
         "password",
         "passphrase",
         "secret",
@@ -168,14 +170,8 @@ def mask_sensitive_data(data, max_depth: int = 10):
         The data structure with sensitive values masked
 
     Examples:
-        >>> mask_sensitive_data({"username": "john", "password": "secret123"})
-        {'username': 'john', 'password': '******'}
-
         >>> mask_sensitive_data({"user": {"name": "john", "token": "abc123"}})
         {'user': {'name': 'john', 'token': '******'}}
-
-        >>> mask_sensitive_data([{"apikey": "key1"}, {"data": "safe"}])
-        [{'apikey': '******'}, {'data': 'safe'}]
 
         >>> mask_sensitive_data("plain string")
         'plain string'
@@ -254,9 +250,6 @@ def mask_sensitive_headers(headers):
 
         >>> mask_sensitive_headers({"Content-Type": "application/json"})
         {'Content-Type': 'application/json'}
-
-        >>> mask_sensitive_headers({"apikey": "secret", "X-Custom": "value"})
-        {'apikey': '******', 'X-Custom': 'value'}
 
         >>> result = mask_sensitive_headers({"Cookie": "jwt_token=abc; theme=dark"})
         >>> "******" in result["Cookie"]

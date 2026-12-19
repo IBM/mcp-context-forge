@@ -13,12 +13,18 @@ And verifies deprecation of old non-compliant endpoints:
 - /servers/{server_id}/.well-known/oauth-protected-resource (server-scoped, returns 301)
 """
 
-import pytest
-from fastapi.testclient import TestClient
+# Standard
 from unittest.mock import MagicMock, patch
 
+# Third-Party
+from fastapi.testclient import TestClient
+import pytest
+
+# First-Party
+from mcpgateway import db
 from mcpgateway.db import get_db
 from mcpgateway.services.server_service import ServerError, ServerNotFoundError
+from mcpgateway.transports import streamablehttp_transport
 
 
 @pytest.fixture
@@ -29,6 +35,8 @@ def mock_server():
     server.enabled = True
     server.visibility = "public"
     server.oauth_enabled = True
+    server.oauth_config_approved = True
+    server.oauth_config_generation = "approved-generation"
     server.oauth_config = {"authorization_servers": ["https://auth.example.com"], "scopes_supported": ["read", "write"]}
     return server
 
@@ -287,11 +295,66 @@ class TestDeprecatedServerScopedEndpoint:
         app.dependency_overrides.pop(get_db, None)
 
 
+@pytest.mark.parametrize(
+    "peer,forwarded,origin",
+    [
+        ("192.0.2.10", False, "http://gateway.example:8080"),
+        ("192.0.2.10", True, "http://gateway.example:8080"),
+        ("127.0.0.1", True, "https://public.example:8443"),
+    ],
+)
+@pytest.mark.parametrize("app_root_path", ["/gateway", ""], ids=["configured-root", "empty-mounted-root"])
+def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded, origin, app_root_path):
+    """Apply the direct-peer policy to all three discovery outputs."""
+    monkeypatch.setattr(app, "root_path", "/gateway")
+    monkeypatch.setattr(streamablehttp_transport.settings, "app_root_path", "/gateway")
+    monkeypatch.setattr(streamablehttp_transport, "SessionLocal", db.SessionLocal)
+    with db.SessionLocal.begin() as session:
+        server = db.Server(
+            name=f"discovery-{peer}-{forwarded}-{bool(app_root_path)}",
+            visibility="public",
+            oauth_enabled=True,
+            oauth_config_approved=True,
+            oauth_config_generation="approved-generation",
+            oauth_config={"authorization_servers": ["https://auth.example"]},
+        )
+        session.add(server)
+        session.flush()
+        server_path = f"/servers/{server.id}"
+
+    resource_path = f"{server_path}/mcp"
+    metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
+    headers = {"X-Forwarded-Host": "public.example:8443", "X-Forwarded-Proto": "https"} if forwarded else {}
+
+    async def mounted_app(scope, receive, send):
+        """Supply the app root path from the enclosing ASGI mount."""
+        await app({**scope, "app_root_path": app_root_path}, receive, send)
+
+    client = TestClient(mounted_app, base_url="http://gateway.example:8080", root_path="/gateway", client=(peer, 1234))
+
+    metadata = client.get(f"/gateway{metadata_path}", headers=headers)
+    assert metadata.status_code == 200
+    assert metadata.json()["resource"] == f"{origin}{app_root_path}{resource_path}"
+
+    redirect = client.get(f"/gateway{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
+    assert redirect.status_code == 301
+    assert redirect.headers["location"] == f"{origin}{app_root_path}{metadata_path}"
+
+    challenge = client.post(
+        f"/gateway{resource_path}",
+        headers={**headers, "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert challenge.status_code == 401
+    assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}{app_root_path}{metadata_path}"'
+
+
 class TestServiceLayerRFC9728Compliance:
     """Tests for server_service.py RFC 9728 compliance."""
 
     def test_service_returns_authorization_servers_array(self, mock_server):
         """Test service layer returns authorization_servers as JSON array per RFC 9728."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_db = MagicMock()
@@ -310,6 +373,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_plural_config(self, mock_server):
         """Test service handles authorization_servers config with multiple servers."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_server.oauth_config = {"authorization_servers": ["https://auth.example.com", "https://backup.example.com"], "scopes_supported": ["read"]}
@@ -327,6 +391,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_singular_config_fallback(self, mock_server):
         """Test service reads singular authorization_server config as fallback."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         # Configure with singular form only (legacy)
@@ -345,6 +410,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_resource_url_includes_mcp_suffix(self, mock_server):
         """Test service preserves /mcp suffix in resource URL."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_db = MagicMock()
@@ -359,6 +425,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_disabled_server_raises_not_found(self, mock_server):
         """Test service raises ServerNotFoundError for disabled servers."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_server.enabled = False
@@ -373,6 +440,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_non_public_server_raises_not_found(self, mock_server):
         """Test service raises ServerNotFoundError for non-public servers."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_server.visibility = "private"
@@ -387,6 +455,7 @@ class TestServiceLayerRFC9728Compliance:
 
     def test_service_oauth_not_enabled_raises_error(self, mock_server):
         """Test service raises ServerError when OAuth not enabled."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         mock_server.oauth_enabled = False
@@ -450,6 +519,7 @@ class TestRFC9728SecurityValidation:
 
     def test_only_public_servers_exposed(self, mock_server):
         """Test only public servers expose OAuth metadata."""
+        # First-Party
         from mcpgateway.services.server_service import ServerService
 
         service = ServerService()

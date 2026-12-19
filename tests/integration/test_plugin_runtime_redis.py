@@ -350,54 +350,6 @@ class TestGetPluginManagerRedis:
 
 
 # ---------------------------------------------------------------------------
-# TTL cache expiry — real Redis (#1)
-# ---------------------------------------------------------------------------
-
-
-class TestTTLCacheExpiryRedis:
-    """Test TTL-based cache expiry with real Redis and real timer."""
-
-    @pytest.mark.asyncio
-    async def test_cache_expires_after_ttl(self, async_redis, sync_redis):
-        """Manager cache entry expires after TTL and triggers rebuild."""
-        from mcpgateway.plugins.gateway_plugin_manager import TenantPluginManagerFactory
-
-        # Create a factory with very short TTL (1 second)
-        factory = TenantPluginManagerFactory.__new__(TenantPluginManagerFactory)
-        factory._managers = {}
-        factory._inflight = {}
-        factory._lock = asyncio.Lock()
-        factory._cache_ttl = 1  # 1 second TTL
-        factory._base_config = MagicMock()
-        factory._base_config.plugins = []
-        factory._timeout = 30
-        factory._observability = None
-        factory._hook_policies = None
-
-        # Manually cache a manager with current timestamp
-        mock_manager = MagicMock()
-        mock_manager.shutdown = AsyncMock()
-        factory._managers["test::tool"] = (mock_manager, time.monotonic())
-
-        # Immediately — should return cached manager
-        async with factory._lock:
-            entry = factory._managers.get("test::tool")
-            assert entry is not None
-            mgr, created_at = entry
-            assert (time.monotonic() - created_at) < factory._cache_ttl
-
-        # Wait for TTL to expire
-        await asyncio.sleep(1.5)
-
-        # Now the entry should be considered expired
-        async with factory._lock:
-            entry = factory._managers.get("test::tool")
-            if entry is not None:
-                _, created_at = entry
-                assert (time.monotonic() - created_at) > factory._cache_ttl, "Cache should be expired"
-
-
-# ---------------------------------------------------------------------------
 # Pub/sub handler triggers manager eviction (#7, #8)
 # ---------------------------------------------------------------------------
 
@@ -413,8 +365,8 @@ class TestPubSubEvictionRedis:
         mock_factory = AsyncMock()
         mock_factory._lock = asyncio.Lock()
         mock_factory._managers = {
-            "team_a::tool_1": (MagicMock(), time.monotonic()),
-            "team_a::tool_2": (MagicMock(), time.monotonic()),
+            "team_a::tool_1": MagicMock(),
+            "team_a::tool_2": MagicMock(),
         }
         mock_factory.reload_tenant = AsyncMock()
 
@@ -442,9 +394,9 @@ class TestPubSubEvictionRedis:
         mock_factory = AsyncMock()
         mock_factory._lock = asyncio.Lock()
         mock_factory._managers = {
-            "team_a::tool_1": (MagicMock(), time.monotonic()),
-            "team_a::tool_2": (MagicMock(), time.monotonic()),
-            "team_b::tool_1": (MagicMock(), time.monotonic()),
+            "team_a::tool_1": MagicMock(),
+            "team_a::tool_2": MagicMock(),
+            "team_b::tool_1": MagicMock(),
         }
         mock_factory.reload_tenant = AsyncMock()
 
@@ -491,6 +443,60 @@ class TestPubSubEvictionRedis:
 
         pubsub.unsubscribe()
         pubsub.close()
+
+
+class TestWildcardAgentBindingTwoWorkersRedis:
+    """A wildcard agent binding change must reach every worker over real Redis pub/sub."""
+
+    @staticmethod
+    def _worker(context_ids):
+        from mcpgateway.plugins.gateway_plugin_manager import TenantPluginManagerFactory
+
+        factory = TenantPluginManagerFactory.__new__(TenantPluginManagerFactory)
+        factory._managers = {cid: MagicMock() for cid in context_ids}
+        factory._lock = asyncio.Lock()
+        factory.reload_tenant = AsyncMock()
+        return factory
+
+    @pytest.mark.asyncio
+    async def test_agent_wildcard_change_reloads_agent_contexts_on_both_workers(self, async_redis, sync_redis):
+        """Both workers rebuild the team's agent managers; tool managers and other teams stay untouched."""
+        import mcpgateway.plugins as framework
+        from mcpgateway.plugins._redis import set_shared_redis_provider
+
+        async def provider():
+            return async_redis
+
+        set_shared_redis_provider(provider)
+
+        context_ids = ["a2a-agent::team_a::agent_1", "a2a-agent::team_a::agent_2", "a2a-agent::team_b::agent_1", "team_a::tool_1"]
+        workers = [self._worker(context_ids), self._worker(context_ids)]
+        subscriptions = []
+        for _ in workers:
+            pubsub = sync_redis.pubsub()
+            pubsub.subscribe("plugin:invalidation")
+            pubsub.get_message(timeout=1)  # Consume subscribe confirmation
+            subscriptions.append(pubsub)
+
+        assert await framework.publish_team_binding_change("team_a", kind="agent") is True
+
+        original = framework._plugin_manager_factory
+        try:
+            for factory, pubsub in zip(workers, subscriptions):
+                message = pubsub.get_message(timeout=2)
+                assert message is not None
+                framework._plugin_manager_factory = factory
+                await framework._handle_invalidation_message(message)
+        finally:
+            framework._plugin_manager_factory = original
+            set_shared_redis_provider(None)
+            for pubsub in subscriptions:
+                pubsub.unsubscribe()
+                pubsub.close()
+
+        for factory in workers:
+            reloaded = {call.args[0] for call in factory.reload_tenant.call_args_list}
+            assert reloaded == {"a2a-agent::team_a::agent_1", "a2a-agent::team_a::agent_2"}
 
 
 # ---------------------------------------------------------------------------

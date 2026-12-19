@@ -21,23 +21,24 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 # First-Party
-from mcpgateway.auth_context import get_jwt_user_email_from_payload
 from mcpgateway.config import settings
-from mcpgateway.services.csrf_service import get_csrf_service
-from mcpgateway.utils.verify_credentials import get_auth_header_value, is_proxy_auth_trust_active, verify_jwt_token_cached
+from mcpgateway.services.csrf_service import ADMIN_CSRF_COOKIE_NAME, get_csrf_service
+from mcpgateway.utils.paths import resolve_root_path
+from mcpgateway.utils.verify_credentials import (
+    get_auth_bearer_token_from_request,
+    get_auth_header_value,
+    get_cached_verified_jwt_payload,
+    get_request_cookie_token,
+    is_proxy_auth_trust_active,
+    is_scoped_jwt_for_admin_csrf,
+    resolve_jwt_csrf_binding,
+    verify_jwt_token_cached,
+)
 
 logger = logging.getLogger(__name__)
 
 # Safe HTTP methods that don't require CSRF protection
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
-
-
-def _extract_bearer_token(auth_header: str) -> str | None:
-    """Return a bearer token from an auth header, accepting scheme case-insensitively."""
-    scheme, separator, token = auth_header.partition(" ")
-    if separator and scheme.lower() == "bearer" and token.strip():
-        return token.strip()
-    return None
 
 
 class CSRFMiddleware(BaseHTTPMiddleware):
@@ -112,7 +113,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
         # 4. Skip Bearer token requests (not vulnerable to CSRF)
         auth_header = get_auth_header_value(request.headers) or ""
-        if _extract_bearer_token(auth_header):
+        if get_auth_bearer_token_from_request(request):
             return await call_next(request)
 
         # 4b. Skip requests that carry no credentials at all. CSRF only defends against
@@ -123,9 +124,9 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         # Exception: trusted-proxy-header auth is still ambient (the identity comes from
         # the proxy's own session cookie, injected as a header) so it must not fall
         # through here.
-        has_auth_cookie = bool(request.cookies.get("jwt_token") or request.cookies.get("access_token"))
+        cookie_token = get_request_cookie_token(request)
         has_proxy_identity = is_proxy_auth_trust_active(settings) and bool(request.headers.get(settings.proxy_user_header))
-        if not auth_header and not has_auth_cookie and not has_proxy_identity:
+        if not auth_header and not cookie_token and not has_proxy_identity:
             return await call_next(request)
 
         # 5. Extract CSRF token from header. Do not consume form bodies here:
@@ -149,29 +150,24 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         # Bind CSRF tokens to the verified JWT session (jti) when available
         session_id = getattr(request.state, "jti", None)
 
-        # Fallback: derive whichever of user_id/session_id request.state didn't
-        # already populate (middleware ordering, disabled auth-context, or a
-        # local/session login for which request.state.jti is never set — see
-        # auth.py's _set_auth_method_from_payload). Only fill in the missing
-        # piece; never clobber a user_id already resolved from
-        # request.state.user.email above, or every session-cookie request
-        # would silently re-resolve identity to the JWT `sub` (EmailUser.id)
-        # instead of the email CSRFMiddleware is supposed to bind to.
-        if not user_id or not session_id:
-            raw_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
-            if not raw_token:
-                auth_header = get_auth_header_value(request.headers) or ""
-                raw_token = _extract_bearer_token(auth_header)
-
-            if raw_token:
-                try:
-                    payload = await verify_jwt_token_cached(raw_token, request)
-                    if not user_id:
-                        user_id = get_jwt_user_email_from_payload(payload)
-                    if not session_id:
-                        session_id = payload.get("jti")
-                except Exception as exc:
-                    logger.warning("CSRF fallback JWT verification failed for %s %s: %s", request.method, request.url.path, exc)
+        # AuthContextMiddleware records the token that populated its trusted
+        # identity. A browser JWT binds CSRF to its own jti, even when older
+        # request state still carries a different token ID.
+        auth_context_token = getattr(request.state, "bearer_token", None)
+        cached_payload = getattr(request.state, "_jwt_verified_payload", None)
+        has_jwt_context = isinstance(auth_context_token, str) or isinstance(cached_payload, tuple)
+        payload = None
+        if cookie_token and ((has_jwt_context and not has_proxy_identity) or not user_id or not session_id):
+            authenticated_email = user_id if auth_context_token == cookie_token and isinstance(user_id, str) else None
+            try:
+                payload = get_cached_verified_jwt_payload(request, cookie_token)
+                if payload is None:
+                    payload = await verify_jwt_token_cached(cookie_token, request)
+                binding = await resolve_jwt_csrf_binding(payload, authenticated_email)
+            except Exception as exc:
+                logger.warning("CSRF fallback JWT verification failed for %s %s: %s", request.method, request.url.path, exc)
+                binding = None
+            user_id, session_id = binding or (None, None)
 
         # If no user context or session binding, we can't validate the token
         if not user_id or not session_id:
@@ -180,6 +176,11 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
         # 7. Double-submit cookie validation: compare cookie token with header/form token
         cookie_name = getattr(settings, "csrf_cookie_name", "mcpgateway_csrf_token")
+        if cookie_name != ADMIN_CSRF_COOKIE_NAME and not has_proxy_identity and payload is not None and is_scoped_jwt_for_admin_csrf(payload):
+            root_path = resolve_root_path(request)
+            route_path = request_path[len(root_path) :] if root_path and request_path.startswith(f"{root_path}/") else request_path
+            if route_path.startswith(("/admin/", "/v1/admin/")):
+                cookie_name = ADMIN_CSRF_COOKIE_NAME
         cookie_token = request.cookies.get(cookie_name)
 
         if not cookie_token:

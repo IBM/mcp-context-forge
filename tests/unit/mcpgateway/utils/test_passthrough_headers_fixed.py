@@ -82,6 +82,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_conflict_basic_auth(self, mock_settings, caplog):
         """Test that Authorization header is blocked when gateway uses basic auth."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -111,6 +112,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_conflict_bearer_auth(self, mock_settings, caplog):
         """Test that Authorization header is blocked when gateway uses bearer auth."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -158,6 +160,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_case_insensitive_header_matching(self, mock_settings):
         """Test that header matching works with lowercase request headers."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -345,6 +348,7 @@ class TestPassthroughHeadersSpecialAuth:
 
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_no_auth_gateway_authorization_sanitize_error_is_logged(self, mock_settings, caplog):
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = False
 
@@ -365,15 +369,18 @@ class TestPassthroughHeadersSpecialAuth:
 class TestComputePassthroughHeadersCached:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_cached_feature_disabled_still_allows_x_upstream_authorization(self, mock_settings):
+        """X-Upstream-Authorization rename works when gateway has no managed credential."""
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = False
         mock_settings.enable_overwrite_base_headers = False
 
+        # auth_type=None means the gateway does not manage its own upstream credential,
+        # so the rename is allowed.
         result = compute_passthrough_headers_cached(
             request_headers={"X-Upstream-Authorization": "Bearer abc\r\n"},
             base_headers={},
             allowed_headers=[],
-            gateway_auth_type="basic",
+            gateway_auth_type=None,
         )
         assert result["Authorization"] == "Bearer abc"
 
@@ -461,6 +468,7 @@ class TestComputePassthroughHeadersCached:
 
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_cached_no_auth_gateway_passes_client_authorization(self, mock_settings):
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = False
         mock_settings.enable_overwrite_base_headers = False
@@ -475,6 +483,7 @@ class TestComputePassthroughHeadersCached:
 
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_cached_no_auth_gateway_authorization_sanitize_error_is_logged(self, mock_settings, caplog):
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = False
         mock_settings.enable_overwrite_base_headers = False
@@ -518,6 +527,7 @@ class TestComputePassthroughHeadersCached:
 
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_cached_overwrite_base_headers_and_gateway_auth_conflict(self, mock_settings, caplog):
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
         mock_settings.enable_overwrite_base_headers = True

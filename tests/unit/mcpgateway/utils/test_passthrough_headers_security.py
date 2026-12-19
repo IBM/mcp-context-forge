@@ -9,14 +9,98 @@ Security tests for HTTP header passthrough utilities.
 # Standard
 from unittest.mock import Mock, patch
 
+# Third-Party
+import pytest
+
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.config import settings
 from mcpgateway.utils.passthrough_headers import (
+    compute_passthrough_headers_cached,
     get_passthrough_headers,
     sanitize_header_value,
     validate_header_name,
 )
+
+
+@pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth", "X-Upstream-Authorization"])
+@pytest.mark.parametrize("auth_type", [None, "", "none"])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("gateway_allowlist", [False, True])
+def test_gateway_auth_header_never_forwarded(monkeypatch, auth_header, auth_type, enabled, gateway_allowlist):
+    """Both merge paths exclude inbound gateway authentication."""
+    monkeypatch.setattr(settings, "auth_header_name", auth_header)
+    monkeypatch.setattr(settings, "enable_header_passthrough", enabled)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    allowed = [auth_header, "X-Upstream-Authorization", "X-Safe"]
+    request = {auth_header.swapcase(): "gateway-value", "X-Safe": "safe"}
+    original = request.copy()
+    gateway = Mock(auth_type=auth_type, passthrough_headers=allowed if gateway_allowlist else None)
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        direct = get_passthrough_headers(request, {}, Mock(), gateway)
+    cached = compute_passthrough_headers_cached(request, {}, allowed, auth_type, allowed if gateway_allowlist else None)
+    for result in (direct, cached):
+        assert all(key.lower() not in {auth_header.lower(), "authorization", "x-upstream-authorization"} for key in result)
+        assert result.get("X-Safe") == ("safe" if enabled else None)
+    assert request == original
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("auth_header", ["Authorization", "X-Gateway-Auth"])
+def test_upstream_alias_and_stored_auth_precedence(monkeypatch, cached, auth_header):
+    """Stored authorization wins without duplicate header casing."""
+    monkeypatch.setattr(settings, "auth_header_name", auth_header)
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {auth_header: "gateway-value", "X-Upstream-Authorization": "explicit"}
+    if auth_header != "Authorization":
+        request["Authorization"] = "downstream"
+    allowed = list(request)
+    base = {"aUtHoRiZaTiOn": "stored"}
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        result = compute_passthrough_headers_cached(request, base, allowed, "none") if cached else get_passthrough_headers(request, base, Mock(), Mock(auth_type="none", passthrough_headers=None))
+    assert result == base
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        result = compute_passthrough_headers_cached(request, {}, allowed, "none") if cached else get_passthrough_headers(request, {}, Mock(), Mock(auth_type="none", passthrough_headers=None))
+    assert result == {"Authorization": "explicit"}
+
+
+@pytest.mark.parametrize("auth_type,expected", [("none", {"Authorization": "downstream"}), ("", {}), (None, {})])
+def test_distinct_legacy_authorization_without_allowlist(monkeypatch, auth_type, expected):
+    """Keep distinct downstream authorization for tools stored with legacy no-auth."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", False)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "downstream"}
+    gateway = Mock(auth_type=auth_type)
+
+    assert get_passthrough_headers(request, {}, Mock(), gateway) == expected
+    assert compute_passthrough_headers_cached(request, {}, [], auth_type) == expected
+
+
+def test_uncached_oauth_passthrough_reserves_authorization(monkeypatch):
+    """Preserve the OAuth resolver's authorization slot during header merge."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "caller-value", "X-Safe": "safe"}
+    allowed = list(request)
+    gateway = Mock(auth_type="oauth", passthrough_headers=allowed)
+
+    with patch.object(global_config_cache, "get_passthrough_headers", return_value=allowed):
+        pre_auth_headers = get_passthrough_headers(request, {}, Mock(), gateway)
+    assert pre_auth_headers == {"X-Safe": "safe"}
+
+
+@pytest.mark.parametrize(("auth_type", "is_token_exchange"), [("oauth", False), ("authheaders", False), ("none", True)])
+def test_cached_managed_auth_reserves_authorization_for_resolver(monkeypatch, auth_type, is_token_exchange):
+    """Exclude caller authorization while the upstream credential is resolved."""
+    monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Auth")
+    monkeypatch.setattr(settings, "enable_header_passthrough", True)
+    monkeypatch.setattr(settings, "enable_overwrite_base_headers", True)
+    request = {"X-Gateway-Auth": "gateway-value", "Authorization": "caller-value", "X-Safe": "safe"}
+
+    headers = compute_passthrough_headers_cached(request, {}, list(request), auth_type, is_token_exchange=is_token_exchange)
+    assert headers == {"X-Safe": "safe"}
 
 
 class TestHeaderSecurity:
@@ -230,6 +314,7 @@ class TestHeaderSecurity:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_header_security(self, mock_settings, caplog):
         """Test security around Authorization header handling."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -254,9 +339,7 @@ class TestHeaderSecurity:
 
         # Authorization should be blocked
         assert "Authorization" not in result
-
-        # Should log security warning with gateway name
-        assert any("Skipping Authorization header passthrough due to basic auth configuration on gateway secure-gateway" in record.message for record in caplog.records)
+        assert "Skipping Authorization header passthrough due to basic auth configuration" in caplog.text
 
     def test_case_sensitivity_security(self):
         """Test that case sensitivity doesn't create security bypasses."""
@@ -271,6 +354,7 @@ class TestHeaderSecurity:
         for config_case, request_case in test_cases:
             # Test that request headers are properly matched regardless of case
             mock_settings = Mock()
+            mock_settings.auth_header_name = "X-Gateway-Auth"
             mock_settings.max_header_value_length = 4096
             mock_settings.enable_header_passthrough = True
             mock_settings.default_passthrough_headers = [config_case]
@@ -340,7 +424,7 @@ class TestConfigSecurity:
         # Test with valid JSON
         test_headers = ["X-Test-1", "X-Test-2"]
         # Test JSON parsing through direct instantiation
-        with patch("os.environ.get", return_value=json.dumps(test_headers)):
+        with patch.dict("os.environ", {"DEFAULT_PASSTHROUGH_HEADERS": json.dumps(test_headers)}):
             settings = Settings()
             assert settings.default_passthrough_headers == test_headers
 
@@ -349,25 +433,8 @@ class TestConfigSecurity:
         # First-Party
         from mcpgateway.config import Settings
 
-        # Test CSV parsing by simulating the __init__ logic directly
-        # since pydantic tries JSON first and fails
-        Settings()
-
-        # Manually call the parsing logic that would be triggered by env var
-        with patch("os.environ.get", return_value="X-Test-1,X-Test-2,X-Test-3"):
-            # Simulate what happens in Settings.__init__
-            default_value = "X-Test-1,X-Test-2,X-Test-3"
-            try:
-                # Try JSON parsing first - this should fail
-                # Standard
-                import json
-
-                parsed = json.loads(default_value)
-            except json.JSONDecodeError:
-                # Fallback to comma-separated parsing - this should work
-                parsed = [h.strip() for h in default_value.split(",") if h.strip()]
-
-            assert parsed == ["X-Test-1", "X-Test-2", "X-Test-3"]
+        with patch.dict("os.environ", {"DEFAULT_PASSTHROUGH_HEADERS": "X-Test-1,X-Test-2,X-Test-3"}):
+            assert Settings().default_passthrough_headers == ["X-Test-1", "X-Test-2", "X-Test-3"]
 
     def test_environment_variable_security_validation(self):
         """Test that environment variable parsing validates header names."""
@@ -637,6 +704,7 @@ class TestInboundPassthroughDenylist:
     def test_authorization_not_in_denylist(self, mock_settings):
         """Test that Authorization is NOT in the denylist (has special handling)."""
         mock_settings.max_header_value_length = 4096
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.enable_header_passthrough = True
         mock_settings.default_passthrough_headers = ["Authorization"]
 
@@ -744,9 +812,7 @@ class TestInboundPassthroughDenylist:
             import logging
 
             with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
-                result = compute_passthrough_headers_cached(
-                    request_headers, base_headers, allowed_headers=[], gateway_passthrough_headers=gateway_passthrough_headers
-                )
+                result = compute_passthrough_headers_cached(request_headers, base_headers, allowed_headers=[], gateway_passthrough_headers=gateway_passthrough_headers)
 
             # Denylist headers should be blocked even with gateway override
             assert "Content-Type" not in result
@@ -905,3 +971,336 @@ class TestInboundPassthroughDenylist:
         hop_by_hop_headers = ["Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade"]
         for header in hop_by_hop_headers:
             assert any(f"Refusing inbound passthrough of protocol-level header '{header}'" in record.message for record in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# X-Upstream-Authorization must not override credentials on managed gateways.
+# ---------------------------------------------------------------------------
+class TestUpstreamAuthHeaderDenyForManagedGateways:
+    """Deny-path tests for X-Upstream-Authorization on credential-managing gateways.
+
+    When a gateway manages its own upstream credential (auth_type in
+    oauth/bearer/basic/authheaders) the rename to Authorization must be
+    blocked.  Only auth_type "none" or no gateway allows the rename.
+    """
+
+    def setup_method(self):
+        """Clear the global config cache before each test."""
+        global_config_cache.invalidate()
+
+    # ------------------------------------------------------------------
+    # get_passthrough_headers — non-cached path
+    # ------------------------------------------------------------------
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_oauth_gateway_blocks_upstream_auth_rename(self, mock_settings, caplog):
+        """Deny-path: oauth gateway must not let caller replace gateway token."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+        mock_db = Mock()
+        mock_gateway = Mock()
+        mock_gateway.auth_type = "oauth"
+        mock_gateway.name = "oauth-gw"
+
+        request_headers = {"x-upstream-authorization": "Bearer attacker-token"}
+        base_headers = {"Authorization": "Bearer gateway-token"}
+
+        # Standard
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+            result = get_passthrough_headers(request_headers, base_headers, mock_db, mock_gateway)
+
+        # Gateway-managed Authorization must NOT be replaced.
+        assert result.get("Authorization") == "Bearer gateway-token"
+        assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_bearer_gateway_blocks_upstream_auth_rename(self, mock_settings, caplog):
+        """Deny-path: bearer gateway must not let caller replace bearer token."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+        mock_db = Mock()
+        mock_gateway = Mock()
+        mock_gateway.auth_type = "bearer"
+        mock_gateway.name = "bearer-gw"
+
+        request_headers = {"x-upstream-authorization": "Bearer evil"}
+        base_headers = {"Authorization": "Bearer legitimate"}
+
+        # Standard
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+            result = get_passthrough_headers(request_headers, base_headers, mock_db, mock_gateway)
+
+        assert result.get("Authorization") == "Bearer legitimate"
+        assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_basic_gateway_blocks_upstream_auth_rename(self, mock_settings, caplog):
+        """Deny-path: basic auth gateway must not let caller replace Basic creds."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+        mock_db = Mock()
+        mock_gateway = Mock()
+        mock_gateway.auth_type = "basic"
+        mock_gateway.name = "basic-gw"
+
+        request_headers = {"x-upstream-authorization": "Basic evilcreds"}
+        base_headers = {"Authorization": "Basic dXNlcjpwYXNz"}
+
+        # Standard
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+            result = get_passthrough_headers(request_headers, base_headers, mock_db, mock_gateway)
+
+        assert result.get("Authorization") == "Basic dXNlcjpwYXNz"
+        assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_authheaders_gateway_blocks_upstream_auth_rename(self, mock_settings, caplog):
+        """Deny-path: authheaders gateway must not let caller override its headers."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+        mock_db = Mock()
+        mock_gateway = Mock()
+        mock_gateway.auth_type = "authheaders"
+        mock_gateway.name = "authheaders-gw"
+
+        request_headers = {"x-upstream-authorization": "Bearer spoofed"}
+        base_headers = {"Authorization": "Bearer gateway-injected"}
+
+        # Standard
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+            result = get_passthrough_headers(request_headers, base_headers, mock_db, mock_gateway)
+
+        assert result.get("Authorization") == "Bearer gateway-injected"
+        assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_none_gateway_allows_upstream_auth_rename(self, mock_settings):
+        """Allow-path: auth_type=none gateway may have X-Upstream-Authorization renamed."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+
+        mock_db = Mock()
+        mock_gateway = Mock()
+        mock_gateway.auth_type = "none"
+        mock_gateway.name = "no-auth-gw"
+
+        request_headers = {"x-upstream-authorization": "Bearer user-token"}
+        base_headers = {}
+
+        result = get_passthrough_headers(request_headers, base_headers, mock_db, mock_gateway)
+
+        assert result.get("Authorization") == "Bearer user-token"
+
+    @patch("mcpgateway.utils.passthrough_headers.settings")
+    def test_no_gateway_allows_upstream_auth_rename(self, mock_settings):
+        """Allow-path: no gateway object allows X-Upstream-Authorization rename."""
+        mock_settings.max_header_value_length = 4096
+        mock_settings.enable_header_passthrough = False
+
+        mock_db = Mock()
+
+        request_headers = {"x-upstream-authorization": "Bearer user-token"}
+        base_headers = {}
+
+        result = get_passthrough_headers(request_headers, base_headers, mock_db, gateway=None)
+
+        assert result.get("Authorization") == "Bearer user-token"
+
+    # ------------------------------------------------------------------
+    # compute_passthrough_headers_cached — cached path
+    # ------------------------------------------------------------------
+
+    def test_cached_oauth_gateway_blocks_upstream_auth_rename(self, caplog):
+        """Deny-path (cached): oauth gateway auth_type must block X-Upstream-Authorization."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer attacker"}
+            base_headers = {"Authorization": "Bearer gateway-oauth-token"}
+
+            # Standard
+            import logging
+
+            with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+                result = compute_passthrough_headers_cached(
+                    request_headers,
+                    base_headers,
+                    allowed_headers=[],
+                    gateway_auth_type="oauth",
+                    is_token_exchange=False,
+                )
+
+            assert result.get("Authorization") == "Bearer gateway-oauth-token"
+            assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    def test_cached_bearer_gateway_blocks_upstream_auth_rename(self, caplog):
+        """Deny-path (cached): bearer auth_type must block X-Upstream-Authorization."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer spoofed"}
+            base_headers = {"Authorization": "Bearer real"}
+
+            # Standard
+            import logging
+
+            with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+                result = compute_passthrough_headers_cached(
+                    request_headers,
+                    base_headers,
+                    allowed_headers=[],
+                    gateway_auth_type="bearer",
+                    is_token_exchange=False,
+                )
+
+            assert result.get("Authorization") == "Bearer real"
+            assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    def test_cached_basic_gateway_blocks_upstream_auth_rename(self, caplog):
+        """Deny-path (cached): basic auth_type must block X-Upstream-Authorization."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Basic evilcreds"}
+            base_headers = {"Authorization": "Basic legitimatecreds"}
+
+            # Standard
+            import logging
+
+            with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+                result = compute_passthrough_headers_cached(
+                    request_headers,
+                    base_headers,
+                    allowed_headers=[],
+                    gateway_auth_type="basic",
+                    is_token_exchange=False,
+                )
+
+            assert result.get("Authorization") == "Basic legitimatecreds"
+            assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    def test_cached_authheaders_gateway_blocks_upstream_auth_rename(self, caplog):
+        """Deny-path (cached): authheaders auth_type must block X-Upstream-Authorization."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer spoofed"}
+            base_headers = {"Authorization": "Bearer injected-by-gateway"}
+
+            # Standard
+            import logging
+
+            with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+                result = compute_passthrough_headers_cached(
+                    request_headers,
+                    base_headers,
+                    allowed_headers=[],
+                    gateway_auth_type="authheaders",
+                    is_token_exchange=False,
+                )
+
+            assert result.get("Authorization") == "Bearer injected-by-gateway"
+            assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    def test_cached_token_exchange_still_blocked(self, caplog):
+        """Deny-path (cached): is_token_exchange=True must also block the rename."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer attacker"}
+            base_headers = {"Authorization": "Bearer exchanged-token"}
+
+            # Standard
+            import logging
+
+            with caplog.at_level(logging.WARNING, logger="mcpgateway.utils.passthrough_headers"):
+                result = compute_passthrough_headers_cached(
+                    request_headers,
+                    base_headers,
+                    allowed_headers=[],
+                    gateway_auth_type="oauth",
+                    is_token_exchange=True,
+                )
+
+            assert result.get("Authorization") == "Bearer exchanged-token"
+            assert any("Blocked X-Upstream-Authorization" in r.message for r in caplog.records)
+
+    def test_cached_none_gateway_allows_upstream_auth_rename(self):
+        """Allow-path (cached): auth_type=none allows X-Upstream-Authorization rename."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer user-token"}
+            base_headers = {}
+
+            result = compute_passthrough_headers_cached(
+                request_headers,
+                base_headers,
+                allowed_headers=[],
+                gateway_auth_type="none",
+                is_token_exchange=False,
+            )
+
+        # auth_type=none: rename is allowed (no gateway-managed credential)
+        assert result.get("Authorization") == "Bearer user-token"
+
+    def test_cached_no_gateway_auth_type_allows_upstream_auth_rename(self):
+        """Allow-path (cached): None auth_type allows X-Upstream-Authorization rename."""
+        # First-Party
+        from mcpgateway.utils.passthrough_headers import compute_passthrough_headers_cached
+
+        with patch("mcpgateway.utils.passthrough_headers.settings") as mock_settings:
+            mock_settings.max_header_value_length = 4096
+            mock_settings.enable_header_passthrough = False
+            mock_settings.enable_overwrite_base_headers = False
+
+            request_headers = {"x-upstream-authorization": "Bearer user-token"}
+            base_headers = {}
+
+            result = compute_passthrough_headers_cached(
+                request_headers,
+                base_headers,
+                allowed_headers=[],
+                gateway_auth_type=None,
+                is_token_exchange=False,
+            )
+
+        assert result.get("Authorization") == "Bearer user-token"

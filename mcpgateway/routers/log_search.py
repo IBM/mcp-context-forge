@@ -636,7 +636,7 @@ class PerformanceMetricResponse(BaseModel):
 
 # API Endpoints
 @router.post("/search", response_model=LogSearchResponse)
-@require_permission("logs:read")
+@require_permission("logs:read", global_only=True)
 async def search_logs(request: LogSearchRequest, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)) -> LogSearchResponse:
     """Search structured logs with filters and pagination.
 
@@ -745,7 +745,7 @@ async def search_logs(request: LogSearchRequest, user=Depends(get_current_user_w
 
 
 @router.get("/trace/{correlation_id}", response_model=CorrelationTraceResponse)
-@require_permission("logs:read")
+@require_permission("logs:read", global_only=True)
 async def trace_correlation_id(correlation_id: str, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)) -> CorrelationTraceResponse:
     """Get all logs and events for a correlation ID.
 
@@ -858,7 +858,7 @@ async def trace_correlation_id(correlation_id: str, user=Depends(get_current_use
 
 
 @router.get("/security-events", response_model=List[SecurityEventResponse])
-@require_permission("security:read")
+@require_permission("security:read", global_only=True)
 async def get_security_events(
     severity: Optional[List[str]] = Query(None),
     event_type: Optional[List[str]] = Query(None),
@@ -934,7 +934,7 @@ async def get_security_events(
 
 
 @router.get("/audit-trails", response_model=List[AuditTrailResponse])
-@require_permission("audit:read")
+@require_permission("audit:read", global_only=True)
 async def get_audit_trails(
     action: Optional[List[str]] = Query(None),
     resource_type: Optional[List[str]] = Query(None),

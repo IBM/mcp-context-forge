@@ -75,6 +75,12 @@ def _get_registry_collector(metric_name: str):
 
 # Global Metrics
 # Exposed for import by services/plugins to increment counters
+prompt_render_worker_restarts_counter = Counter(
+    "prompt_render_worker_restarts_total",
+    "Successful prompt worker replacements after a timeout or worker failure",
+    ["reason"],
+)
+
 tool_timeout_counter = Counter(
     "tool_timeout_total",
     "Total number of tool invocation timeouts",
@@ -368,7 +374,7 @@ def setup_metrics(app):
         # (tests instantiate multiple FastAPI apps). Prometheus client registries
         # do not allow registering the same metric name twice, so we must re-use
         # an existing collector when present.
-        custom_labels = dict(kv.split("=") for kv in os.getenv("METRICS_CUSTOM_LABELS", "").split(",") if "=" in kv)
+        custom_labels = dict(kv.split("=") for kv in settings.METRICS_CUSTOM_LABELS.split(",") if "=" in kv)
 
         # Always include database engine in metrics
         custom_labels["engine"] = db_engine

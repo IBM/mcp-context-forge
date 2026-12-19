@@ -13,9 +13,13 @@ from unittest.mock import AsyncMock, call, MagicMock, Mock, patch
 
 # Third-Party
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway.config import settings
+from mcpgateway.db import A2AAgent as DbA2AAgent
+from mcpgateway.db import Base
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
@@ -46,6 +50,9 @@ def mock_tool():
     tool.name = "test_tool"
     tool.created_by = "test_user"
     tool.modified_by = "test_user"
+    tool.visibility = "public"
+    tool.team_id = None
+    tool.owner_email = None
     tool._sa_instance_state = MagicMock()  # Mock the SQLAlchemy instance state
     return tool
 
@@ -57,6 +64,9 @@ def mock_resource():
     res.name = "test_resource"
     res.created_by = "test_user"
     res.modified_by = "test_user"
+    res.visibility = "public"
+    res.team_id = None
+    res.owner_email = None
     res._sa_instance_state = MagicMock()  # Mock the SQLAlchemy instance state
     return res
 
@@ -68,6 +78,9 @@ def mock_prompt():
     pr.name = "test_prompt"
     pr.created_by = "test_user"
     pr.modified_by = "test_user"
+    pr.visibility = "public"
+    pr.team_id = None
+    pr.owner_email = None
     pr._sa_instance_state = MagicMock()  # Mock the SQLAlchemy instance state
     return pr
 
@@ -106,6 +119,7 @@ def mock_server(mock_tool, mock_resource, mock_prompt):
     # OAuth 2.0 configuration for RFC 9728 Protected Resource Metadata
     server.oauth_enabled = False
     server.oauth_config = None
+    server.instructions = None
 
     # Associated objects -------------------------------------------------- #
     server.tools = [mock_tool]
@@ -160,6 +174,9 @@ class TestValidateServerTeamAssignment:
     def test_accepts_owner_membership(self):
         db = self._build_db(team_exists=True, membership_exists=True)
         _validate_server_team_assignment(db, "owner@example.com", "team-1")
+
+
+OTHER_TEAM_ID = "00000000-0000-4000-8000-000000000001"
 
 
 class TestServerService:
@@ -312,15 +329,40 @@ class TestServerService:
 
     # ------------------------- register_server -------------------------- #
     @pytest.mark.asyncio
+    async def test_register_server_invalidates_servers(self, server_service, test_db):
+        """A committed registration invalidates the servers cache once."""
+        test_db.execute = Mock(return_value=Mock(scalar_one_or_none=Mock(return_value=None)))
+        server_service._notify_server_added = AsyncMock()
+        server_service.convert_server_to_read = Mock()
+        test_db.add = Mock(side_effect=lambda server: server.__dict__.update(tools=[], resources=[], prompts=[], a2a_agents=[], metrics=[]))
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        cache = MagicMock()
+        cache.invalidate_servers = AsyncMock()
+
+        with patch("mcpgateway.services.server_service._get_registry_cache", return_value=cache):
+            await server_service.register_server(test_db, ServerCreate(id="550e8400e29b41d4a716446655440009", name="cache_server", description="d"))  # pragma: allowlist secret
+
+        test_db.commit.assert_called_once()
+        cache.invalidate_servers.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_register_server(self, server_service, test_db, mock_tool, mock_resource, mock_prompt):
         """
         Successful registration returns a populated ServerRead.
         We mock the DB operations to avoid SQLAlchemy state issues.
         """
-        # Pretend there is no existing server with the same name
-        mock_scalar = Mock()
-        mock_scalar.scalar_one_or_none.return_value = None
-        test_db.execute = Mock(return_value=mock_scalar)
+        # Pretend there is no existing server with the same name, and return
+        # associated items for the visibility checks.
+        def _execute(stmt):
+            result = MagicMock()
+            result.scalar_one_or_none.return_value = None
+            model = stmt.column_descriptions[0]["type"]
+            items = {DbTool: [mock_tool], DbResource: [mock_resource], DbPrompt: [mock_prompt]}.get(model, [])
+            result.scalars.return_value.all.return_value = items
+            return result
+
+        test_db.execute = Mock(side_effect=_execute)
 
         # Mock the created server instance
         mock_db_server = MagicMock(spec=DbServer)
@@ -429,7 +471,7 @@ class TestServerService:
         )
 
         # Run
-        result = await server_service.register_server(test_db, server_create)
+        result = await server_service.register_server(test_db, server_create, owner_email="caller@example.com", token_teams=[])
 
         # Assertions
         test_db.add.assert_called_once()
@@ -441,6 +483,42 @@ class TestServerService:
         assert "550e8400e29b41d4a716446655440101" in result.associated_tools  # pragma: allowlist secret
         assert "550e8400e29b41d4a716446655440201" in result.associated_resources  # pragma: allowlist secret
         assert "550e8400e29b41d4a716446655440301" in result.associated_prompts  # pragma: allowlist secret
+
+    @pytest.mark.asyncio
+    async def test_register_server_ignores_nested_team_and_owner(self, server_service, test_db):
+        """Stored team and owner come from the parameters, never from the payload."""
+        mock_scalar = Mock()
+        mock_scalar.scalar_one_or_none.return_value = None
+        test_db.execute = Mock(return_value=mock_scalar)
+        test_db.add, test_db.commit, test_db.refresh = Mock(), Mock(), Mock()
+        test_db.get = Mock(return_value=None)
+        server_service._notify_server_added = AsyncMock()
+        server_service.convert_server_to_read = Mock(return_value=Mock())
+
+        server_create = ServerCreate(name="scoped_server", team_id=OTHER_TEAM_ID, owner_email="other@example.com")
+
+        await server_service.register_server(test_db, server_create, created_by="alice@example.com", team_id="team-a", owner_email="alice@example.com")
+
+        added = test_db.add.call_args[0][0]
+        assert added.team_id == "team-a"
+        assert added.owner_email == "alice@example.com"
+
+    @pytest.mark.asyncio
+    async def test_register_server_conflict_check_uses_effective_scope(self, server_service, test_db):
+        """The duplicate-name lookup binds the effective team and owner, not the payload values."""
+        test_db.add, test_db.commit, test_db.refresh = Mock(), Mock(), Mock()
+        test_db.get = Mock(return_value=None)
+        server_service._notify_server_added = AsyncMock()
+        server_service.convert_server_to_read = Mock(return_value=Mock())
+
+        server_create = ServerCreate(name="scoped_server", team_id=OTHER_TEAM_ID, owner_email="other@example.com")
+
+        with patch("mcpgateway.services.server_service.get_for_update", return_value=None) as spy:
+            await server_service.register_server(test_db, server_create, created_by="alice@example.com", team_id="team-a", owner_email="alice@example.com")
+
+        bound = set(spy.call_args.kwargs["where"].compile().params.values())
+        assert {"team-a", "alice@example.com"} <= bound
+        assert not {OTHER_TEAM_ID, "other@example.com"} & bound
 
     @pytest.mark.asyncio
     async def test_register_server_name_conflict(self, server_service, mock_server, test_db):
@@ -468,10 +546,11 @@ class TestServerService:
         Non-existent associated tool raises ServerError.
         We let the real exception flow through without patching DbServer.
         """
-        # No existing server with the same name
-        mock_scalar = Mock()
-        mock_scalar.scalar_one_or_none.return_value = None
-        test_db.execute = Mock(return_value=mock_scalar)
+        # No existing server with the same name, and no matching tool.
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = None
+        mock_result.scalars.return_value.all.return_value = []
+        test_db.execute = Mock(return_value=mock_result)
 
         # Mock db.add to not actually add anything
         test_db.add = Mock()
@@ -487,9 +566,10 @@ class TestServerService:
         )
 
         with pytest.raises(ServerError) as exc:
-            await server_service.register_server(test_db, server_create)
+            await server_service.register_server(test_db, server_create, owner_email="caller@example.com", token_teams=[])
 
-        assert "Tool with id 550e8400e29b41d4a716446655440999 does not exist" in str(exc.value)  # pragma: allowlist secret
+        assert "550e8400e29b41d4a716446655440999" in str(exc.value)  # pragma: allowlist secret
+        assert "do not exist" in str(exc.value)
         test_db.rollback.assert_called_once()
 
     # --------------------------- list & get ----------------------------- #
@@ -532,7 +612,7 @@ class TestServerService:
         servers, cursor = result
         assert servers == [server_read]
         assert cursor is None
-        server_service.convert_server_to_read.assert_called_once_with(mock_server, include_metrics=False)
+        server_service.convert_server_to_read.assert_called_once_with(mock_server, include_metrics=False, db=test_db, user_email=None, token_teams=None)
 
     @pytest.mark.asyncio
     async def test_list_servers_for_user_includes_team_name(self, server_service, test_db):
@@ -565,7 +645,7 @@ class TestServerService:
         # Use a mock that captures the server's team value
         captured_servers = []
 
-        def capture_server(server, include_metrics=False):
+        def capture_server(server, **kwargs):
             captured_servers.append({"team": server.team, "team_id": server.team_id})
             return "converted_server"
 
@@ -687,18 +767,27 @@ class TestServerService:
     async def test_update_server(self, server_service, mock_server, test_db, mock_tool, mock_resource, mock_prompt):
         # Mock new associated items
         new_tool = MagicMock(spec=DbTool)
-        new_tool.id = 102
+        new_tool.id = "550e8400e29b41d4a716446655440102"  # pragma: allowlist secret
         new_tool.name = "new_tool"
+        new_tool.visibility = "public"
+        new_tool.team_id = None
+        new_tool.owner_email = None
         new_tool._sa_instance_state = MagicMock()
 
         new_resource = MagicMock(spec=DbResource)
-        new_resource.id = 202
+        new_resource.id = "550e8400e29b41d4a716446655440202"  # pragma: allowlist secret
         new_resource.name = "new_resource"
+        new_resource.visibility = "public"
+        new_resource.team_id = None
+        new_resource.owner_email = None
         new_resource._sa_instance_state = MagicMock()
 
         new_prompt = MagicMock(spec=DbPrompt)
         new_prompt.id = "550e8400e29b41d4a716446655440302"  # pragma: allowlist secret
         new_prompt.name = "new_prompt"
+        new_prompt.visibility = "public"
+        new_prompt.team_id = None
+        new_prompt.owner_email = None
         new_prompt._sa_instance_state = MagicMock()
 
         # db.get is still used to retrieve the Server itself (now with eager loading options)
@@ -719,15 +808,19 @@ class TestServerService:
         mock_result_prompts = Mock()
         mock_result_prompts.scalars.return_value.all.return_value = [new_prompt]
 
-        test_db.execute = Mock(
-            side_effect=[
-                mock_result_get_server,
-                mock_result_name_conflict,
-                mock_result_tools,
-                mock_result_resources,
-                mock_result_prompts,
-            ]
-        )
+        def _execute(stmt):
+            model = stmt.column_descriptions[0]["type"]
+            if model is DbTool:
+                return mock_result_tools
+            if model is DbResource:
+                return mock_result_resources
+            if model is DbPrompt:
+                return mock_result_prompts
+            if model is DbServer:
+                return mock_result_get_server
+            return mock_result_name_conflict
+
+        test_db.execute = Mock(side_effect=_execute)
 
         test_db.commit = Mock()
         test_db.refresh = Mock()
@@ -794,6 +887,7 @@ class TestServerService:
         with (
             patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=True)),
             patch("mcpgateway.services.server_service._get_tool_lookup_cache", return_value=tool_lookup_cache),
+            patch("mcpgateway.services.server_service.get_for_update", side_effect=lambda *args, **kwargs: None if kwargs.get("where") is not None else mock_server),
         ):
             result = await server_service.update_server(test_db, 1, server_update, test_user_email)
 
@@ -855,6 +949,24 @@ class TestServerService:
             await server_service.update_server(db, "550e8400e29b41d4a716446655440001", update, "user@example.com")  # pragma: allowlist secret
 
         assert mock_server.owner_email == original_owner
+
+    @pytest.mark.asyncio
+    async def test_update_server_audit_records_interface_count_without_urls(self, server_service, mock_server):
+        """The update audit entry names the interface change by count and never logs the binding URLs."""
+        db = MagicMock()
+        db.execute = Mock(side_effect=[Mock(scalar_one_or_none=Mock(return_value=mock_server))])
+        mock_server.interfaces = []
+        server_service._notify_server_updated = AsyncMock()
+        server_service._audit_trail = MagicMock()
+        server_service.convert_server_to_read = Mock(return_value=MagicMock(name="server_read"))
+
+        update = ServerUpdate(interfaces=[{"protocol": "a2a", "binding": "https://8.8.8.8/a2a"}])
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=True)):
+            await server_service.update_server(db, "550e8400e29b41d4a716446655440001", update, "user@example.com")  # pragma: allowlist secret
+
+        details = server_service._audit_trail.log_action.call_args.kwargs["details"]
+        assert details["changes"] == "interfaces: 1"
+        assert "8.8.8.8" not in str(details)
 
     @pytest.mark.asyncio
     async def test_update_server_name_conflict(self, server_service, mock_server, test_db):
@@ -1750,10 +1862,70 @@ class TestServerService:
         test_db.commit.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored, update_kwargs, expected",
+        [
+            (None, {"instructions": "Use the clock tools."}, "Use the clock tools."),
+            ("Old text", {"instructions": ""}, ""),
+            ("Old text", {"instructions": None}, None),
+            ("Old text", {"description": "new description"}, "Old text"),
+        ],
+        ids=["set", "empty-string-kept", "null-clears", "omitted-unchanged"],
+    )
+    async def test_update_server_instructions_follow_the_supplied_field(self, server_service, mock_server, test_db, stored, update_kwargs, expected):
+        """Only a supplied ``instructions`` field changes the stored value; "" and NULL stay distinct."""
+        mock_server.instructions = stored
+        test_db.get = Mock(return_value=mock_server)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        test_db.execute = Mock(return_value=Mock(scalar_one_or_none=Mock(return_value=mock_server)))
+        server_service._notify_server_updated = AsyncMock()
+        server_service.convert_server_to_read = Mock(return_value=Mock())
+
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=True)):
+            await server_service.update_server(test_db, "550e8400e29b41d4a716446655440001", ServerUpdate(**update_kwargs), "user@example.com")  # pragma: allowlist secret
+
+        assert mock_server.instructions == expected
+
+    @pytest.mark.asyncio
+    async def test_update_server_instructions_denied_for_non_owner(self, server_service, mock_server, test_db):
+        """A non-owner cannot change ``instructions``; the stored value stays as it was."""
+        mock_server.instructions = "Owner text"
+        test_db.get = Mock(return_value=mock_server)
+        test_db.rollback = Mock()
+        test_db.execute = Mock(return_value=Mock(scalar_one_or_none=Mock(return_value=mock_server)))
+
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=False)):
+            with pytest.raises(ServerError):
+                await server_service.update_server(test_db, "550e8400e29b41d4a716446655440001", ServerUpdate(instructions="Injected text"), "other@example.com")  # pragma: allowlist secret
+
+        assert mock_server.instructions == "Owner text"
+
+    @pytest.mark.asyncio
+    async def test_register_server_stores_instructions(self, server_service, test_db):
+        """The operator text from the create request reaches the stored row."""
+        mock_scalar = Mock()
+        mock_scalar.scalar_one_or_none.return_value = None
+        test_db.execute = Mock(return_value=mock_scalar)
+        captured = []
+        test_db.add = Mock(side_effect=captured.append)
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        test_db.get = Mock(return_value=None)
+        server_service._notify_server_added = AsyncMock()
+        server_service.convert_server_to_read = Mock(return_value=Mock())
+
+        await server_service.register_server(test_db, ServerCreate(name="With Instructions", instructions="Use the clock tools."))
+
+        assert captured[0].instructions == "Use the clock tools."
+
+    @pytest.mark.asyncio
     async def test_update_server_disable_oauth(self, server_service, mock_server, test_db):
         """Test disabling OAuth on a server."""
         # Setup existing server with OAuth enabled
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {"authorization_server": "https://auth.example.com"}
 
         test_db.get = Mock(return_value=mock_server)
@@ -1813,6 +1985,8 @@ class TestServerService:
         encryption = get_encryption_service(settings.auth_encryption_secret)
         existing_secret = await encryption.encrypt_secret_async("already-stored")
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {"authorization_server": "https://auth.example.com", "client_secret": existing_secret}
 
         test_db.get = Mock(return_value=mock_server)
@@ -1862,6 +2036,8 @@ class TestServerService:
     async def test_update_server_oauth_config_legacy_object_without_model_fields_set(self, server_service, mock_server, test_db):
         """Legacy update objects without model_fields_set still update oauth_config."""
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = None
 
         test_db.get = Mock(return_value=mock_server)
@@ -1908,6 +2084,7 @@ class TestServerService:
             associated_tools = None
             associated_resources = None
             associated_prompts = None
+            interfaces = None
             tags = None
             oauth_enabled = None
             oauth_config = {"authorization_server": "https://auth.example.com", "client_secret": "legacy-secret"}  # pragma: allowlist secret
@@ -1926,6 +2103,8 @@ class TestServerService:
         """Test that OAuth config is included in server read response."""
         # Setup server with OAuth config
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_server": "https://idp.example.com",
             "client_secret": "do-not-leak",  # pragma: allowlist secret
@@ -2166,6 +2345,8 @@ class TestServerService:
         """Raises ServerError when no OAuth config."""
         mock_server.visibility = "public"
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = None
         db = MagicMock()
         db.get.return_value = mock_server
@@ -2176,6 +2357,8 @@ class TestServerService:
         """Raises ServerError when no authorization_servers in config."""
         mock_server.visibility = "public"
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {"scopes_supported": ["read"]}
         db = MagicMock()
         db.get.return_value = mock_server
@@ -2186,6 +2369,8 @@ class TestServerService:
         """Returns RFC 9728 metadata with singular authorization_server config (wrapped in array)."""
         mock_server.visibility = "public"
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_server": "https://idp.example.com",
             "scopes_supported": ["openid", "profile"],
@@ -2204,6 +2389,8 @@ class TestServerService:
         """Returns RFC 9728 metadata preserving all authorization_servers from plural config."""
         mock_server.visibility = "public"
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_servers": ["https://idp1.com", "https://idp2.com"],
         }
@@ -2301,6 +2488,8 @@ class TestServerService:
         """
         # Setup server with OAuth already enabled
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_servers": ["https://original-idp.example.com"],
             "scopes_supported": ["openid"],
@@ -2532,6 +2721,8 @@ class TestRegisterServerBulkAssociations:
         tool_id2 = "550e8400e29b41d4a716446655440002"  # pragma: allowlist secret
         tool1.id = tool_id1
         tool2.id = tool_id2
+        tool1.visibility = "public"
+        tool2.visibility = "public"
         self._add_sa_state(tool1, tool2)
 
         sc = ServerCreate(name="bulk-srv", description="desc", associated_tools=[tool_id1, tool_id2])
@@ -2547,7 +2738,7 @@ class TestRegisterServerBulkAssociations:
         server_service.convert_server_to_read = Mock(return_value=MagicMock())
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
-            await server_service.register_server(test_db, sc)
+            await server_service.register_server(test_db, sc, owner_email="caller@example.com", token_teams=[])
 
         test_db.add.assert_called_once()
 
@@ -2570,7 +2761,7 @@ class TestRegisterServerBulkAssociations:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="do not exist"):
-                await server_service.register_server(test_db, sc)
+                await server_service.register_server(test_db, sc, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_bulk_resources_association(self, server_service, test_db):
@@ -2580,6 +2771,8 @@ class TestRegisterServerBulkAssociations:
         res_id2 = "550e8400e29b41d4a716446655440002"  # pragma: allowlist secret
         r1.id = res_id1
         r2.id = res_id2
+        r1.visibility = "public"
+        r2.visibility = "public"
         self._add_sa_state(r1, r2)
 
         sc = ServerCreate(name="srv-res", description="desc", associated_resources=[res_id1, res_id2])
@@ -2595,7 +2788,7 @@ class TestRegisterServerBulkAssociations:
         server_service.convert_server_to_read = Mock(return_value=MagicMock())
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
-            await server_service.register_server(test_db, sc)
+            await server_service.register_server(test_db, sc, owner_email="caller@example.com", token_teams=[])
 
         test_db.add.assert_called_once()
 
@@ -2614,7 +2807,7 @@ class TestRegisterServerBulkAssociations:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="do not exist"):
-                await server_service.register_server(test_db, sc)
+                await server_service.register_server(test_db, sc, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_bulk_a2a_agents_association(self, server_service, test_db):
@@ -2741,7 +2934,7 @@ class TestListServersTokenAccess:
 
         assert result == ["converted_server_with_metrics"]
         # Verify convert_server_to_read was called with include_metrics=True
-        mock_convert.assert_called_once_with(mock_server, include_metrics=True)
+        mock_convert.assert_called_once_with(mock_server, include_metrics=True, db=test_db, user_email=None, token_teams=None)
 
     @pytest.mark.asyncio
     async def test_team_scoped_token(self, server_service, test_db):
@@ -3008,7 +3201,7 @@ class TestServerServiceCoverageMissingBranches:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="Failed to register server"):
-                await server_service.register_server(db, server_in)
+                await server_service.register_server(db, server_in, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_register_server_missing_resource_single_raises(self, server_service):
@@ -3031,7 +3224,7 @@ class TestServerServiceCoverageMissingBranches:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="Failed to register server"):
-                await server_service.register_server(db, server_in)
+                await server_service.register_server(db, server_in, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_register_server_missing_prompts_bulk_raises(self, server_service):
@@ -3054,7 +3247,7 @@ class TestServerServiceCoverageMissingBranches:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="Failed to register server"):
-                await server_service.register_server(db, server_in)
+                await server_service.register_server(db, server_in, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_register_server_missing_prompt_single_raises(self, server_service):
@@ -3077,7 +3270,7 @@ class TestServerServiceCoverageMissingBranches:
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
             with pytest.raises(ServerError, match="Failed to register server"):
-                await server_service.register_server(db, server_in)
+                await server_service.register_server(db, server_in, owner_email="caller@example.com", token_teams=[])
 
     @pytest.mark.asyncio
     async def test_register_server_missing_a2a_agents_bulk_raises(self, server_service):
@@ -3119,9 +3312,11 @@ class TestServerServiceCoverageMissingBranches:
         agent = MagicMock()
         agent.id = "a1"
         agent.name = "agent1"
+        agent.visibility = "public"
 
         db.rollback = Mock()
         db.get = Mock(return_value=agent)
+        db.execute.return_value.scalars.return_value.all.return_value = [agent]
         db.add = Mock()
         db.commit = Mock()
         db.refresh = Mock()
@@ -3154,6 +3349,8 @@ class TestServerServiceCoverageMissingBranches:
         prompt1.id = "p1"
         prompt2 = MagicMock()
         prompt2.id = "p2"
+        prompt1.visibility = "public"
+        prompt2.visibility = "public"
         db.execute.return_value.scalars.return_value.all.return_value = [prompt1, prompt2]
         db.add = Mock()
         db.commit = Mock()
@@ -3165,7 +3362,7 @@ class TestServerServiceCoverageMissingBranches:
         server_service._audit_trail = MagicMock()
 
         with patch("mcpgateway.services.server_service.get_for_update", return_value=None):
-            result = await server_service.register_server(db, server_in)
+            result = await server_service.register_server(db, server_in, owner_email="caller@example.com", token_teams=[])
 
         assert result == "server_read"
 
@@ -3202,7 +3399,9 @@ class TestServerServiceCoverageMissingBranches:
 
         class CachedServerRead:
             def __init__(self):
+                self.id = "server-1"
                 self.masked_called = False
+                self.associated_a2a_agents = ["stale-agent"]
 
             def masked(self):
                 self.masked_called = True
@@ -3218,7 +3417,44 @@ class TestServerServiceCoverageMissingBranches:
 
         assert servers == [cached_server_read]
         assert servers[0].masked_called is True
+        assert servers[0].associated_a2a_agents == []
         assert next_cursor == "n"
+
+    @pytest.mark.asyncio
+    async def test_cached_servers_refresh_agent_visibility(self, server_service):
+        """A cache hit returns only agent IDs still public and enabled."""
+        engine = create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            agent = DbA2AAgent(name="agent", endpoint_url="https://agent.example.com", visibility="public")
+            server = DbServer(name="server", visibility="public", a2a_agents=[agent])
+            db.add(server)
+            db.commit()
+            read = server_service.convert_server_to_read(server, db=db, token_teams=[])
+            cache = MagicMock()
+            cache.get = AsyncMock(return_value={"servers": [read.model_dump()]})
+
+            with patch("mcpgateway.services.server_service._get_registry_cache", return_value=cache):
+                servers, _ = await server_service.list_servers(db, token_teams=[])
+                assert servers[0].associated_a2a_agents == [agent.id]
+
+                agent.visibility = "private"
+                db.commit()
+                servers, _ = await server_service.list_servers(db, token_teams=[])
+                assert servers[0].associated_a2a_agents == []
+
+                agent.visibility = "public"
+                agent.enabled = False
+                db.commit()
+                servers, _ = await server_service.list_servers(db, token_teams=[])
+                assert servers[0].associated_a2a_agents == []
+
+                server.a2a_agents.clear()
+                db.delete(agent)
+                db.commit()
+                servers, _ = await server_service.list_servers(db, token_teams=[])
+                assert servers[0].associated_a2a_agents == []
+        engine.dispose()
 
     @pytest.mark.asyncio
     async def test_list_servers_team_scoped_token_user_email_and_visibility_filter(self, server_service):
@@ -3340,6 +3576,26 @@ class TestServerServiceCoverageMissingBranches:
                     ServerUpdate(name="new-name", visibility="team", team_id="t1"),
                     user_email="user@example.com",
                 )
+
+    @pytest.mark.asyncio
+    async def test_update_server_validates_foreign_team_before_name_conflict(self, server_service, mock_server):
+        """A foreign target team fails before the name lookup, so a 409 never confirms a name in that team."""
+        # First-Party
+        from mcpgateway.utils.error_formatter import PublicValidationError
+
+        db = MagicMock()
+        db.rollback = Mock()
+        server_service._structured_logger = MagicMock()
+        server_service._audit_trail = MagicMock()
+
+        with (
+            patch("mcpgateway.services.server_service.get_for_update", side_effect=[mock_server]) as lock,
+            patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=True)),
+            patch("mcpgateway.services.server_service._validate_server_team_assignment", side_effect=PublicValidationError("User membership in team not sufficient for this update.")),
+        ):
+            with pytest.raises(ServerError, match="membership"):
+                await server_service.update_server(db, "srv-1", ServerUpdate(name="taken-name", visibility="team", team_id="foreign-team"), user_email="user@example.com")
+        assert lock.call_count == 1
 
     @pytest.mark.asyncio
     async def test_update_server_team_name_check_no_conflict_continues_then_team_not_found(self, server_service, mock_server):
@@ -3626,6 +3882,29 @@ class TestConvertServerToReadAssociatedToolIds:
         assert result.associated_tool_ids == ["uuid-aaa", "uuid-bbb"]
         assert result.associated_tools == ["Tool A", "Tool B"]
 
+    def test_disabled_non_agent_components_remain_in_association_lists(self, server_service):
+        """List disabled tools, resources, and prompts and omit disabled agents."""
+        # Standard
+        from types import SimpleNamespace
+
+        server = self._make_server(
+            tools=[
+                SimpleNamespace(id="tool-1", name="enabled", enabled=True),
+                SimpleNamespace(id="tool-2", name="disabled", enabled=False),
+            ],
+            resources=[SimpleNamespace(id="res-1", enabled=False)],
+            prompts=[SimpleNamespace(id="prompt-1", enabled=False)],
+        )
+        server.a2a_agents = [SimpleNamespace(id="agent-1", enabled=False, visibility="public")]
+
+        result = server_service.convert_server_to_read(server, include_metrics=False, db=MagicMock(spec=Session))
+
+        assert result.associated_tools == ["enabled", "disabled"]
+        assert result.associated_tool_ids == ["tool-1", "tool-2"]
+        assert result.associated_resources == ["res-1"]
+        assert result.associated_prompts == ["prompt-1"]
+        assert result.associated_a2a_agents == []
+
     def test_associated_tool_ids_empty_when_no_tools(self, server_service):
         """associated_tool_ids defaults to [] when server has no tools."""
         server = self._make_server(tools=[])
@@ -3648,14 +3927,17 @@ class TestConvertServerToReadAssociatedToolIds:
         assert result.associated_tool_ids == ["42"]
 
     @pytest.mark.asyncio
-    async def test_get_server_filters_deactivated_entities(self, server_service, test_db):
-        """Test that get_server filters out deactivated tools, prompts, and resources."""
+    async def test_get_server_keeps_disabled_entities(self, server_service, test_db):
+        """Test that get_server reports disabled tools, prompts, and resources as attached."""
         # Standard
         from types import SimpleNamespace
 
         enabled_tool = SimpleNamespace(id="tool-1", name="enabled_tool", enabled=True)
         enabled_resource = SimpleNamespace(id="res-1", name="enabled_resource", enabled=True)
         enabled_prompt = SimpleNamespace(id="prompt-1", name="enabled_prompt", enabled=True)
+        disabled_tool = SimpleNamespace(id="tool-2", name="disabled_tool", enabled=False)
+        disabled_resource = SimpleNamespace(id="res-2", name="disabled_resource", enabled=False)
+        disabled_prompt = SimpleNamespace(id="prompt-2", name="disabled_prompt", enabled=False)
 
         mock_server = SimpleNamespace(
             id="server-1",
@@ -3682,9 +3964,9 @@ class TestConvertServerToReadAssociatedToolIds:
             oauth_enabled=False,
             oauth_config=None,
             tags=[],
-            tools=[enabled_tool],
-            resources=[enabled_resource],
-            prompts=[enabled_prompt],
+            tools=[enabled_tool, disabled_tool],
+            resources=[enabled_resource, disabled_resource],
+            prompts=[enabled_prompt, disabled_prompt],
             a2a_agents=[],
             metrics=[],
             email_team=None,
@@ -3699,21 +3981,17 @@ class TestConvertServerToReadAssociatedToolIds:
         # Call get_server
         result = await server_service.get_server(test_db, "server-1")
 
-        # Verify that only enabled entities are in the result
-        assert len(result.associated_tools) == 1
-        assert "enabled_tool" in result.associated_tools
-        assert "disabled_tool" not in result.associated_tools
+        # Verify that disabled entities stay attached in the result
+        assert result.associated_tools == ["enabled_tool", "disabled_tool"]
+        assert result.associated_tool_ids == ["tool-1", "tool-2"]
 
-        assert len(result.associated_resources) == 1
-        assert "res-1" in result.associated_resources
-        assert "res-2" not in result.associated_resources
+        assert result.associated_resources == ["res-1", "res-2"]
 
-        assert len(result.associated_prompts) == 1
-        assert "prompt-1" in result.associated_prompts
+        assert result.associated_prompts == ["prompt-1", "prompt-2"]
 
     @pytest.mark.asyncio
-    async def test_list_servers_filters_deactivated_entities(self, server_service, test_db):
-        """Test that list_servers filters out deactivated tools, prompts, and resources."""
+    async def test_list_servers_keeps_disabled_entities(self, server_service, test_db):
+        """Test that list_servers reports disabled tools, prompts, and resources as attached."""
         # Standard
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
@@ -3721,6 +3999,9 @@ class TestConvertServerToReadAssociatedToolIds:
         enabled_tool = SimpleNamespace(id="tool-1", name="enabled_tool", enabled=True)
         enabled_resource = SimpleNamespace(id="res-1", name="enabled_resource", enabled=True)
         enabled_prompt = SimpleNamespace(id="prompt-1", name="enabled_prompt", enabled=True)
+        disabled_tool = SimpleNamespace(id="tool-2", name="disabled_tool", enabled=False)
+        disabled_resource = SimpleNamespace(id="res-2", name="disabled_resource", enabled=False)
+        disabled_prompt = SimpleNamespace(id="prompt-2", name="disabled_prompt", enabled=False)
 
         mock_server = SimpleNamespace(
             id="server-1",
@@ -3747,9 +4028,9 @@ class TestConvertServerToReadAssociatedToolIds:
             oauth_enabled=False,
             oauth_config=None,
             tags=[],
-            tools=[enabled_tool],
-            resources=[enabled_resource],
-            prompts=[enabled_prompt],
+            tools=[enabled_tool, disabled_tool],
+            resources=[enabled_resource, disabled_resource],
+            prompts=[enabled_prompt, disabled_prompt],
             a2a_agents=[],
             metrics=[],
             email_team=None,
@@ -3765,25 +4046,20 @@ class TestConvertServerToReadAssociatedToolIds:
             # Call list_servers
             servers, next_cursor = await server_service.list_servers(test_db, include_inactive=False)
 
-            # Verify that only enabled entities are in the result
+            # Verify that disabled entities stay attached in the result
             assert len(servers) == 1
             server_result = servers[0]
 
-            assert len(server_result.associated_tools) == 1
-            assert "enabled_tool" in server_result.associated_tools
-            assert "disabled_tool" not in server_result.associated_tools
+            assert server_result.associated_tools == ["enabled_tool", "disabled_tool"]
+            assert server_result.associated_tool_ids == ["tool-1", "tool-2"]
 
-            assert len(server_result.associated_resources) == 1
-            assert "res-1" in server_result.associated_resources
-            assert "res-2" not in server_result.associated_resources
+            assert server_result.associated_resources == ["res-1", "res-2"]
 
-            assert len(server_result.associated_prompts) == 1
-            assert "prompt-1" in server_result.associated_prompts
-            assert "prompt-2" not in server_result.associated_prompts
+            assert server_result.associated_prompts == ["prompt-1", "prompt-2"]
 
     @pytest.mark.asyncio
-    async def test_list_servers_for_user_filters_deactivated_entities(self, server_service, test_db):
-        """Test that list_servers_for_user filters out deactivated tools, prompts, and resources."""
+    async def test_list_servers_for_user_keeps_disabled_entities(self, server_service, test_db):
+        """Test that list_servers_for_user reports disabled tools, prompts, and resources as attached."""
         # Standard
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
@@ -3791,6 +4067,9 @@ class TestConvertServerToReadAssociatedToolIds:
         enabled_tool = SimpleNamespace(id="tool-1", name="enabled_tool", enabled=True)
         enabled_resource = SimpleNamespace(id="res-1", name="enabled_resource", enabled=True)
         enabled_prompt = SimpleNamespace(id="prompt-1", name="enabled_prompt", enabled=True)
+        disabled_tool = SimpleNamespace(id="tool-2", name="disabled_tool", enabled=False)
+        disabled_resource = SimpleNamespace(id="res-2", name="disabled_resource", enabled=False)
+        disabled_prompt = SimpleNamespace(id="prompt-2", name="disabled_prompt", enabled=False)
 
         mock_server = SimpleNamespace(
             id="server-1",
@@ -3817,9 +4096,9 @@ class TestConvertServerToReadAssociatedToolIds:
             oauth_enabled=False,
             oauth_config=None,
             tags=[],
-            tools=[enabled_tool],
-            resources=[enabled_resource],
-            prompts=[enabled_prompt],
+            tools=[enabled_tool, disabled_tool],
+            resources=[enabled_resource, disabled_resource],
+            prompts=[enabled_prompt, disabled_prompt],
             a2a_agents=[],
             metrics=[],
             email_team=None,
@@ -3840,21 +4119,161 @@ class TestConvertServerToReadAssociatedToolIds:
             # Call list_servers_for_user
             servers = await server_service.list_servers_for_user(test_db, user_email="user@example.com", include_inactive=False)
 
-            # Verify that only enabled entities are in the result
+            # Verify that disabled entities stay attached in the result
             assert len(servers) == 1
             server_result = servers[0]
 
-            assert len(server_result.associated_tools) == 1
-            assert "enabled_tool" in server_result.associated_tools
-            assert "disabled_tool" not in server_result.associated_tools
+            assert server_result.associated_tools == ["enabled_tool", "disabled_tool"]
+            assert server_result.associated_tool_ids == ["tool-1", "tool-2"]
 
-            assert len(server_result.associated_resources) == 1
-            assert "res-1" in server_result.associated_resources
-            assert "res-2" not in server_result.associated_resources
+            assert server_result.associated_resources == ["res-1", "res-2"]
 
-            assert len(server_result.associated_prompts) == 1
-            assert "prompt-1" in server_result.associated_prompts
-            assert "prompt-2" not in server_result.associated_prompts
+            assert server_result.associated_prompts == ["prompt-1", "prompt-2"]
+
+
+class TestEditPreservesDisabledAssociations:
+    """Saving a form seeded from the detail response keeps disabled components attached (#7275)."""
+
+    TOOL_IDS = ("a1000000000000000000000000000001", "a1000000000000000000000000000002")
+    RESOURCE_IDS = ("b2000000000000000000000000000001", "b2000000000000000000000000000002")
+    PROMPT_IDS = ("c3000000000000000000000000000001", "c3000000000000000000000000000002")
+    AGENT_IDS = ("d4000000000000000000000000000001", "d4000000000000000000000000000002")
+    AGENT_TOOL_IDS = ("e5000000000000000000000000000001", "e5000000000000000000000000000002")
+
+    @pytest.fixture
+    def server_service(self):
+        return ServerService()
+
+    @pytest.fixture
+    def attached_server(self, test_db):
+        """Persist a server with one enabled and one disabled component of each kind, including A2A agents."""
+        tools = [
+            DbTool(id=self.TOOL_IDS[n - 1], original_name=f"tool_{n}", url="https://example.com/t", description="d", integration_type="REST", request_type="GET", input_schema={}, enabled=n == 1)
+            for n in (1, 2)
+        ]
+        resources = [DbResource(id=self.RESOURCE_IDS[n - 1], uri=f"file:///r{n}", name=f"res{n}", description="d", mime_type="text/plain", enabled=n == 1) for n in (1, 2)]
+        prompts = [DbPrompt(id=self.PROMPT_IDS[n - 1], original_name=f"prompt_{n}", name=f"prompt_{n}", description="d", template="t", argument_schema={}, enabled=n == 1) for n in (1, 2)]
+        agent_tools = [
+            DbTool(
+                id=self.AGENT_TOOL_IDS[n - 1],
+                original_name=f"a2a_tool_{n}",
+                url=f"https://agent{n}.example.com",
+                description="d",
+                integration_type="A2A",
+                request_type="POST",
+                input_schema={},
+                annotations={"a2a_agent_id": self.AGENT_IDS[n - 1]},
+                enabled=n == 1,
+            )
+            for n in (1, 2)
+        ]
+        agents = [
+            DbA2AAgent(
+                id=self.AGENT_IDS[n - 1],
+                name=f"agent_{n}",
+                slug=f"agent-{n}",
+                endpoint_url=f"https://agent{n}.example.com",
+                agent_type="generic",
+                protocol_version="1.0",
+                capabilities={},
+                config={},
+                tool_id=self.AGENT_TOOL_IDS[n - 1],
+                enabled=n == 1,
+                visibility="public",
+            )
+            for n in (1, 2)
+        ]
+        server = DbServer(id="srv-7275", name="server-7275", description="d", enabled=True, visibility="public", tools=[*tools, *agent_tools], resources=resources, prompts=prompts, a2a_agents=agents)
+        test_db.add_all(agent_tools)
+        test_db.add(server)
+        test_db.commit()
+        yield server
+        test_db.rollback()
+        test_db.delete(server)
+        for row in (*agents, *agent_tools, *tools, *resources, *prompts):
+            test_db.delete(row)
+        test_db.commit()
+
+    def _assert_association_read(self, read):
+        """Assert a ServerRead lists attached components and omits the disabled agent."""
+        # Tools include the A2A derived tools because _sync_agent_tools attaches them for every associated agent.
+        assert set(self.TOOL_IDS) <= set(read.associated_tool_ids)
+        assert sorted(read.associated_resources) == sorted(self.RESOURCE_IDS)
+        assert sorted(read.associated_prompts) == sorted(self.PROMPT_IDS)
+        assert read.associated_a2a_agents == [self.AGENT_IDS[0]]
+
+    def _assert_enabled_state_untouched(self, server):
+        """Assert disabled components were attached but not re-enabled."""
+        assert {t.id: t.enabled for t in server.tools if t.id in self.TOOL_IDS} == {self.TOOL_IDS[0]: True, self.TOOL_IDS[1]: False}
+        assert {r.id: r.enabled for r in server.resources} == {self.RESOURCE_IDS[0]: True, self.RESOURCE_IDS[1]: False}
+        assert {p.id: p.enabled for p in server.prompts} == {self.PROMPT_IDS[0]: True, self.PROMPT_IDS[1]: False}
+        assert {a.id: a.enabled for a in server.a2a_agents} == {self.AGENT_IDS[0]: True, self.AGENT_IDS[1]: False}
+
+    @pytest.mark.asyncio
+    async def test_detail_round_trip_keeps_disabled_components(self, server_service, test_db, attached_server):
+        """Retain disabled components when an edit omits the agent association field."""
+        detail = await server_service.get_server(test_db, attached_server.id)
+        self._assert_association_read(detail)
+
+        update = ServerUpdate(
+            associated_tools=detail.associated_tool_ids,
+            associated_resources=detail.associated_resources,
+            associated_prompts=detail.associated_prompts,
+        )
+        # user_email=None skips the ownership check; the visibility, team and association paths still run.
+        result = await server_service.update_server(test_db, attached_server.id, update, user_email=None)
+        test_db.expire_all()
+
+        self._assert_association_read(result)
+        self._assert_association_read(await server_service.get_server(test_db, attached_server.id))
+        assert {t.id for t in attached_server.tools} >= set(self.TOOL_IDS)
+        assert {r.id for r in attached_server.resources} == set(self.RESOURCE_IDS)
+        assert {p.id for p in attached_server.prompts} == set(self.PROMPT_IDS)
+        assert {a.id for a in attached_server.a2a_agents} == set(self.AGENT_IDS)
+        self._assert_enabled_state_untouched(attached_server)
+        # The disabled agent's derived tool stays attached through _sync_agent_tools and stays disabled.
+        derived = {t.id: t.enabled for t in attached_server.tools if t.id in self.AGENT_TOOL_IDS}
+        assert derived == {self.AGENT_TOOL_IDS[0]: True, self.AGENT_TOOL_IDS[1]: False}
+
+    @pytest.mark.asyncio
+    async def test_list_servers_returns_disabled_components_from_db(self, server_service, test_db, attached_server):
+        """list_servers runs a real query and loads disabled components, not only enabled ones."""
+        test_db.expire_all()  # drop the fixture's loaded collections so the query itself populates them
+        # The service commits before converting rows, which expires the eager-loaded collections and hides the query's
+        # loader options behind lazy loads. Neutralise the commit so the result reflects what the query loaded.
+        with patch.object(test_db, "commit"):
+            servers, _ = await server_service.list_servers(test_db, include_inactive=True)
+        listed = next(s for s in servers if s.id == attached_server.id)
+
+        self._assert_association_read(listed)
+
+    @pytest.mark.asyncio
+    async def test_list_servers_for_user_returns_disabled_components_from_db(self, server_service, test_db, attached_server):
+        """list_servers_for_user runs a real query and loads disabled components, not only enabled ones."""
+        test_db.expire_all()  # drop the fixture's loaded collections so the query itself populates them
+        # See test_list_servers_returns_disabled_components_from_db: skip the commit so the query's own loading is asserted.
+        with patch.object(test_db, "commit"):
+            servers = await server_service.list_servers_for_user(test_db, user_email="user@example.com", include_inactive=True)
+        listed = next(s for s in servers if s.id == attached_server.id)
+
+        self._assert_association_read(listed)
+
+    @pytest.mark.asyncio
+    async def test_disabled_tools_stay_out_of_invocation_listing(self, test_db, attached_server):
+        """Attached-but-disabled tools are excluded from the invocation-facing tool listing."""
+        # First-Party
+        from mcpgateway.services.tool_service import ToolService
+
+        tools = await ToolService().list_server_tools(test_db, attached_server.id, include_inactive=False)
+        listed_ids = {str(t.id) for t in tools}
+
+        assert self.TOOL_IDS[0] in listed_ids
+        assert self.AGENT_TOOL_IDS[0] in listed_ids
+        assert self.TOOL_IDS[1] not in listed_ids
+        assert self.AGENT_TOOL_IDS[1] not in listed_ids
+
+        with_inactive = await ToolService().list_server_tools(test_db, attached_server.id, include_inactive=True)
+        assert {self.TOOL_IDS[1], self.AGENT_TOOL_IDS[1]} <= {str(t.id) for t in with_inactive}
 
 
 # --------------------------------------------------------------------------- #

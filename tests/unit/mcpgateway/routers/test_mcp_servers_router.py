@@ -27,9 +27,11 @@ from sqlalchemy import create_engine, or_, select
 from sqlalchemy.orm import sessionmaker
 
 # First-Party
+from mcpgateway.config import settings
 from mcpgateway.db import Base, Gateway as DbGateway
 from mcpgateway.routers.mcp_servers_router import _validated_team_id, check_mcp_server_connectivity, check_mcp_server_handshake
 from mcpgateway.schemas import GatewayHandshakeRequest, GatewayHandshakeResponse, GatewayTestRequest, GatewayTestResponse
+from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.gateway_service import (
     _classify_handshake_error,
     _gateway_test_visibility_filters,
@@ -924,6 +926,7 @@ def _mock_gateway(**attributes):
     gateway.auth_value = None
     gateway.oauth_config = None
     gateway.ca_certificate = None
+    gateway.ca_certificate_sig = None
     gateway.client_cert = None
     gateway.client_key = None
     gateway.transport = "STREAMABLEHTTP"
@@ -1561,6 +1564,13 @@ def team_b_gateway_db():
 
 
 @pytest.fixture
+def grant_stored_credential_authority(monkeypatch):
+    """Grant the caller ``gateways.update`` and gateway ownership for stored-credential handshake tests."""
+    monkeypatch.setattr("mcpgateway.middleware.rbac.check_permission_inline", AsyncMock(return_value=True))
+    monkeypatch.setattr("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True))
+
+
+@pytest.fixture
 def narrowed_user() -> dict[str, Any]:
     """Non-admin user context narrowed to team-a only."""
     return {
@@ -1588,7 +1598,7 @@ async def test_handshake_narrowed_token_cannot_borrow_other_teams_credentials(ha
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
 async def test_handshake_token_scoped_to_owning_team_uses_stored_credentials(handshake_request, team_b_gateway_db):
     """A token scoped to the owning team still resolves that team's stored credentials."""
     db = team_b_gateway_db()
@@ -1729,7 +1739,7 @@ async def test_handshake_registered_only_allowlist_excludes_other_teams_gateways
     mock_client.request.assert_not_called()
 
 
-@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
 @pytest.mark.asyncio
 async def test_handshake_registered_only_allowlist_keeps_public_gateways_probeable(handshake_request, narrowed_user, team_b_gateway_db, monkeypatch):
     """registered_only=True: a public gateway stays probeable by a narrowed token, since public is platform-wide scope."""
@@ -1808,10 +1818,18 @@ async def test_handshake_form_authorization_skips_unobtainable_stored_oauth_toke
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("configure_handshake_env")
-async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
-    """A registered gateway's private CA and client certificate are used for the SDK connection."""
-    gateway = _mock_gateway(transport="STREAMABLEHTTP", ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
+@pytest.mark.parametrize(("ca_certificate", "signing"), [("ca-pem", True), ("ca-pem", False), (None, True)])
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_handshake_uses_gateway_tls_credentials(user_ctx, db_session, monkeypatch, ca_certificate, signing, encrypted):
+    """Present stored client credentials with custom or system CA verification."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", signing)
+    monkeypatch.setattr(settings, "ed25519_public_key", "test-public-key")
+    gateway = _mock_gateway(transport="STREAMABLEHTTP", ca_certificate=ca_certificate, ca_certificate_sig="test-signature", client_cert="client-pem", client_key="key-pem")
+    if encrypted:
+        gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret("key-pem")
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials"}
     db_session.execute.return_value.scalars.return_value.first.return_value = gateway
 
     request = GatewayHandshakeRequest(base_url="https://example.com", path="/mcp", headers={})
@@ -1819,15 +1837,26 @@ async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
     transport_cm, session = _mock_sdk_session()
     ssl_context = ssl.create_default_context()
 
-    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient:
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context", return_value=ssl_context) as mock_ssl:
-            with patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm):
-                with patch("mcpgateway.services.gateway_service.ClientSession", return_value=session):
-                    with patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport:
-                        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient,
+        patch("mcpgateway.services.gateway_service.validate_signature", return_value=True) as verify_signature,
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl,
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+        patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token", new_callable=AsyncMock, return_value="test-token") as get_token,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
 
     assert result.success is True
-    mock_ssl.assert_called_once_with("ca-pem", client_cert="client-pem", client_key="key-pem")
+    assert result.credential_source == "stored"
+    if ca_certificate and signing:
+        verify_signature.assert_called_once_with(ca_certificate.encode(), gateway.ca_certificate_sig, settings.ed25519_public_key)
+    else:
+        verify_signature.assert_not_called()
+    if encrypted:
+        get_token.assert_awaited_once_with(gateway.oauth_config, ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
+    mock_ssl.assert_called_once_with(ca_certificate, client_cert="client-pem", client_key="key-pem")
     assert mock_transport.call_args.kwargs["verify"] is ssl_context
     # The stateless discover probe runs first, so it needs the same TLS settings or it fails
     # the handshake before the SDK client is ever built.
@@ -1836,21 +1865,116 @@ async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("configure_allowlist")
-async def test_handshake_candidate_only_keeps_custom_ca_without_client_certificate(user_ctx, db_session):
-    """Candidate-only validation keeps server trust settings but excludes client credentials."""
-    gateway = _mock_gateway(id="gateway-1", url="https://example.com", ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+@pytest.mark.parametrize(
+    ("scheme", "oauth", "signature", "public_key"),
+    [
+        ("https", False, None, "test-public-key"),
+        ("https", False, "00", None),
+        ("http", True, "invalid-signature", "test-public-key"),
+    ],
+)
+async def test_handshake_rejects_unverified_ca_with_mtls(user_ctx, db_session, monkeypatch, scheme, oauth, signature, public_key):
+    """Reject mTLS before the MCP client or the OAuth client sends a request."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    monkeypatch.setattr(settings, "ed25519_public_key", public_key)
+    gateway = _mock_gateway(ca_certificate="ca-pem", ca_certificate_sig=signature, client_cert="client-pem", client_key="key-pem")
+    if oauth:
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials", "token_url": "https://example.com/token"}
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    request = GatewayHandshakeRequest(base_url=f"{scheme}://example.com")
+    with (
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as load_context,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token") as get_token,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failure_class == "transport"
+    assert result.error == "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key."
+    load_context.assert_not_called()
+    get_token.assert_not_awaited()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_handshake_ignores_tls_material_for_plain_http(user_ctx, db_session, monkeypatch):
+    """Send plain HTTP requests without a CA check or a stored client key."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    with (
+        patch("mcpgateway.services.gateway_service.validate_signature") as verify_signature,
+        patch("mcpgateway.services.gateway_service.get_encryption_service") as encryption,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=_mock_resilient_client(_discover_success())),
+    ):
+        result = await check_mcp_server_handshake(request=GatewayHandshakeRequest(base_url="http://example.com"), team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    assert result.credential_source == "none"
+    verify_signature.assert_not_called()
+    encryption.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_handshake_oauth_uses_default_trust_for_unverified_ca(user_ctx, db_session, monkeypatch):
+    """Use default trust for the token and MCP endpoints when the custom CA lacks a signature."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(auth_type="oauth", oauth_config={"grant_type": "client_credentials"}, ca_certificate="ca-pem")
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    with (
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as load_context,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token", return_value="token") as get_token,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=_mock_resilient_client(_discover_success())),
+    ):
+        result = await check_mcp_server_handshake(request=GatewayHandshakeRequest(base_url="https://example.com"), team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    get_token.assert_awaited_once_with(gateway.oauth_config, ca_certificate=None, client_cert=None, client_key=None)
+    load_context.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_allowlist")
+async def test_handshake_reports_invalid_tls_material(user_ctx, db_session):
+    """Return a transport failure when the stored key cannot load."""
+    db_session.execute.return_value.scalars.return_value.first.return_value = _mock_gateway(client_cert="client-pem", client_key="key-pem")
+    request = GatewayHandshakeRequest(base_url="https://example.com")
+    with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", side_effect=ValueError("private diagnostic")), patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failure_class == "transport"
+    assert "private diagnostic" not in result.error
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_allowlist")
+@pytest.mark.parametrize(("ca_certificate", "valid"), [("ca-pem", True), ("ca-pem", False), (None, False)])
+async def test_handshake_candidate_only_keeps_custom_ca_without_client_certificate(user_ctx, db_session, monkeypatch, ca_certificate, valid):
+    """Candidate-only validation uses a verified CA and excludes stored client credentials."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(id="gateway-1", url="https://example.com", ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
     db_session.execute.return_value.scalars.return_value.first.return_value = gateway
     request = GatewayHandshakeRequest(gateway_id="gateway-1", base_url="https://example.com", headers={}, credential_mode="candidate_only")
     mock_client = _mock_resilient_client(_discover_success())
     ssl_context = ssl.create_default_context()
 
-    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient:
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context", return_value=ssl_context) as mock_ssl:
-            result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    with (
+        patch("mcpgateway.services.gateway_service.get_encryption_service") as encryption,
+        patch("mcpgateway.services.gateway_service.validate_signature", return_value=valid),
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient,
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
 
     assert result.success is True
-    mock_ssl.assert_called_once_with("ca-pem", client_cert=None, client_key=None)
-    assert mock_resilient.call_args.kwargs["client_args"]["verify"] is ssl_context
+    encryption.assert_not_called()
+    if ca_certificate and valid:
+        mock_ssl.assert_called_once_with(ca_certificate, client_cert=None, client_key=None)
+        assert mock_resilient.call_args.kwargs["client_args"]["verify"] is ssl_context
+    else:
+        mock_ssl.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2006,7 +2130,7 @@ def test_handshake_request_rejects_control_characters_in_path():
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
 @pytest.mark.parametrize("registered_url", ["http://example.com", "http://example.com/"])
 async def test_handshake_matches_registered_root_url_either_spelling(handshake_request, team_b_gateway_db, registered_url):
     """A root gateway resolves its stored credentials whether or not it was registered with a trailing slash."""
@@ -2039,7 +2163,7 @@ async def test_handshake_does_not_alias_non_root_registered_paths(team_b_gateway
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
 async def test_handshake_matches_registered_root_url_with_query_string(team_b_gateway_db):
     """A root URL carrying a query keeps the query in both candidate spellings."""
     db = team_b_gateway_db(url="http://example.com?tenant=one")
@@ -2295,3 +2419,365 @@ def test_handshake_http_candidate_only_denies_hidden_gateway(monkeypatch, rbac_b
         mock_client.request.assert_not_called()
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def post_authorization_context(db_session, user_ctx):
+    """Provide a visible OAuth gateway and a read-only caller token."""
+    from mcpgateway.services.token_backends.base import ValidationToken
+
+    gateway = _mock_gateway(auth_type="oauth", oauth_config={"grant_type": "authorization_code"}, team_id=None)
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    request = GatewayHandshakeRequest(base_url=gateway.url, gateway_id=gateway.id, validation_mode="post_authorization")
+    with (
+        patch("mcpgateway.middleware.rbac.check_permission_inline", new_callable=AsyncMock, return_value=True) as permission,
+        patch("mcpgateway.services.token_storage_service.build_token_user_context", return_value={"email": user_ctx["email"], "teams": None}),
+        patch("mcpgateway.services.token_storage_service.TokenStorageService.read_validation_token", new_callable=AsyncMock, return_value=ValidationToken("valid", "caller-token")) as token,
+        patch("mcpgateway.services.gateway_service.audit_trail.log_action") as audit,
+    ):
+        yield request, gateway, token, permission, audit
+
+
+@pytest.mark.parametrize("fields", [{}, {"gateway_id": "g", "headers": {"authorization": "override"}}, {"gateway_id": "g", "credential_mode": "candidate_only"}])
+def test_post_authorization_rejects_unsafe_input(fields):
+    """Strict mode requires an exact gateway and rejects credential overrides."""
+    with pytest.raises(ValidationError):
+        GatewayHandshakeRequest(base_url="https://example.com", validation_mode="post_authorization", **fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+async def test_post_authorization_lists_with_callers_stored_token(post_authorization_context, user_ctx, db_session, legacy, empty):
+    """Both paths validate stored tokens and accept empty tools lists."""
+    request, gateway, token, permission, audit = post_authorization_context
+    tools = [] if empty else [{"name": "echo", "inputSchema": {"type": "object"}}]
+    listing = _json_response(200, {"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}})
+    client = _mock_resilient_client(_json_response(404, {}) if legacy else _discover_success({"tools": {}}), listing)
+    transport, session = _mock_sdk_session()
+    session.list_tools.return_value.tools = tools
+    session.list_resources = AsyncMock()
+    session.list_prompts = AsyncMock()
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client),
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    assert result.component_counts == {"tools": len(tools)}
+    assert result.stages == {"token": "ok", "negotiation": "ok", "tools_list": "ok"}
+    assert result.raw_preview is None
+    token.assert_awaited_once_with(gateway.id, user_ctx["email"])
+    assert any(call.args[1] == "gateways.update" for call in permission.await_args_list)
+    assert client.request.call_args_list[0].kwargs["headers"]["Authorization"] == "Bearer caller-token"
+    session.list_resources.assert_not_called()
+    session.list_prompts.assert_not_called()
+    db_session.commit.assert_not_called()
+    db_session.add.assert_not_called()
+    audit.assert_called_once()
+    assert "caller-token" not in str(audit.call_args)
+    assert "db" not in audit.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("failure", ["denied", "scope", "malformed", "unsupported"])
+async def test_post_authorization_listing_failures_are_not_success(post_authorization_context, user_ctx, db_session, legacy, failure):
+    """Listing failures and absent tools remain explicit on both negotiation paths."""
+    request, _gateway, _token, _permission, _audit = post_authorization_context
+    status = 403 if failure in ("denied", "scope") else 200
+    payload = {"error": "insufficient_scope"} if failure == "scope" else {"result": {"tools": "invalid"}}
+    response = httpx.Response(status, json=payload, request=httpx.Request("POST", "http://example.com"))
+    client = _mock_resilient_client(_json_response(404, {}) if legacy else _discover_success({} if failure == "unsupported" else {"tools": {}}), response)
+    transport, session = _mock_sdk_session()
+    if failure == "unsupported":
+        session.initialize.return_value.capabilities.tools = None
+    elif failure in ("scope", "denied"):
+        session.list_tools.side_effect = httpx.HTTPStatusError("unsafe caller-token", request=response.request, response=response)
+    else:
+        session.list_tools.side_effect = ValueError("unsafe caller-token")
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client),
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failed_stage == "tools_list"
+    assert result.stages["negotiation"] == "ok"
+    expected = {"denied": "tools_list_failed", "scope": "insufficient_scope", "malformed": "tools_list_failed", "unsupported": "tools_unsupported"}
+    assert result.error_code == expected[failure]
+    assert "caller-token" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("status,code", [(None, "authorization_missing"), ("expired", "token_expired"), ("unbound", "authorization_missing"), ("invalid", "invalid_token")])
+async def test_post_authorization_token_failure_never_calls_upstream(post_authorization_context, user_ctx, db_session, status, code):
+    """Missing, expired, invalid, and unbound tokens fail before any MCP call."""
+    from mcpgateway.services.token_backends.base import ValidationToken
+
+    request, _gateway, token, _permission, _audit = post_authorization_context
+    token.return_value = ValidationToken(status) if status else None
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.error_code == code
+    assert result.failed_stage == "token"
+    assert result.reauthorization_required
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_post_authorization_update_permission_denied(post_authorization_context, user_ctx, db_session):
+    """Read permission alone does not permit post-authorization validation."""
+    from fastapi import HTTPException
+
+    request, _gateway, token, permission, _audit = post_authorization_context
+    permission.return_value = False
+    with pytest.raises(HTTPException) as exc:
+        await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert exc.value.status_code == 403
+    token.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("cause", ["hidden", "path", "storage", "timeout"])
+async def test_post_authorization_target_and_storage_fail_closed(post_authorization_context, user_ctx, db_session, cause):
+    """Target mismatches, backend failures, and token timeouts never probe upstream."""
+    request, _gateway, token, _permission, _audit = post_authorization_context
+    if cause == "hidden":
+        db_session.execute.return_value.scalars.return_value.first.return_value = None
+    elif cause == "path":
+        request.path = "/other"
+    elif cause == "storage":
+        token.side_effect = RuntimeError("unsafe caller-token")
+    else:
+        import asyncio
+        from mcpgateway.services import gateway_service as service_module
+
+        original_timeout = asyncio.timeout
+
+        async def stalled_token(*args):
+            await asyncio.sleep(1)
+        token.side_effect = stalled_token
+        timeout_patch = patch.object(service_module.asyncio, "timeout", side_effect=lambda _: original_timeout(0.01))
+        timeout_patch.start()
+    try:
+        with patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+            result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    finally:
+        if cause == "timeout":
+            timeout_patch.stop()
+    assert not result.success
+    assert result.error_code == {"hidden": "gateway_unavailable", "path": "gateway_unavailable", "storage": "token_storage_unavailable", "timeout": "timeout"}[cause]
+    assert "caller-token" not in result.model_dump_json()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_post_authorization_denies_wrong_team_and_disabled_gateways(team_b_gateway_db, disabled):
+    """Strict validation checks enabled state and team visibility before token access."""
+    db = team_b_gateway_db()
+    gateway = db.get(DbGateway, "gw-team-b")
+    if disabled:
+        gateway.enabled = False
+        db.commit()
+    user = {"email": "caller@example.com", "token_teams": [gateway.team_id] if disabled else ["another-team"], "permissions": ["gateways.read", "gateways.update"], "db": db}
+    request = GatewayHandshakeRequest(base_url=gateway.url, gateway_id=gateway.id, validation_mode="post_authorization")
+    with (
+        patch("mcpgateway.services.token_storage_service.TokenStorageService.read_validation_token", new_callable=AsyncMock) as token,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client,
+        patch("mcpgateway.services.gateway_service.audit_trail.log_action"),
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user, db=db)
+    assert result.error_code == "gateway_unavailable"
+    token.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_post_authorization_redacts_token_echoes(post_authorization_context, user_ctx, db_session, caplog):
+    """Upstream metadata cannot expose the caller token in the validation response."""
+    request, _gateway, _token, _permission, _audit = post_authorization_context
+    discover = _discover_success({"tools": {}, "extension": {"values": ["caller-token"]}})
+    discover.json.return_value["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] = "caller-token"
+    client = _mock_resilient_client(discover, _json_response(200, {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}))
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    assert result.server_name == "[REDACTED]"
+    assert result.capabilities["extension"]["values"] == ["[REDACTED]"]
+    assert "caller-token" not in result.model_dump_json()
+    assert "caller-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("auth_type,oauth_config", [("bearer", None), ("oauth", None), ("oauth", {"grant_type": "client_credentials"})])
+async def test_post_authorization_rejects_other_auth_flows(post_authorization_context, user_ctx, db_session, auth_type, oauth_config):
+    """Strict validation rejects gateways without delegated OAuth authorization."""
+    request, gateway, token, _permission, audit = post_authorization_context
+    gateway.auth_type = auth_type
+    gateway.oauth_config = oauth_config
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.error_code == "unsupported_auth"
+    assert result.failed_stage == "gateway"
+    token.assert_not_called()
+    client.assert_not_called()
+    assert audit.call_args.kwargs["success"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("failure,expected", [("connection", "mcp_handshake_failed"), (401, "invalid_token"), (403, "mcp_handshake_failed"), ("envelope", "mcp_handshake_failed")])
+async def test_post_authorization_discovery_failure_stops_validation(post_authorization_context, user_ctx, db_session, failure, expected):
+    """Transport, authorization, and malformed discovery failures stop before listing."""
+    request, _gateway, _token, _permission, audit = post_authorization_context
+    response = _discover_success({"tools": {}})
+    if failure == "envelope":
+        response.json.return_value["id"] = 999
+    elif isinstance(failure, int):
+        response = httpx.Response(failure, json={}, request=httpx.Request("POST", "http://example.com"))
+    client = _mock_resilient_client(response)
+    if failure == "connection":
+        client.request.side_effect = httpx.ConnectError("unsafe caller-token")
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.error_code == expected
+    assert result.failed_stage == "negotiation"
+    assert result.stages == {"token": "ok", "negotiation": "failed", "tools_list": "skipped"}
+    assert "caller-token" not in result.model_dump_json()
+    client.request.assert_awaited_once()
+    audit.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("failure", ["json", "tool_schema", "envelope"])
+async def test_post_authorization_rejects_malformed_tool_list(post_authorization_context, user_ctx, db_session, failure):
+    """Malformed tool schemas and JSON-RPC envelopes cannot pass connection validation."""
+    request, _gateway, _token, _permission, _audit = post_authorization_context
+    listing = _json_response(200, {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}})
+    if failure == "json":
+        listing.json.side_effect = ValueError("unsafe caller-token")
+    elif failure == "tool_schema":
+        listing.json.return_value["result"]["tools"] = [{"description": "unsafe caller-token"}]
+    else:
+        listing.json.return_value["error"] = {"code": -32603, "message": "unsafe caller-token"}
+    client = _mock_resilient_client(_discover_success({"tools": {}}), listing)
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.error_code == "tools_list_failed"
+    assert result.failed_stage == "tools_list"
+    assert "caller-token" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("failure,expected", [("protocol", "mcp_handshake_failed"), ("auth", "invalid_token"), ("timeout", "timeout")])
+async def test_post_authorization_initialize_failure_preserves_stage(post_authorization_context, user_ctx, db_session, failure, expected):
+    """Legacy negotiation failures retain safe codes and do not attempt tools/list."""
+    request, _gateway, _token, _permission, _audit = post_authorization_context
+    response = httpx.Response(401, json={}, request=httpx.Request("POST", "http://example.com"))
+    error = {
+        "protocol": ValueError("unsafe caller-token"),
+        "auth": httpx.HTTPStatusError("unsafe caller-token", request=response.request, response=response),
+        "timeout": TimeoutError("unsafe caller-token"),
+    }[failure]
+    transport, session = _mock_sdk_session(init_side_effect=error)
+    client = _mock_resilient_client(_json_response(404, {}))
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=client),
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert result.error_code == expected
+    assert result.failed_stage == "negotiation"
+    assert "caller-token" not in result.model_dump_json()
+    session.list_tools.assert_not_called()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("code,expected", [("insufficient_scope", "insufficient_scope"), ("invalid_token", "invalid_token"), ("unsafe-provider-text", "tools_list_failed")])
+def test_strict_list_error_classifies_mcp_error_data(wrapped, code, expected):
+    """MCP errors preserve explicit authorization codes through exception groups."""
+    from mcpgateway.services.gateway_service import _strict_list_error
+
+    error = MCPError.from_error_data(ErrorData(code=-32000, message="unsafe-provider-text", data={"error": code}))
+    if wrapped:
+        error = ExceptionGroup("session errors", [ExceptionGroup("nested errors", [error])])
+    assert _strict_list_error(error) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+@pytest.mark.parametrize("failure,expected,stage", [("blocked", "blocked", "gateway"), ("identity", "authorization_missing", "token"), ("unexpected", "validation_failed", "gateway")])
+async def test_post_authorization_service_failures_are_safe(post_authorization_context, user_ctx, db_session, monkeypatch, failure, expected, stage):
+    """Service failures preserve their stage and audit only safe outcome details."""
+    from mcpgateway.services import gateway_service as service_module
+
+    request, _gateway, token, _permission, audit = post_authorization_context
+    if failure == "blocked":
+        monkeypatch.setattr(service_module, "_validate_gateway_test_target", AsyncMock(return_value=None))
+    elif failure == "identity":
+        user_ctx = {**user_ctx, "email": "unknown"}
+    else:
+        monkeypatch.setattr(service_module, "_test_gateway_handshake", AsyncMock(side_effect=RuntimeError("unsafe caller-token")))
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await service_module.test_gateway_handshake(request, None, user_ctx, db_session)
+    assert result.error_code == expected
+    assert result.failed_stage == stage
+    assert "caller-token" not in result.model_dump_json()
+    assert "caller-token" not in str(audit.call_args)
+    audit.assert_called_once()
+    token.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_post_authorization_service_audits_permission_denial(post_authorization_context, user_ctx, db_session):
+    """The service denies missing update permission before reading stored tokens."""
+    from fastapi import HTTPException
+
+    from mcpgateway.services import gateway_service as service_module
+
+    request, gateway, token, permission, audit = post_authorization_context
+    permission.return_value = False
+    with patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        with pytest.raises(HTTPException) as exc:
+            await service_module.test_gateway_handshake(request, None, user_ctx, db_session)
+    assert exc.value.status_code == 403
+    permission.assert_awaited_once_with(user_ctx, "gateways.update", team_id=gateway.team_id, db=db_session, allow_admin_bypass=False)
+    assert audit.call_args.kwargs["details"]["error_code"] == "permission_denied"
+    assert audit.call_args.kwargs["success"] is False
+    token.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_post_authorization_service_requires_gateway_id(post_authorization_context, user_ctx, db_session):
+    """The service rejects invalid internal requests before gateway lookup."""
+    from fastapi import HTTPException
+
+    from mcpgateway.services import gateway_service as service_module
+
+    request, _gateway, token, _permission, audit = post_authorization_context
+    request.gateway_id = None
+    with pytest.raises(HTTPException) as exc:
+        await service_module.test_gateway_handshake(request, None, user_ctx, db_session)
+    assert exc.value.status_code == 422
+    token.assert_not_called()
+    db_session.execute.assert_not_called()
+    audit.assert_not_called()

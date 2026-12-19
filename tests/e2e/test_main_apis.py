@@ -41,6 +41,7 @@ import base64
 # Standard Library
 import json
 import os
+import sys
 import tempfile
 import time
 from typing import AsyncGenerator
@@ -65,6 +66,7 @@ with mock_patch("mcpgateway.bootstrap_db.main"):
     from mcpgateway.config import settings
     from mcpgateway.db import Base
     from mcpgateway.main import app, get_db
+    from mcpgateway.utils import prompt_renderer
     from tests.helpers.auth import make_auth_headers, make_legacy_test_jwt
 
 # pytest.skip("Temporarily disabling this suite", allow_module_level=True)
@@ -1289,8 +1291,13 @@ class TestPromptAPIs:
         assert response.status_code == 422
         assert "HTML tags" in str(response.json())
 
-    async def test_get_prompt_with_args(self, client: AsyncClient, mock_auth):
+    async def test_get_prompt_with_args(self, client: AsyncClient, mock_auth, monkeypatch, request):
         """Test POST /prompts/{prompt_id} - execute prompt with arguments."""
+        if sys.platform == "darwin":
+            request.addfinalizer(prompt_renderer.shutdown_prompt_pool)
+            monkeypatch.setattr(prompt_renderer.settings, "environment", "development")
+            monkeypatch.setattr(prompt_renderer.settings, "prompt_render_allow_inprocess_dev", True)
+
         # First create a prompt. ``visibility="public"`` so the public-only test
         # JWT can render it — see ``test_get_server`` for PR #4341 reasoning.
         prompt_data = {
@@ -1430,7 +1437,7 @@ class TestPromptAPIs:
     async def test_create_prompt_duplicate_name(self, client: AsyncClient, mock_auth):
         """Test POST /prompts with duplicate name returns 409 or 400."""
         prompt_data = {
-            "prompt": {"name": "duplicate_prompt_case", "template": "Test", "arguments": [], "team_id": "1", "owner_email": "owner@example.com", "visibility": "private"},
+            "prompt": {"name": "duplicate_prompt_case", "template": "Test", "arguments": [], "owner_email": "owner@example.com", "visibility": "private"},
             "team_id": "550e8400-e29b-41d4-a716-446655440001",
             "visibility": "private",
         }

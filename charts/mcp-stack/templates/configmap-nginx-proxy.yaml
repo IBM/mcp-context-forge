@@ -30,28 +30,15 @@ data:
       proxy_cache_path {{ .Values.nginxProxy.config.cache.path }} levels=1:2 keys_zone=mcp_cache:100m max_size={{ .Values.nginxProxy.config.cache.maxSize }} inactive={{ .Values.nginxProxy.config.cache.inactive }} use_temp_path=off;
       {{- end }}
 
-      # Preserve X-Forwarded-Proto from upstream proxy (e.g. ALB, ingress
-      # controller); fall back to $scheme when nginx is the outermost proxy.
-      map $http_x_forwarded_proto $forwarded_proto {
-        default $http_x_forwarded_proto;
-        ""      $scheme;
-      }
-
-      # Preserve X-Forwarded-Host from upstream proxy; fall back to $http_host
-      map $http_x_forwarded_host $forwarded_host {
-        default $http_x_forwarded_host;
-        ""      $http_host;
-      }
 
       upstream gateway_upstream {
         server {{ $gatewayServiceName }}:{{ $gatewayServicePort }};
         keepalive 32;
       }
 
-      # A2A API: prefer Rust sidecar when enabled, fallback to Python gateway.
+      # A2A API uses the Python gateway.
       upstream a2a_upstream {
-        server {{ $gatewayServiceName }}:8788;
-        server {{ $gatewayServiceName }}:{{ $gatewayServicePort }} backup;
+        server {{ $gatewayServiceName }}:{{ $gatewayServicePort }};
         keepalive 32;
       }
 
@@ -80,8 +67,8 @@ data:
           proxy_set_header Host $http_host;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $forwarded_proto;
-          proxy_set_header X-Forwarded-Host $forwarded_host;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
 
           proxy_request_buffering off;
@@ -102,8 +89,8 @@ data:
           proxy_set_header Host $http_host;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $forwarded_proto;
-          proxy_set_header X-Forwarded-Host $forwarded_host;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
 
           proxy_connect_timeout 30s;
@@ -136,8 +123,8 @@ data:
           proxy_set_header Host $http_host;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $forwarded_proto;
-          proxy_set_header X-Forwarded-Host $forwarded_host;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
 
           proxy_cache off;
@@ -155,8 +142,8 @@ data:
           proxy_set_header Host $http_host;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $forwarded_proto;
-          proxy_set_header X-Forwarded-Host $forwarded_host;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
 
           proxy_request_buffering off;
@@ -177,8 +164,8 @@ data:
           proxy_set_header Host $http_host;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $forwarded_proto;
-          proxy_set_header X-Forwarded-Host $forwarded_host;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
 
           proxy_connect_timeout 30s;

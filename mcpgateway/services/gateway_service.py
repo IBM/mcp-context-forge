@@ -50,15 +50,18 @@ import json
 import logging
 import mimetypes
 import os
+import random
 import socket
 import ssl
 import tempfile
 import time
-from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, List, Literal, Optional, Set, TYPE_CHECKING, Union
-from urllib.parse import urlparse, urlunparse
+from types import SimpleNamespace
+from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, Iterable, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
+from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
 
 # Third-Party
+from fastapi import HTTPException
 from filelock import FileLock, Timeout
 import httpx
 import httpx2
@@ -66,9 +69,10 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from mcp.types import ListToolsResult
 from pydantic import ValidationError
-from sqlalchemy import and_, delete, desc, or_, select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import and_, case, delete, desc, or_, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, selectinload, Session
 
 try:
@@ -84,25 +88,40 @@ except ImportError:
 
 # First-Party
 from mcpgateway import __version__
-from mcpgateway.common.oauth import normalize_token_endpoint_auth_method, validate_private_key_material
+from mcpgateway.common.oauth import (
+    ACTOR_TOKEN_SOURCE_CLIENT_ASSERTION,
+    ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS,
+    ACTOR_TOKEN_SOURCE_NONE,
+    ACTOR_TOKEN_SOURCES,
+    DEFAULT_ACTOR_TOKEN_TYPES,
+    normalize_token_endpoint_auth_method,
+    SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
+    validate_private_key_material,
+)
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import EmailTeam as DbEmailTeam
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
 from mcpgateway.db import EmailUser as DbEmailUser
-from mcpgateway.db import fresh_db_session
+from mcpgateway.db import (
+    fresh_db_session,
+    get_for_update,
+    PromptMetric,
+    resource_has_name_override,
+    ResourceMetric,
+    ResourceSubscription,
+    server_prompt_association,
+    server_resource_association,
+    server_tool_association,
+    SessionLocal,
+    ToolMetric,
+)
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
-from mcpgateway.db import PromptMetric
 from mcpgateway.db import Resource as DbResource
-from mcpgateway.db import resource_has_name_override, ResourceMetric, ResourceSubscription
 from mcpgateway.db import Server as DbServer
-from mcpgateway.db import server_prompt_association, server_resource_association, server_tool_association, SessionLocal
 from mcpgateway.db import Tool as DbTool
-from mcpgateway.db import ToolMetric
 from mcpgateway.observability import create_span, set_span_attribute, set_span_error
-from mcpgateway.services.metrics import gateway_health_check_batch_duration_seconds, gateway_health_check_duration_seconds, gateway_health_checks_total
 from mcpgateway.schemas import (
     GATEWAY_SUPPORTED_TRANSPORTS,
     GatewayCreate,
@@ -114,6 +133,8 @@ from mcpgateway.schemas import (
     GatewayTestRequest,
     GatewayTestResponse,
     GatewayUpdate,
+    GatewayValidationStage,
+    OAUTH_DISCOVERY_GRANT_TYPES,
     PromptCreate,
     ResourceCreate,
     ServerHandshakeRequest,
@@ -123,39 +144,58 @@ from mcpgateway.schemas import (
 # logging.getLogger("httpx").setLevel(logging.WARNING)  # Disables httpx logs for regular health checks
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
-from mcpgateway.services.encryption_service import get_encryption_service, protect_oauth_config_for_storage
+from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
+from mcpgateway.services.encryption_service import get_encryption_service, protect_oauth_config_for_storage, protect_sigv4_config_sync
 from mcpgateway.services.event_service import EventService
+from mcpgateway.services.gateway_service_token_cache import get_service_token_cache, SERVICE_TOKEN_CLIENT_AUTH_KEYS, service_token_fingerprint
 from mcpgateway.services.http_client_service import get_default_verify, get_httpx2_timeout, get_isolated_http_client
+from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.mcp_apps import merge_mcp_protocol_meta, optional_extension_metadata, validate_extension_metadata, validate_ui_resource
+from mcpgateway.services.metrics import gateway_health_check_batch_duration_seconds, gateway_health_check_duration_seconds, gateway_health_checks_total
 from mcpgateway.services.oauth_manager import OAuthManager
+from mcpgateway.services.security_logger import get_security_logger, SecuritySeverity
 from mcpgateway.services.server_service import server_service
 from mcpgateway.services.session_affinity import register_gateway_capabilities_for_notifications
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
+from mcpgateway.services.token_exchange_actor import build_actor_oauth_config, exchange_cache_variant, exchange_mode, invalidate_actor_token, resolve_actor_token
 from mcpgateway.services.token_exchange_cache import TokenExchangeCache
+from mcpgateway.services.tool_validation_policy import (
+    admit_stored_tool,
+    admit_tool,
+    apply_refusal,
+    check_policy_permission,
+    policy_changed,
+    policy_text,
+    record_policy_change,
+)
+from mcpgateway.utils.header_filtering import is_tool_credential_header_name
 from mcpgateway.utils.admin_check import is_admin_bypass_granted
+from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slugify
 from mcpgateway.utils.display_name import generate_display_name
+from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.internal_http import internal_loopback_base_url
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
+from mcpgateway.utils.oauth_errors import oauth_failure, response_oauth_code
 from mcpgateway.utils.pagination import unified_paginate
 from mcpgateway.utils.passthrough_headers import get_passthrough_headers
 from mcpgateway.utils.redis_client import get_redis_client
 from mcpgateway.utils.retry_manager import ResilientHttpClient
 from mcpgateway.utils.safe_jsonschema import warn_unprovable_patterns
-from mcpgateway.utils.services_auth import decode_auth, encode_auth
+from mcpgateway.utils.services_auth import decode_auth, encode_auth, rebuild_basic_auth_with_stored_password
+from mcpgateway.utils.sigv4 import build_stored_sigv4_auth, build_stored_sigv4_httpx_auth, sigv4_audit_values, SigV4ConfigError, with_sigv4_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
-from mcpgateway.utils.ssl_context_cache import get_cached_ssl_context
+from mcpgateway.utils.ssl_context_cache import build_client_ssl_context, client_credentials_use_paths, get_cached_ssl_context
 from mcpgateway.utils.ssrf_pinning import resolve_pinned_target
 from mcpgateway.utils.ssrf_pinning import SniPinningTransport as _SniPinningTransport
+from mcpgateway.utils.streamable_http_compat import REDIRECT_STATUS_CODES as _REDIRECT_STATUS_CODES
 from mcpgateway.utils.subject_token import extract_subject_jwt
 from mcpgateway.utils.token_exchange_audit import audit_token_exchange
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message, sanitize_url_for_logging
 from mcpgateway.utils.validate_signature import validate_signature
-from mcpgateway.utils.verify_credentials import _resolve_auth_header_name
 from mcpgateway.validation.tags import validate_tags_field
-from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 
 
 class MCPListMethod(Enum):
@@ -170,18 +210,27 @@ class MCPListMethod(Enum):
     RESOURCE_TEMPLATES = ("resource_templates", "resource_templates")
 
 
+_LIST_IDENTITY_ATTRIBUTE = {
+    MCPListMethod.TOOLS: "name",
+    MCPListMethod.PROMPTS: "name",
+    MCPListMethod.RESOURCES: "uri",
+    MCPListMethod.RESOURCE_TEMPLATES: "uri_template",
+}
+
+
 async def get_list_paginated(session: Any, mcp_method: MCPListMethod) -> list[Any]:
-    """Collect MCP list results until the server returns no next cursor.
+    """Collect unique MCP list results and stop when pagination ends or repeats.
+
+    A repeated pagination cursor stops pagination with a warning and returns the results collected so far.
 
     Args:
-        session: MCP client session
-        mcp_method: MCPListMethod Enum for list_* method and response
+        session: MCP client session.
+        mcp_method: MCP list method and response collection.
 
     Returns:
-        list of MCP objects across all pages
-
-    Raises:
-        ValueError: If the server repeats a pagination cursor.
+        Objects in encounter order, retaining the first object for each protocol identity.
+        Repeated cursors produce a warning and preserve collected unique objects.
+        Upstream exceptions propagate to the caller.
     """
     method_suffix, response_attribute = mcp_method.value
     list_method = getattr(session, f"list_{method_suffix}")
@@ -196,7 +245,45 @@ async def get_list_paginated(session: Any, mcp_method: MCPListMethod) -> list[An
         seen_cursors.add(cursor)
         response = await list_method(cursor=cursor)
         mcp_responses.extend(getattr(response, response_attribute, []))
-    return mcp_responses
+    identity_attribute = _LIST_IDENTITY_ATTRIBUTE[mcp_method]
+    unique_responses = {}
+    for item in mcp_responses:
+        unique_responses.setdefault(getattr(item, identity_attribute), item)
+    if len(unique_responses) < len(mcp_responses):
+        logger.warning("Duplicate pagination items from list_%s", method_suffix)
+    return list(unique_responses.values())
+
+
+_REDIRECT_LOCATION_MAX_CHARS = 200
+
+
+def _redirect_error_text(status_code: int, location: Optional[str]) -> str:
+    """Build the operator-facing message for an upstream 3xx response that was not followed.
+
+    The ``Location`` header is upstream-controlled and can echo the credential the
+    gateway appended to the probed URL. The message keeps only scheme, host, and path.
+    Userinfo, query, and fragment are dropped. Non-printable characters are removed
+    and the result is truncated. An unparsable value falls back to the status code.
+
+    Args:
+        status_code: The 3xx status code of the upstream response.
+        location: The raw ``Location`` header value, or None.
+
+    Returns:
+        The message that tells the operator to register the redirect target directly.
+
+    """
+    target = None
+    if location:
+        try:
+            parts = urlsplit(location.strip())
+            host = parts.netloc.rpartition("@")[2]
+            target = urlunsplit((parts.scheme, host, parts.path, "", ""))
+            target = "".join(ch for ch in target if ch.isprintable())[:_REDIRECT_LOCATION_MAX_CHARS]
+        except ValueError:
+            target = None
+    destination = f"to {target}" if target else f"with HTTP {status_code}"
+    return f"Upstream redirected {destination}; update the gateway URL to the redirect target."
 
 
 def _safe_connection_error_text(exc: BaseException) -> str:
@@ -228,6 +315,10 @@ def _safe_connection_error_text(exc: BaseException) -> str:
         'An unexpected error occurred'
         >>> _safe_connection_error_text(UnicodeEncodeError("ascii", "tok\u2060en", 3, 4, "ordinal not in range(128)"))
         'contains a character that is not valid ASCII (position 3)'
+        >>> _safe_connection_error_text(httpx.HTTPStatusError("Redirect", request=httpx.Request("GET", "http://example.com"), response=httpx.Response(307, headers={"Location": "http://example.com/mcp/"})))
+        'Upstream redirected to http://example.com/mcp/; update the gateway URL to the redirect target.'
+        >>> _safe_connection_error_text(httpx.HTTPStatusError("Redirect", request=httpx.Request("GET", "http://example.com"), response=httpx.Response(307)))
+        'Upstream redirected with HTTP 307; update the gateway URL to the redirect target.'
     """
     if isinstance(exc, (UnicodeEncodeError, UnicodeDecodeError)):
         return f"contains a character that is not valid {exc.encoding.upper()} (position {exc.start})"
@@ -247,8 +338,67 @@ def _safe_connection_error_text(exc: BaseException) -> str:
     if isinstance(exc, TimeoutError):
         return "connection timed out"
     if isinstance(exc, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+        if exc.response.status_code in _REDIRECT_STATUS_CODES:
+            return _redirect_error_text(exc.response.status_code, exc.response.headers.get("Location"))
         return f"server responded with HTTP {exc.response.status_code}"
     return unexpected_error_detail(exc)
+
+
+def _is_redirect_error(exc: BaseException) -> bool:
+    """Check whether an exception or exception group root cause represents a 3xx redirect status.
+
+    Args:
+        exc: The exception to inspect.
+
+    Returns:
+        True if the exception or unwrapped root cause is an HTTP 3xx redirect status error.
+
+    Examples:
+        >>> import httpx
+        >>> req = httpx.Request("GET", "http://example.com/mcp")
+        >>> resp = httpx.Response(307, request=req)
+        >>> _is_redirect_error(httpx.HTTPStatusError("307", request=req, response=resp))
+        True
+        >>> _is_redirect_error(RuntimeError("failed"))
+        False
+    """
+    root = exc
+    while isinstance(root, BaseExceptionGroup) and root.exceptions:
+        root = root.exceptions[0]
+    return isinstance(root, (httpx.HTTPStatusError, httpx2.HTTPStatusError)) and root.response.status_code in _REDIRECT_STATUS_CODES
+
+
+def _safe_log_exception_text(exc: BaseException, auth_query_params: Optional[Dict[str, str]] = None) -> str:
+    """Format an exception for logging without leaking redirect query params or credentials.
+
+    For an HTTP 3xx redirect status error, returns the sanitized redirect guidance
+    from :func:`_safe_connection_error_text` so unknown query parameters in the
+    upstream's ``Location`` header cannot leak into log files (CWE-532).
+    For all other errors, sanitizes embedded URLs using :func:`sanitize_exception_message`.
+
+    Args:
+        exc: The exception to format.
+        auth_query_params: Optional dictionary of known auth query parameters to redact.
+
+    Returns:
+        The sanitized exception description safe for log emission.
+
+    Examples:
+        >>> import httpx
+        >>> req = httpx.Request("GET", "http://example.com/mcp")
+        >>> resp = httpx.Response(307, headers={"Location": "http://example.com/mcp/?leak=secret"}, request=req)
+        >>> err = httpx.HTTPStatusError("307 Temporary Redirect", request=req, response=resp)
+        >>> _safe_log_exception_text(err)
+        'Upstream redirected to http://example.com/mcp/; update the gateway URL to the redirect target.'
+        >>> _safe_log_exception_text(RuntimeError("Connection failed"))
+        'Connection failed'
+    """
+    root = exc
+    while isinstance(root, BaseExceptionGroup) and root.exceptions:
+        root = root.exceptions[0]
+    if isinstance(root, (httpx.HTTPStatusError, httpx2.HTTPStatusError)) and root.response.status_code in _REDIRECT_STATUS_CODES:
+        return _safe_connection_error_text(root)
+    return sanitize_exception_message(str(exc) or type(exc).__name__, auth_query_params)
 
 
 def _resolve_tool_title(tool) -> Optional[str]:
@@ -316,6 +466,8 @@ def _resolve_tool_title(tool) -> Optional[str]:
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
 _TOOL_LOOKUP_CACHE = None
+_TRANSFER_TOOL_SAMPLE_SIZE = 20
+_TRANSFER_CHANGED_MESSAGE = "The gateway changed during the transfer. Try again."
 
 
 def _get_registry_cache():
@@ -389,8 +541,93 @@ audit_trail = get_audit_trail_service()
 GW_FAILURE_THRESHOLD = settings.unhealthy_threshold
 GW_HEALTH_CHECK_INTERVAL = settings.health_check_interval
 
+# Jitter only shortens a health-loop tick, so the refresh interval plus one tick bound still holds.
+HEALTH_LOOP_JITTER_FRACTION = 0.1
+
+
+def _jittered_tick(interval: float, rand: Callable[[], float] = random.random) -> float:
+    """Shorten a health-loop interval by up to ``HEALTH_LOOP_JITTER_FRACTION``.
+
+    Args:
+        interval: Base interval in seconds.
+        rand: Source of uniform values in ``[0, 1)``.
+
+    Returns:
+        Interval between ``interval * (1 - HEALTH_LOOP_JITTER_FRACTION)`` and ``interval``.
+
+    Examples:
+        >>> _jittered_tick(60, rand=lambda: 0.0)
+        60.0
+        >>> _jittered_tick(60, rand=lambda: 1.0)
+        54.0
+    """
+    return interval * (1 - HEALTH_LOOP_JITTER_FRACTION * rand())
+
+
+def _refresh_backoff_seconds(failures: int, tick: float, cap: float, rand: Callable[[], float] = random.random) -> float:
+    """Return the delay before retrying a failed auto-refresh.
+
+    Args:
+        failures: Number of consecutive failed refreshes.
+        tick: Health-loop interval in seconds.
+        cap: Maximum delay in seconds.
+        rand: Source of uniform values in ``[0, 1)``.
+
+    Returns:
+        ``min(cap, tick * 2 ** failures)`` scaled by a factor between 0.5 and 1.
+
+    Examples:
+        >>> [_refresh_backoff_seconds(n, 60, 300, rand=lambda: 1.0) for n in range(4)]
+        [60.0, 120.0, 240.0, 300.0]
+    """
+    return min(cap, tick * 2**failures) * (0.5 + 0.5 * rand())
+
+
 # Only delete MCP-discovered items (not user-created entries)
 MCP_SYNC_CREATED_VIA_VALUES = {"MCP", "federation", "health_check", "manual_refresh", "notification_service", "oauth", "update"}
+
+
+_DISCOVERY_PURPOSE = "discovery"
+_DISCOVERY_OVERRIDE_KEYS = ("token_url", "client_id", "client_secret", "token_endpoint_auth_method")
+
+
+def build_discovery_oauth_config(oauth_config: Optional[dict]) -> Optional[dict]:
+    """Derive the effective client-credentials config for a token-exchange gateway's discovery credential.
+
+    Client-auth keys inherit from the parent config, and ``discovery`` overrides them.
+    The result never carries token-exchange keys, so it cannot drive a per-user exchange.
+
+    Args:
+        oauth_config: Gateway ``oauth_config``, or ``None``.
+
+    Returns:
+        A new ``client_credentials`` config dict, or ``None`` when the config has no ``discovery`` object.
+
+    Examples:
+        >>> parent = {"grant_type": "token-exchange", "token_url": "https://as/token", "client_id": "c", "scopes": ["a"], "target_audience": "x"}
+        >>> build_discovery_oauth_config({**parent, "discovery": {"grant_type": "client_credentials"}})
+        {'token_url': 'https://as/token', 'client_id': 'c', 'grant_type': 'client_credentials', 'scopes': ['a']}
+        >>> build_discovery_oauth_config({**parent, "discovery": {"grant_type": "client_credentials", "client_id": "svc", "scopes": ["mcp.discover"]}})
+        {'token_url': 'https://as/token', 'client_id': 'svc', 'grant_type': 'client_credentials', 'scopes': ['mcp.discover']}
+        >>> build_discovery_oauth_config(parent) is None
+        True
+        >>> build_discovery_oauth_config(None) is None
+        True
+    """
+    if not isinstance(oauth_config, dict):
+        return None
+    discovery = oauth_config.get("discovery")
+    if not isinstance(discovery, dict):
+        return None
+    effective: dict = {key: oauth_config[key] for key in SERVICE_TOKEN_CLIENT_AUTH_KEYS if oauth_config.get(key) is not None}
+    for key in _DISCOVERY_OVERRIDE_KEYS:
+        if discovery.get(key) not in (None, ""):
+            effective[key] = discovery[key]
+    effective["grant_type"] = "client_credentials"
+    scopes = discovery.get("scopes") if discovery.get("scopes") else oauth_config.get("scopes")
+    if scopes:
+        effective["scopes"] = list(scopes)
+    return effective
 
 
 class GatewayError(Exception):
@@ -643,6 +880,32 @@ def classify_connection_failure(exc: BaseException) -> str:
     return "gateway_connection_failed" if transport_seen else "gateway_initialization_failed"
 
 
+_IMPORT_CREDENTIALS_REQUIRED = "Import requires gateway credentials"
+
+
+def gateway_requires_credentials(gateway: DbGateway | GatewayRead) -> bool:
+    """Return whether an imported gateway is blocked on credentials."""
+    return getattr(gateway, "status", None) == "pending" and getattr(gateway, "status_message", None) == _IMPORT_CREDENTIALS_REQUIRED
+
+
+def _is_upstream_unauthorized(exc: BaseException) -> bool:
+    """Detect an upstream HTTP 401 in an exception chain or group."""
+    pending = [exc]
+    seen = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        response = getattr(error, "response", None)
+        if getattr(response, "status_code", None) == 401:
+            return True
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+        pending.extend(cause for cause in (error.__cause__, error.__context__) if cause is not None)
+    return False
+
+
 class GatewayCredentialError(GatewayError):
     """Raised when a stored/decrypted gateway credential is malformed (e.g. contains an
     invisible Unicode character that cannot be encoded into an HTTP header).
@@ -805,6 +1068,7 @@ class GatewayRegistrationPreparation:
     auth_query_params_decrypted: Optional[Dict[str, str]]
     init_url: str
     oauth_config: Optional[Dict[str, Any]]
+    sigv4_config: Optional[Dict[str, Any]]
     ca_certificate: Optional[str]
     init_client_cert: Optional[str]
     init_client_key: Optional[str]
@@ -907,12 +1171,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         self.prompt_service = prompt_service
         self.resource_service = resource_service
         self._gateway_failure_counts: dict[str, int] = {}
-        self.oauth_manager = OAuthManager(request_timeout=int(os.getenv("OAUTH_REQUEST_TIMEOUT", "30")), max_retries=int(os.getenv("OAUTH_MAX_RETRIES", "3")))
+        self._refresh_failures: dict[str, tuple[int, float]] = {}  # gateway_id -> (failure count, monotonic time of next allowed auto-refresh)
+        self.oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
         self._event_service = EventService(channel_name="mcpgateway:gateway_events")
         self._token_exchange_cache = TokenExchangeCache(redis_url=getattr(settings, "redis_url", None))
+        self._service_token_cache = get_service_token_cache()
 
         # Per-gateway refresh locks to prevent concurrent refreshes for the same gateway
         self._refresh_locks: Dict[str, asyncio.Lock] = {}
+
+        # authorization_code gateways already reported as needing a manual refresh, so the
+        # auto-refresh skip is logged once per gateway rather than on every health cycle
+        self._manual_refresh_notified: Set[str] = set()
 
         # For health checks, we determine the leader instance.
         self.redis_url = settings.redis_url if settings.cache_type == "redis" else None
@@ -962,7 +1232,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             return raw_oauth_config
 
         # First-Party
-        from mcpgateway.services.dcr_service import DcrService  # pylint: disable=import-outside-toplevel
+        from mcpgateway.services.dcr_service import DcrError, DcrService, validate_issuer_scoped_endpoint  # pylint: disable=import-outside-toplevel
 
         try:
             SecurityValidator.validate_url(issuer, "OAuth issuer URL")
@@ -970,34 +1240,39 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             logger.warning("OAuth endpoint discovery skipped for issuer %s: %s", issuer, _e)
             return raw_oauth_config
 
-        def _validate_discovered(url: str, name: str) -> bool:
+        async def _validate_discovered(url: str, name: str, issuer_scoped: bool = False) -> bool:
             """Validate a discovered OAuth endpoint URL.
 
             Args:
                 url: The endpoint URL to validate
                 name: Human-readable name of the endpoint for logging
+                issuer_scoped: Require the URL to share the issuer origin
 
             Returns:
                 True if URL passes security validation, False otherwise
             """
             try:
-                SecurityValidator.validate_url(url, name)
+                if issuer_scoped:
+                    await validate_issuer_scoped_endpoint(url, issuer, name)
+                else:
+                    SecurityValidator.validate_url(url, name)
                 return True
-            except ValueError as _e:
+            except (ValueError, DcrError) as _e:
                 logger.warning("Discovered %s rejected for issuer %s: %s", name, issuer, _e)
                 return False
 
         try:
             _dcr = DcrService()
             _metadata = await _dcr.discover_as_metadata(issuer)
+            issuer_scoped = not raw_oauth_config.get("client_id")
             token_endpoint = _metadata.get("token_endpoint")
-            if token_endpoint and not raw_oauth_config.get("token_url") and _validate_discovered(token_endpoint, "token_endpoint"):
+            if token_endpoint and not raw_oauth_config.get("token_url") and await _validate_discovered(token_endpoint, "token_endpoint", issuer_scoped):
                 raw_oauth_config["token_url"] = token_endpoint
             authz_endpoint = _metadata.get("authorization_endpoint")
-            if authz_endpoint and not raw_oauth_config.get("authorization_url") and _validate_discovered(authz_endpoint, "authorization_endpoint"):
+            if authz_endpoint and not raw_oauth_config.get("authorization_url") and await _validate_discovered(authz_endpoint, "authorization_endpoint", issuer_scoped):
                 raw_oauth_config["authorization_url"] = authz_endpoint
             jwks_uri = _metadata.get("jwks_uri")
-            if jwks_uri and not raw_oauth_config.get("jwks_uri") and _validate_discovered(jwks_uri, "jwks_uri"):
+            if jwks_uri and not raw_oauth_config.get("jwks_uri") and await _validate_discovered(jwks_uri, "jwks_uri"):
                 raw_oauth_config["jwks_uri"] = jwks_uri
             raw_oauth_config["dcr_available"] = bool(_metadata.get("registration_endpoint"))
             raw_oauth_config["endpoints_discovered"] = True
@@ -1013,6 +1288,50 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
     # subject token is a CF-issued JWT, not an AS-issued access token, so "jwt" is the correct
     # default subject_token_type for ASes that enforce the distinction (e.g. Keycloak).
     _DEFAULT_SUBJECT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"  # nosec B105 - RFC 8693 URI
+    _TOKEN_TYPE_URI_PREFIX = "urn:ietf:params:oauth:token-type:"  # nosec B105 - RFC 8693 URI prefix
+
+    @staticmethod
+    def _initialize_skips_discovery(oauth_config: Optional[dict]) -> bool:
+        """Report whether ``_initialize_gateway()`` skips discovery for this config without pre-auth headers.
+
+        A token-exchange gateway without a discovery credential has no subject token
+        outside a user request, so ``_initialize_gateway()`` returns empty capability
+        and catalog lists for it. Callers use this to keep the stored catalog instead
+        of pruning it against that empty result. With a discovery credential,
+        initialization discovers for real and the result reconciles normally.
+
+        Args:
+            oauth_config: Stored gateway oauth_config, or ``None``.
+
+        Returns:
+            True when initialization skips discovery for this config.
+
+        Examples:
+            >>> GatewayService._initialize_skips_discovery({"grant_type": "token-exchange"})
+            True
+            >>> GatewayService._initialize_skips_discovery({"grant_type": "token-exchange", "discovery": {"grant_type": "client_credentials"}})
+            False
+            >>> GatewayService._initialize_skips_discovery({"grant_type": "client_credentials"})
+            False
+            >>> GatewayService._initialize_skips_discovery(None)
+            False
+        """
+        return isinstance(oauth_config, dict) and oauth_config.get("grant_type") == "token-exchange" and build_discovery_oauth_config(oauth_config) is None
+
+    @classmethod
+    def _discovery_result_is_unusable(cls, gateway: DbGateway, tools: list, resources: list, prompts: list) -> bool:
+        """Report whether an initialization result must not drive stale-catalog cleanup.
+
+        Args:
+            gateway: Gateway whose stored oauth_config was used for initialization.
+            tools: Tools returned by initialization.
+            resources: Resources returned by initialization.
+            prompts: Prompts returned by initialization.
+
+        Returns:
+            True when initialization skipped discovery and returned nothing.
+        """
+        return not tools and not resources and not prompts and cls._initialize_skips_discovery(gateway.oauth_config)
 
     @staticmethod
     def _validate_token_exchange_config(oauth_config: Optional[dict]) -> Optional[dict]:
@@ -1053,7 +1372,98 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         oauth_config.setdefault("requested_token_type", GatewayService._DEFAULT_REQUESTED_TOKEN_TYPE)
         oauth_config.setdefault("subject_token_type", GatewayService._DEFAULT_SUBJECT_TOKEN_TYPE)
+        GatewayService._validate_discovery_config(oauth_config.get("discovery"))
+        GatewayService._validate_actor_token_config(oauth_config)
         return oauth_config
+
+    @staticmethod
+    def _validate_actor_token_config(oauth_config: dict) -> None:
+        """Default and validate the RFC 8693 delegation keys of a token-exchange config in place.
+
+        The private key that ``client_assertion`` signs with is validated in
+        ``_validate_private_key_jwt_config``, which can resolve masked placeholders.
+
+        Args:
+            oauth_config: Token-exchange oauth_config dict.
+
+        Raises:
+            ValueError: If ``actor_token_source`` is not a supported value,
+                ``actor_token_type`` is not an RFC 8693 token type URI, or the
+                ``actor`` override is invalid.
+        """
+        source = oauth_config.get("actor_token_source") or ACTOR_TOKEN_SOURCE_NONE
+        if source not in ACTOR_TOKEN_SOURCES:
+            raise PublicValidationError(f"actor_token_source must be one of {ACTOR_TOKEN_SOURCES}")
+        oauth_config["actor_token_source"] = source
+        GatewayService._validate_actor_override(oauth_config.get("actor"), source)
+        if source == ACTOR_TOKEN_SOURCE_NONE:
+            oauth_config.pop("actor_token_type", None)
+            return
+        token_type = oauth_config.get("actor_token_type") or DEFAULT_ACTOR_TOKEN_TYPES[source]
+        if not isinstance(token_type, str) or not token_type.startswith(GatewayService._TOKEN_TYPE_URI_PREFIX):
+            raise PublicValidationError(f"actor_token_type must be an RFC 8693 token type URI starting with '{GatewayService._TOKEN_TYPE_URI_PREFIX}'")
+        oauth_config["actor_token_type"] = token_type
+
+    @staticmethod
+    def _validate_actor_override(actor: Any, source: str) -> None:
+        """Validate the optional ``actor`` client override against the defaulted actor token source.
+
+        Args:
+            actor: The ``oauth_config["actor"]`` value, or ``None``.
+            source: The defaulted ``actor_token_source``.
+
+        Raises:
+            ValueError: If ``actor`` is not an object, has no ``client_id``, is used with a
+                source other than ``client_credentials``, or carries a ``token_url`` that fails egress validation.
+        """
+        if actor is None:
+            return
+        if not isinstance(actor, dict):
+            raise PublicValidationError("actor must be an object")
+        if not isinstance(actor.get("client_id"), str) or not actor["client_id"].strip():
+            raise PublicValidationError("actor.client_id is required")
+        if source != ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS:
+            raise PublicValidationError(f"actor is only supported with actor_token_source {ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS}")
+        token_url = actor.get("token_url")
+        if token_url:
+            # Same egress guard as the parent token_url: the gateway POSTs the actor client credentials here.
+            try:
+                SecurityValidator.validate_url(token_url, "OAuth token URL")
+            except ValueError as e:
+                logger.warning("Rejected token-exchange actor.token_url for SSRF/validation: %s", SecurityValidator.sanitize_log_message(str(e)))
+                raise
+
+    @staticmethod
+    def _validate_discovery_config(discovery: Any) -> None:
+        """Validate the optional discovery credential of a token-exchange config.
+
+        The private-key material of the effective discovery config is validated in
+        ``_validate_private_key_jwt_config``, which can resolve masked placeholders.
+
+        Args:
+            discovery: The ``oauth_config["discovery"]`` value, or ``None``.
+
+        Raises:
+            ValueError: If ``discovery`` is not an object, names an unsupported grant or
+                auth method, or carries a ``token_url`` that fails egress validation.
+        """
+        if discovery is None:
+            return
+        if not isinstance(discovery, dict):
+            raise PublicValidationError("discovery must be an object")
+        if discovery.get("grant_type") not in OAUTH_DISCOVERY_GRANT_TYPES:
+            raise PublicValidationError(f"discovery.grant_type must be one of {OAUTH_DISCOVERY_GRANT_TYPES}")
+        token_url = discovery.get("token_url")
+        if token_url:
+            # Same egress guard as the parent token_url: the gateway POSTs client credentials here.
+            try:
+                SecurityValidator.validate_url(token_url, "OAuth token URL")
+            except ValueError as e:
+                logger.warning("Rejected token-exchange discovery.token_url for SSRF/validation: %s", SecurityValidator.sanitize_log_message(str(e)))
+                raise
+        raw_method = discovery.get("token_endpoint_auth_method")
+        if raw_method is not None and normalize_token_endpoint_auth_method(raw_method) not in SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS:
+            raise PublicValidationError(f"discovery.token_endpoint_auth_method must be one of {sorted(SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS)}")
 
     @staticmethod
     def _validate_private_key_jwt_config(oauth_config: Optional[dict], existing_oauth_config: Optional[dict] = None) -> None:
@@ -1097,15 +1507,52 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if not oauth_config:
             return
 
+        GatewayService._validate_private_key_jwt_material(oauth_config, existing_oauth_config)
+        uses_private_key_jwt = normalize_token_endpoint_auth_method(oauth_config.get("token_endpoint_auth_method")) == "private_key_jwt"
+        if oauth_config.get("actor_token_source") == ACTOR_TOKEN_SOURCE_CLIENT_ASSERTION and not uses_private_key_jwt:
+            GatewayService._validate_signing_key(oauth_config, existing_oauth_config, "actor_token_source is client_assertion")
+        if oauth_config.get("actor_token_source") == ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS and isinstance(oauth_config.get("actor"), dict):
+            actor_config = build_actor_oauth_config(oauth_config)
+            if normalize_token_endpoint_auth_method(actor_config.get("token_endpoint_auth_method")) == "private_key_jwt":
+                existing_actor_config = build_actor_oauth_config(existing_oauth_config) if isinstance(existing_oauth_config, dict) else None
+                GatewayService._validate_signing_key(actor_config, existing_actor_config, "actor.token_endpoint_auth_method is private_key_jwt")
+        discovery_config = build_discovery_oauth_config(oauth_config)
+        if discovery_config is not None:
+            GatewayService._validate_private_key_jwt_material(discovery_config, build_discovery_oauth_config(existing_oauth_config) or existing_oauth_config)
+
+    @staticmethod
+    def _validate_private_key_jwt_material(oauth_config: dict, existing_oauth_config: Optional[dict]) -> None:
+        """Validate the effective ``private_key_jwt`` key of one client-auth config. No-op for other methods.
+
+        Args:
+            oauth_config: Client-auth config being applied.
+            existing_oauth_config: The stored counterpart of ``oauth_config``, or ``None`` on create.
+
+        Raises:
+            ValueError: See ``_validate_private_key_jwt_config``.
+        """
         # One policy point for this field, shared with the schema and the signing
         # path, so a config this gate skips can never be one the runtime signs
         # with private_key_jwt.
         if normalize_token_endpoint_auth_method(oauth_config.get("token_endpoint_auth_method")) != "private_key_jwt":
             return
+        GatewayService._validate_signing_key(oauth_config, existing_oauth_config, "token_endpoint_auth_method is private_key_jwt")
 
+    @staticmethod
+    def _validate_signing_key(oauth_config: dict, existing_oauth_config: Optional[dict], requirement: str) -> None:
+        """Validate the effective ``private_key`` that the gateway signs JWT assertions with.
+
+        Args:
+            oauth_config: Client-auth config being applied.
+            existing_oauth_config: The stored counterpart of ``oauth_config``, or ``None`` on create.
+            requirement: Reason the key is required, used in the error message.
+
+        Raises:
+            ValueError: See ``_validate_private_key_jwt_config``.
+        """
         private_key = oauth_config.get("private_key")
         if not isinstance(private_key, str) or not private_key.strip():
-            raise ValueError("oauth_config.private_key is required when token_endpoint_auth_method is private_key_jwt")
+            raise ValueError(f"oauth_config.private_key is required when {requirement}")
 
         signing_alg = oauth_config.get("token_endpoint_auth_signing_alg")
         encryption = get_encryption_service(settings.auth_encryption_secret)
@@ -1126,6 +1573,37 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         validate_private_key_material(effective_key, signing_alg if isinstance(signing_alg, str) else None)
 
     @staticmethod
+    async def _enforce_mtls_path_admin_only(
+        db: Session,
+        client_cert: Optional[str],
+        client_key: Optional[str],
+        requester_email: Optional[str],
+        token_teams: Optional[Sequence[str]] = (),
+    ) -> None:
+        """Require platform authorization for host-resident client credentials.
+
+        Args:
+            db: Database session for permission checks.
+            client_cert: Client certificate as inline PEM or a filesystem path.
+            client_key: New client key as inline PEM or a filesystem path.
+            requester_email: Authenticated actor, independent of resource ownership.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
+
+        Raises:
+            PermissionError: If the actor cannot configure host-resident credentials.
+        """
+
+        if not client_credentials_use_paths(client_cert, client_key):
+            return
+
+        # First-Party
+        from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+        if token_teams is not None or not requester_email or not await PermissionService(db).check_platform_admin_permission(requester_email, token_teams=None):
+            raise PermissionError("Filesystem client certificate and key paths require platform administrator privileges. Supply inline PEM instead.")
+
+    @staticmethod
     async def _enforce_token_exchange_admin_only(db: Session, oauth_config: Optional[dict], requester_email: Optional[str]) -> None:
         """Restrict creating/modifying a token-exchange gateway to platform admins.
 
@@ -1134,9 +1612,17 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         a non-admin who can set ``token_url`` could harvest other users' JWTs by pointing
         it at attacker-controlled infrastructure. No-op for any other grant type.
 
+        ``update_gateway`` also calls this gate with the *stored* oauth_config when the
+        update changes the connection destination or TLS material (``url``, ``transport``,
+        ``ca_certificate``, ``client_cert``, ``client_key``). Reinitialization sends the
+        stored discovery token to that destination, so redirecting an existing
+        token-exchange gateway is as privileged as configuring one.
+
         Args:
             db: Database session.
-            oauth_config: Raw gateway oauth_config dict being applied (create or update).
+            oauth_config: Gateway oauth_config dict being applied (create or update), or the
+                stored config when an update changes the connection destination. Only
+                ``grant_type`` is read, so an encrypted stored config is safe to pass.
             requester_email: Email of the user performing the create/update. ``None``/empty
                 means the call originates from a trusted internal flow (config import, which
                 is already gated behind the platform-admin-only ``admin.import`` permission)
@@ -1160,6 +1646,52 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         is_platform_admin = await permission_service.check_permission(requester_email, "*", allow_admin_bypass=True)
         if not is_platform_admin:
             raise PermissionError("Configuring a token-exchange gateway requires platform administrator privileges.")
+
+    @staticmethod
+    def _is_destination_changing(
+        gateway_update: GatewayUpdate,
+        is_url_changing: bool,
+        original_transport: Optional[str],
+        original_ca_certificate: Optional[str],
+        original_client_cert: Optional[str],
+    ) -> bool:
+        """Report whether an update changes where or how the gateway connects upstream.
+
+        Args:
+            gateway_update: The submitted gateway update.
+            is_url_changing: Whether the normalized submitted URL differs from the stored URL.
+            original_transport: The stored transport.
+            original_ca_certificate: The stored CA certificate.
+            original_client_cert: The stored mTLS client certificate.
+
+        Returns:
+            ``True`` if the URL, transport, CA certificate, client certificate, or client key changes.
+            The stored ``client_key`` is encrypted, so any submitted unmasked key counts as a change.
+            A masked ``client_key`` counts as unchanged.
+
+        Examples:
+            >>> from types import SimpleNamespace
+            >>> update = SimpleNamespace(transport="SSE", ca_certificate=None, client_cert=None, client_key=None)
+            >>> GatewayService._is_destination_changing(update, False, "SSE", None, None)
+            False
+            >>> GatewayService._is_destination_changing(update, True, "SSE", None, None)
+            True
+            >>> GatewayService._is_destination_changing(SimpleNamespace(transport="STREAMABLEHTTP", ca_certificate=None, client_cert=None, client_key=None), False, "SSE", None, None)
+            True
+        """
+        if is_url_changing:
+            return True
+        transport = getattr(gateway_update, "transport", None)
+        if transport is not None and transport != original_transport:
+            return True
+        ca_certificate = getattr(gateway_update, "ca_certificate", None)
+        if ca_certificate is not None and ca_certificate != original_ca_certificate:
+            return True
+        client_cert = getattr(gateway_update, "client_cert", None)
+        if client_cert is not None and client_cert != original_client_cert:
+            return True
+        client_key = getattr(gateway_update, "client_key", None)
+        return client_key is not None and client_key != settings.masked_auth_value
 
     async def prepare_oauth_config_for_storage(self, db: Session, raw_oauth_config: Optional[dict], requester_email: Optional[str]) -> Optional[dict]:
         """Run the shared enforce/discover/validate/encrypt pipeline for a gateway's oauth_config.
@@ -1277,11 +1809,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             except (TypeError, ValueError):
                 return self._TOKEN_EXCHANGE_FALLBACK_TTL
 
-        cached = await self._token_exchange_cache.get(gateway_id, user_key, audience, subject_token=subject_token)
+        # Delegation keys never collide with impersonation keys, so a mode change misses stale entries.
+        variant = exchange_cache_variant(oauth_config)
+        mode = exchange_mode(oauth_config)
+        cached = await self._token_exchange_cache.get(gateway_id, user_key, audience, subject_token=subject_token, variant=variant)
         if cached:
             return {"Authorization": f"Bearer {cached}"}
 
-        if await self._token_exchange_cache.is_failed(gateway_id, user_key, audience, subject_token=subject_token):
+        if await self._token_exchange_cache.is_failed(gateway_id, user_key, audience, subject_token=subject_token, variant=variant):
             logger.debug("token-exchange short-circuited by negative cache for gateway %s", gateway_name, extra={"gateway_id": gateway_id})
             raise GatewayConnectionError(f"Token exchange unavailable for gateway '{gateway_name}'. Contact your administrator.")
 
@@ -1289,14 +1824,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         correlation_id = rh.get("x-correlation-id") or rh.get("X-Correlation-ID")
         request_id = rh.get("x-request-id") or rh.get("X-Request-ID")
 
-        async with self._token_exchange_cache.lock(gateway_id, user_key, audience, subject_token=subject_token):
-            cached = await self._token_exchange_cache.get(gateway_id, user_key, audience, subject_token=subject_token)
+        async with self._token_exchange_cache.lock(gateway_id, user_key, audience, subject_token=subject_token, variant=variant):
+            cached = await self._token_exchange_cache.get(gateway_id, user_key, audience, subject_token=subject_token, variant=variant)
             if cached:
                 return {"Authorization": f"Bearer {cached}"}
 
             scopes = oauth_config.get("scopes") or []
             started = time.monotonic()
             try:
+                # Inside the try block: an actor acquisition failure takes the same negative-cache and audit path.
+                actor_token, actor_token_type = await resolve_actor_token(
+                    self.oauth_manager, oauth_config, gateway_id=gateway_id, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key
+                )
                 response = await self.oauth_manager.token_exchange(
                     oauth_config=oauth_config,
                     subject_token=subject_token,
@@ -1307,11 +1846,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     ca_certificate=ca_certificate,
                     client_cert=client_cert,
                     client_key=client_key,
+                    actor_token=actor_token,
+                    actor_token_type=actor_token_type,
                 )
             except Exception as e:
                 latency_ms = int((time.monotonic() - started) * 1000)
                 safe_reason = SecurityValidator.sanitize_log_message(str(e))
-                await self._token_exchange_cache.set_failure(gateway_id, user_key, audience, subject_token=subject_token)
+                await invalidate_actor_token(gateway_id, oauth_config, e)
+                await self._token_exchange_cache.set_failure(gateway_id, user_key, audience, subject_token=subject_token, variant=variant)
                 audit_token_exchange(
                     user_email=app_user_email,
                     gateway_id=gateway_id,
@@ -1323,6 +1865,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     latency_ms=latency_ms,
                     correlation_id=correlation_id,
                     request_id=request_id,
+                    mode=mode,
                 )
                 sec_logger.log(
                     level="WARNING",
@@ -1332,6 +1875,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     custom_fields={
                         "gateway_id": gateway_id,
                         "target_audience": audience,
+                        "mode": mode,
                         "latency_ms": latency_ms,
                         "error": safe_reason,
                         "correlation_id": correlation_id,
@@ -1345,7 +1889,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             exchanged = response["access_token"]
             expires_in = _coerce_ttl(response.get("expires_in"))
             latency_ms = int((time.monotonic() - started) * 1000)
-            await self._token_exchange_cache.set(gateway_id, user_key, audience, exchanged, expires_in=expires_in, subject_token=subject_token)
+            await self._token_exchange_cache.set(gateway_id, user_key, audience, exchanged, expires_in=expires_in, subject_token=subject_token, variant=variant)
             audit_token_exchange(
                 user_email=app_user_email,
                 gateway_id=gateway_id,
@@ -1357,6 +1901,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 latency_ms=latency_ms,
                 correlation_id=correlation_id,
                 request_id=request_id,
+                mode=mode,
             )
             sec_logger.log(
                 level="INFO",
@@ -1366,6 +1911,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 custom_fields={
                     "gateway_id": gateway_id,
                     "target_audience": audience,
+                    "mode": mode,
                     "expires_in": expires_in,
                     "latency_ms": latency_ms,
                     "correlation_id": correlation_id,
@@ -1374,6 +1920,126 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 is_security_event=True,
             )
             return {"Authorization": f"Bearer {exchanged}"}
+
+    async def _resolve_discovery_header(
+        self,
+        oauth_config: Optional[dict],
+        *,
+        gateway_id: Optional[str],
+        gateway_name: str,
+        ca_certificate: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Return an Authorization header from the token-exchange discovery credential.
+
+        Call only from discovery paths: initialization, health checks, and refresh.
+        Invocation paths must use the per-user exchange and never this credential.
+
+        Args:
+            oauth_config: Stored gateway oauth_config (``grant_type == "token-exchange"``).
+            gateway_id: Gateway identifier for the cache key, or ``None`` before the gateway row exists (no caching).
+            gateway_name: Gateway display name, used in error messages and the audit event.
+            ca_certificate: Optional custom CA certificate for the token endpoint.
+            client_cert: Optional client certificate for mTLS to the token endpoint.
+            client_key: Optional client private key for mTLS to the token endpoint.
+
+        Returns:
+            ``{"Authorization": "Bearer ..."}``, or ``None`` when the gateway has no discovery credential.
+
+        Raises:
+            GatewayConnectionError: If the discovery token request fails.
+        """
+        discovery_config = build_discovery_oauth_config(oauth_config)
+        if discovery_config is None:
+            return None
+        fingerprint = service_token_fingerprint(discovery_config)
+
+        if gateway_id:
+            cached = await self._service_token_cache.get(_DISCOVERY_PURPOSE, gateway_id, fingerprint)
+            if cached:
+                return {"Authorization": f"Bearer {cached}"}
+            async with self._service_token_cache.lock(_DISCOVERY_PURPOSE, gateway_id, fingerprint):
+                cached = await self._service_token_cache.get(_DISCOVERY_PURPOSE, gateway_id, fingerprint)
+                if cached:
+                    return {"Authorization": f"Bearer {cached}"}
+                return await self._request_discovery_token(discovery_config, gateway_id, gateway_name, fingerprint, ca_certificate, client_cert, client_key)
+        return await self._request_discovery_token(discovery_config, gateway_id, gateway_name, fingerprint, ca_certificate, client_cert, client_key)
+
+    async def _request_discovery_token(
+        self,
+        discovery_config: dict,
+        gateway_id: Optional[str],
+        gateway_name: str,
+        fingerprint: str,
+        ca_certificate: Optional[str],
+        client_cert: Optional[str],
+        client_key: Optional[str],
+    ) -> Dict[str, str]:
+        """Request a discovery token, cache it, and emit the ``purpose="discovery"`` audit event.
+
+        Args:
+            discovery_config: Effective client-credentials config from ``build_discovery_oauth_config()``.
+            gateway_id: Gateway identifier, or ``None`` to skip caching.
+            gateway_name: Gateway display name.
+            fingerprint: Config fingerprint for the cache key.
+            ca_certificate: Optional custom CA certificate for the token endpoint.
+            client_cert: Optional client certificate for mTLS to the token endpoint.
+            client_key: Optional client private key for mTLS to the token endpoint.
+
+        Returns:
+            A dict with a single Authorization header carrying the discovery token.
+
+        Raises:
+            GatewayConnectionError: If the token request fails.
+        """
+        correlation_id = get_correlation_id()
+        audit_gateway_id = gateway_id or gateway_name
+        started = time.monotonic()
+        try:
+            response = await self.oauth_manager.get_client_credentials_token_response(discovery_config, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key)
+            token = response["access_token"]
+        except Exception as e:
+            safe_reason = SecurityValidator.sanitize_log_message(str(e))
+            audit_token_exchange(
+                user_email=None,
+                gateway_id=audit_gateway_id,
+                target_audience=None,
+                success=False,
+                expires_in=None,
+                upstream=gateway_name,
+                error=safe_reason,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                correlation_id=correlation_id,
+                purpose=_DISCOVERY_PURPOSE,
+            )
+            logger.warning(
+                "Discovery token request failed for gateway %s: %s",
+                SecurityValidator.sanitize_log_message(gateway_name),
+                safe_reason,
+                extra={"gateway_id": gateway_id, "correlation_id": correlation_id},
+            )
+            raise GatewayConnectionError(f"Discovery credential token request failed for gateway '{gateway_name}'. Contact your administrator.") from None
+
+        try:
+            expires_in = int(response.get("expires_in") or self._TOKEN_EXCHANGE_FALLBACK_TTL)
+        except (TypeError, ValueError):
+            expires_in = self._TOKEN_EXCHANGE_FALLBACK_TTL
+        if gateway_id:
+            await self._service_token_cache.set(_DISCOVERY_PURPOSE, gateway_id, fingerprint, token, expires_in=expires_in)
+        audit_token_exchange(
+            user_email=None,
+            gateway_id=audit_gateway_id,
+            target_audience=None,
+            success=True,
+            expires_in=expires_in,
+            upstream=gateway_name,
+            error=None,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            correlation_id=correlation_id,
+            purpose=_DISCOVERY_PURPOSE,
+        )
+        return {"Authorization": f"Bearer {token}"}
 
     @staticmethod
     def normalize_url(url: str) -> str:
@@ -1509,7 +2175,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
         initialize_timeout: Optional[float] = None,
-    ) -> tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate], List[str]]:
+        gateway_id: Optional[str] = None,
+        sigv4_config: Optional[Dict[str, Any]] = None,
+    ) -> tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate], List[str], Optional[str]]:
         """Initialize a gateway and optionally bound remote MCP work.
 
         Caller owns DB transaction scope. Timeout cancellation raises sanitized
@@ -1525,6 +2193,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             auth_query_params=auth_query_params,
             client_cert=client_cert,
             client_key=client_key,
+            gateway_id=gateway_id,
+            sigv4_config=sigv4_config,
         )
         if initialize_timeout is None:
             return await initialize_task
@@ -1682,6 +2352,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         owner_email: str,
         visibility: str,
         gateway_id: Optional[str] = None,
+        sigv4_config: Optional[Dict[str, Any]] = None,
     ) -> Optional[DbGateway]:
         """
         Check if a gateway with the same URL and credentials already exists.
@@ -1695,6 +2366,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             owner_email: Email of the gateway owner
             visibility: Gateway visibility (public/team/private)
             gateway_id: Optional gateway ID to exclude from check (for updates)
+            sigv4_config: SigV4 configuration. Two SigV4 gateways match when access key, region and service match.
 
         Returns:
             DbGateway if duplicate found, None otherwise
@@ -1714,10 +2386,27 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if gateway_id:
             query = query.filter(DbGateway.id != gateway_id)
 
-        existing_gateways = query.all()
+        return self.find_duplicate_gateway(query.all(), auth_value, oauth_config, sigv4_config)
 
+    @staticmethod
+    def find_duplicate_gateway(
+        existing_gateways: Iterable[DbGateway],
+        auth_value: Optional[Dict[str, str]],
+        oauth_config: Optional[Dict[str, Any]],
+        sigv4_config: Optional[Dict[str, Any]],
+    ) -> Optional[DbGateway]:
         # Check each existing gateway
+        """Find a gateway in the candidate set with equivalent authentication."""
         for existing in existing_gateways:
+            # SigV4 gateways differ from every other auth type and match only on the same signing identity
+            if sigv4_config or existing.auth_type == "sigv4":
+                existing_sigv4 = existing.sigv4_config if existing.auth_type == "sigv4" and isinstance(existing.sigv4_config, dict) else None
+                if sigv4_config and existing_sigv4:
+                    identity_keys = ("access_key_id", "region", "service")
+                    if all(existing_sigv4.get(k) == sigv4_config.get(k) for k in identity_keys):
+                        return existing
+                continue
+
             # Case 1: Both have OAuth config
             if oauth_config and existing.oauth_config:
                 # Compare OAuth configs (exclude dynamic fields like tokens)
@@ -1805,6 +2494,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 team_id=team_id,
                 owner_email=owner_email or "",
                 visibility=visibility,
+                sigv4_config=gateway.sigv4_config if getattr(gateway, "auth_type", None) == "sigv4" else None,
             )
             if duplicate_gateway:
                 raise GatewayDuplicateConflictError(duplicate_gateway=duplicate_gateway)
@@ -1839,6 +2529,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             authentication_headers = {str(k): str(v) for k, v in decoded.items()}
 
         oauth_config = await self.prepare_oauth_config_for_storage(db, getattr(gateway, "oauth_config", None), owner_email)
+        sigv4_config = protect_sigv4_config_sync(getattr(gateway, "sigv4_config", None)) if auth_type == "sigv4" else None
         ca_certificate = getattr(gateway, "ca_certificate", None)
         init_client_cert = getattr(gateway, "client_cert", None)
         init_client_key = getattr(gateway, "client_key", None)
@@ -1860,6 +2551,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             auth_query_params_decrypted=auth_query_params_decrypted,
             init_url=init_url,
             oauth_config=oauth_config,
+            sigv4_config=sigv4_config,
             ca_certificate=ca_certificate,
             init_client_cert=init_client_cert,
             init_client_key=init_client_key,
@@ -1895,6 +2587,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         team_id: Optional[str],
         owner_email: Optional[str],
         visibility: str,
+        import_requires_credentials: bool = False,
     ) -> GatewayRead:
         """Persist a gateway row in pending async-registration state."""
         db_gateway = DbGateway(
@@ -1910,7 +2603,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             auth_value=preparation.auth_value,
             auth_query_params=preparation.auth_query_params_encrypted,
             oauth_config=preparation.oauth_config,
+            sigv4_config=preparation.sigv4_config,
             passthrough_headers=gateway.passthrough_headers,
+            tool_validation_policy=getattr(gateway, "tool_validation_policy", None),
             tools=[],
             resources=[],
             prompts=[],
@@ -1928,8 +2623,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             client_cert=getattr(gateway, "client_cert", None),
             client_key=await self._encrypt_client_key(getattr(gateway, "client_key", None)),
             gateway_mode=preparation.gateway_mode,
+            refresh_interval_seconds=getattr(gateway, "refresh_interval_seconds", None),
             status="pending",
-            status_message="Gateway registration accepted and pending initialization",
+            status_message=_IMPORT_CREDENTIALS_REQUIRED if import_requires_credentials else "Gateway registration accepted and pending initialization",
             registration_attempts=0,
             next_retry_at=None,
             last_error=None,
@@ -1942,14 +2638,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         db.refresh(db_gateway)
 
         cache = _get_registry_cache()
-        await cache.invalidate_gateways()
+        await after_import_commit(cache.invalidate_gateways)
         tool_lookup_cache = _get_tool_lookup_cache()
-        await tool_lookup_cache.invalidate_gateway(str(db_gateway.id))
+        await after_import_commit(tool_lookup_cache.invalidate_gateway, str(db_gateway.id))
 
         # First-Party
         from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-        await admin_stats_cache.invalidate_tags()
+        await after_import_commit(admin_stats_cache.invalidate_tags)
 
         logger.info(f"Accepted gateway registration for async initialization: {SecurityValidator.sanitize_log_message(gateway.name)}")
         return self.convert_gateway_to_read(db_gateway)
@@ -1966,6 +2662,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         owner_email: Optional[str] = None,
         visibility: Optional[str] = None,
         initialize_timeout: Optional[float] = None,
+        user_id: Optional[str] = None,
+        import_requires_credentials: bool = False,
+        token_teams: Optional[Sequence[str]] = (),
     ) -> GatewayRead:
         """Register a new gateway.
 
@@ -1980,6 +2679,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             owner_email (Optional[str]): Email of the user who owns this gateway.
             visibility (Optional[str]): Gateway visibility level (private, team, public).
             initialize_timeout (Optional[float]): Timeout in seconds for gateway initialization.
+            user_id (Optional[str]): Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
+            import_requires_credentials: Save pending until destination credentials are supplied.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Created gateway information
@@ -1988,6 +2691,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             GatewayNameConflictError: If gateway name already exists
             GatewayConnectionError: If there was an error connecting to the gateway
             ValueError: If required values are missing
+            PermissionError: If the actor cannot configure host-resident client credentials.
             RuntimeError: If there is an error during processing that is not covered by other exceptions
             IntegrityError: If there is a database integrity error
             BaseException: If an unexpected error occurs
@@ -2014,6 +2718,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         """
         visibility = "public" if visibility not in ("private", "team", "public") else visibility
         try:
+            await self._enforce_mtls_path_admin_only(db, getattr(gateway, "client_cert", None), getattr(gateway, "client_key", None), owner_email or created_by, token_teams)
+            if policy_text(getattr(gateway, "tool_validation_policy", None)):
+                await check_policy_permission(db, owner_email or created_by, resource_type="gateways", team_id=team_id)
             if getattr(settings, "gateway_async_lifecycle_enabled", False) is True:
                 existing_gateway = self._get_existing_gateway_for_slug_conflict(
                     db,
@@ -2022,7 +2729,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     team_id=team_id,
                 )
                 if existing_gateway:
-                    if getattr(existing_gateway, "status", None) == "pending":
+                    if created_via != "import" and getattr(existing_gateway, "status", None) == "pending":
                         return self.convert_gateway_to_read(existing_gateway)
                     raise GatewayNameConflictError(
                         existing_gateway.slug,
@@ -2039,7 +2746,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 visibility=visibility,
             )
 
-            if getattr(settings, "gateway_async_lifecycle_enabled", False) is True:
+            # Import needs the upstream result to report discovered references and a missing credential.
+            if import_requires_credentials or (created_via != "import" and getattr(settings, "gateway_async_lifecycle_enabled", False) is True):
                 return await self._register_gateway_pending(
                     db,
                     gateway,
@@ -2051,20 +2759,40 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     team_id=team_id,
                     owner_email=owner_email,
                     visibility=visibility,
+                    import_requires_credentials=import_requires_credentials,
                 )
 
-            capabilities, tools, resources, prompts, validation_errors = await self._initialize_gateway_with_timeout(
-                url=preparation.init_url,
-                authentication=preparation.authentication_headers,
-                transport=gateway.transport,
-                auth_type=preparation.auth_type,
-                oauth_config=preparation.oauth_config,
-                ca_certificate=preparation.ca_certificate,
-                auth_query_params=preparation.auth_query_params_decrypted,
-                client_cert=preparation.init_client_cert,
-                client_key=preparation.init_client_key,
-                initialize_timeout=initialize_timeout,
-            )
+            try:
+                capabilities, tools, resources, prompts, validation_errors, instructions = await self._initialize_gateway_with_timeout(
+                    url=preparation.init_url,
+                    authentication=preparation.authentication_headers,
+                    transport=gateway.transport,
+                    auth_type=preparation.auth_type,
+                    oauth_config=preparation.oauth_config,
+                    ca_certificate=preparation.ca_certificate,
+                    auth_query_params=preparation.auth_query_params_decrypted,
+                    client_cert=preparation.init_client_cert,
+                    client_key=preparation.init_client_key,
+                    initialize_timeout=initialize_timeout,
+                    sigv4_config=preparation.sigv4_config,
+                )
+            except Exception as exc:
+                if created_via != "import" or preparation.auth_type or not _is_upstream_unauthorized(exc):
+                    raise
+                import_requires_credentials = True
+                return await self._register_gateway_pending(
+                    db,
+                    gateway,
+                    preparation=preparation,
+                    created_by=created_by,
+                    created_from_ip=created_from_ip,
+                    created_via=created_via,
+                    created_user_agent=created_user_agent,
+                    team_id=team_id,
+                    owner_email=owner_email,
+                    visibility=visibility,
+                    import_requires_credentials=import_requires_credentials,
+                )
 
             tools = [tool for tool in tools if tool is not None]
             self._validate_tool_name_collisions(
@@ -2082,15 +2810,19 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 auth_type = "one_time_auth"
                 auth_value = None
                 oauth_config = None
+                sigv4_config = None
             else:
                 auth_type = preparation.auth_type
                 auth_value = preparation.auth_value
                 oauth_config = preparation.oauth_config
+                sigv4_config = preparation.sigv4_config
 
             # DbTool.auth_value is Mapped[Optional[str]] (Text), so encode the dict before
             # storing it there. DbGateway.auth_value is Mapped[Optional[Dict]] (JSON) and
             # receives the plain dict directly (see assignment above).
             tool_auth_value = encode_auth(auth_value) if isinstance(auth_value, dict) else auth_value
+
+            refusals = self._validation_refusals(tools, getattr(gateway, "tool_validation_policy", None), {}, context=f"register_gateway {gateway.name}")
 
             db_tools = []
             for tool in tools:
@@ -2126,6 +2858,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             team_id=team_id,
                             owner_email=owner_email,
                             visibility=visibility,
+                            enabled=tool.name not in refusals,
+                            validation_refusal=refusals.get(tool.name),
                         )
                     )
                     # Warn after the tool is already in db_tools, not before: this call is
@@ -2328,12 +3062,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 tags=gateway.tags or [],
                 transport=gateway.transport,
                 capabilities=capabilities,
+                upstream_instructions=instructions,
                 last_seen=datetime.now(timezone.utc),
                 auth_type=auth_type,
                 auth_value=auth_value,
                 auth_query_params=preparation.auth_query_params_encrypted,  # Encrypted query param auth
                 oauth_config=oauth_config,
+                sigv4_config=sigv4_config,
                 passthrough_headers=gateway.passthrough_headers,
+                tool_validation_policy=getattr(gateway, "tool_validation_policy", None),
                 tools=db_tools,
                 resources=db_resources,
                 prompts=db_prompts,
@@ -2355,6 +3092,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 client_key=await self._encrypt_client_key(getattr(gateway, "client_key", None)),
                 # Gateway mode configuration
                 gateway_mode=preparation.gateway_mode,
+                refresh_interval_seconds=getattr(gateway, "refresh_interval_seconds", None),
             )
 
             # Add to DB and commit immediately so tools/resources/prompts are visible
@@ -2364,38 +3102,51 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             db.add(db_gateway)
             db.commit()
             db.refresh(db_gateway)
+            after_import_commit_sync(notify_dataplane)
+            if db_gateway.tool_validation_policy:
+                after_import_commit_sync(
+                    record_policy_change,
+                    resource_type="gateway",
+                    resource_id=db_gateway.id,
+                    resource_name=db_gateway.name,
+                    team_id=db_gateway.team_id,
+                    user_email=owner_email or created_by,
+                    old=None,
+                    new=db_gateway.tool_validation_policy,
+                )
 
             # Update tracking
-            self._active_gateways.add(db_gateway.url)
+            after_import_commit_sync(self._active_gateways.add, db_gateway.url)
 
             # Notify subscribers
-            await self._notify_gateway_added(db_gateway)
+            await after_import_commit(self._notify_gateway_added, db_gateway)
 
             # Invalidate caches so other workers see the new gateway and its tools/resources/prompts
             cache = _get_registry_cache()
-            await cache.invalidate_gateways()
-            await cache.invalidate_tools()
-            await cache.invalidate_resources()
-            await cache.invalidate_prompts()
+            await after_import_commit(cache.invalidate_gateways)
+            await after_import_commit(cache.invalidate_tools)
+            await after_import_commit(cache.invalidate_resources)
+            await after_import_commit(cache.invalidate_prompts)
             tool_lookup_cache = _get_tool_lookup_cache()
-            await tool_lookup_cache.invalidate_gateway(str(db_gateway.id))
+            await after_import_commit(tool_lookup_cache.invalidate_gateway, str(db_gateway.id))
             # First-Party
             from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-            await admin_stats_cache.invalidate_tags()
+            await after_import_commit(admin_stats_cache.invalidate_tags)
 
             # Invalidate loopback passthrough cache when a new gateway has passthrough headers (#3640)
             if gateway.passthrough_headers:
                 # First-Party
                 from mcpgateway.utils.passthrough_headers import invalidate_passthrough_header_caches  # pylint: disable=import-outside-toplevel
 
-                invalidate_passthrough_header_caches()
+                after_import_commit_sync(invalidate_passthrough_header_caches)
 
             logger.info("Registered gateway: %s", SecurityValidator.sanitize_log_message(gateway.name))
 
             # Structured logging: Audit trail for gateway creation
-            audit_trail.log_action(
-                user_id=created_by or "system",
+            after_import_commit_sync(
+                audit_trail.log_action,
+                user_id=user_id or created_by or "system",
                 action="create_gateway",
                 resource_type="gateway",
                 resource_id=str(db_gateway.id),
@@ -2412,6 +3163,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     "tools_count": len(tools),
                     "resources_count": len(db_resources),
                     "prompts_count": len(db_prompts),
+                    **sigv4_audit_values(getattr(db_gateway, "sigv4_config", None), registration=True),
                 },
                 context={
                     "created_via": created_via,
@@ -2497,6 +3249,21 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 custom_fields={"gateway_name": gateway.name},
             )
             raise guce.exceptions[0]
+        except* PermissionError as denied:
+            if TYPE_CHECKING:
+                denied: ExceptionGroup[PermissionError]
+            db.rollback()
+            structured_logger.log(
+                level="WARNING",
+                message="Gateway registration denied",
+                event_type="gateway_register_permission_denied",
+                component="gateway_service",
+                user_id=user_id or created_by,
+                user_email=owner_email,
+                resource_type="gateway",
+                custom_fields={"gateway_name": gateway.name},
+            )
+            raise denied.exceptions[0]
         except* ValueError as ve:  # pragma: no mutate
             if TYPE_CHECKING:
                 ve: ExceptionGroup[ValueError]
@@ -2680,10 +3447,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             # creates an unpredictable security surface and inconsistent behaviour vs
             # the tool_service.py and resource_service.py invocation paths.
             if gateway.transport.upper() == "SSE":
-                capabilities, tools, resources, prompts, _ = await self._connect_to_sse_server_without_validation(gateway.url, authentication, validation_warnings=token_validation_warnings)
+                capabilities, tools, resources, prompts, _, instructions = await self._connect_to_sse_server_without_validation(
+                    gateway.url, authentication, validation_warnings=token_validation_warnings
+                )
             elif gateway.transport.upper() == "STREAMABLEHTTP":
                 try:
-                    capabilities, tools, resources, prompts, _ = await self.connect_to_streamablehttp_server(gateway.url, authentication)
+                    capabilities, tools, resources, prompts, _, instructions = await self.connect_to_streamablehttp_server(gateway.url, authentication)
                 except Exception as streamable_err:
                     error_str = str(streamable_err).lower()
                     if token_validation_warnings and ("401" in error_str or "403" in error_str or "unauthorized" in error_str or "forbidden" in error_str):
@@ -2723,6 +3492,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
             # Update gateway capabilities and last_seen
             gateway.capabilities = capabilities
+            gateway.upstream_instructions = instructions
             gateway.last_seen = datetime.now(timezone.utc)
 
             # Register capabilities for notification-driven actions
@@ -2732,6 +3502,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 logger.info("No new items to add to database")
 
             db.commit()
+            notify_dataplane()
 
             cache = _get_registry_cache()
             await cache.invalidate_tools()
@@ -3026,6 +3797,51 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             result.append(self.convert_gateway_to_read(g))
         return result
 
+    @staticmethod
+    def _flag_credentials_kept_across_issuer_change(gateway: DbGateway, original_oauth_config: Any, user_email: Optional[str]) -> None:
+        """Warn when a gateway's issuer changes but its static OAuth client id does not.
+
+        Client credentials belong to the authorization server that issued them, so a
+        ``client_id`` carried over to a new issuer is flagged in the log and as a security
+        event (MCP 2026-07-28, Authorization Server Binding). Dynamically registered
+        clients need nothing here: they are looked up per issuer.
+
+        Args:
+            gateway: The gateway whose ``oauth_config`` was just updated.
+            original_oauth_config: The OAuth configuration before the update.
+            user_email: Who made the update, for the security event.
+        """
+        new_config = gateway.oauth_config if isinstance(gateway.oauth_config, dict) else {}
+        old_config = original_oauth_config if isinstance(original_oauth_config, dict) else {}
+        new_issuer = new_config.get("issuer")
+        old_issuer = old_config.get("issuer")
+        if not isinstance(new_issuer, str) or not new_issuer or not isinstance(old_issuer, str) or old_issuer.rstrip("/") == new_issuer.rstrip("/"):
+            return
+        if not new_config.get("client_id") or new_config.get("client_id") != old_config.get("client_id"):
+            return
+        logger.warning(
+            "Gateway %s: OAuth issuer changed from %s to %s but client_id is unchanged; credentials issued by one authorization server must not be reused with another. "
+            "Register the client with the new issuer or clear client_id so DCR registers one.",
+            SecurityValidator.sanitize_log_message(gateway.id),
+            SecurityValidator.sanitize_log_message(old_issuer),
+            SecurityValidator.sanitize_log_message(new_issuer),
+        )
+        try:
+            get_security_logger().log_suspicious_activity(
+                activity_type="oauth_client_id_kept_across_issuer_change",
+                description=f"Gateway {gateway.id}: OAuth issuer changed but client_id was carried over",
+                user_id=None,
+                user_email=user_email,
+                client_ip="internal",
+                user_agent=None,
+                threat_score=0.4,
+                severity=SecuritySeverity.MEDIUM,
+                threat_indicators={"gateway_id": gateway.id, "old_issuer": old_issuer, "new_issuer": new_issuer},
+                action_taken="warned",
+            )
+        except Exception as exc:  # noqa: BLE001 - a logging failure must not change the outcome
+            logger.debug("Security event for issuer change not recorded: %s", exc)
+
     async def update_gateway(
         self,
         db: Session,
@@ -3037,6 +3853,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         modified_user_agent: Optional[str] = None,
         include_inactive: bool = True,
         user_email: Optional[str] = None,
+        user_id: Optional[str] = None,
+        import_clear_credentials: bool = False,
+        import_requires_credentials: bool = False,
+        import_platform_admin: bool = False,
+        token_teams: Optional[Sequence[str]] = (),
     ) -> Optional[GatewayRead]:
         """Update a gateway.
 
@@ -3050,13 +3871,19 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             modified_user_agent: User agent string from the modification request
             include_inactive: Whether to include inactive gateways
             user_email: Email of user performing update (for ownership check)
+            import_requires_credentials: Keep the imported gateway pending until configured.
+            import_clear_credentials: Clear destination credentials before applying an imported origin.
+            user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
+            import_platform_admin: Verified unrestricted administrator for this import update.
+            token_teams: Normalized token scope. Omitted scope means public-only. Explicit None permits platform authorization.
+                This scope remains authoritative for imports.
 
         Returns:
             Updated gateway information
 
         Raises:
             GatewayNotFoundError: If gateway not found
-            PermissionError: If user doesn't own the gateway
+            PermissionError: If ownership or submitted client-file references exceed the actor permissions.
             GatewayError: For other update errors
             GatewayNameConflictError: If gateway name conflict occurs
             IntegrityError: If there is a database integrity error
@@ -3080,7 +3907,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 raise GatewayNotFoundError(f"Gateway not found: {gateway_id}")
 
             # Check ownership if user_email provided
-            if user_email:
+            if user_email and not import_platform_admin:
                 # First-Party
                 from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
@@ -3088,9 +3915,61 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 if not await permission_service.check_resource_ownership(user_email, gateway):
                     raise PermissionError("Only the owner can update this gateway")
 
+            submitted_cert = gateway_update.client_cert
+            if submitted_cert == gateway.client_cert:
+                submitted_cert = None
+            submitted_key = gateway_update.client_key
+            if submitted_key == settings.masked_auth_value:
+                submitted_key = None
+            await self._enforce_mtls_path_admin_only(db, submitted_cert, submitted_key, user_email or modified_by, token_teams)
+
             if gateway.enabled or include_inactive:
-                if getattr(settings, "gateway_async_lifecycle_enabled", False) is True and getattr(gateway, "status", None) == "pending":
+                destination_changed = self._is_destination_changing(
+                    gateway_update,
+                    gateway_update.url is not None and self.normalize_url(str(gateway_update.url)) != gateway.url,
+                    gateway.transport,
+                    gateway.ca_certificate,
+                    gateway.client_cert,
+                )
+                if destination_changed and not import_clear_credentials:
+                    effective_cert = gateway_update.client_cert if gateway_update.client_cert is not None else gateway.client_cert
+                    effective_key = gateway_update.client_key
+                    if effective_key is None or effective_key == settings.masked_auth_value:
+                        effective_key = gateway.client_key
+                        if effective_cert and effective_key:
+                            encryption = get_encryption_service(settings.auth_encryption_secret)
+                            effective_key = encryption.decrypt_secret_or_plaintext(effective_key)
+                    if effective_cert and effective_key:
+                        await self._enforce_mtls_path_admin_only(db, effective_cert, effective_key, user_email or modified_by, token_teams)
+
+                auth_blocked = gateway_requires_credentials(gateway)
+                if (
+                    modified_via != "import"
+                    and not auth_blocked
+                    and not import_clear_credentials
+                    and getattr(settings, "gateway_async_lifecycle_enabled", False) is True
+                    and getattr(gateway, "status", None) == "pending"
+                ):
                     return self.convert_gateway_to_read(gateway)
+                if import_clear_credentials:
+                    await self._enforce_token_exchange_admin_only(db, gateway.oauth_config, user_email)
+                    gateway.auth_type = None
+                    gateway.auth_value = None
+                    gateway.auth_query_params = None
+                    gateway.oauth_config = None
+                    gateway.sigv4_config = None
+                    gateway.add_headers = None
+                    gateway.client_cert = None
+                    gateway.client_key = None
+                    gateway.oauth_tokens.clear()
+                    gateway.registered_oauth_clients.clear()
+                    for discovered_tool in gateway.tools:
+                        discovered_tool.auth_type = None
+                        discovered_tool.auth_value = None
+                        discovered_tool.sigv4_config = None
+                        if discovered_tool.headers:
+                            discovered_tool.headers = {key: value for key, value in discovered_tool.headers.items() if not is_tool_credential_header_name(key)}
+                    await after_import_commit(self._service_token_cache.invalidate, gateway.id)
 
                 gateway_name_changed = gateway_update.name is not None and gateway_update.name != gateway.name
                 gateway_visibility_changed = gateway_update.visibility is not None and gateway_update.visibility != gateway.visibility
@@ -3175,6 +4054,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 final_auth_value = decoded_auth_value if gateway_update.auth_value is not None else (decode_auth(gateway.auth_value) if isinstance(gateway.auth_value, str) else gateway.auth_value)
                 final_oauth_config = gateway_update.oauth_config if gateway_update.oauth_config is not None else gateway.oauth_config
                 final_visibility = gateway_update.visibility if gateway_update.visibility is not None else gateway.visibility
+                final_auth_type = gateway_update.auth_type if gateway_update.auth_type is not None else gateway.auth_type
+                final_sigv4_config = (gateway_update.sigv4_config or getattr(gateway, "sigv4_config", None)) if final_auth_type == "sigv4" else None
 
                 # Check for duplicates with updated credentials
                 if not gateway_update.one_time_auth:
@@ -3187,6 +4068,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         visibility=final_visibility,
                         gateway_id=gateway_id,  # Exclude current gateway from check
                         owner_email=user_email,
+                        sigv4_config=final_sigv4_config,
                     )
 
                     if duplicate_gateway:
@@ -3210,6 +4092,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 original_auth_value = gateway.auth_value
                 original_auth_query_params = gateway.auth_query_params
                 original_oauth_config = gateway.oauth_config
+                original_sigv4_config = getattr(gateway, "sigv4_config", None)
                 original_ca_certificate = gateway.ca_certificate
                 original_ca_certificate_sig = gateway.ca_certificate_sig
                 original_signing_algorithm = gateway.signing_algorithm
@@ -3231,6 +4114,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         (gateway.auth_value, original_auth_value),
                         (gateway.auth_query_params, original_auth_query_params),
                         (gateway.oauth_config, original_oauth_config),
+                        (getattr(gateway, "sigv4_config", None), original_sigv4_config),
                         (gateway.ca_certificate, original_ca_certificate),
                         (getattr(gateway, "client_cert", None), original_client_cert),
                         (getattr(gateway, "client_key", None), original_client_key),
@@ -3242,6 +4126,13 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         )
                     return pairs
 
+                is_url_changing = gateway_update.url is not None and self.normalize_url(str(gateway_update.url)) != original_url
+                # Security: reinitialization sends the stored discovery token to the
+                # (possibly new) destination, so a token-exchange gateway's destination
+                # and TLS envelope are as privileged as its token_url.
+                if self._is_destination_changing(gateway_update, is_url_changing, original_transport, original_ca_certificate, original_client_cert):
+                    await self._enforce_token_exchange_admin_only(db, original_oauth_config, user_email)
+
                 # Update fields if provided
                 if gateway_update.name is not None:
                     gateway.name = gateway_update.name
@@ -3251,16 +4142,24 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     gateway.url = self.normalize_url(str(gateway_update.url))
                 if gateway_update.description is not None:
                     gateway.description = gateway_update.description
+                old_policy = getattr(gateway, "tool_validation_policy", None)
+                policy_was_changed = "tool_validation_policy" in getattr(gateway_update, "model_fields_set", ()) and policy_changed(old_policy, gateway_update.tool_validation_policy)
+                if policy_was_changed:
+                    await check_policy_permission(db, user_email or modified_by, resource_type="gateways", team_id=gateway.team_id)
+                    gateway.tool_validation_policy = gateway_update.tool_validation_policy
+                    self._reapply_policy_to_stored_tools(gateway)
                 if gateway_update.transport is not None:
                     gateway.transport = gateway_update.transport
                 if gateway_update.tags is not None:
                     gateway.tags = gateway_update.tags
+                if "refresh_interval_seconds" in getattr(gateway_update, "model_fields_set", ()):
+                    gateway.refresh_interval_seconds = gateway_update.refresh_interval_seconds
                 if gateway_update.visibility is not None:
                     old_visibility = gateway.visibility
                     # Validate visibility transitions
                     if gateway_update.visibility == "team":
                         target_team_id = gateway_update.team_id if gateway_update.team_id is not None else gateway.team_id
-                        _validate_gateway_team_assignment(db, user_email, target_team_id)
+                        _validate_gateway_team_assignment(db, None if import_platform_admin else user_email, target_team_id)
                     gateway.visibility = gateway_update.visibility
                     # Propagate visibility to all linked items immediately so it
                     # takes effect even when the upstream server is unreachable
@@ -3325,6 +4224,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         gateway.auth_query_params = None
                         logger.debug("Cleared auth_query_params for gateway %s (switched from query_param to %s)", SecurityValidator.sanitize_log_message(gateway.id), gateway_update.auth_type)
 
+                    # Clear sigv4_config when switching away from sigv4 auth
+                    if original_auth_type == "sigv4" and gateway_update.auth_type != "sigv4":
+                        gateway.sigv4_config = None
+
+                # Handle SigV4 configuration updates
+                if gateway_update.sigv4_config is not None:
+                    if gateway.auth_type != "sigv4":
+                        raise PublicValidationError("sigv4_config requires auth_type 'sigv4'")
+                    gateway.sigv4_config = protect_sigv4_config_sync(dict(gateway_update.sigv4_config), existing_sigv4_config=original_sigv4_config)
+                elif gateway.auth_type == "sigv4" and not getattr(gateway, "sigv4_config", None):
+                    raise PublicValidationError("auth_type 'sigv4' requires sigv4_config")
+
                     # if auth_type is not None and only then check auth_value
                 # Handle OAuth configuration updates
                 if gateway_update.oauth_config is not None:
@@ -3346,6 +4257,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     raw_oauth_update = self._validate_token_exchange_config(raw_oauth_update)
                     self._validate_private_key_jwt_config(raw_oauth_update, existing_oauth_config=original_oauth_config)
                     gateway.oauth_config = await protect_oauth_config_for_storage(raw_oauth_update, existing_oauth_config=gateway.oauth_config)
+                    self._flag_credentials_kept_across_issuer_change(gateway, original_oauth_config, user_email)
+                    if gateway.oauth_config != original_oauth_config:
+                        await after_import_commit(self._service_token_cache.invalidate, gateway.id)
 
                 # Handle auth_value updates (both existing and new auth values)
                 token = gateway_update.auth_token
@@ -3376,12 +4290,28 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         else:
                             header_dict[key] = value
                     gateway.auth_value = header_dict  # Store as dict for DB JSON field
-                elif settings.masked_auth_value not in (token, password, header_value):
-                    # Check if values differ from existing ones or if setting for first time
+                elif (gateway_update.auth_type is not None or token is not None or password is not None or header_value is not None) and settings.masked_auth_value not in (
+                    token,
+                    password,
+                    header_value,
+                ):
+                    # Only recompute auth_value when the caller actually submitted an
+                    # auth-related field. Without this guard, an update that only
+                    # touches an unrelated field (e.g. description) would still fall
+                    # through here with token/password/header_value all None, decode
+                    # a None auth_value to {}, and wipe the gateway's stored credential.
                     decoded_auth = decode_auth(gateway_update.auth_value) if gateway_update.auth_value else {}
                     current_auth = getattr(gateway, "auth_value", {}) or {}
                     if current_auth != decoded_auth:
                         gateway.auth_value = decoded_auth
+                elif gateway_update.auth_type == "basic" and password == settings.masked_auth_value and gateway_update.auth_username:
+                    stored = getattr(gateway, "auth_value", None)
+                    stored = decode_auth(stored) if isinstance(stored, str) and stored else (stored or {})
+                    rebuilt = rebuild_basic_auth_with_stored_password(stored, gateway_update.auth_username)
+                    if rebuilt is None:
+                        raise PublicValidationError("auth_password is required when changing auth_username on a gateway without stored basic credentials.")
+                    if rebuilt != stored:
+                        gateway.auth_value = rebuilt
 
                 # Handle query_param auth updates with service-layer enforcement
                 auth_query_params_decrypted: Optional[Dict[str, str]] = None
@@ -3391,7 +4321,6 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 # Use original_auth_type since gateway.auth_type may have been updated already
                 is_switching_to_queryparam = gateway_update.auth_type == "query_param" and original_auth_type != "query_param"
                 is_updating_queryparam_creds = original_auth_type == "query_param" and (gateway_update.auth_query_param_key is not None or gateway_update.auth_query_param_value is not None)
-                is_url_changing = gateway_update.url is not None and self.normalize_url(str(gateway_update.url)) != original_url
 
                 if is_switching_to_queryparam or is_updating_queryparam_creds or (is_url_changing and original_auth_type == "query_param"):
                     # Service-layer enforcement: Check feature flag
@@ -3439,14 +4368,26 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     auth_query_params_decrypted = connection_material.auth_query_params_decrypted
                     init_url = connection_material.url
 
-                if getattr(settings, "gateway_async_lifecycle_enabled", False) is True:
+                # Update gateway_mode if provided
+                if hasattr(gateway_update, "gateway_mode") and gateway_update.gateway_mode is not None:
+                    if gateway_update.gateway_mode == "direct_proxy" and not settings.mcpgateway_direct_proxy_enabled:
+                        raise GatewayError("direct_proxy gateway mode is disabled. Set MCPGATEWAY_DIRECT_PROXY_ENABLED=true to enable.")
+                    gateway.gateway_mode = gateway_update.gateway_mode
+
+                still_blocked = (
+                    import_requires_credentials
+                    or import_clear_credentials
+                    or auth_blocked
+                    and not (gateway.auth_value or gateway.auth_query_params or gateway.oauth_config or gateway.sigv4_config or gateway.client_key)
+                )
+                if still_blocked or (modified_via != "import" and getattr(settings, "gateway_async_lifecycle_enabled", False) is True):
                     gateway.status = "pending"
-                    gateway.status_message = "Gateway update accepted and pending initialization"
+                    gateway.status_message = _IMPORT_CREDENTIALS_REQUIRED if still_blocked else "Gateway update accepted and pending initialization"
                     gateway.registration_attempts = 0
                     gateway.next_retry_at = None
                     gateway.last_error = None
                     gateway.reachable = False
-                    self._active_gateways.discard(original_url)
+                    after_import_commit_sync(self._active_gateways.discard, original_url)
 
                     # Update metadata fields
                     gateway.updated_at = datetime.now(timezone.utc)
@@ -3465,31 +4406,48 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                     db.commit()
                     db.refresh(gateway)
+                    if modified_via == "import":
+                        after_import_commit_sync(notify_dataplane)
+                    if policy_was_changed:
+                        after_import_commit_sync(
+                            record_policy_change,
+                            resource_type="gateway",
+                            resource_id=gateway.id,
+                            resource_name=gateway.name,
+                            team_id=gateway.team_id,
+                            user_email=user_email or modified_by,
+                            old=old_policy,
+                            new=gateway.tool_validation_policy,
+                        )
 
                     if any(new_value != old_value for new_value, old_value in _connection_field_pairs()):
-                        await _evict_upstream_sessions_for_gateway(str(gateway.id))
+                        await after_import_commit(_evict_upstream_sessions_for_gateway, str(gateway.id))
 
                     cache = _get_registry_cache()
-                    await cache.invalidate_gateways()
+                    await after_import_commit(cache.invalidate_gateways)
+                    await after_import_commit(cache.invalidate_tools)
+                    await after_import_commit(cache.invalidate_resources)
+                    await after_import_commit(cache.invalidate_prompts)
                     tool_lookup_cache = _get_tool_lookup_cache()
-                    await tool_lookup_cache.invalidate_gateway(str(gateway.id))
+                    await after_import_commit(tool_lookup_cache.invalidate_gateway, str(gateway.id))
                     # First-Party
                     from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-                    await admin_stats_cache.invalidate_tags()
+                    await after_import_commit(admin_stats_cache.invalidate_tags)
 
                     if gateway_update.passthrough_headers is not None:
                         # First-Party
                         from mcpgateway.utils.passthrough_headers import invalidate_passthrough_header_caches  # pylint: disable=import-outside-toplevel
 
-                        invalidate_passthrough_header_caches()
+                        after_import_commit_sync(invalidate_passthrough_header_caches)
 
-                    await self._notify_gateway_updated(gateway)
+                    await after_import_commit(self._notify_gateway_updated, gateway)
 
                     logger.info(f"Accepted gateway update for async initialization: {SecurityValidator.sanitize_log_message(gateway.name)}")
 
-                    audit_trail.log_action(
-                        user_id=user_email or modified_by or "system",
+                    after_import_commit_sync(
+                        audit_trail.log_action,
+                        user_id=user_id or user_email or modified_by or "system",
                         action="update_gateway",
                         resource_type="gateway",
                         resource_id=str(gateway.id),
@@ -3503,6 +4461,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             "url": gateway.url,
                             "version": gateway.version,
                             "status": gateway.status,
+                            **sigv4_audit_values(getattr(gateway, "sigv4_config", None), original_sigv4_config),
                         },
                         context={
                             "modified_via": modified_via,
@@ -3550,7 +4509,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         log_context="gateway re-init",
                     )
                     try:
-                        capabilities, tools, resources, prompts, _ = await self._initialize_gateway(
+                        capabilities, tools, resources, prompts, _, instructions = await self._initialize_gateway(
                             connection_material.url,
                             gateway.auth_value,
                             gateway.transport,
@@ -3560,6 +4519,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             auth_query_params=auth_query_params_decrypted,
                             client_cert=connection_material.client_cert,
                             client_key=connection_material.client_key,
+                            gateway_id=gateway.id,
+                            sigv4_config=getattr(gateway, "sigv4_config", None),
                         )
                     except Exception as init_err:
                         # New URL/auth/TLS config is unreachable or invalid. Wrap non-connection
@@ -3579,6 +4540,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         gateway.auth_type = "one_time_auth"
                         gateway.auth_value = None
                         gateway.oauth_config = None
+                        gateway.sigv4_config = None
 
                     _vis_changed = gateway_update.visibility is not None
                     catalog_sync = self._sync_gateway_catalog(
@@ -3596,23 +4558,30 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         gateway=gateway,
                         catalog_sync=catalog_sync,
                         log_context="gateway update",
+                        skip_stale_cleanup=self._discovery_result_is_unusable(gateway, tools, resources, prompts),
                     )
 
                     gateway.capabilities = capabilities
+                    gateway.upstream_instructions = instructions
 
                     # Register capabilities for notification-driven actions
-                    register_gateway_capabilities_for_notifications(gateway.id, capabilities)
+                    after_import_commit_sync(register_gateway_capabilities_for_notifications, gateway.id, capabilities)
 
                     gateway.last_seen = datetime.now(timezone.utc)
 
                     # Update tracking with new URL
-                    self._active_gateways.discard(gateway.url)
-                    self._active_gateways.add(gateway.url)
+                    after_import_commit_sync(self._active_gateways.discard, gateway.url)
+                    after_import_commit_sync(self._active_gateways.add, gateway.url)
                     reinit_succeeded = True
                 except GatewayToolNameConflictError:
                     raise
                 except (GatewayConnectionError, GatewayCredentialError) as gce:
-                    if init_affecting_changed:
+                    if modified_via == "import" and not gateway.auth_type and _is_upstream_unauthorized(gce):
+                        gateway.status = "pending"
+                        gateway.status_message = _IMPORT_CREDENTIALS_REQUIRED
+                        gateway.reachable = False
+                        after_import_commit_sync(self._active_gateways.discard, gateway.url)
+                    elif init_affecting_changed:
                         # Do NOT persist the broken update — propagate so the outer handler
                         # rolls back (nothing committed) and the API returns 502/422, matching
                         # POST /gateways behavior.
@@ -3620,18 +4589,20 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     logger.warning("Failed to initialize updated gateway: %s", gce)
                     reinit_succeeded = False
                 except Exception as e:
+                    if modified_via == "import":
+                        raise
                     logger.warning("Failed to initialize updated gateway: %s", sanitize_exception_message(str(e), auth_query_params_decrypted))
                     reinit_succeeded = False
+
+                if auth_blocked and reinit_succeeded:
+                    gateway.reachable = True
+                    gateway.status = "active"
+                    gateway.status_message = None
+                    gateway.last_error = None
 
                 # Update tags if provided
                 if gateway_update.tags is not None:
                     gateway.tags = gateway_update.tags
-
-                # Update gateway_mode if provided
-                if hasattr(gateway_update, "gateway_mode") and gateway_update.gateway_mode is not None:
-                    if gateway_update.gateway_mode == "direct_proxy" and not settings.mcpgateway_direct_proxy_enabled:
-                        raise GatewayError("direct_proxy gateway mode is disabled. Set MCPGATEWAY_DIRECT_PROXY_ENABLED=true to enable.")
-                    gateway.gateway_mode = gateway_update.gateway_mode
 
                 # Update metadata fields
                 gateway.updated_at = datetime.now(timezone.utc)
@@ -3650,6 +4621,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                 db.commit()
                 db.refresh(gateway)
+                after_import_commit_sync(notify_dataplane)
+                if policy_was_changed:
+                    after_import_commit_sync(
+                        record_policy_change,
+                        resource_type="gateway",
+                        resource_id=gateway.id,
+                        resource_name=gateway.name,
+                        team_id=gateway.team_id,
+                        user_email=user_email or modified_by,
+                        old=old_policy,
+                        new=gateway.tool_validation_policy,
+                    )
 
                 # #4205: if a connect-affecting field changed, close any upstream
                 # MCP sessions pinned to this gateway so the next acquire rebuilds
@@ -3658,23 +4641,26 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 # leave sessions alone to preserve the 1:1 downstream-session
                 # connection-reuse benefit.
                 if any(new_value != old_value for new_value, old_value in _connection_field_pairs()):
-                    await _evict_upstream_sessions_for_gateway(str(gateway.id))
+                    await after_import_commit(_evict_upstream_sessions_for_gateway, str(gateway.id))
 
                 # Invalidate cache after successful update
                 cache = _get_registry_cache()
-                await cache.invalidate_gateways()
+                await after_import_commit(cache.invalidate_gateways)
+                await after_import_commit(cache.invalidate_tools)
+                await after_import_commit(cache.invalidate_resources)
+                await after_import_commit(cache.invalidate_prompts)
                 tool_lookup_cache = _get_tool_lookup_cache()
-                await tool_lookup_cache.invalidate_gateway(str(gateway.id))
+                await after_import_commit(tool_lookup_cache.invalidate_gateway, str(gateway.id))
                 # Also invalidate tags cache since gateway tags may have changed
                 # First-Party
                 from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-                await admin_stats_cache.invalidate_tags()
+                await after_import_commit(admin_stats_cache.invalidate_tags)
 
                 # Advance hot/cold poll schedule only after successful tool re-init
                 if reinit_succeeded and self._classification_service and gateway.url:
                     try:
-                        await self._classification_service.mark_poll_completed(gateway.url, "tool_discovery", gateway_id=str(gateway.id))
+                        await after_import_commit(self._classification_service.mark_poll_completed, gateway.url, "tool_discovery", gateway_id=str(gateway.id))
                     except Exception as poll_ts_err:
                         logger.debug("Best-effort tool_discovery poll timestamp update failed: %s", poll_ts_err)
 
@@ -3683,16 +4669,17 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     # First-Party
                     from mcpgateway.utils.passthrough_headers import invalidate_passthrough_header_caches  # pylint: disable=import-outside-toplevel
 
-                    invalidate_passthrough_header_caches()
+                    after_import_commit_sync(invalidate_passthrough_header_caches)
 
                 # Notify subscribers
-                await self._notify_gateway_updated(gateway)
+                await after_import_commit(self._notify_gateway_updated, gateway)
 
                 logger.info("Updated gateway: %s", SecurityValidator.sanitize_log_message(gateway.name))
 
                 # Structured logging: Audit trail for gateway update
-                audit_trail.log_action(
-                    user_id=user_email or modified_by or "system",
+                after_import_commit_sync(
+                    audit_trail.log_action,
+                    user_id=user_id or user_email or modified_by or "system",
                     action="update_gateway",
                     resource_type="gateway",
                     resource_id=str(gateway.id),
@@ -3705,6 +4692,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         "name": gateway.name,
                         "url": gateway.url,
                         "version": gateway.version,
+                        **sigv4_audit_values(getattr(gateway, "sigv4_config", None), original_sigv4_config),
                     },
                     context={
                         "modified_via": modified_via,
@@ -3810,6 +4798,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 resource_id=gateway_id,
                 error=e,
             )
+            if modified_via == "import":
+                raise
             raise GatewayError(f"Failed to update gateway: {unexpected_error_detail(e)}")
 
     async def _check_gateway_access(
@@ -4045,7 +5035,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         return GatewayImpactPreview(gateway_id=canonical_gateway_id, servers=visible_servers)
 
     async def set_gateway_state(
-        self, db: Session, gateway_id: str, activate: bool, reachable: bool = True, only_update_reachable: bool = False, user_email: Optional[str] = None, last_error: Optional[str] = None
+        self,
+        db: Session,
+        gateway_id: str,
+        activate: bool,
+        reachable: bool = True,
+        only_update_reachable: bool = False,
+        user_email: Optional[str] = None,
+        last_error: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> GatewayRead:
         """
         Set the activation status of a gateway.
@@ -4061,6 +5059,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             atomically with the state change when reachability changes; written
             in a standalone commit when only the error text differs (no state
             transition occurred).
+            user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
 
         Returns:
             The updated GatewayRead object
@@ -4132,7 +5131,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                 act_client_key = _enc.decrypt_secret_or_plaintext(act_client_key)
                             except Exception:
                                 logger.debug("client_key decryption skipped during gateway activation")
-                        capabilities, tools, resources, prompts, _ = await self._initialize_gateway(
+                        capabilities, tools, resources, prompts, _, instructions = await self._initialize_gateway(
                             init_url,
                             gateway.auth_value,
                             gateway.transport,
@@ -4142,6 +5141,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             oauth_auto_fetch_tool_flag=True,
                             client_cert=act_client_cert,
                             client_key=act_client_key,
+                            gateway_id=gateway.id,
+                            sigv4_config=getattr(gateway, "sigv4_config", None),
                         )
                         catalog_sync = self._sync_gateway_catalog(
                             db,
@@ -4158,9 +5159,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         # resources, prompts, and their virtual server associations.
                         # Mirrors the guard in _refresh_gateway_tools_resources_prompts.
                         is_auth_code_gateway = gateway.oauth_config and isinstance(gateway.oauth_config, dict) and gateway.oauth_config.get("grant_type") == "authorization_code"
-                        skip_stale_cleanup = not tools and not resources and not prompts and is_auth_code_gateway
+                        skip_stale_cleanup = (not tools and not resources and not prompts and is_auth_code_gateway) or self._discovery_result_is_unusable(gateway, tools, resources, prompts)
                         if skip_stale_cleanup:
-                            logger.debug(f"Empty response from auth_code gateway {gateway.name} during reactivation, preserving existing items")
+                            logger.debug(f"Empty response from auth_code or token-exchange gateway {gateway.name} during reactivation, preserving existing items")
                         self._reconcile_gateway_catalog(
                             db,
                             gateway=gateway,
@@ -4170,6 +5171,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         )
 
                         gateway.capabilities = capabilities
+                        gateway.upstream_instructions = instructions
 
                         # Register capabilities for notification-driven actions
                         register_gateway_capabilities_for_notifications(gateway.id, capabilities)
@@ -4186,6 +5188,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                 db.commit()
                 db.refresh(gateway)
+                notify_dataplane()
 
                 # Invalidate cache after status change
                 cache = _get_registry_cache()
@@ -4209,12 +5212,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     # Only update reachable status, keep enabled as-is
                     tools_result = db.execute(update(DbTool).where(DbTool.gateway_id == gateway_id).where(DbTool.reachable != reachable).values(reachable=reachable, updated_at=now))
                 else:
-                    # Update both enabled and reachable
+                    # Update both enabled and reachable. A tool the validation policy refused stays disabled.
                     tools_result = db.execute(
                         update(DbTool)
                         .where(DbTool.gateway_id == gateway_id)
                         .where(or_(DbTool.enabled != activate, DbTool.reachable != reachable))
-                        .values(enabled=activate, reachable=reachable, updated_at=now)
+                        .values(enabled=case((DbTool.validation_refusal.is_(None), activate), else_=False), reachable=reachable, updated_at=now)
                     )
                 tools_updated = tools_result.rowcount
 
@@ -4256,7 +5259,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                 # Structured logging: Audit trail for gateway state change
                 audit_trail.log_action(
-                    user_id=user_email or "system",
+                    user_id=user_id or user_email or "system",
                     action="set_gateway_state",
                     resource_type="gateway",
                     resource_id=str(gateway.id),
@@ -4368,7 +5371,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         }
         await self._publish_event(event)
 
-    async def delete_gateway(self, db: Session, gateway_id: str, user_email: Optional[str] = None) -> None:
+    async def delete_gateway(self, db: Session, gateway_id: str, user_email: Optional[str] = None, user_id: Optional[str] = None) -> None:
         """
         Delete a gateway by its ID.
 
@@ -4376,6 +5379,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             db: Database session
             gateway_id: Gateway ID
             user_email: Email of user performing deletion (for ownership check)
+            user_id: Canonical user ID recorded as the audit actor. Falls back to the e-mail values when omitted.
 
         Raises:
             GatewayNotFoundError: If the gateway is not found
@@ -4440,9 +5444,13 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 gateway.reachable = False
                 db.commit()
                 db.refresh(gateway)
+                await self._service_token_cache.invalidate(str(gateway_id))
 
                 cache = _get_registry_cache()
                 await cache.invalidate_gateways()
+                await cache.invalidate_tools()
+                await cache.invalidate_resources()
+                await cache.invalidate_prompts()
                 tool_lookup_cache = _get_tool_lookup_cache()
                 await tool_lookup_cache.invalidate_gateway(str(gateway_id))
 
@@ -4460,7 +5468,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 logger.info(f"Accepted gateway deletion for async cleanup: {gateway_name}")
 
                 audit_trail.log_action(
-                    user_id=user_email or "system",
+                    user_id=user_id or user_email or "system",
                     action="delete_gateway",
                     resource_type="gateway",
                     resource_id=str(gateway_info["id"]),
@@ -4495,6 +5503,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             self._hard_delete_gateway(db, gateway)
 
             db.commit()
+            notify_dataplane()
+            await self._service_token_cache.invalidate(str(gateway_id))
 
             await self._finalize_gateway_deletion(
                 gateway_id=str(gateway_id),
@@ -4503,6 +5513,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 gateway_team_id=gateway_team_id,
                 gateway_url=gateway_url,
                 user_email=user_email,
+                user_id=user_id,
             )
 
         except PermissionError as pe:
@@ -4578,12 +5589,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         gateway_team_id: Optional[str],
         gateway_url: str,
         user_email: Optional[str],
+        user_id: Optional[str] = None,
     ) -> None:
         """Run post-commit side effects for permanent gateway deletion."""
         await _evict_upstream_sessions_for_gateway(gateway_id)
 
         cache = _get_registry_cache()
         await cache.invalidate_gateways()
+        await cache.invalidate_tools()
+        await cache.invalidate_resources()
+        await cache.invalidate_prompts()
         await cache.invalidate_catalog()
         tool_lookup_cache = _get_tool_lookup_cache()
         await tool_lookup_cache.invalidate_gateway(gateway_id)
@@ -4604,7 +5619,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         logger.info("Permanently deleted gateway: %s", gateway_name)
 
         audit_trail.log_action(
-            user_id=user_email or "system",
+            user_id=user_id or user_email or "system",
             action="delete_gateway",
             resource_type="gateway",
             resource_id=str(gateway_info["id"]),
@@ -4645,7 +5660,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if getattr(gateway, "lifecycle_claimed_by", self._instance_id) not in {None, self._instance_id}:
             return False
 
-        if gateway.status == "pending":
+        if gateway.status == "pending" and not gateway_requires_credentials(gateway):
             await self._process_pending_gateway(db, gateway)
             return True
 
@@ -4661,9 +5676,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         with cast(Any, SessionLocal)() as db:
             claim_filter = or_(DbGateway.lifecycle_claim_expires_at.is_(None), DbGateway.lifecycle_claim_expires_at <= now)
             deleting_ids = db.execute(select(DbGateway.id).where(DbGateway.status == "deleting").where(claim_filter)).scalars().all()
-            pending_ids = (
-                db.execute(select(DbGateway.id).where(DbGateway.status == "pending").where(or_(DbGateway.next_retry_at.is_(None), DbGateway.next_retry_at <= now)).where(claim_filter)).scalars().all()
-            )
+            pending_ids = db.scalars(
+                select(DbGateway.id)
+                .where(DbGateway.status == "pending", DbGateway.status_message.is_distinct_from(_IMPORT_CREDENTIALS_REQUIRED))
+                .where(or_(DbGateway.next_retry_at.is_(None), DbGateway.next_retry_at <= now), claim_filter)
+            ).all()
         return [*deleting_ids, *(f"pending:{gateway_id}" for gateway_id in pending_ids)]
 
     def _claim_due_gateway_lifecycle_ids(self, statuses: Set[str]) -> List[str]:
@@ -4677,7 +5694,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             due_filter = or_(DbGateway.lifecycle_claim_expires_at.is_(None), DbGateway.lifecycle_claim_expires_at <= now)
             query = select(DbGateway.id).where(DbGateway.status.in_(statuses)).where(due_filter)
             if "pending" in statuses:
-                query = query.where(or_(DbGateway.status != "pending", DbGateway.next_retry_at.is_(None), DbGateway.next_retry_at <= now))
+                query = query.where(
+                    or_(DbGateway.status != "pending", DbGateway.next_retry_at.is_(None), DbGateway.next_retry_at <= now),
+                    or_(DbGateway.status != "pending", DbGateway.status_message.is_distinct_from(_IMPORT_CREDENTIALS_REQUIRED)),
+                )
             if db.bind and db.bind.dialect.name == "postgresql":
                 query = query.with_for_update(skip_locked=True)
 
@@ -4760,7 +5780,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         claimed_by = db.execute(select(DbGateway.lifecycle_claimed_by).where(DbGateway.id == gateway_id)).scalar_one_or_none()
         return claimed_by == self._instance_id
 
-    def _finalize_pending_gateway_success(self, db: Session, gateway: DbGateway, capabilities: Dict[str, Any]) -> bool:
+    def _finalize_pending_gateway_success(self, db: Session, gateway: DbGateway, capabilities: Dict[str, Any], upstream_instructions: Optional[str] = None) -> bool:
         """Persist pending->active only if row is still pending and claimed here."""
         result = db.execute(
             update(DbGateway)
@@ -4769,6 +5789,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             .where(DbGateway.lifecycle_claimed_by == self._instance_id)
             .values(
                 capabilities=capabilities,
+                upstream_instructions=upstream_instructions,
                 status="active",
                 status_message=None,
                 registration_attempts=0,
@@ -4824,7 +5845,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 log_context="gateway lifecycle worker",
             )
 
-            capabilities, tools, resources, prompts, _ = await self._initialize_gateway_with_timeout(
+            capabilities, tools, resources, prompts, _, instructions = await self._initialize_gateway_with_timeout(
                 url=connection_material.url,
                 authentication=gateway.auth_value,
                 transport=gateway.transport,
@@ -4835,6 +5856,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 client_cert=connection_material.client_cert,
                 client_key=connection_material.client_key,
                 initialize_timeout=settings.gateway_async_lifecycle_attempt_timeout,
+                gateway_id=gateway.id,
+                sigv4_config=getattr(gateway, "sigv4_config", None),
             )
 
             created_via = "update" if gateway.tools or gateway.resources or gateway.prompts else "federation"
@@ -4851,9 +5874,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 gateway=gateway,
                 catalog_sync=catalog_sync,
                 log_context="gateway lifecycle worker",
+                skip_stale_cleanup=self._discovery_result_is_unusable(gateway, tools, resources, prompts),
             )
 
-            if not self._finalize_pending_gateway_success(db, gateway, capabilities):
+            if not self._finalize_pending_gateway_success(db, gateway, capabilities, instructions):
                 db.rollback()
                 return
 
@@ -4974,7 +5998,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 logger.error(
                     "Gateway %s health-check error: %s",
                     SecurityValidator.sanitize_log_message(gateway.name),
-                    sanitize_exception_message(str(error) or type(error).__name__, auth_query_params or getattr(gateway, "auth_query_params", None)),
+                    _safe_log_exception_text(error, auth_query_params or getattr(gateway, "auth_query_params", None)),
                 )
             # Reset before the DB call: if set_gateway_state raises, a stale
             # count would retry the deactivation (and its audit entry) forever.
@@ -5194,6 +6218,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 reference point for the refresh throttle and last_refresh_at to keep both
                 sides of the comparison on the same clock.
         """
+        if gateway_requires_credentials(gateway):
+            return
         # Extract gateway data upfront (gateway may be detached from session)
         gateway_id = gateway.id
         gateway_name = gateway.name
@@ -5207,6 +6233,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         gateway_oauth_config = gateway.oauth_config
         gateway_auth_value = gateway.auth_value
         gateway_auth_query_params = gateway.auth_query_params
+        gateway_sigv4_config = getattr(gateway, "sigv4_config", None)
         health_client_cert = getattr(gateway, "client_cert", None)
         health_client_key = getattr(gateway, "client_key", None)
 
@@ -5264,12 +6291,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 except Exception:
                     logger.debug("client_key decryption skipped during health check")
 
-            if gateway_url and gateway_url.lower().startswith("http://"):
-                ssl_context = None
-            elif valid and gateway_ca_certificate:
-                ssl_context = get_cached_ssl_context(gateway_ca_certificate, client_cert=health_client_cert, client_key=_hc_client_key)
-            else:
-                ssl_context = None
+            try:
+                ssl_context = build_client_ssl_context(gateway_url, gateway_ca_certificate, client_cert=health_client_cert, client_key=_hc_client_key, ca_signature_valid=valid)
+            except (OSError, ValueError):
+                error = GatewayCredentialError("The gateway TLS configuration could not be loaded")
+                if span:
+                    set_span_attribute(span, "health.status", "unhealthy")
+                    set_span_error(span, error)
+                await self._handle_gateway_failure(gateway, error=error, auth_query_params=auth_query_params_decrypted)
+                return
 
             def get_httpx_client_factory(
                 headers: dict[str, str] | None = None,
@@ -5352,23 +6382,35 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             except Exception as e:
                                 logger.warning("Failed to obtain stored OAuth token for gateway %s, proceeding with unauthenticated health check: %s", gateway_name, e)
                         elif grant_type == "token-exchange":
-                            # Token-exchange (RFC 8693) requires an inbound end-user JWT as the
-                            # subject token. A periodic health check has no associated user
-                            # request, so this grant cannot be satisfied here. Mirror the
-                            # discovery path (_prepare_gateway_registration's connection probe),
-                            # which also cannot obtain a subject token outside a user request and
-                            # skips the probe rather than failing: treating "no subject token" as
-                            # a health-check failure would mark every token-exchange gateway
-                            # permanently unreachable, since no periodic check ever has one.
-                            logger.debug("Gateway %s uses token-exchange grant; skipping health-check probe (no subject token available outside a user request)", gateway_name)
-                            if span:
-                                set_span_attribute(span, "health.status", "skipped")
-                            return
+                            try:
+                                discovery_header = await self._resolve_discovery_header(
+                                    gateway_oauth_config,
+                                    gateway_id=gateway_id,
+                                    gateway_name=gateway_name,
+                                    ca_certificate=gateway.ca_certificate,
+                                    client_cert=gateway.client_cert,
+                                    client_key=_hc_client_key,
+                                )
+                            except Exception as e:
+                                if span:
+                                    set_span_attribute(span, "health.status", "unhealthy")
+                                    set_span_error(span, e)
+                                await self._handle_gateway_failure(gateway, error=e, auth_query_params=auth_query_params_decrypted)
+                                return
+                            if discovery_header is None:
+                                # Without a discovery credential, the per-user subject token is the only
+                                # credential, and a periodic check has none. Skip rather than fail:
+                                # failing would mark every such gateway permanently unreachable.
+                                logger.debug("Gateway %s uses token-exchange grant without a discovery credential; skipping health-check probe", gateway_name)
+                                if span:
+                                    set_span_attribute(span, "health.status", "skipped")
+                                return
+                            headers.update(discovery_header)
                         else:
                             # For Client Credentials flow, get token directly
                             try:
                                 access_token = await self.oauth_manager.get_access_token(
-                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key
+                                    gateway_oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=_hc_client_key
                                 )
                                 headers["Authorization"] = f"Bearer {access_token}"
                             except Exception as e:
@@ -5402,17 +6444,32 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         await self._handle_gateway_failure(gateway, error=pin_exc, auth_query_params=auth_query_params_decrypted)
                         return
 
+                    # SigV4 signs each probe afresh, so a long-lived health loop never reuses a stale signature
+                    health_sigv4_auth = None
+                    health_sigv4_mcp_auth = None
+                    if gateway_auth_type == "sigv4":
+                        try:
+                            health_sigv4_auth = build_stored_sigv4_httpx_auth(gateway_sigv4_config)
+                            health_sigv4_mcp_auth = build_stored_sigv4_auth(gateway_sigv4_config)
+                        except SigV4ConfigError as sigv4_exc:
+                            if span:
+                                set_span_attribute(span, "health.status", "unhealthy")
+                                set_span_error(span, sigv4_exc)
+                            await self._handle_gateway_failure(gateway, error=GatewayCredentialError("Stored SigV4 credentials could not be loaded"), auth_query_params=auth_query_params_decrypted)
+                            return
+
                     # Perform the GET and raise on 4xx/5xx
                     if (gateway_transport).lower() == "sse":
                         timeout = httpx.Timeout(settings.health_check_timeout)
-                        async with client.stream(
+                        async with pinned_target.stream_async(
+                            client,
                             "GET",
-                            pinned_target.pin(gateway_url),
-                            headers=pinned_target.apply_headers(headers),
+                            gateway_url,
+                            headers=headers,
                             timeout=timeout,
-                            extensions=pinned_target.extensions,
+                            auth=health_sigv4_auth if health_sigv4_auth is not None else httpx.USE_CLIENT_DEFAULT,
                         ) as response:
-                            # This will raise immediately if status is 4xx/5xx
+                            # This will raise immediately if status is 3xx/4xx/5xx
                             response.raise_for_status()
                             if span:
                                 set_span_attribute(span, "http.status_code", response.status_code)
@@ -5425,7 +6482,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             url=gateway_url,
                             headers=headers,
                             timeout=settings.health_check_timeout,
-                            httpx_client_factory=get_httpx_client_factory,
+                            httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, health_sigv4_mcp_auth),
+                            pinned_target=pinned_target,
                         ) as client:
                             pass  # Client auto-initializes on first RPC call (health check only does initialize)
 
@@ -5451,6 +6509,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         else:
                             should_auto_refresh = True
 
+                    if should_auto_refresh and self._skip_auto_refresh_without_user_token(gateway_id, gateway_name, gateway_auth_type, gateway_oauth_config, headers):
+                        should_auto_refresh = False
+
                     if should_auto_refresh:
                         try:
                             # Throttling: Check if refresh is needed based on last_refresh_at
@@ -5471,9 +6532,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                 ref_now = cycle_started_at if cycle_started_at is not None else datetime.now(timezone.utc)
                                 time_since_refresh = (ref_now - last_refresh).total_seconds()
 
-                                if time_since_refresh < refresh_interval:
+                                # Ticks last at least (1 - HEALTH_LOOP_JITTER_FRACTION) of the interval, so this keeps a refresh from slipping a tick later.
+                                if time_since_refresh < refresh_interval * (1 - HEALTH_LOOP_JITTER_FRACTION):
                                     refresh_needed = False
                                     logger.debug("Skipping auto-refresh for %s: last refreshed %ss ago", gateway_name, int(time_since_refresh))
+
+                            retry_at = self._refresh_failures.get(str(gateway_id), (0, 0.0))[1]
+                            if refresh_needed and time.monotonic() < retry_at:
+                                refresh_needed = False
+                                logger.debug("Skipping auto-refresh for %s: backing off after a failed refresh", gateway_name)
 
                             if refresh_needed:
                                 # Locking: Try to acquire lock to avoid conflict with manual refresh
@@ -5481,7 +6548,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                 if not lock.locked():
                                     # Acquire lock to prevent concurrent manual refresh
                                     async with lock:
-                                        await self._refresh_gateway_tools_resources_prompts(
+                                        refresh_result = await self._refresh_gateway_tools_resources_prompts(
                                             gateway_id=gateway_id,
                                             user_email=user_email,
                                             created_via="health_check",
@@ -5489,6 +6556,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                             gateway=gateway,
                                             cycle_started_at=cycle_started_at,
                                         )
+                                        self._record_auto_refresh_outcome(str(gateway_id), refresh_result, gateway.refresh_interval_seconds)
                                         # mark_poll_completed is called inside _refresh_gateway_tools_resources_prompts
                                 else:
                                     logger.debug("Skipping auto-refresh for %s: lock held (likely manual refresh in progress)", gateway_name)
@@ -5556,7 +6624,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             set_span_error(span, e)
 
                         # Set the logger as debug as this check happens for each interval
-                        safe_error = sanitize_exception_message(str(exc_to_inspect), auth_query_params_decrypted or gateway_auth_query_params)
+                        safe_error = _safe_log_exception_text(exc_to_inspect, auth_query_params_decrypted or gateway_auth_query_params)
                         logger.debug("Health check failed for gateway %s: %s", gateway_name, safe_error)
                         await self._handle_gateway_failure(gateway, error=exc_to_inspect, auth_query_params=auth_query_params_decrypted)
 
@@ -5689,7 +6757,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         oauth_auto_fetch_tool_flag: Optional[bool] = False,
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
-    ) -> tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate], List[str]]:
+        gateway_id: Optional[str] = None,
+        sigv4_config: Optional[Dict[str, Any]] = None,
+    ) -> tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate], List[str], Optional[str]]:
         """Initialize connection to a gateway and retrieve its capabilities.
 
         Connects to an MCP gateway using the specified transport protocol,
@@ -5712,10 +6782,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 When True, attempts to connect even for auth_code gateways (for activation after user authorization).
             client_cert: Optional client certificate path or PEM for mTLS
             client_key: Optional client private key path or PEM for mTLS
+            gateway_id: Gateway identifier used to cache the token-exchange discovery token,
+                or ``None`` before the gateway row exists (registration).
+            sigv4_config: Stored (encrypted) SigV4 configuration when auth_type is "sigv4"
 
         Returns:
-            tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate]]:
-                Capabilities dictionary, list of ToolCreate objects, list of ResourceCreate objects, and list of PromptCreate objects
+            tuple[Dict[str, Any], List[ToolCreate], List[ResourceCreate], List[PromptCreate], List[str], Optional[str]]:
+                Capabilities dictionary, list of ToolCreate objects, list of ResourceCreate objects, list of PromptCreate objects,
+                validation errors, and the upstream instructions text (None when the upstream server sent none)
 
         Raises:
             GatewayConnectionError: If connection or initialization fails
@@ -5771,7 +6845,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                         # Skip MCP server connection for Authorization Code flow
                         # Tools will be fetched after OAuth completion
-                        return {}, [], [], [], []
+                        return {}, [], [], [], [], None
                     # When flag is True (activation), skip token fetch but try to connect
                     # This allows activation to proceed - actual auth happens during tool invocation
                     logger.debug("OAuth Authorization Code gateway activation - skipping token fetch")
@@ -5785,21 +6859,36 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         logger.error("Failed to obtain OAuth access token: %s", e)
                         raise GatewayConnectionError(f"OAuth authentication failed: {unexpected_error_detail(e)}")
                 elif grant_type == "token-exchange":
-                    # Token-exchange (RFC 8693) requires an inbound end-user JWT as the subject
-                    # token. Gateway initialization/registration has no associated user request,
-                    # so the discovery probe cannot be satisfied here. Mirror the
-                    # authorization_code flow above: skip the connection attempt and persist
-                    # the gateway with an empty tool list rather than failing the registration
-                    # call outright. Tool/capability discovery for token-exchange gateways is
-                    # deferred to a later authenticated trigger (e.g. an explicit refresh).
-                    logger.info("Token-exchange gateway configured for '%s'. Skipping discovery probe; tools will be populated on a later authenticated refresh.", url)
-                    return {}, [], [], [], []
+                    discovery_header = await self._resolve_discovery_header(
+                        oauth_config,
+                        gateway_id=gateway_id,
+                        gateway_name=sanitize_url_for_logging(url, auth_query_params),
+                        ca_certificate=ca_certificate,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                    )
+                    if discovery_header is None:
+                        # Without a discovery credential there is no subject token outside a user
+                        # request. Skip the probe and persist an empty catalog, as for
+                        # authorization_code; a later authenticated refresh populates it.
+                        logger.info("Token-exchange gateway configured for '%s'. Skipping discovery probe; tools will be populated on a later authenticated refresh.", url)
+                        return {}, [], [], [], [], None
+                    authentication = discovery_header
 
             capabilities = {}
             tools = []
             resources = []
             prompts = []
             validation_errors: list[str] = []
+            instructions: Optional[str] = None
+            signing_auth = None
+            if auth_type == "sigv4":
+                try:
+                    signing_auth = build_stored_sigv4_auth(sigv4_config)
+                except SigV4ConfigError as exc:
+                    raise GatewayCredentialError(f"Failed to initialize gateway at {sanitize_url_for_logging(url, auth_query_params)}: invalid SigV4 credentials -- {exc}") from exc
+                if signing_auth is None:
+                    raise GatewayCredentialError("Failed to initialize gateway: auth_type 'sigv4' requires sigv4_config")
             if auth_type in ("basic", "bearer", "authheaders") and isinstance(authentication, str):
                 authentication = decode_auth(authentication)
             if authentication:
@@ -5809,18 +6898,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 # GatewayCredentialError rather than a connectivity failure (see except clause).
                 authentication = {k: SecurityValidator.sanitize_credential_value(v) for k, v in authentication.items()}
             if transport.lower() == "sse":
-                capabilities, tools, resources, prompts, validation_errors = await self.connect_to_sse_server(
-                    url, authentication, ca_certificate, include_prompts, include_resources, auth_query_params, client_cert=client_cert, client_key=client_key
+                capabilities, tools, resources, prompts, validation_errors, instructions = await self.connect_to_sse_server(
+                    url, authentication, ca_certificate, include_prompts, include_resources, auth_query_params, client_cert=client_cert, client_key=client_key, signing_auth=signing_auth
                 )
             elif transport.lower() == "streamablehttp":
-                capabilities, tools, resources, prompts, validation_errors = await self.connect_to_streamablehttp_server(
-                    url, authentication, ca_certificate, include_prompts, include_resources, auth_query_params, client_cert=client_cert, client_key=client_key
+                capabilities, tools, resources, prompts, validation_errors, instructions = await self.connect_to_streamablehttp_server(
+                    url, authentication, ca_certificate, include_prompts, include_resources, auth_query_params, client_cert=client_cert, client_key=client_key, signing_auth=signing_auth
                 )
             else:
                 sanitized_url = sanitize_url_for_logging(url, auth_query_params)
                 raise GatewayConnectionError(f"Unsupported transport '{transport}' for gateway at {sanitized_url}. Supported transports: {', '.join(sorted(GATEWAY_SUPPORTED_TRANSPORTS))}")
 
-            return capabilities, tools, resources, prompts, validation_errors
+            return capabilities, tools, resources, prompts, validation_errors, instructions
         except Exception as e:
             # MCP SDK uses TaskGroup which wraps exceptions in ExceptionGroup
             root_cause = e
@@ -5836,13 +6925,23 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 raise root_cause
 
             sanitized_error = _safe_connection_error_text(root_cause)
-            logger.error("Gateway initialization failed for %s: %s", sanitized_url, sanitize_exception_message(str(root_cause) or type(root_cause).__name__, auth_query_params), exc_info=True)
+            logger.error(
+                "Gateway initialization failed for %s: %s",
+                sanitized_url,
+                _safe_log_exception_text(root_cause, auth_query_params),
+                exc_info=not _is_redirect_error(root_cause),
+            )
 
             # A header value that reaches the HTTP client encoding step is either an
             # OAuth-derived value or something else this method didn't sanitize up front.
             # Report it distinctly so it isn't mistaken for a network/connectivity failure.
             if isinstance(root_cause, (UnicodeEncodeError, UnicodeDecodeError)):
                 raise GatewayCredentialError(f"Failed to initialize gateway at {sanitized_url}: invalid credential -- {sanitized_error}") from root_cause
+
+            if auth_type == "sigv4" and isinstance(root_cause, (httpx.HTTPStatusError, httpx2.HTTPStatusError)) and root_cause.response.status_code in (401, 403):
+                raise GatewayCredentialError(
+                    f"Failed to initialize gateway at {sanitized_url}: upstream rejected the SigV4 credentials (HTTP {root_cause.response.status_code}). Verify the access key, secret, region and service."
+                ) from root_cause
 
             raise GatewayConnectionError(f"Failed to initialize gateway at {sanitized_url}: {sanitized_error}", classify_connection_failure(e)) from root_cause
 
@@ -5993,6 +7092,23 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             except Exception as e:
                 logger.warning("Follower election error: %s", e, exc_info=True)
 
+    def _record_auto_refresh_outcome(self, gateway_key: str, result: Any, gateway_refresh_interval: Optional[int]) -> None:
+        """Update the failed-refresh backoff after a scheduled auto-refresh.
+
+        Args:
+            gateway_key: Gateway id as a string.
+            result: Result dict returned by ``_refresh_gateway_tools_resources_prompts``.
+            gateway_refresh_interval: Per-gateway refresh interval; the global default applies when ``None``.
+        """
+        if not isinstance(result, dict):
+            return
+        if result.get("success") is not False:
+            self._refresh_failures.pop(gateway_key, None)
+            return
+        failures = self._refresh_failures.get(gateway_key, (0, 0.0))[0] + 1
+        cap = gateway_refresh_interval if gateway_refresh_interval is not None else getattr(settings, "gateway_auto_refresh_interval", 300)
+        self._refresh_failures[gateway_key] = (failures, time.monotonic() + _refresh_backoff_seconds(failures, self._health_check_interval, cap))
+
     async def _run_gateway_maintenance_cycle(
         self,
         user_email: str,
@@ -6016,7 +7132,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     await self.check_health_of_gateways(gateways, user_email, cycle_started_at=cycle_started_at)
                 # Re-base the deadline on the pre-batch wall time so that variable
                 # wake-up delays do not shorten the measured gap below the interval.
-                next_health_check_at = now + max(self._health_check_interval, 0)
+                next_health_check_at = now + _jittered_tick(max(self._health_check_interval, 0))
 
             if require_leader is not None and not await require_leader():
                 return
@@ -6244,6 +7360,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
     ) -> GatewayRead:
         """Transfer gateway ownership to another user.
 
+        Direct callers must roll back or close the session after an error.
+        The HTTP database dependency handles this cleanup for route callers.
+
         Args:
             db: Database session
             gateway_id: Gateway to transfer
@@ -6260,7 +7379,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             ValueError: Target user invalid, team membership check fails, or gateway is outside scope
         """
         # Validate target user exists and is active
-        target_user = db.execute(select(DbEmailUser).where(DbEmailUser.email == target_owner_email, DbEmailUser.is_active == True)).scalar_one_or_none()  # noqa: E712  # pylint: disable=singleton-comparison
+        target_user = db.execute(select(DbEmailUser).where(DbEmailUser.email == target_owner_email, DbEmailUser.is_active.is_(True))).scalar_one_or_none()
         if not target_user:
             raise PublicValidationError(f"Target user not found or inactive: {target_owner_email}")
 
@@ -6276,6 +7395,32 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         previous_owner = gateway.owner_email
         previous_team = gateway.team_id
+
+        # Security: a REST tool moves only when its owner could use the gateway credentials before the
+        # transfer. A REST tool that another user bound keeps its owner, so it cannot gain the credentials
+        # of the new owner. Only REST tools receive gateway credentials at their own URL, so other tools
+        # always move. Permission lookups can release the gateway lock. Check the original gateway
+        # and tool snapshots under fresh locks before any writes.
+        previous_gateway = SimpleNamespace(owner_email=previous_owner, team_id=previous_team, visibility=gateway.visibility)
+        tool_snapshot = db.execute(select(DbTool.id, DbTool.owner_email, DbTool.integration_type).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id)).all()
+        owners = {owner for _, owner, integration_type in tool_snapshot if integration_type == "REST"}
+        owners_allowed = {owner: await self.tool_service.owner_may_use_gateway_credential(db, owner, previous_gateway) for owner in owners}
+        gateway = db.execute(select(DbGateway).where(DbGateway.id == gateway_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+        if gateway is None or (gateway.owner_email, gateway.team_id, gateway.visibility) != (previous_owner, previous_team, previous_gateway.visibility):
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        try:
+            # Catalog writers can lock tools first. Cancel the transfer if they hold a tool lock.
+            tools = (
+                db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id).order_by(DbTool.id).with_for_update(of=DbTool, nowait=True).execution_options(populate_existing=True)).scalars().all()
+            )
+        except OperationalError as exc:
+            if (getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)) != "55P03":
+                raise
+            db.rollback()
+            raise PublicValidationError("A linked tool is locked. Try again.") from exc
+        if [(tool.id, tool.owner_email, tool.integration_type) for tool in tools] != [tuple(row) for row in tool_snapshot]:
+            raise PublicValidationError(_TRANSFER_CHANGED_MESSAGE)
+        tools_kept = {tool.id for tool in tools if tool.integration_type == "REST" and not owners_allowed[tool.owner_email]}
 
         # For team-visibility gateways, validate team membership
         effective_team_id = target_team_id or gateway.team_id
@@ -6313,9 +7458,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if target_team_id:
             _apply_team_transfer(gateway)
 
-        # Update linked tools
-        tools = db.execute(select(DbTool).where(DbTool.gateway_id == gateway_id)).scalars().all()
         for tool in tools:
+            if tool.id in tools_kept:
+                continue
             tool.owner_email = target_owner_email
             if target_team_id:
                 _apply_team_transfer(tool)
@@ -6337,6 +7482,13 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         db.commit()
         db.refresh(gateway)
 
+        cache = _get_registry_cache()
+        await cache.invalidate_gateways()
+        await cache.invalidate_tools()
+        await _get_tool_lookup_cache().invalidate_gateway(str(gateway.id))
+        await cache.invalidate_resources()
+        await cache.invalidate_prompts()
+
         # Audit log (uses its own session — never pass db)
         audit = get_audit_trail_service()
         audit.log_action(
@@ -6344,11 +7496,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             user_id=actor_email,
             resource_type="gateway",
             resource_id=gateway_id,
+            team_id=gateway.team_id,
             details={
                 "previous_owner": previous_owner,
                 "new_owner": target_owner_email,
                 "previous_team": previous_team,
                 "new_team": target_team_id or gateway.team_id,
+                "tools_kept": sorted(tools_kept)[:_TRANSFER_TOOL_SAMPLE_SIZE],
+                "tools_kept_count": len(tools_kept),
             },
         )
 
@@ -6451,7 +7606,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             visibility=getattr(tool, "visibility", None) or gateway.visibility,
         )
 
-    def _update_or_create_tools(self, db: Session, tools: List[Any], gateway: DbGateway, created_via: str, update_visibility: bool = False) -> List[DbTool]:
+    def _update_or_create_tools(self, db: Session, tools: List[Any], gateway: DbGateway, created_via: str, update_visibility: bool = False, refusals: Optional[Dict[str, str]] = None) -> List[DbTool]:
         """Helper to handle update-or-create logic for tools from MCP server.
 
         Args:
@@ -6460,6 +7615,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             gateway: Gateway object
             created_via: String indicating creation source ("oauth", "update", etc.)
             update_visibility: Whether to propagate gateway visibility to existing tools
+            refusals: Validation policy refusals keyed by upstream tool name; see ``_validation_refusals``
 
         Returns:
             List of new tools to be added to the database
@@ -6467,6 +7623,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         if not tools:
             return []
 
+        refusals = refusals or {}
         tools_to_add = []
 
         # Batch fetch all existing tools for this gateway
@@ -6533,6 +7690,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
                     title_changed = existing_tool.title != _resolve_tool_title(tool)
 
+                    apply_refusal(existing_tool, refusals.get(tool.name))
+
                     if basic_fields_changed or schema_fields_changed or auth_fields_changed or title_changed:
                         fields_to_update = True
 
@@ -6571,6 +7730,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     )
                     # Attach relationship to avoid NoneType during flush
                     db_tool.gateway = gateway
+                    apply_refusal(db_tool, refusals.get(tool.name))
                     tools_to_add.append(db_tool)
                     logger.debug("Created new tool: %s", tool.name)
             except Exception as e:
@@ -6662,6 +7822,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         created_by="system",
                         created_via=created_via,
                         visibility=getattr(resource, "visibility", None) or gateway.visibility,
+                        team_id=gateway.team_id,
+                        owner_email=gateway.owner_email,
                     )
                     db_resource.gateway = gateway
                     resources_to_add.append(db_resource)
@@ -6773,6 +7935,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         created_by="system",
                         created_via=created_via,
                         visibility=getattr(prompt, "visibility", None) or gateway.visibility,
+                        team_id=gateway.team_id,
+                        owner_email=gateway.owner_email,
                     )
                     db_prompt.gateway = gateway
                     prompts_to_add.append(db_prompt)
@@ -6881,6 +8045,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         """Update/create fetched catalog rows inside caller transaction."""
         tools = [tool for tool in tools if tool is not None]
         existing_tools_by_original_name = {tool.original_name: tool for tool in gateway.tools}
+        refusals = self._validation_refusals(
+            tools,
+            getattr(gateway, "tool_validation_policy", None),
+            {name: getattr(existing, "tool_validation_policy", None) for name, existing in existing_tools_by_original_name.items()},
+            context=f"{created_via} sync of gateway {gateway.name}",
+        )
         fetched_tool_names = {tool.name for tool in tools}
         # Match the caller's pruning policy: retained local aliases must still
         # participate in namespace validation, unlike stale discovered tools.
@@ -6906,7 +8076,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             new_tool_names=[tool.name for tool in tools],
             new_resource_uris=[resource.uri for resource in resources] if include_resources else None,
             new_prompt_names=[prompt.name for prompt in prompts] if include_prompts else None,
-            tools_to_add=self._update_or_create_tools(db, tools, gateway, created_via, update_visibility=update_visibility),
+            tools_to_add=self._update_or_create_tools(db, tools, gateway, created_via, update_visibility=update_visibility, refusals=refusals),
             resources_to_add=self._update_or_create_resources(db, resources, gateway, created_via, update_visibility=update_visibility) if include_resources else [],
             prompts_to_add=self._update_or_create_prompts(db, prompts, gateway, created_via, update_visibility=update_visibility) if include_prompts else [],
         )
@@ -7207,6 +8377,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         gateway_auth_type = None
         gateway_auth_value = None
         gateway_oauth_config = None
+        gateway_sigv4_config = None
         gateway_ca_certificate = None
         gateway_auth_query_params = None
         refresh_client_cert = None
@@ -7223,6 +8394,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             gateway_auth_type = gateway.auth_type
             gateway_auth_value = gateway.auth_value
             gateway_oauth_config = gateway.oauth_config
+            gateway_sigv4_config = getattr(gateway, "sigv4_config", None)
             gateway_ca_certificate = gateway.ca_certificate
             gateway_auth_query_params = gateway.auth_query_params
             refresh_client_cert = getattr(gateway, "client_cert", None)
@@ -7246,6 +8418,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 gateway_auth_type = gateway_obj.auth_type
                 gateway_auth_value = gateway_obj.auth_value
                 gateway_oauth_config = gateway_obj.oauth_config
+                gateway_sigv4_config = getattr(gateway_obj, "sigv4_config", None)
                 gateway_ca_certificate = gateway_obj.ca_certificate
                 gateway_auth_query_params = gateway_obj.auth_query_params
                 refresh_client_cert = getattr(gateway_obj, "client_cert", None)
@@ -7271,21 +8444,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # For authorization_code OAuth gateways, empty responses may indicate incomplete auth flow
         is_auth_code_gateway = gateway_auth_type == "oauth" and gateway_oauth_config and isinstance(gateway_oauth_config, dict) and gateway_oauth_config.get("grant_type") == "authorization_code"
 
-        # If the caller already supplied an explicit Authorization header via passthrough
-        # (e.g. X-Upstream-Authorization, renamed by get_passthrough_headers()), that
-        # caller-supplied credential takes precedence and OAuth token resolution is skipped
-        # entirely -- it is a documented escape hatch letting the caller directly supply the
-        # upstream token, independent of gateway.auth_type.
-        has_passthrough_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
+        # Reuse resolved authorization to avoid a second OAuth lookup.
+        has_resolved_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
 
         # Fetch tools/resources/prompts from MCP server (no DB connection held)
         try:
-            if created_via == "manual_refresh" and is_auth_code_gateway and not has_passthrough_authorization:
+            if created_via == "manual_refresh" and is_auth_code_gateway and not has_resolved_authorization:
                 # A manual refresh has an authenticated caller, so resolve their stored OAuth
                 # token. Supplying pre_auth_headers also bypasses the authorization_code early
                 # return in _initialize_gateway, so the refresh reaches the MCP server instead
-                # of silently returning empty lists. An explicit caller-supplied Authorization
-                # header (checked above) always takes precedence over this OAuth lookup.
+                # of silently returning empty lists.
                 oauth_result = await self._resolve_auth_code_refresh_headers(
                     gateway_id=gateway_id,
                     gateway_name=gateway_name,
@@ -7304,7 +8472,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     _refresh_key = _enc.decrypt_secret_or_plaintext(_refresh_key)
                 except Exception:
                     logger.debug("client_key decryption skipped during gateway refresh")
-            _capabilities, tools, resources, prompts, validation_errors = await self._initialize_gateway(
+            _capabilities, tools, resources, prompts, validation_errors, instructions = await self._initialize_gateway(
                 url=gateway_url,
                 authentication=gateway_auth_value,
                 transport=gateway_transport,
@@ -7317,6 +8485,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 auth_query_params=auth_query_params_decrypted,
                 client_cert=refresh_client_cert,
                 client_key=_refresh_key,
+                sigv4_config=gateway_sigv4_config,
             )
         except Exception as e:
             logger.warning("Failed to fetch tools from gateway %s: %s", gateway_name, e)
@@ -7326,9 +8495,17 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         result["validation_errors"] = validation_errors
 
+        # A token-exchange gateway needs a caller JWT, so a refresh without an exchanged header
+        # gets an empty result from discovery. Keep the stored catalog and upstream instructions.
+        is_unauthenticated_token_exchange_gateway = (
+            isinstance(gateway_oauth_config, dict)
+            and gateway_oauth_config.get("grant_type") == "token-exchange"
+            and not (pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers))
+        )
+
         # Skip only if it's an auth_code gateway with no data (user may not have completed authorization)
-        if not tools and not resources and not prompts and is_auth_code_gateway:
-            logger.debug("No tools/resources/prompts returned from auth_code gateway %s (user may not have authorized)", gateway_name)
+        if not tools and not resources and not prompts and (is_auth_code_gateway or is_unauthenticated_token_exchange_gateway):
+            logger.debug("No tools/resources/prompts returned from %s gateway %s (no authenticated caller)", "auth_code" if is_auth_code_gateway else "token-exchange", gateway_name)
             return result
 
         # For non-auth_code gateways, empty responses are legitimate and will clear stale items
@@ -7388,6 +8565,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
             # Anchor to the cycle timestamp so the throttle comparison is symmetric.
             gateway.last_refresh_at = cycle_started_at if cycle_started_at is not None else datetime.now(timezone.utc)
+            gateway.upstream_instructions = instructions
 
             total_changes = (
                 result["tools_added"]
@@ -7472,6 +8650,58 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             self._refresh_locks[gateway_id] = asyncio.Lock()
         return self._refresh_locks[gateway_id]
 
+    def _skip_auto_refresh_without_user_token(
+        self,
+        gateway_id: str,
+        gateway_name: str,
+        auth_type: Optional[str],
+        oauth_config: Optional[Dict[str, Any]],
+        headers: Optional[Dict[str, str]],
+    ) -> bool:
+        """Decide whether background auto-refresh must skip an authorization_code gateway.
+
+        Background refresh has no request-scoped user, so it can only authenticate to an
+        authorization_code gateway with the stored token the health check already placed in
+        ``headers``. Without one the refresh would fetch nothing and change nothing, so it is
+        skipped and the operator is told, once per gateway, that the server needs a manual
+        refresh. The notice is re-armed once the gateway is reachable with a token again.
+
+        Args:
+            gateway_id: ID of the gateway being health-checked.
+            gateway_name: Name of the gateway, for the log message.
+            auth_type: The gateway's auth type.
+            oauth_config: The gateway's OAuth configuration, if any.
+            headers: Headers the health check built for this gateway.
+
+        Returns:
+            bool: True if auto-refresh should be skipped for this gateway.
+
+        Examples:
+            >>> from mcpgateway.services.gateway_service import GatewayService
+            >>> service = GatewayService()
+            >>> auth_code = {"grant_type": "authorization_code"}
+            >>> service._skip_auto_refresh_without_user_token("gw-1", "gw", "oauth", auth_code, {})
+            True
+            >>> service._skip_auto_refresh_without_user_token("gw-1", "gw", "oauth", auth_code, {"Authorization": "Bearer t"})
+            False
+            >>> service._skip_auto_refresh_without_user_token("gw-2", "gw", "oauth", {"grant_type": "client_credentials"}, {})
+            False
+            >>> service._skip_auto_refresh_without_user_token("gw-3", "gw", "basic", None, {})
+            False
+        """
+        is_auth_code = auth_type == "oauth" and isinstance(oauth_config, dict) and oauth_config.get("grant_type") == "authorization_code"
+        has_authorization = any(key.lower() == "authorization" for key in (headers or {}))
+        if not is_auth_code or has_authorization:
+            self._manual_refresh_notified.discard(gateway_id)
+            return False
+        if gateway_id not in self._manual_refresh_notified:
+            self._manual_refresh_notified.add(gateway_id)
+            logger.info(
+                "Auto-refresh skipped for gateway %s: authorization_code servers require a manual refresh",
+                SecurityValidator.sanitize_log_message(gateway_name),
+            )
+        return True
+
     async def refresh_gateway_manually(
         self,
         gateway_id: str,
@@ -7532,24 +8762,19 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             gateway_grant_type = gateway_oauth_config.get("grant_type") if isinstance(gateway_oauth_config, dict) else None
 
             if gateway_grant_type == "token-exchange":
-                # A token-exchange gateway's Authorization must always come from a fresh
-                # RFC 8693 exchange of the caller's inbound JWT -- never from generic header
-                # passthrough, which would forward the caller's raw JWT upstream unexchanged.
+                # A token-exchange gateway's Authorization comes from its discovery credential
+                # or from a fresh RFC 8693 exchange of the caller's inbound JWT -- never from
+                # generic header passthrough, which would forward the caller's raw JWT upstream.
+                tls_material = {"ca_certificate": gateway.ca_certificate, "client_cert": getattr(gateway, "client_cert", None), "client_key": getattr(gateway, "client_key", None)}
                 try:
-                    pre_auth_headers = await self._resolve_token_exchange_header(
-                        gateway_oauth_config,
-                        gateway_id,
-                        gateway_name,
-                        user_email,
-                        request_headers or {},
-                        ca_certificate=gateway.ca_certificate,
-                        client_cert=getattr(gateway, "client_cert", None),
-                        client_key=getattr(gateway, "client_key", None),
-                    )
+                    pre_auth_headers = await self._resolve_discovery_header(gateway_oauth_config, gateway_id=gateway_id, gateway_name=gateway_name, **tls_material)
+                    if pre_auth_headers is None:
+                        pre_auth_headers = await self._resolve_token_exchange_header(gateway_oauth_config, gateway_id, gateway_name, user_email, request_headers or {}, **tls_material)
                 except Exception as e:
                     token_exchange_error = str(e)
             elif request_headers:
-                # Get passthrough headers if request headers provided
+                # Pass the full gateway object so get_passthrough_headers() can enforce
+                # the managed-credential guard (oauth, bearer, basic, authheaders).
                 pre_auth_headers = get_passthrough_headers(request_headers, {}, db, gateway)
 
         if token_exchange_error is not None:
@@ -7633,6 +8858,36 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             >>> service._event_service.publish_event.assert_awaited_with(test_event)
         """
         await self._event_service.publish_event(event)
+
+    def _validation_refusals(self, tools: list[ToolCreate], gateway_policy: Any, tool_policies: dict[str, Any], context: str) -> dict[str, str]:
+        """Check fetched tools against the policy and collect the refused ones.
+
+        Args:
+            tools: Validated tools fetched from the upstream server.
+            gateway_policy: The gateway record's policy, or None.
+            tool_policies: Stored per-tool policies keyed by upstream tool name.
+            context: Short label for the log line.
+
+        Returns:
+            The refusal reason per refused tool, keyed by upstream tool name.
+        """
+        refusals: dict[str, str] = {}
+        for tool in tools:
+            name = getattr(tool, "name", None)
+            refusal = admit_tool(description=getattr(tool, "description", None), tool_name=name, tool_policy=tool_policies.get(name), gateway_policy=gateway_policy, context=context)
+            if refusal:
+                refusals[name] = refusal
+        return refusals
+
+    def _reapply_policy_to_stored_tools(self, gateway: DbGateway) -> None:
+        """Re-check every stored tool of a gateway against its policy from the saved descriptions, without contacting the upstream.
+
+        Args:
+            gateway: The gateway whose policy just changed, with its tools loaded.
+        """
+        context = f"policy change on gateway {gateway.name}"
+        for tool in gateway.tools:
+            apply_refusal(tool, admit_stored_tool(tool, gateway.tool_validation_policy, context))
 
     def _validate_tools(self, tools: list[dict[str, Any]], context: str = "default") -> tuple[list[ToolCreate], list[str]]:
         """Validate tools individually with richer logging and error aggregation.
@@ -7749,9 +9004,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
 
         # Client auto-initializes on entry; no manual initialize() needed.
         try:
-            async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse") as client:
+            async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse", pinned_target=pinned_target) as client:
                 # Read negotiated capabilities from the auto-initialized session
                 capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
+                raw_instructions = client.instructions or None
+                if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
+                    logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
+                    raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
+                instructions = raw_instructions
                 logger.debug("Server capabilities: %s", capabilities)
 
                 tools = await get_list_paginated(client, MCPListMethod.TOOLS)
@@ -7842,13 +9102,18 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     except Exception as e:
                         logger.warning("Failed to fetch prompts: %s", e)
 
-                return capabilities, tools, resources, prompts, validation_errors
+                return capabilities, tools, resources, prompts, validation_errors, instructions
         except Exception as e:
             # Note: This function is for OAuth servers only, which don't use query param auth
             # Still sanitize in case exception contains URL with static sensitive params
             sanitized_url = sanitize_url_for_logging(server_url)
             sanitized_error = _safe_connection_error_text(e)
-            logger.error("SSE connection error details: %s: %s", type(e).__name__, sanitize_exception_message(str(e)), exc_info=True)
+            logger.error(
+                "SSE connection error details: %s: %s",
+                type(e).__name__,
+                _safe_log_exception_text(e),
+                exc_info=not _is_redirect_error(e),
+            )
 
             # Surface diagnostic context for likely auth rejections (401/403)
             error_str = str(e).lower()
@@ -7867,6 +9132,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         auth_query_params: Optional[Dict[str, str]] = None,
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
+        signing_auth: Optional[httpx2.Auth] = None,
     ):
         """Connect to an MCP server running with SSE transport.
 
@@ -7879,6 +9145,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             auth_query_params: Query param names for URL sanitization in error logs.
             client_cert: Optional client certificate path or PEM for mTLS.
             client_key: Optional client private key path or PEM for mTLS.
+            signing_auth: Optional SigV4 auth that signs every upstream request.
 
         Returns:
             Tuple containing (capabilities, tools, resources, prompts) from the MCP server.
@@ -7906,12 +9173,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             Returns:
                 httpx2.AsyncClient: Configured HTTPX async client
             """
-            if server_url and server_url.lower().startswith("http://"):
-                ctx = None
-            elif ca_certificate:
-                ctx = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-            else:
-                ctx = None
+            ctx = build_client_ssl_context(server_url, ca_certificate, client_cert=client_cert, client_key=client_key)
 
             return httpx2.AsyncClient(
                 follow_redirects=False,
@@ -7929,9 +9191,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             )
 
         # Client auto-initializes on entry; no manual initialize() needed.
-        async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse") as client:
+        async with mcp_proxy_client(
+            url=server_url, headers=authentication, httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth), transport="sse", pinned_target=pinned_target
+        ) as client:
             # Read negotiated capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
+            raw_instructions = client.instructions or None
+            if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
+                logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
+                raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
+            instructions = raw_instructions
             logger.debug("Server capabilities: %s", capabilities)
 
             tools = await get_list_paginated(client, MCPListMethod.TOOLS)
@@ -8023,7 +9292,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     except Exception as e:
                         logger.warning("Failed to fetch prompts: %s", e)
 
-            return capabilities, tools, resources, prompts, validation_errors
+            return capabilities, tools, resources, prompts, validation_errors, instructions
         sanitized_url = sanitize_url_for_logging(server_url, auth_query_params)
         raise GatewayConnectionError(f"Failed to initialize gateway at {sanitized_url}: Connection could not be established")
 
@@ -8037,6 +9306,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         auth_query_params: Optional[Dict[str, str]] = None,
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
+        signing_auth: Optional[httpx2.Auth] = None,
     ):
         """Connect to an MCP server running with Streamable HTTP transport.
 
@@ -8049,6 +9319,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             auth_query_params: Query param names for URL sanitization in error logs.
             client_cert: Optional client certificate path or PEM for mTLS.
             client_key: Optional client private key path or PEM for mTLS.
+            signing_auth: Optional SigV4 auth that signs every upstream request.
 
         Returns:
             Tuple containing (capabilities, tools, resources, prompts) from the MCP server.
@@ -8077,12 +9348,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             Returns:
                 httpx2.AsyncClient: Configured HTTPX async client
             """
-            if server_url and server_url.lower().startswith("http://"):
-                ctx = None
-            elif ca_certificate:
-                ctx = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-            else:
-                ctx = None
+            ctx = build_client_ssl_context(server_url, ca_certificate, client_cert=client_cert, client_key=client_key)
 
             return httpx2.AsyncClient(
                 follow_redirects=False,
@@ -8102,10 +9368,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         async with mcp_proxy_client(
             url=server_url,
             headers=authentication,
-            httpx_client_factory=get_httpx_client_factory,
+            httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth),
+            pinned_target=pinned_target,
         ) as client:
             # Client auto-initializes; get capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
+            raw_instructions = client.instructions or None
+            if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
+                logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
+                raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
+            instructions = raw_instructions
             logger.debug("Server capabilities: %s", capabilities)
 
             tools = await get_list_paginated(client, MCPListMethod.TOOLS)
@@ -8189,7 +9461,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     except Exception as e:
                         logger.warning("Failed to fetch prompts: %s", e)
 
-            return capabilities, tools, resources, prompts, validation_errors
+            return capabilities, tools, resources, prompts, validation_errors, instructions
         sanitized_url = sanitize_url_for_logging(server_url, auth_query_params)
         raise GatewayConnectionError(f"Failed to initialize gateway at {sanitized_url}: Connection could not be established")
 
@@ -8202,6 +9474,7 @@ _HANDSHAKE_PROTOCOL_COPY = (
     "The server responded but MCP negotiation failed. Confirm the URL points at an MCP endpoint (for example /mcp or /sse) and supports an MCP protocol this gateway understands."
 )
 _HANDSHAKE_INVALID_COPY = "The server's response is not valid MCP. The URL may point at a service that does not speak MCP."
+STORED_CREDENTIAL_DENIED = "Testing an MCP server with its stored credentials requires gateways.update and ownership of the MCP server"
 
 
 def _gateway_test_visibility_filters(db: Session, user: Any) -> List[Any]:
@@ -8245,6 +9518,32 @@ def _gateway_test_visibility_filters(db: Session, user: Any) -> List[Any]:
         visibility_filters.append(and_(DbGateway.visibility == "team", DbGateway.team_id.in_(token_teams)))
     visibility_filters.append(and_(DbGateway.visibility == "private", DbGateway.owner_email == scoped_user_email))
     return visibility_filters
+
+
+async def _require_stored_credential_authority(user: Any, gateway: DbGateway, db: Session) -> None:
+    """Require update authority over a gateway before a test request uses its stored credential.
+
+    The test endpoints need only ``gateways.read``, but the caller chooses the method, path,
+    body, and headers of the outbound request. Attaching a stored credential therefore needs
+    ``gateways.update`` on the gateway's own team (token scopes deny first) and ownership of the gateway.
+
+    Args:
+        user: Authenticated user context dict.
+        gateway: The registered gateway whose stored credential the request would carry.
+        db: Database session.
+
+    Raises:
+        PermissionError: If the caller lacks ``gateways.update`` on the gateway's team or does not own the gateway.
+    """
+    # First-Party
+    from mcpgateway.auth_context import get_user_email  # pylint: disable=import-outside-toplevel
+    from mcpgateway.middleware.rbac import check_permission_inline  # pylint: disable=import-outside-toplevel
+    from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
+
+    if not await check_permission_inline(user, "gateways.update", team_id=gateway.team_id, check_any_team=False, db=db, allow_admin_bypass=False):
+        raise PermissionError(STORED_CREDENTIAL_DENIED)
+    if not await PermissionService(db).check_resource_ownership(get_user_email(user), gateway):
+        raise PermissionError(STORED_CREDENTIAL_DENIED)
 
 
 def _gateway_test_endpoint_url(base_url: str, path_suffix: str) -> str:
@@ -8384,7 +9683,7 @@ async def _validate_gateway_test_target(
     }
 
 
-def _classify_handshake_error(root_cause: BaseException) -> tuple[str, str]:
+def _classify_handshake_error(root_cause: BaseException) -> tuple[Literal["transport", "protocol", "auth", "invalid_response"], str]:
     """Classify a handshake failure into a failure class and actionable copy.
 
     Args:
@@ -8393,13 +9692,114 @@ def _classify_handshake_error(root_cause: BaseException) -> tuple[str, str]:
     Returns:
         Tuple of (failure_class, actionable error copy).
     """
-    if isinstance(root_cause, httpx.HTTPStatusError) and root_cause.response.status_code in (401, 403):
-        return "auth", _HANDSHAKE_AUTH_COPY
+    if isinstance(root_cause, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+        if root_cause.response.status_code in _REDIRECT_STATUS_CODES:
+            return "transport", _HANDSHAKE_TRANSPORT_COPY
+        if root_cause.response.status_code in (401, 403):
+            return "auth", _HANDSHAKE_AUTH_COPY
     if isinstance(root_cause, (httpx.RequestError, OSError)):
         return "transport", _HANDSHAKE_TRANSPORT_COPY
     if isinstance(root_cause, MCPError) or (isinstance(root_cause, RuntimeError) and "protocol" in str(root_cause).lower()):
         return "protocol", _HANDSHAKE_PROTOCOL_COPY
     return "invalid_response", _HANDSHAKE_INVALID_COPY
+
+
+@dataclass
+class _ValidationProgress:
+    """Track the current stage and completed negotiation across a shared deadline."""
+
+    stage: GatewayValidationStage = "gateway"
+    negotiation_path: Optional[Literal["server_discover", "initialize"]] = None
+
+
+class _PostAuthorizationFailure(Exception):
+    """Stop strict validation with safe stage information."""
+
+    def __init__(self, code: str, stage: GatewayValidationStage):
+        """Capture an internal code and stage without upstream exception text.
+
+        Args:
+            code: Stable error code.
+            stage: Failed validation stage.
+        """
+        super().__init__(code)
+        self.code = code
+        self.stage = stage
+
+
+def _validation_failure(code: str, stage: GatewayValidationStage, start_time: float) -> GatewayHandshakeResponse:
+    """Build a safe post-authorization failure response.
+
+    Args:
+        code: Stable failure code.
+        stage: Failed validation stage.
+        start_time: Monotonic validation start time.
+
+    Returns:
+        A structured failure with completed and skipped stages.
+    """
+    messages = {
+        "gateway_unavailable": "The requested gateway is unavailable for validation.",
+        "permission_denied": "Access denied.",
+        "unsupported_auth": "Post-authorization validation requires an OAuth authorization_code gateway.",
+        "token_storage_unavailable": "Stored authorization cannot be read. Try again later.",  # nosec B105 - Fixed error copy.
+        "tools_unsupported": "The server does not advertise tools. A live tools/list request cannot be validated.",
+        "tools_list_failed": "The required tools/list request fails. Check upstream access and protocol support.",
+        "mcp_handshake_failed": "MCP negotiation fails. Check the gateway transport and server configuration.",
+        "timeout": "Connection validation exceeds its ten-second budget.",
+        "blocked": "The target is blocked by the gateway test policy.",
+        "validation_failed": "Connection validation fails. Try again later.",
+    }
+    failure = oauth_failure(code)
+    stages: Dict[Literal["token", "negotiation", "tools_list"], Literal["ok", "failed", "skipped", "unsupported"]] = {
+        "token": "skipped",  # nosec B105 - Stage label.
+        "negotiation": "skipped",
+        "tools_list": "skipped",
+    }
+    if stage in stages:
+        for key in stages:
+            stages[key] = "failed" if key == stage else "ok"
+            if key == stage:
+                break
+    if code == "tools_unsupported":
+        stages["tools_list"] = "unsupported"
+    return GatewayHandshakeResponse(
+        success=False,
+        latency_ms=int((time.monotonic() - start_time) * 1000),
+        credential_source="stored" if stage in ("negotiation", "tools_list") else "none",
+        stages=stages,
+        failed_stage=stage,
+        error_code=code,
+        error=messages.get(code, failure.message),
+        reauthorization_required=failure.reauthorization_required,
+        failure_class=(
+            "auth"
+            if code in ("authorization_missing", "token_expired", "invalid_token", "insufficient_scope")
+            else "transport"
+            if code in ("timeout", "blocked", "gateway_unavailable", "token_storage_unavailable")
+            else "protocol"
+        ),
+    )
+
+
+def _strict_list_error(exc: BaseException) -> str:
+    """Classify listing errors without inferring scope failures from status alone.
+
+    Args:
+        exc: Upstream exception.
+
+    Returns:
+        A stable error code.
+    """
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    if isinstance(exc, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+        return response_oauth_code(exc.response) or ("invalid_token" if exc.response.status_code == 401 else "tools_list_failed")
+    if isinstance(exc, MCPError) and isinstance(exc.error.data, dict):
+        code = exc.error.data.get("error")
+        if isinstance(code, str) and code in ("invalid_token", "insufficient_scope"):
+            return code
+    return "tools_list_failed"
 
 
 async def _probe_mcp_session(
@@ -8408,6 +9808,8 @@ async def _probe_mcp_session(
     credential_source: Literal["stored", "form", "none", "session"],
     start_time: float,
     log_context: str,
+    strict: bool = False,
+    progress: Optional[_ValidationProgress] = None,
 ) -> GatewayHandshakeResponse:
     """Run initialize plus first-page component listings on an open MCP session.
 
@@ -8421,6 +9823,8 @@ async def _probe_mcp_session(
         credential_source: Provenance of the credentials used to open the session.
         start_time: ``time.monotonic()`` value captured when the handshake attempt began.
         log_context: Sanitized identifier (URL or server id) used in list-call debug logs.
+        strict: Require a successful tools listing.
+        progress: Current stage for the shared validation deadline.
 
     Returns:
         GatewayHandshakeResponse: The successful initialize-path result.
@@ -8429,12 +9833,18 @@ async def _probe_mcp_session(
     capabilities = init.capabilities.model_dump(by_alias=True, exclude_none=True)
     component_counts: Dict[str, int] = {}
     counts_partial = False
+    if strict:
+        if progress is not None:
+            progress.stage = "tools_list"
+            progress.negotiation_path = "initialize"
+        if init.capabilities.tools is None:
+            raise _PostAuthorizationFailure("tools_unsupported", "tools_list")
     for capability, list_call, attr in (
         (init.capabilities.tools, session.list_tools, "tools"),
         (init.capabilities.resources, session.list_resources, "resources"),
         (init.capabilities.prompts, session.list_prompts, "prompts"),
     ):
-        if capability is None:
+        if capability is None or (strict and attr != "tools"):
             continue
         try:
             list_result = await list_call()
@@ -8442,6 +9852,8 @@ async def _probe_mcp_session(
             if getattr(list_result, "next_cursor", None):
                 counts_partial = True
         except Exception as list_exc:
+            if strict:
+                raise _PostAuthorizationFailure(_strict_list_error(list_exc), "tools_list") from None
             logger.debug("MCP handshake list_%s failed for %s: %s", attr, log_context, list_exc)
 
     return GatewayHandshakeResponse(
@@ -8455,7 +9867,7 @@ async def _probe_mcp_session(
         component_counts=component_counts or None,
         counts_partial=counts_partial,
         credential_source=credential_source,
-        raw_preview=json.dumps(init.model_dump(by_alias=True, exclude_none=True), default=str)[:4096],
+        raw_preview=None if strict else json.dumps(init.model_dump(by_alias=True, exclude_none=True), default=str)[:4096],
     )
 
 
@@ -8497,6 +9909,9 @@ def _handshake_form_header_allowlist() -> frozenset[str]:
     Returns:
         The set of lowercased header names an explicit body override may set.
     """
+    # First-Party
+    from mcpgateway.utils.verify_credentials import _resolve_auth_header_name  # pylint: disable=import-outside-toplevel
+
     return frozenset({"authorization", _resolve_auth_header_name(settings).lower()})
 
 
@@ -8641,7 +10056,7 @@ async def test_server_handshake(
                 failure_class, copy = _classify_handshake_error(root_cause)
                 if failure_class == "transport":
                     copy = f"{copy}: {_safe_connection_error_text(root_cause)}"
-                logger.warning("MCP handshake initialize failed for virtual server %s: %s", server_id, sanitize_exception_message(str(root_cause)))
+                logger.warning("MCP handshake initialize failed for virtual server %s: %s", server_id, _safe_log_exception_text(root_cause))
                 return _failure(failure_class, copy)
     except TimeoutError:
         return _failure("transport", _HANDSHAKE_TRANSPORT_COPY)
@@ -8667,6 +10082,10 @@ async def test_gateway_connectivity(
 
     Returns:
         GatewayTestResponse: The response from the gateway, including status code, latency, and body.
+
+    Raises:
+        PermissionError: If the request would carry a stored credential the caller may not use.
+            Raised before any outbound request or OAuth token fetch.
 
     Examples:
         >>> import asyncio
@@ -8760,8 +10179,9 @@ async def test_gateway_connectivity(
                     )
             else:
                 # For Client Credentials flow, get token directly
+                await _require_stored_credential_authority(user, gateway, db)
                 try:
-                    oauth_manager = OAuthManager(request_timeout=int(os.getenv("OAUTH_REQUEST_TIMEOUT", "30")), max_retries=int(os.getenv("OAUTH_MAX_RETRIES", "3")))
+                    oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
                     access_token: str = await oauth_manager.get_access_token(
                         gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key
                     )
@@ -8775,6 +10195,7 @@ async def test_gateway_connectivity(
                         body={"error": f"Token retrieval failed for MCP server '{gateway.name}': {_safe_connection_error_text(e)}. Check the OAuth client credentials and token URL."},
                     )
         elif gateway and gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value:
+            await _require_stored_credential_authority(user, gateway, db)
             if isinstance(gateway.auth_value, dict):
                 headers.update({key: value for key, value in gateway.auth_value.items() if not caller_supplies_accept or key.lower() != "accept"})
             elif isinstance(gateway.auth_value, str):
@@ -8817,6 +10238,9 @@ async def test_gateway_connectivity(
             response_body: Union[Dict[str, Any], str] = response.json()
         except ValueError:
             response_body = {"details": response.text}
+        if response.status_code in _REDIRECT_STATUS_CODES:
+            upstream_body = response_body if isinstance(response_body, dict) else {"details": response_body}
+            response_body = {**upstream_body, "error": _redirect_error_text(response.status_code, response.headers.get("Location"))}
 
         # Structured logging: Log successful gateway test
         structured_logger.log(
@@ -8872,11 +10296,67 @@ async def test_gateway_connectivity(
         )
 
 
-async def test_gateway_handshake(
+async def test_gateway_handshake(request: GatewayHandshakeRequest, team_id: Optional[str], user: Any, db: Session) -> GatewayHandshakeResponse:
+    """Run a compatible handshake or strict stored-token validation.
+
+    Args:
+        request: Handshake target and validation mode.
+        team_id: Optional team filter.
+        user: Authenticated caller context.
+        db: Request database session.
+
+    Returns:
+        Handshake outcome or structured post-authorization stage results.
+    """
+    if request.validation_mode == "handshake":
+        return await _test_gateway_handshake(request, team_id, user, db)
+    from mcpgateway.auth_context import get_user_email
+
+    gateway_id = request.gateway_id
+    if gateway_id is None:
+        raise HTTPException(status_code=422, detail="gateway_id is required for post_authorization validation")
+    start_time = time.monotonic()
+    progress = _ValidationProgress()
+    denial: Optional[HTTPException] = None
+    try:
+        async with asyncio.timeout(10):
+            result = await _test_gateway_handshake(request, team_id, user, db, progress)
+    except HTTPException as exc:
+        denial = exc
+        result = _validation_failure("permission_denied", "gateway", start_time)
+    except _PostAuthorizationFailure as exc:
+        result = _validation_failure(exc.code, exc.stage, start_time)
+    except TimeoutError:
+        result = _validation_failure("timeout", progress.stage, start_time)
+    except Exception:
+        result = _validation_failure("validation_failed", progress.stage, start_time)
+    result.negotiation_path = progress.negotiation_path
+    audit_target = urlparse(str(request.base_url))
+    audit_target = audit_target._replace(query="", fragment="", netloc=audit_target.netloc.rsplit("@", 1)[-1])
+    audit_trail.log_action(
+        action="gateway.oauth_connection_validation",
+        user_id=get_user_email(user),
+        resource_type="gateway",
+        resource_id=gateway_id,
+        success=result.success,
+        details={
+            "stages": result.stages,
+            "success": result.success,
+            "error_code": result.error_code,
+            "target": urlunparse(audit_target),
+        },
+    )
+    if denial is not None:
+        raise denial
+    return result
+
+
+async def _test_gateway_handshake(
     request: GatewayHandshakeRequest,
     team_id: Optional[str],
     user: Any,
     db: Session,
+    progress: Optional[_ValidationProgress] = None,
 ) -> GatewayHandshakeResponse:
     """Test whether a URL speaks MCP by attempting a protocol handshake.
 
@@ -8891,10 +10371,15 @@ async def test_gateway_handshake(
         team_id (Optional[str]): Optional team ID for team-specific gateways.
         user (Any): Authenticated user context dict.
         db (Session): Database session.
+        progress: Current stage for strict validation.
 
     Returns:
         GatewayHandshakeResponse: The handshake outcome, including negotiation path,
             server identity, capabilities, component counts, and failure classification.
+
+    Raises:
+        PermissionError: If the request shapes the path or headers while carrying a stored credential
+            and the caller lacks ``gateways.update`` on the gateway's team or does not own the gateway.
 
     Examples:
         >>> import asyncio
@@ -8904,6 +10389,7 @@ async def test_gateway_handshake(
     # First-Party
     from mcpgateway.auth_context import get_user_email  # pylint: disable=import-outside-toplevel
 
+    strict = request.validation_mode == "post_authorization"
     start_time: float = time.monotonic()
 
     def _latency_ms() -> int:
@@ -8912,10 +10398,14 @@ async def test_gateway_handshake(
 
     def _failure(failure_class: Literal["transport", "protocol", "auth", "invalid_response"], error: str) -> GatewayHandshakeResponse:
         """Build a failed handshake response preserving the resolved credential source."""
+        if strict:
+            raise _PostAuthorizationFailure("invalid_token" if failure_class == "auth" else "mcp_handshake_failed", "negotiation")
         return GatewayHandshakeResponse(success=False, latency_ms=_latency_ms(), credential_source=credential_source, failure_class=failure_class, error=error)
 
     target = await _validate_gateway_test_target(str(request.base_url), team_id, user, db)
     if target is None:
+        if strict:
+            raise _PostAuthorizationFailure("blocked", "gateway")
         latency_ms = int((time.monotonic() - start_time) * 1000)
         # Generic error message - don't expose allowlist or validation details
         return GatewayHandshakeResponse(
@@ -8943,6 +10433,13 @@ async def test_gateway_handshake(
     except Exception:
         gateway = None
 
+    if strict and gateway is not None:
+        from mcpgateway.middleware.rbac import check_permission_inline
+
+        if not await check_permission_inline(user, "gateways.update", team_id=gateway.team_id, db=db, allow_admin_bypass=False):
+            raise HTTPException(status_code=403, detail="Access denied")
+    if strict and (gateway is None or hostname_url not in _gateway_url_match_variants(gateway.url)):
+        raise _PostAuthorizationFailure("gateway_unavailable", "gateway")
     if exact_gateway_requested and (gateway is None or gateway.url not in _gateway_url_match_variants(validated_base_url)):
         return GatewayHandshakeResponse(
             success=False,
@@ -8959,10 +10456,67 @@ async def test_gateway_handshake(
     # pinned address, and a differently-cased key would be sent as a second Host header.
     form_headers = {key: value for key, value in (request.headers or {}).items() if key.lower() != "host"}
     candidate_only = request.credential_mode == "candidate_only"
+    uses_oauth_client = gateway is not None and gateway.auth_type == "oauth" and gateway.oauth_config and gateway.oauth_config.get("grant_type", "client_credentials") != "authorization_code"
+    uses_stored_credential = (
+        not candidate_only
+        and gateway is not None
+        and (uses_oauth_client or (gateway.auth_type in ("basic", "bearer", "authheaders") and gateway.auth_value) or (gateway.auth_type == "sigv4" and gateway.sigv4_config) or gateway.client_cert)
+    )
+    if uses_stored_credential and (path_suffix or form_headers):
+        await _require_stored_credential_authority(user, gateway, db)
     # A form-supplied Authorization header replaces stored credentials, so don't fail the
     # handshake on an unobtainable stored OAuth token the caller is not going to use.
     form_supplies_authorization = any(key.lower() == "authorization" for key in form_headers)
-    if not candidate_only and gateway and gateway.auth_type == "oauth" and gateway.oauth_config and not form_supplies_authorization:
+    handshake_verify: Any = get_default_verify()
+    handshake_client_key = None
+    ca_signature_valid = True
+    gateway_uses_tls = validated_base_url.lower().startswith("https://")
+    # OAuth can use a TLS token endpoint even when the MCP endpoint uses HTTP.
+    fetches_oauth_token = uses_oauth_client and not (strict or candidate_only or form_supplies_authorization)
+    if gateway and (gateway_uses_tls or fetches_oauth_token):
+        try:
+            if gateway.ca_certificate and settings.enable_ed25519_signing:
+                ca_signature_valid = validate_signature(gateway.ca_certificate.encode(), gateway.ca_certificate_sig or "", settings.ed25519_public_key or "")
+            if not candidate_only and gateway.client_key:
+                handshake_client_key = await get_encryption_service(settings.auth_encryption_secret).decrypt_secret_or_plaintext_async(gateway.client_key)
+            handshake_ctx = build_client_ssl_context(
+                validated_base_url if gateway_uses_tls else None,
+                gateway.ca_certificate,
+                client_cert=None if candidate_only else gateway.client_cert,
+                client_key=handshake_client_key,
+                ca_signature_valid=ca_signature_valid,
+            )
+        except (OSError, ValueError):
+            return _failure("transport", "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key.")
+        if gateway_uses_tls and handshake_ctx is not None:
+            handshake_verify = handshake_ctx
+            if not candidate_only and gateway.client_cert:
+                credential_source = "stored"
+    if strict:
+        if gateway is None or gateway.auth_type != "oauth" or not gateway.oauth_config or gateway.oauth_config.get("grant_type") != "authorization_code":
+            raise _PostAuthorizationFailure("unsupported_auth", "gateway")
+        from mcpgateway.auth_context import extract_token_team_ids
+        from mcpgateway.services.token_storage_service import build_token_user_context, TokenStorageService
+
+        if progress is not None:
+            progress.stage = "token"
+        if not user_email or user_email == "unknown":
+            raise _PostAuthorizationFailure("authorization_missing", "token")
+        try:
+            context = build_token_user_context(db, user_email, extract_token_team_ids(user), user.get("jwt_teams_claim"))
+            stored_token = await TokenStorageService(db, user_context=context).read_validation_token(gateway.id, user_email)
+        except Exception:
+            raise _PostAuthorizationFailure("token_storage_unavailable", "token") from None
+        if stored_token is None or stored_token.status == "unbound":
+            raise _PostAuthorizationFailure("authorization_missing", "token")
+        if stored_token.status != "valid" or not stored_token.access_token:
+            raise _PostAuthorizationFailure("token_expired" if stored_token.status == "expired" else "invalid_token", "token")
+        validation_access_token = stored_token.access_token
+        headers["Authorization"] = f"Bearer {validation_access_token}"
+        credential_source = "stored"
+        if progress is not None:
+            progress.stage = "negotiation"
+    elif not candidate_only and gateway and gateway.auth_type == "oauth" and gateway.oauth_config and not form_supplies_authorization:
         grant_type = gateway.oauth_config.get("grant_type", "client_credentials")
         try:
             if grant_type == "authorization_code":
@@ -8980,8 +10534,10 @@ async def test_gateway_handshake(
                     )
                 headers["Authorization"] = f"Bearer {access_token}"
             else:
-                oauth_manager = OAuthManager(request_timeout=int(os.getenv("OAUTH_REQUEST_TIMEOUT", "30")), max_retries=int(os.getenv("OAUTH_MAX_RETRIES", "3")))
-                access_token = await oauth_manager.get_access_token(gateway.oauth_config, ca_certificate=gateway.ca_certificate, client_cert=gateway.client_cert, client_key=gateway.client_key)
+                oauth_manager = OAuthManager(request_timeout=settings.oauth_request_timeout, max_retries=settings.oauth_max_retries)
+                access_token = await oauth_manager.get_access_token(
+                    gateway.oauth_config, ca_certificate=gateway.ca_certificate if ca_signature_valid else None, client_cert=gateway.client_cert, client_key=handshake_client_key
+                )
                 headers["Authorization"] = f"Bearer {access_token}"
             credential_source = "stored"
         except Exception as e:
@@ -8999,6 +10555,16 @@ async def test_gateway_handshake(
             headers.update(decode_auth(gateway.auth_value))
         credential_source = "stored"
 
+    # SigV4 signs each request, so it adds no stored header. The signature replaces any form Authorization header.
+    handshake_sigv4_auth = None
+    if not candidate_only and gateway and gateway.auth_type == "sigv4" and gateway.sigv4_config:
+        try:
+            handshake_sigv4_auth = build_stored_sigv4_auth(gateway.sigv4_config)
+        except SigV4ConfigError:
+            return _failure("auth", "The stored SigV4 credentials could not be loaded. Re-enter the credentials on the gateway.")
+        form_headers = {key: value for key, value in form_headers.items() if key.lower() != "authorization"}
+        credential_source = "stored"
+
     if form_headers:
         # `headers` holds only stored credential headers at this point (protocol headers are
         # layered on later), so its keys are exactly the stored credential key set.
@@ -9012,12 +10578,6 @@ async def test_gateway_handshake(
         headers.update(form_headers)
         if candidate_only or "authorization" in form_header_keys or overridden_stored_keys:
             credential_source = "form"
-
-    handshake_verify: Any = get_default_verify()
-    if gateway and gateway.ca_certificate and not validated_base_url.lower().startswith("http://"):
-        client_cert = None if candidate_only else gateway.client_cert
-        client_key = None if candidate_only else gateway.client_key
-        handshake_verify = get_cached_ssl_context(gateway.ca_certificate, client_cert=client_cert, client_key=client_key)
 
     def get_httpx_client_factory(
         headers: Optional[Dict[str, str]] = None,
@@ -9053,12 +10613,31 @@ async def test_gateway_handshake(
             ),
         )
 
+    def _finish(result: GatewayHandshakeResponse) -> GatewayHandshakeResponse:
+        """Attach strict stage results and remove credential echoes from upstream metadata."""
+        if not strict:
+            return result
+        result.raw_preview = None
+        result.stages = {"token": "ok", "negotiation": "ok", "tools_list": "ok"}  # nosec B105 - Stage labels.
+
+        def redact(value: Any) -> Any:
+            """Remove the stored token from all returned metadata strings."""
+            if isinstance(value, str):
+                return value.replace(validation_access_token, "[REDACTED]")
+            if isinstance(value, dict):
+                return {redact(key): redact(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            return value
+
+        return GatewayHandshakeResponse.model_validate(redact(result.model_dump()))
+
     try:
-        async with asyncio.timeout(settings.health_check_timeout):
+        async with asyncio.timeout(10 if strict else settings.health_check_timeout):
             discover_result: Optional[Dict[str, Any]] = None
 
             # Skip server/discover probe in legacy mode — go straight to SDK initialize
-            if settings.mcp_client_connect_mode != "legacy":
+            if settings.mcp_client_connect_mode != "legacy" and handshake_sigv4_auth is None:
                 discover_headers = {
                     **headers,
                     "Host": target["original_authority"],
@@ -9084,9 +10663,16 @@ async def test_gateway_handshake(
                     try:
                         response: httpx.Response = await client.request(method="POST", url=full_url, headers=discover_headers, json=discover_payload, extensions={"sni_hostname": validated_hostname})
                     except httpx.RequestError as e:
-                        logger.warning("MCP handshake discover failed for %s: %s", sanitize_url_for_logging(validated_base_url), sanitize_exception_message(str(e)))
+                        if strict:
+                            raise _PostAuthorizationFailure("mcp_handshake_failed", "negotiation") from None
+                        logger.warning("MCP handshake discover failed for %s: %s", sanitize_url_for_logging(validated_base_url), _safe_log_exception_text(e))
                         return _failure("transport", f"{_HANDSHAKE_TRANSPORT_COPY}: {_safe_connection_error_text(e)}")
 
+                    if response.status_code in _REDIRECT_STATUS_CODES:
+                        return _failure("transport", f"{_HANDSHAKE_TRANSPORT_COPY}: {_redirect_error_text(response.status_code, response.headers.get('Location'))}")
+
+                    if strict and response.status_code in (401, 403):
+                        raise _PostAuthorizationFailure(response_oauth_code(response) or ("invalid_token" if response.status_code == 401 else "mcp_handshake_failed"), "negotiation")
                     if response.status_code in (401, 403):
                         return _failure("auth", _HANDSHAKE_AUTH_COPY)
 
@@ -9097,23 +10683,32 @@ async def test_gateway_handshake(
                             # A bare `{"result": {}}`, or another method's result, is not evidence that
                             # the server implements discovery: fall through to the initialize probe.
                             if isinstance(result_payload, dict) and (isinstance(result_payload.get("capabilities"), dict) or isinstance(result_payload.get("supportedVersions"), list)):
+                                if strict and (body.get("jsonrpc") != "2.0" or body.get("id") != 1 or "error" in body):
+                                    raise _PostAuthorizationFailure("mcp_handshake_failed", "negotiation")
                                 discover_result = result_payload
                         except ValueError:
                             discover_result = None
 
                     if discover_result is not None:
                         capabilities = discover_result.get("capabilities") if isinstance(discover_result.get("capabilities"), dict) else None
-                        result_meta = discover_result.get("_meta") if isinstance(discover_result.get("_meta"), dict) else {}
-                        server_info = result_meta.get("io.modelcontextprotocol/serverInfo")
-                        if not isinstance(server_info, dict):
-                            # Servers predating the namespaced metadata put serverInfo at the top level.
-                            server_info = discover_result.get("serverInfo") if isinstance(discover_result.get("serverInfo"), dict) else {}
+                        result_meta_value = discover_result.get("_meta")
+                        result_meta = result_meta_value if isinstance(result_meta_value, dict) else {}
+                        server_info_value = result_meta.get("io.modelcontextprotocol/serverInfo")
+                        if not isinstance(server_info_value, dict):
+                            server_info_value = discover_result.get("serverInfo")
+                        server_info = server_info_value if isinstance(server_info_value, dict) else {}
                         component_counts: Dict[str, int] = {}
                         counts_partial = False
+                        if strict:
+                            if progress is not None:
+                                progress.stage = "tools_list"
+                                progress.negotiation_path = "server_discover"
+                            if not capabilities or not isinstance(capabilities.get("tools"), dict):
+                                raise _PostAuthorizationFailure("tools_unsupported", "tools_list")
                         if capabilities:
                             list_methods = {"tools": "tools/list", "resources": "resources/list", "prompts": "prompts/list"}
                             for cap_key, method in list_methods.items():
-                                if cap_key not in capabilities:
+                                if cap_key not in capabilities or (strict and cap_key != "tools"):
                                     continue
                                 try:
                                     list_headers = {**discover_headers, "Mcp-Method": method}
@@ -9124,27 +10719,47 @@ async def test_gateway_handshake(
                                         json={"jsonrpc": "2.0", "id": 2, "method": method, "params": {"_meta": request_meta}},
                                         extensions={"sni_hostname": validated_hostname},
                                     )
+                                    if strict and not 200 <= list_response.status_code < 300:
+                                        raise _PostAuthorizationFailure(
+                                            response_oauth_code(list_response) or ("invalid_token" if list_response.status_code == 401 else "tools_list_failed"), "tools_list"
+                                        )
                                     list_body = list_response.json()
                                     list_result = list_body.get("result") if isinstance(list_body, dict) else None
+                                    if strict and (
+                                        not isinstance(list_result, dict)
+                                        or not isinstance(list_result.get("tools"), list)
+                                        or list_body.get("jsonrpc") != "2.0"
+                                        or list_body.get("id") != 2
+                                        or "error" in list_body
+                                    ):
+                                        raise _PostAuthorizationFailure(response_oauth_code(list_response) or "tools_list_failed", "tools_list")
+                                    if strict:
+                                        ListToolsResult.model_validate(list_result)
                                     if isinstance(list_result, dict) and isinstance(list_result.get(cap_key), list):
                                         component_counts[cap_key] = len(list_result[cap_key])
                                         if list_result.get("nextCursor"):
                                             counts_partial = True
+                                except _PostAuthorizationFailure:
+                                    raise
                                 except Exception as list_exc:
+                                    if strict:
+                                        raise _PostAuthorizationFailure("tools_list_failed", "tools_list") from None
                                     logger.debug("MCP handshake %s failed for %s: %s", method, sanitize_url_for_logging(validated_base_url), list_exc)
 
-                        return GatewayHandshakeResponse(
-                            success=True,
-                            latency_ms=_latency_ms(),
-                            negotiation_path="server_discover",
-                            protocol_version=MCP_STATELESS_PROTOCOL_VERSION,
-                            server_name=server_info.get("name"),
-                            server_version=server_info.get("version"),
-                            capabilities=capabilities,
-                            component_counts=component_counts or None,
-                            counts_partial=counts_partial,
-                            credential_source=credential_source,
-                            raw_preview=json.dumps(discover_result, default=str)[:4096],
+                        return _finish(
+                            GatewayHandshakeResponse(
+                                success=True,
+                                latency_ms=_latency_ms(),
+                                negotiation_path="server_discover",
+                                protocol_version=MCP_STATELESS_PROTOCOL_VERSION,
+                                server_name=server_info.get("name"),
+                                server_version=server_info.get("version"),
+                                capabilities=capabilities,
+                                component_counts=component_counts or None,
+                                counts_partial=counts_partial,
+                                credential_source=credential_source,
+                                raw_preview=None if strict else json.dumps(discover_result, default=str)[:4096],
+                            )
                         )
 
             async def _probe_session(session: ClientSession) -> GatewayHandshakeResponse:
@@ -9156,7 +10771,11 @@ async def test_gateway_handshake(
                 Returns:
                     GatewayHandshakeResponse: The successful initialize-path result.
                 """
-                return await _probe_mcp_session(session, credential_source=credential_source, start_time=start_time, log_context=sanitize_url_for_logging(validated_base_url))
+                return _finish(
+                    await _probe_mcp_session(
+                        session, credential_source=credential_source, start_time=start_time, log_context=sanitize_url_for_logging(validated_base_url), strict=strict, progress=progress
+                    )
+                )
 
             try:
                 # SECURITY: the SDK keeps the validated hostname (it rejects a server-advertised
@@ -9165,27 +10784,34 @@ async def test_gateway_handshake(
                 # with TLS verified against that hostname, closing the same DNS rebinding window
                 # as server/discover, on the follow-up requests too.
                 if gateway and str(gateway.transport).lower() == "sse":
-                    async with sse_client(url=hostname_url, headers=headers, httpx_client_factory=get_httpx_client_factory) as (read_stream, write_stream):
+                    async with sse_client(url=hostname_url, headers=headers, httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, handshake_sigv4_auth)) as (read_stream, write_stream):
                         async with ClientSession(read_stream, write_stream) as session:
                             return await _probe_session(session)
                 else:
-                    probe_http_client = get_httpx_client_factory(headers=headers, timeout=settings.health_check_timeout, auth=None)
+                    probe_http_client = get_httpx_client_factory(headers=headers, timeout=settings.health_check_timeout, auth=handshake_sigv4_auth)
                     async with probe_http_client:
                         async with streamable_http_client(url=hostname_url, http_client=probe_http_client) as (read_stream, write_stream):
                             async with ClientSession(read_stream, write_stream) as session:
                                 return await _probe_session(session)
-            except TimeoutError:
+            except (_PostAuthorizationFailure, TimeoutError):
                 raise
             except Exception as e:
                 root_cause: BaseException = e
                 while isinstance(root_cause, BaseExceptionGroup) and root_cause.exceptions:  # pylint: disable=no-member
                     root_cause = root_cause.exceptions[0]  # pylint: disable=no-member
+                if strict:
+                    if isinstance(root_cause, _PostAuthorizationFailure):
+                        raise root_cause
+                    code = _strict_list_error(root_cause)
+                    raise _PostAuthorizationFailure(code if code != "tools_list_failed" else "mcp_handshake_failed", "negotiation") from None
                 failure_class, copy = _classify_handshake_error(root_cause)
                 if failure_class == "transport":
                     copy = f"{copy}: {_safe_connection_error_text(root_cause)}"
-                logger.warning("MCP handshake initialize failed for %s: %s", sanitize_url_for_logging(validated_base_url), sanitize_exception_message(str(root_cause)))
+                logger.warning("MCP handshake initialize failed for %s: %s", sanitize_url_for_logging(validated_base_url), _safe_log_exception_text(root_cause))
                 return _failure(failure_class, copy)
     except TimeoutError:
+        if strict:
+            raise
         return _failure("transport", _HANDSHAKE_TRANSPORT_COPY)
 
 

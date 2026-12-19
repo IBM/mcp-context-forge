@@ -99,6 +99,10 @@ When the gateway invokes a tool from an MCP server with a custom CA certificate:
 5. **Secure Connection**: All HTTPS requests to the MCP server use the custom CA certificate for validation
 6. **HTTP Bypass**: For plain `http://` gateway URLs, SSL context creation is skipped and default HTTPX verification is used for reduced overhead
 
+Client TLS inputs accept inline PEM. Platform administrators can also select filesystem references.
+Other callers use inline PEM when supplying new values. Existing stored values remain unchanged.
+This validation applies to create/update requests. It does not change background refresh or invocation.
+
 ### Usage During Gateway Registration
 
 When registering or federating with a gateway:

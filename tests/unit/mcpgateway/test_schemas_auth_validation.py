@@ -15,8 +15,65 @@ import pytest
 
 # First-Party
 from mcpgateway.config import settings
-from mcpgateway.schemas import _encode_auth_headers_list, A2AAgentCreate, A2AAgentUpdate, AdminCreateUserRequest, EmailRegistrationRequest, GatewayCreate, GatewayUpdate, PublicRegistrationRequest, ToolCreate, ToolUpdate
+from mcpgateway.schemas import (
+    _encode_auth_headers_list,
+    A2AAgentCreate,
+    A2AAgentUpdate,
+    AdminCreateUserRequest,
+    EmailRegistrationRequest,
+    GatewayCreate,
+    GatewayUpdate,
+    PublicRegistrationRequest,
+    ToolCreate,
+    ToolRead,
+    ToolUpdate,
+)
 from mcpgateway.utils.services_auth import decode_auth
+
+
+@pytest.mark.parametrize("value", ["none", "NONE", "NoNe"])
+def test_nested_tool_none_auth_normalized(value):
+    """Nested tool authentication uses the canonical no-auth value."""
+    # First-Party
+    from mcpgateway.schemas import AuthenticationValues
+
+    assert AuthenticationValues(auth_type=value).auth_type == ""
+    assert AuthenticationValues().auth_type is None
+    create = ToolCreate(name="test", url="https://example.com", request_type="POST", auth={"auth_type": value})
+    update = ToolUpdate(auth={"auth_type": value})
+    assert create.auth.auth_type == ""
+    assert update.auth.auth_type == ""
+    assert ToolUpdate().auth is None
+    with pytest.raises(ValidationError):
+        ToolUpdate(auth={"auth_type": "OAuth"})
+
+
+def test_tool_read_normalizes_legacy_no_auth():
+    """Serialize a nested legacy auth type as canonical no-auth."""
+    read = ToolRead(
+        id="tool-id",
+        original_name="tool",
+        name="tool",
+        custom_name="tool",
+        custom_name_slug="tool",
+        gateway_slug="",
+        url="https://example.com",
+        description=None,
+        request_type="GET",
+        integration_type="REST",
+        headers=None,
+        input_schema={},
+        annotations=None,
+        jsonpath_filter=None,
+        auth={"auth_type": "none"},
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+        enabled=True,
+        deprecated=False,
+        reachable=True,
+        gateway_id=None,
+    )
+    assert read.model_dump()["auth"]["auth_type"] == ""
 
 
 def test_gateway_create_authheaders_multi_duplicate(caplog):
@@ -113,7 +170,7 @@ def test_a2a_agent_create_auth_basic():
         endpoint_url="https://example.com",
         auth_type="basic",
         auth_username="user",
-        auth_password="pass",
+        auth_password="pass",  # HashiCorpIgnore
     )
     decoded = decode_auth(agent.auth_value)
     assert decoded["Authorization"].startswith("Basic ")
@@ -210,6 +267,22 @@ def test_gateway_update_authheaders_missing_legacy_fields_message():
     assert "authheaders" in str(exc_info.value).lower()
 
 
+@pytest.mark.parametrize("field,value", [("auth_token", "tok"), ("auth_password", "pw"), ("auth_header_value", "hv")])
+def test_gateway_update_credential_field_without_auth_type_rejected(field, value):
+    """issue #6704 follow-up: omitting auth_type while rotating a credential field used to
+    silently wipe the gateway's stored credential (GatewayService.update_gateway decoded a
+    None auth_value to {}). Reject the ambiguous request instead."""
+    with pytest.raises(ValidationError) as exc_info:
+        GatewayUpdate(**{field: value})
+    assert "auth_type is required" in str(exc_info.value)
+
+
+def test_gateway_update_credential_rotation_with_auth_type_still_works():
+    """Resubmitting auth_type alongside the credential field must still succeed."""
+    gateway = GatewayUpdate(auth_type="bearer", auth_token="new-token")  # pragma: allowlist secret
+    assert gateway.auth_value is not None
+
+
 def test_a2a_agent_create_invalid_auth_type_message():
     with pytest.raises(ValidationError) as exc_info:
         A2AAgentCreate(name="agent", endpoint_url="https://example.com", auth_type="bogus")
@@ -234,6 +307,22 @@ def test_a2a_agent_update_authheaders_missing_legacy_fields_message():
     assert "authheaders" in str(exc_info.value).lower()
 
 
+@pytest.mark.parametrize("field,value", [("auth_token", "tok"), ("auth_password", "pw"), ("auth_header_value", "hv")])
+def test_a2a_agent_update_credential_field_without_auth_type_rejected(field, value):
+    """issue #6704 follow-up: omitting auth_type while rotating a credential field used to
+    silently no-op (A2AAgentService.update_agent never recomputed auth_value). Reject the
+    ambiguous request instead."""
+    with pytest.raises(ValidationError) as exc_info:
+        A2AAgentUpdate(**{field: value})
+    assert "auth_type is required" in str(exc_info.value)
+
+
+def test_a2a_agent_update_credential_rotation_with_auth_type_still_works():
+    """Resubmitting auth_type alongside the credential field must still succeed."""
+    agent = A2AAgentUpdate(auth_type="bearer", auth_token="new-token")  # pragma: allowlist secret
+    assert agent.auth_value is not None
+
+
 # =========================================================================
 # PublicRegistrationRequest Schema Tests
 # =========================================================================
@@ -243,7 +332,7 @@ def test_public_registration_request_valid():
     """Test PublicRegistrationRequest with valid data."""
     request = PublicRegistrationRequest(
         email="test@example.com",
-        password="SecurePass123!",  # pragma: allowlist secret
+        password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
         full_name="Test User",
     )
     assert request.email == "test@example.com"
@@ -265,7 +354,7 @@ def test_public_registration_request_password_too_short():
     with pytest.raises(ValueError, match="at least 8 characters"):
         PublicRegistrationRequest(
             email="test@example.com",
-            password="Short1!",  # pragma: allowlist secret
+            password="Short1!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
         )
 
@@ -275,7 +364,7 @@ def test_public_registration_request_invalid_email():
     with pytest.raises(ValueError):
         PublicRegistrationRequest(
             email="not-an-email",
-            password="SecurePass123!",  # pragma: allowlist secret
+            password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
         )
 
@@ -285,21 +374,21 @@ def test_public_registration_request_rejects_admin_fields():
     with pytest.raises(ValueError):
         PublicRegistrationRequest(
             email="test@example.com",
-            password="SecurePass123!",  # pragma: allowlist secret
+            password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
             is_admin=True,
         )
     with pytest.raises(ValueError):
         PublicRegistrationRequest(
             email="test@example.com",
-            password="SecurePass123!",  # pragma: allowlist secret
+            password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
             is_active=False,
         )
     with pytest.raises(ValueError):
         PublicRegistrationRequest(
             email="test@example.com",
-            password="SecurePass123!",  # pragma: allowlist secret
+            password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
             password_change_required=True,
         )
@@ -314,7 +403,7 @@ def test_admin_create_user_request_valid():
     """Test AdminCreateUserRequest with password provided."""
     request = AdminCreateUserRequest(
         email="test@example.com",
-        password="SecurePass123!",  # pragma: allowlist secret
+        password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
         full_name="Test User",
     )
     assert request.email == "test@example.com"
@@ -338,14 +427,14 @@ def test_admin_create_user_request_with_all_fields():
     """Test AdminCreateUserRequest with all fields set."""
     request = AdminCreateUserRequest(
         email="complete@example.com",
-        password="CompletePass123!",  # pragma: allowlist secret
+        password="CompletePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
         full_name="Complete User",
         is_admin=True,
         is_active=False,
         password_change_required=True,
     )
     assert request.email == "complete@example.com"
-    assert request.password == "CompletePass123!"
+    assert request.password == "CompletePass123!"  # pragma: allowlist secret # HashiCorpIgnore
     assert request.full_name == "Complete User"
     assert request.is_admin is True
     assert request.is_active is False
@@ -357,7 +446,7 @@ def test_admin_create_user_request_password_too_short():
     with pytest.raises(ValueError, match="at least 8 characters"):
         AdminCreateUserRequest(
             email="test@example.com",
-            password="Short1!",  # pragma: allowlist secret
+            password="Short1!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
         )
 
@@ -367,7 +456,7 @@ def test_admin_create_user_request_invalid_email():
     with pytest.raises(ValueError):
         AdminCreateUserRequest(
             email="not-an-email",
-            password="SecurePass123!",  # pragma: allowlist secret
+            password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
             full_name="Test User",
         )
 
@@ -376,7 +465,7 @@ def test_admin_create_user_request_with_is_active_false():
     """Test AdminCreateUserRequest with is_active=False."""
     request = AdminCreateUserRequest(
         email="inactive@example.com",
-        password="SecurePass123!",  # pragma: allowlist secret
+        password="SecurePass123!",  # pragma: allowlist secret  # HashiCorpIgnore
         full_name="Inactive User",
         is_active=False,
     )
@@ -387,7 +476,7 @@ def test_admin_create_user_request_with_pcr_true():
     """Test AdminCreateUserRequest with password_change_required=True."""
     request = AdminCreateUserRequest(
         email="pwchange@example.com",
-        password="TempPass123!",  # pragma: allowlist secret
+        password="TempPass123!",  # pragma: allowlist secret  # HashiCorpIgnore
         full_name="PCR User",
         password_change_required=True,
     )
@@ -906,13 +995,13 @@ def test_gateway_create_bearer_token_strips_invisible_char():
 def test_gateway_create_bearer_token_leaves_other_non_ascii_untouched():
     """Non-format non-ASCII content (e.g. accented Latin) is legitimate and must not be
     altered or rejected -- only invisible format characters are stripped."""
-    gateway = GatewayCreate(name="gw", url="https://example.com", auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret
+    gateway = GatewayCreate(name="gw", url="https://example.com", auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret  # HashiCorpIgnore
     decoded = decode_auth(gateway.auth_value)
     assert decoded["Authorization"] == "Bearer café-token"
 
 
 def test_gateway_create_basic_auth_leaves_other_non_ascii_untouched():
-    gateway = GatewayCreate(name="gw", url="https://example.com", auth_type="basic", auth_username="café", auth_password="café")  # pragma: allowlist secret
+    gateway = GatewayCreate(name="gw", url="https://example.com", auth_type="basic", auth_username="café", auth_password="café")  # pragma: allowlist secret  # HashiCorpIgnore
     decoded = decode_auth(gateway.auth_value)
     assert decoded["Authorization"].startswith("Basic ")
 
@@ -955,7 +1044,7 @@ def test_gateway_create_authheaders_list_value_leaves_other_non_ascii_untouched(
 
 
 def test_gateway_update_bearer_token_leaves_other_non_ascii_untouched():
-    gateway = GatewayUpdate(auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret
+    gateway = GatewayUpdate(auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret  # HashiCorpIgnore
     decoded = decode_auth(gateway.auth_value)
     assert decoded["Authorization"] == "Bearer café-token"
 
@@ -986,7 +1075,7 @@ def test_tool_create_authheaders_legacy_value_leaves_other_non_ascii_untouched()
 
 
 def test_tool_update_bearer_token_leaves_other_non_ascii_untouched():
-    tool = ToolUpdate(auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret
+    tool = ToolUpdate(auth_type="bearer", auth_token="café-token")  # pragma: allowlist secret  # HashiCorpIgnore
     decoded = decode_auth(tool.auth.auth_value)
     assert decoded["Authorization"] == "Bearer café-token"
 
@@ -998,7 +1087,7 @@ def _rsa_private_key_stub():
     # Opaque placeholder: schema validation checks structural presence of the
     # key, not its format. Real keys are generated ephemerally in the runtime
     # unit tests.
-    return "dummy-private-key-material"  # pragma: allowlist secret
+    return "dummy-private-key-material"  # pragma: allowlist secret  # HashiCorpIgnore
 
 
 def _oauth_config(**overrides):
@@ -1064,3 +1153,132 @@ class TestOauthConfigPrivateKeyJwtValidation:
     def test_non_private_key_method_ignores_private_key_requirement(self):
         gateway = GatewayUpdate(oauth_config=_oauth_config(token_endpoint_auth_method="client_secret_post"))
         assert gateway.oauth_config["token_endpoint_auth_method"] == "client_secret_post"
+
+
+@pytest.mark.parametrize("model", [GatewayUpdate, A2AAgentUpdate])
+def test_update_empty_credential_without_auth_type_treated_as_unset(model):
+    """Empty credential strings count as unset, so they do not require auth_type."""
+    assert model(auth_token="", auth_password="", auth_header_value="").auth_type is None
+
+
+# ---------- token-exchange discovery credential validation ----------
+
+
+def _token_exchange_config(**overrides):
+    config = {
+        "grant_type": "token-exchange",
+        "client_id": "client-1",
+        "token_url": "https://issuer.example.com/token",
+        "target_audience": "mcp-upstream",
+    }
+    config.update(overrides)
+    return config
+
+
+class TestOauthConfigDiscoveryValidation:
+    @pytest.mark.parametrize("schema", [GatewayCreate, GatewayUpdate])
+    def test_discovery_accepted_on_token_exchange(self, schema):
+        kwargs = {"name": "gw", "url": "https://example.com"} if schema is GatewayCreate else {}
+        gateway = schema(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "token_url": "https://issuer.example.com/discovery"}), **kwargs)
+        assert gateway.oauth_config["discovery"]["token_url"] == "https://issuer.example.com/discovery"
+
+    @pytest.mark.parametrize("schema", [GatewayCreate, GatewayUpdate])
+    @pytest.mark.parametrize("grant_type", ["client_credentials", "authorization_code"])
+    def test_discovery_rejected_on_other_grants(self, schema, grant_type):
+        kwargs = {"name": "gw", "url": "https://example.com"} if schema is GatewayCreate else {}
+        with pytest.raises(ValidationError, match="discovery is only supported for the token-exchange grant type"):
+            schema(oauth_config=_token_exchange_config(grant_type=grant_type, discovery={"grant_type": "client_credentials"}), **kwargs)
+
+    @pytest.mark.parametrize("schema", [GatewayCreate, GatewayUpdate])
+    def test_discovery_token_url_validated(self, schema):
+        kwargs = {"name": "gw", "url": "https://example.com"} if schema is GatewayCreate else {}
+        with pytest.raises(ValidationError, match="discovery.token_url"):
+            schema(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "token_url": "javascript:alert(1)"}), **kwargs)
+
+    def test_discovery_token_url_must_be_string(self):
+        with pytest.raises(ValidationError, match="discovery.token_url must be a string URL"):
+            GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "token_url": 123}))
+
+    def test_discovery_must_be_object(self):
+        with pytest.raises(ValidationError, match="discovery must be an object"):
+            GatewayUpdate(oauth_config=_token_exchange_config(discovery="client_credentials"))
+
+    @pytest.mark.parametrize("grant_type", [None, "authorization_code", "token-exchange"])
+    def test_unsupported_discovery_grant_rejected(self, grant_type):
+        with pytest.raises(ValidationError, match="discovery.grant_type"):
+            GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": grant_type}))
+
+    def test_gateway_does_not_validate_openid_connect_url(self):
+        """A2A-only discovery keys are ignored on gateway updates and must not fail validation."""
+        gateway = GatewayUpdate(oauth_config=_token_exchange_config(discovery={"grant_type": "client_credentials", "a2aOnlyKey": "not-a-url"}))
+        assert gateway.oauth_config["discovery"]["a2aOnlyKey"] == "not-a-url"
+
+
+class TestA2AOauthDiscoveryConfig:
+    """A2A agents may carry an OIDC discovery URL on a client_credentials config."""
+
+    def test_a2a_accepts_openid_connect_discovery_without_token_url(self):
+        agent = A2AAgentCreate(
+            name="agent",
+            endpoint_url="https://agent.example.com/rpc",
+            auth_type="oauth",
+            oauth_config={
+                "grant_type": "client_credentials",
+                "client_id": "c",
+                "client_secret": "s",  # pragma: allowlist secret
+                "discovery": {
+                    "grant_type": "client_credentials",
+                    "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration",
+                },
+            },
+        )
+        assert agent.oauth_config["discovery"]["openIdConnectUrl"] == "https://idp.example.com/.well-known/openid-configuration"
+        assert "token_url" not in agent.oauth_config
+
+    def test_a2a_accepts_empty_openid_connect_url(self):
+        """An omitted or empty openIdConnectUrl is ignored on create and update."""
+        created = A2AAgentCreate(
+            name="agent",
+            endpoint_url="https://agent.example.com/rpc",
+            auth_type="oauth",
+            oauth_config={
+                "grant_type": "client_credentials",
+                "token_url": "https://idp.example.com/token",
+                "client_id": "c",
+                "client_secret": "s",  # pragma: allowlist secret
+                "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""},
+            },
+        )
+        assert created.oauth_config["discovery"]["openIdConnectUrl"] == ""
+        updated = A2AAgentUpdate(
+            oauth_config={"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": ""}}
+        )
+        assert updated.oauth_config["discovery"]["openIdConnectUrl"] == ""
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ("javascript:alert(1)", "discovery.openIdConnectUrl"),
+            ("file:///etc/hosts", "discovery.openIdConnectUrl"),
+            ("https://169.254.169.254/.well-known/openid-configuration", "discovery.openIdConnectUrl"),
+            (123, "discovery.openIdConnectUrl must be a string URL"),
+            ("  ", "discovery.openIdConnectUrl must be a string URL"),
+        ],
+    )
+    def test_a2a_rejects_invalid_openid_connect_url(self, schema, value, match):
+        oauth_config = {
+            "grant_type": "client_credentials",
+            "discovery": {"grant_type": "client_credentials", "openIdConnectUrl": value},
+        }
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match=match):
+            schema(**kwargs)
+
+    @pytest.mark.parametrize("schema", [A2AAgentCreate, A2AAgentUpdate])
+    def test_a2a_rejects_non_dict_discovery(self, schema):
+        """A malformed discovery value must not reach storage."""
+        oauth_config = {"grant_type": "client_credentials", "token_url": "https://idp.example.com/token", "discovery": "x"}
+        kwargs = {"name": "agent", "endpoint_url": "https://agent.example.com/rpc", "auth_type": "oauth", "oauth_config": oauth_config} if schema is A2AAgentCreate else {"oauth_config": oauth_config}
+        with pytest.raises(ValidationError, match="discovery must be an object"):
+            schema(**kwargs)
