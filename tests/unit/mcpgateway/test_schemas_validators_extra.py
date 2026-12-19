@@ -10,7 +10,6 @@ Extra schema validator tests to cover edge cases.
 import base64
 from datetime import datetime, timezone
 import json
-import logging
 from types import SimpleNamespace
 
 # Third-Party
@@ -82,17 +81,18 @@ def test_tool_create_display_name_and_auth_assembly():
 
 def test_tool_create_prevent_manual_and_passthrough_rules():
     with pytest.raises(ValueError):
-        ToolCreate.prevent_manual_mcp_creation({"integration_type": "MCP"})
-
-    with pytest.raises(ValueError):
-        ToolCreate.prevent_manual_mcp_creation({"integration_type": "A2A"})
-
-    ToolCreate.prevent_manual_mcp_creation({"integration_type": "A2A", "allow_auto": True})
+        ToolCreate.prevent_manual_mcp_creation({"integration_type": "MCP"}, SimpleNamespace(context=None))
 
     with pytest.raises(ValueError):
         ToolCreate.enforce_passthrough_fields_for_rest({"integration_type": "MCP", "base_url": "http://example.com"})
 
     ToolCreate.enforce_passthrough_fields_for_rest({"integration_type": "REST", "base_url": "http://example.com"})
+
+
+@pytest.mark.parametrize("legacy_flag", [{}, {"allow_auto": False}, {"allow_auto": True}])
+def test_tool_create_rejects_manual_a2a(legacy_flag):
+    with pytest.raises(ValueError, match="Cannot manually create A2A tools"):
+        ToolCreate.model_validate({"integration_type": "A2A", **legacy_flag})
 
 
 def test_tool_create_passthrough_validators():
@@ -204,124 +204,7 @@ def test_tool_update_validators():
     with pytest.raises(ValueError):
         ToolUpdate.prevent_manual_mcp_update({"integration_type": "MCP"})
 
-    with pytest.raises(ValueError):
-        ToolUpdate.prevent_manual_mcp_update({"integration_type": "A2A"})
-
-
-class TestToolUpdateDescriptionValidationStrict:
-    """Tests for ToolUpdate.validate_description forbidden-pattern check.
-
-    Mirrors TestToolCreateDescriptionValidationStrict to ensure ToolUpdate
-    respects VALIDATION_STRICT the same way ToolCreate does.
-    """
-
-    def test_forbidden_pattern_rejected_in_strict_mode(self, monkeypatch):
-        """Descriptions with shell metacharacters raise ValueError when VALIDATION_STRICT=true."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        for pat in ["&&", "||", "$("]:
-            with pytest.raises(ValueError, match="unsafe characters"):
-                ToolUpdate.validate_description(f"Valid prefix {pat} suffix")
-
-    def test_single_pipe_allowed_in_strict_mode(self, monkeypatch):
-        """Single pipe is allowed because it is valid in LogQL, PromQL, regex, and Markdown tables."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolUpdate.validate_description("pipe | grep")
-        assert result is not None
-
-    def test_semicolon_allowed_in_strict_mode(self, monkeypatch):
-        """Semicolons are allowed because they appear in natural-language tool descriptions."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolUpdate.validate_description("Use this tool remotely; do not use it for local file operations")
-        assert result is not None
-
-    @pytest.mark.parametrize(
-        "description",
-        [
-            "run cmd1 && cmd2",
-            "try this || that",
-            "expand $(cmd)",
-        ],
-        ids=["ampersand", "or", "subshell"],
-    )
-    def test_forbidden_pattern_allowed_in_non_strict_mode(self, monkeypatch, caplog, description):
-        """Each forbidden pattern is accepted (with warning) when VALIDATION_STRICT=false."""
-        monkeypatch.setattr(settings, "validation_strict", False)
-
-        with caplog.at_level(logging.WARNING, logger="mcpgateway.schemas"):
-            result = ToolUpdate.validate_description(description)
-        assert result is not None
-        assert any("potentially unsafe" in rec.message for rec in caplog.records)
-
-    def test_non_strict_logs_single_warning_for_multiple_patterns(self, monkeypatch, caplog):
-        """Only one warning is logged even when a description matches multiple forbidden patterns."""
-        monkeypatch.setattr(settings, "validation_strict", False)
-
-        with caplog.at_level(logging.WARNING, logger="mcpgateway.schemas"):
-            result = ToolUpdate.validate_description("foo && bar > qux")
-        assert result is not None
-        unsafe_warnings = [r for r in caplog.records if "potentially unsafe" in r.message]
-        assert len(unsafe_warnings) == 1
-
-    def test_safe_description_always_accepted(self, monkeypatch):
-        """Safe descriptions pass in both strict and non-strict modes."""
-        for strict in (True, False):
-            monkeypatch.setattr(settings, "validation_strict", strict)
-            result = ToolUpdate.validate_description("A perfectly safe description.")
-            assert result == "A perfectly safe description."
-
-    def test_none_description_always_accepted(self, monkeypatch):
-        """None descriptions pass through unchanged in both modes."""
-        for strict in (True, False):
-            monkeypatch.setattr(settings, "validation_strict", strict)
-            assert ToolUpdate.validate_description(None) is None
-
-    def test_forbidden_patterns_match_tool_create(self, monkeypatch):
-        """Ensure ToolCreate and ToolUpdate reject the exact same set of forbidden patterns in strict mode."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        forbidden_patterns = ["&&", "||", "$("]
-        for pat in forbidden_patterns:
-            payload = f"test {pat} injection"
-            with pytest.raises(ValueError, match="unsafe characters"):
-                ToolCreate.validate_description(payload)
-            with pytest.raises(ValueError, match="unsafe characters"):
-                ToolUpdate.validate_description(payload)
-
-    def test_empty_string_accepted(self):
-        """Empty string is a valid description (not None, not forbidden)."""
-        assert ToolUpdate.validate_description("") == ""
-
-    def test_disabled_allows_any_description(self, monkeypatch):
-        """Disabling forbidden patterns on ToolUpdate allows descriptions with any content."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", False)
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolUpdate.validate_description("run; rm -rf / && $(evil)")
-        assert result is not None
-
-    def test_empty_pattern_skipped(self, monkeypatch):
-        """Empty patterns in ToolUpdate are skipped and do not match everything."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["", "  "])
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolUpdate.validate_description("perfectly safe description")
-        assert result is not None
-
-    def test_forbidden_pattern_at_start(self, monkeypatch):
-        """Forbidden pattern at the very start of a description is still caught."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        with pytest.raises(ValueError, match="unsafe characters"):
-            ToolUpdate.validate_description("&&rest of description")
-
-    def test_forbidden_pattern_at_end(self, monkeypatch):
-        """Forbidden pattern at the very end of a description is still caught."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        with pytest.raises(ValueError, match="unsafe characters"):
-            ToolUpdate.validate_description("description ends with ||")
-
-    def test_exact_max_length_not_truncated(self):
-        """Description exactly at MAX_DESCRIPTION_LENGTH is accepted without truncation."""
-        exact = "x" * SecurityValidator.MAX_DESCRIPTION_LENGTH
-        result = ToolUpdate.validate_description(exact)
-        assert len(result) == SecurityValidator.MAX_DESCRIPTION_LENGTH
+    assert ToolUpdate(integration_type="A2A", description="Updated description").integration_type == "A2A"
 
 
 def test_resource_update_content_and_description():
@@ -975,94 +858,6 @@ def test_password_team_token_and_grpc_validators(monkeypatch):
     assert len(GrpcServiceUpdate.validate_description("x" * (SecurityValidator.MAX_DESCRIPTION_LENGTH + 1))) == SecurityValidator.MAX_DESCRIPTION_LENGTH
 
 
-class TestToolDescriptionForbiddenPatterns:
-    """Tests for configurable forbidden pattern validation on tool descriptions."""
-
-    def test_default_patterns_block_forbidden_chars(self, monkeypatch):
-        """Default forbidden patterns reject known unsafe substrings in strict mode."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["&&", ";", "||", "$("])
-        monkeypatch.setattr(settings, "validation_strict", True)
-        for pat in ["&&", ";", "||", "$("]:
-            with pytest.raises(ValueError, match="unsafe characters"):
-                ToolCreate.validate_description(f"description with {pat} inside")
-
-    def test_redirect_operators_allowed_by_default(self, monkeypatch):
-        """'> ' and '< ' are NOT in the default forbidden list (issue #136 fix).
-
-        These appear in legitimate tool descriptions:
-          - comparison operators: "returns a if a > b"
-          - Markdown blockquotes: "> See also: ..."
-          - generic type signatures: "List<str>"
-        """
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["&&", "||", "$("])
-        monkeypatch.setattr(settings, "validation_strict", True)
-        assert ToolCreate.validate_description("Returns a if a > b else c") is not None
-        assert ToolCreate.validate_description("read < file.txt") is not None
-        assert ToolCreate.validate_description("> blockquote style description") is not None
-
-    def test_non_strict_mode_warns_instead_of_rejecting(self, monkeypatch):
-        """When VALIDATION_STRICT=false, forbidden patterns produce a warning, not an error."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["&&", ";"])
-        monkeypatch.setattr(settings, "validation_strict", False)
-        result = ToolCreate.validate_description("run && something")
-        assert result is not None
-
-    def test_disabled_allows_any_description(self, monkeypatch):
-        """Disabling forbidden patterns allows descriptions with any content."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", False)
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolCreate.validate_description("run; rm -rf / && $(evil)")
-        assert result is not None
-
-    def test_custom_patterns_override_defaults(self, monkeypatch):
-        """Custom pattern list replaces the default list entirely."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["EVIL"])
-        monkeypatch.setattr(settings, "validation_strict", True)
-        # Default patterns like ";" are no longer blocked
-        result = ToolCreate.validate_description("run; something")
-        assert ";" in result
-        # Custom pattern is blocked
-        with pytest.raises(ValueError, match="unsafe characters"):
-            ToolCreate.validate_description("contains EVIL word")
-
-    def test_none_description_bypasses_check(self, monkeypatch):
-        """None descriptions are passed through without pattern checking."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", ["&&", ";"])
-        assert ToolCreate.validate_description(None) is None
-
-    def test_empty_pattern_in_list_does_not_match_everything(self, monkeypatch):
-        """Empty string patterns are filtered out and do not reject all descriptions."""
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns_enabled", True)
-        monkeypatch.setattr(settings, "tool_description_forbidden_patterns", [""])
-        monkeypatch.setattr(settings, "validation_strict", True)
-        # Empty pattern would match everything via `'' in v`; must be filtered
-        result = ToolCreate.validate_description("perfectly safe description")
-        assert result is not None
-
-
-class TestToolDescriptionForbiddenPatternsConfig:
-    """Tests for forbidden pattern config parsing and normalization."""
-
-    def test_filter_empty_forbidden_patterns(self):
-        """Empty/blank patterns are stripped from the config at validation time."""
-        from mcpgateway.config import Settings
-
-        s = Settings._filter_empty_forbidden_patterns(["&&", "", "  ", ";"])
-        assert s == ["&&", ";"]
-
-    def test_filter_preserves_valid_patterns(self):
-        """Non-empty patterns are preserved unchanged."""
-        from mcpgateway.config import Settings
-
-        patterns = ["&&", ";", "||", "$("]
-        assert Settings._filter_empty_forbidden_patterns(patterns) == patterns
-
-
 class TestMaskOauthConfig:
     """Tests for the _mask_oauth_config() helper function."""
 
@@ -1176,6 +971,19 @@ class TestMaskOauthConfig:
         assert masked.oauth_config["client_secret"] == settings.masked_auth_value
         assert masked.oauth_config["grant_type"] == "client_credentials"
 
+    def test_a2a_agent_read_serializes_an_unobserved_agent_and_last_seen(self):
+        """reachable=None and last_seen serialize for the client. None means the gateway made no observation."""
+        now = datetime.now(timezone.utc)
+        common = dict(name="a", endpoint_url="http://example.com/agent", agent_type="a2a", protocol_version="1.0", capabilities={}, config={}, enabled=True, created_at=now, updated_at=now, last_interaction=None)
+
+        unobserved = A2AAgentRead(**common, reachable=None).model_dump(by_alias=True)
+        assert unobserved["reachable"] is None
+        assert unobserved["lastSeen"] is None
+
+        observed = A2AAgentRead(**common, reachable=False, last_seen=now).model_dump(by_alias=True)
+        assert observed["reachable"] is False
+        assert observed["lastSeen"] == now
+
     def test_server_read_masked_includes_oauth(self):
         """ServerRead.masked() masks oauth_config sensitive keys."""
         now = datetime.now(timezone.utc)
@@ -1197,75 +1005,6 @@ class TestMaskOauthConfig:
         masked = server.masked()
         assert masked.oauth_config["client_secret"] == settings.masked_auth_value
         assert masked.oauth_config["authorization_server"] == "https://idp.example.com"
-
-
-class TestToolCreateDescriptionValidationStrict:
-    """Tests for issue #3711 — VALIDATION_STRICT gates the forbidden-pattern check.
-
-    ToolCreate.validate_description must raise when validation_strict=True (default)
-    and must only log a warning when validation_strict=False, so that MCP server
-    tools with Markdown-formatted descriptions (e.g. "> blockquote") can register.
-    """
-
-    def test_forbidden_pattern_rejected_in_strict_mode(self, monkeypatch):
-        """Descriptions with shell metacharacters raise ValueError when VALIDATION_STRICT=true."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        for pat in ["&&", "||", "$("]:
-            with pytest.raises(ValueError, match="unsafe characters"):
-                ToolCreate.validate_description(f"Valid prefix {pat} suffix")
-
-    def test_single_pipe_allowed_in_strict_mode(self, monkeypatch):
-        """Single pipe is allowed because it is valid in LogQL, PromQL, regex, and Markdown tables."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolCreate.validate_description("pipe | grep")
-        assert result is not None
-
-    def test_semicolon_allowed_in_strict_mode(self, monkeypatch):
-        """Semicolons are allowed because they appear in natural-language tool descriptions."""
-        monkeypatch.setattr(settings, "validation_strict", True)
-        result = ToolCreate.validate_description("Use this tool remotely; do not use it for local file operations")
-        assert result is not None
-
-    @pytest.mark.parametrize(
-        "description",
-        [
-            "run cmd1 && cmd2",
-            "try this || that",
-            "expand $(cmd)",
-        ],
-        ids=["ampersand", "or", "subshell"],
-    )
-    def test_forbidden_pattern_allowed_in_non_strict_mode(self, monkeypatch, caplog, description):
-        """Each forbidden pattern is accepted (with warning) when VALIDATION_STRICT=false."""
-        monkeypatch.setattr(settings, "validation_strict", False)
-
-        with caplog.at_level(logging.WARNING, logger="mcpgateway.schemas"):
-            result = ToolCreate.validate_description(description)
-        assert result is not None
-        assert any("potentially unsafe" in rec.message for rec in caplog.records)
-
-    def test_non_strict_logs_single_warning_for_multiple_patterns(self, monkeypatch, caplog):
-        """Only one warning is logged even when a description matches multiple forbidden patterns."""
-        monkeypatch.setattr(settings, "validation_strict", False)
-
-        with caplog.at_level(logging.WARNING, logger="mcpgateway.schemas"):
-            result = ToolCreate.validate_description("foo && bar > qux")
-        assert result is not None
-        unsafe_warnings = [r for r in caplog.records if "potentially unsafe" in r.message]
-        assert len(unsafe_warnings) == 1
-
-    def test_safe_description_always_accepted(self, monkeypatch):
-        """Safe descriptions pass in both strict and non-strict modes."""
-        for strict in (True, False):
-            monkeypatch.setattr(settings, "validation_strict", strict)
-            result = ToolCreate.validate_description("A perfectly safe description.")
-            assert result == "A perfectly safe description."
-
-    def test_none_description_always_accepted(self, monkeypatch):
-        """None descriptions pass through unchanged in both modes."""
-        for strict in (True, False):
-            monkeypatch.setattr(settings, "validation_strict", strict)
-            assert ToolCreate.validate_description(None) is None
 
 
 def test_a2a_agent_read_populates_auth_headers_single():

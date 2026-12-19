@@ -57,9 +57,14 @@ def card_gateway(tmp_path_factory):
     db_path = tmp_path / "gateway.db"
     gateway_port = _free_port()
     signing_key = secrets.token_urlsafe(48)
+
     env = {
-        "PATH": os.environ["PATH"],
-        "PYTHONPATH": os.pathsep.join([str(_REPO_ROOT), *[str(Path(path).resolve()) for path in os.getenv("PYTHONPATH", "").split(os.pathsep) if path]]),
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+        if key in os.environ
+    }
+    env.update({
+        "PYTHONPATH": str(_REPO_ROOT),
         "DATABASE_URL": f"sqlite:///{db_path}",
         "CACHE_TYPE": "memory",
         "REDIS_URL": "",
@@ -78,7 +83,9 @@ def card_gateway(tmp_path_factory):
         "OBSERVABILITY_ENABLED": "false",
         "LOG_LEVEL": "ERROR",
         "PYTHONUNBUFFERED": "1",
-    }
+        "PYTHONIOENCODING": "utf-8",
+    })
+
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log_file:
         process = subprocess.Popen(
@@ -213,3 +220,131 @@ def test_token_without_a2a_read_returns_403(card_gateway):
     """A token whose scope omits a2a.read is rejected even for an admin identity."""
     headers = _bearer(ADMIN_EMAIL, card_gateway["key"], is_admin=True, teams=None, scopes={"permissions": ["tools.read"]})
     assert _get(card_gateway, f"/v1/a2a/{card_gateway['agents']['public']}/card", headers).status_code == 403
+
+
+SKILL = {"id": "summarize", "name": "Summarize", "description": "Summarize text", "tags": ["text"]}
+
+
+def _admin_client(gateway):
+    """Return an admin HTTP client for the gateway."""
+    headers = _bearer(ADMIN_EMAIL, gateway["key"], is_admin=True, teams=None)
+    return httpx.Client(base_url=gateway["base_url"], headers=headers, timeout=15, trust_env=False)
+
+
+def _create_agent(client, name, **fields):
+    """Create a public agent and return its read payload."""
+    body = {"name": name, "endpoint_url": "http://127.0.0.1:9/invoke", "agent_type": "generic", **fields}
+    response = client.post("/v1/a2a", json={"agent": body, "visibility": "public"})
+    assert response.status_code in (200, 201), response.text
+    return response.json()
+
+
+def test_get_agent_by_id_includes_tool_id(card_gateway):
+    """GET /v1/a2a/{agent_id} exposes the associated tool ID."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-detail-{uuid.uuid4().hex[:8]}")
+        response = client.get(f"/v1/a2a/{agent['id']}")
+
+        assert response.status_code == 200, response.text
+        tool_id = response.json().get("toolId")
+        assert tool_id == agent["toolId"]
+
+        tool_response = client.get(f"/tools/{tool_id}")
+        assert tool_response.status_code == 200, tool_response.text
+        assert tool_response.json()["annotations"]["a2a_agent_id"] == agent["id"]
+
+
+def test_list_agents_includes_tool_id(card_gateway):
+    """GET /v1/a2a exposes the associated tool ID in each agent."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-list-{uuid.uuid4().hex[:8]}")
+        response = client.get("/v1/a2a")
+
+        assert response.status_code == 200, response.text
+        listed_agent = next(
+            (item for item in response.json() if item["id"] == agent["id"]),
+            None,
+        )
+        assert listed_agent is not None
+        tool_id = listed_agent.get("toolId")
+        assert tool_id == agent["toolId"]
+
+        tool_response = client.get(f"/tools/{tool_id}")
+        assert tool_response.status_code == 200, tool_response.text
+        assert tool_response.json()["annotations"]["a2a_agent_id"] == agent["id"]
+
+
+def test_tool_id_becomes_null_after_tool_deletion(card_gateway):
+    """Agent detail and list responses expose None after its tool is deleted."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"tool-id-delete-{uuid.uuid4().hex[:8]}")
+        tool_id = agent.get("toolId")
+        assert tool_id is not None
+
+        delete_response = client.delete(f"/tools/{tool_id}")
+        assert delete_response.status_code == 200, delete_response.text
+
+        detail_response = client.get(f"/v1/a2a/{agent['id']}")
+        assert detail_response.status_code == 200, detail_response.text
+        assert detail_response.json().get("toolId") is None
+
+        list_response = client.get("/v1/a2a")
+        assert list_response.status_code == 200, list_response.text
+        listed_agent = next(
+            (item for item in list_response.json() if item["id"] == agent["id"]),
+            None,
+        )
+        assert listed_agent is not None
+        assert listed_agent.get("toolId") is None
+
+
+def test_create_with_skills_publishes_them_on_card(card_gateway):
+    """Skills sent at creation are stored on the agent and published on its card."""
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"skills-create-{uuid.uuid4().hex[:8]}", skills=[SKILL])
+        assert agent["skills"] == [SKILL]
+        card = client.get(f"/v1/a2a/{agent['id']}/card")
+    assert card.status_code == 200, card.text
+    assert card.json()["skills"] == [SKILL]
+
+
+def test_update_with_only_skills_keeps_capabilities(card_gateway):
+    """An update that sends only skills changes the card skills and leaves capabilities unchanged."""
+    capabilities = {"streaming": True, "pushNotifications": True}
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"skills-update-{uuid.uuid4().hex[:8]}", capabilities=capabilities)
+        response = client.put(f"/a2a/{agent['id']}", json={"skills": [SKILL]})
+        assert response.status_code == 200, response.text
+        assert response.json()["capabilities"] == capabilities
+        card = client.get(f"/v1/a2a/{agent['id']}/card")
+    assert card.json()["skills"] == [SKILL]
+    assert card.json()["capabilities"]["streaming"] is True
+
+
+def test_legacy_capabilities_skills_fallback_and_empty_override(card_gateway):
+    """An agent without the skills field publishes capabilities skills. An explicit empty list overrides them."""
+    legacy = {"id": "legacy", "name": "Legacy", "description": "Old", "tags": []}
+    with _admin_client(card_gateway) as client:
+        agent = _create_agent(client, f"skills-legacy-{uuid.uuid4().hex[:8]}", capabilities={"skills": [legacy]})
+        assert client.get(f"/v1/a2a/{agent['id']}/card").json()["skills"] == [legacy]
+        assert client.put(f"/a2a/{agent['id']}", json={"skills": []}).status_code == 200
+        assert client.get(f"/v1/a2a/{agent['id']}/card").json()["skills"] == []
+
+
+@pytest.mark.parametrize(
+    "skills",
+    [
+        [{**SKILL, "name": "<script>alert(1)</script>"}],
+        [{**SKILL, "description": "<img src=x onerror=alert(1)>"}],
+        [SKILL, SKILL],
+        [{**SKILL, "tags": ["x" * 100000]}],
+    ],
+)
+def test_invalid_skills_are_rejected(card_gateway, skills):
+    """Markup, duplicate ids, and oversized values return 422."""
+    with _admin_client(card_gateway) as client:
+        response = client.post(
+            "/v1/a2a",
+            json={"agent": {"name": f"skills-bad-{uuid.uuid4().hex[:8]}", "endpoint_url": "http://127.0.0.1:9/invoke", "skills": skills}, "visibility": "public"},
+        )
+    assert response.status_code == 422, response.text

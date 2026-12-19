@@ -14,11 +14,17 @@ Run:
     uv run pytest tests/unit/mcpgateway/utils/test_mcp_proxy_client.py -v
 """
 
+# Future
 from __future__ import annotations
 
+# Standard
 import asyncio
+import hashlib
 import json
+import subprocess  # nosec B404
+import sys
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 # Third-Party
 import httpx2
@@ -26,6 +32,7 @@ from mcp.shared._httpx_utils import stream_within_origin
 from mcp.shared.exceptions import MCPError
 import pytest
 
+# First-Party
 from mcpgateway.config import settings
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.streamable_http_compat import ErrorResponseHook
@@ -412,3 +419,220 @@ async def test_error_response_hook_translates_final_redirect_but_never_cancellat
     assert translated.response.status_code == 307
     assert hook.to_transport_error(RuntimeError("unrelated")) is None
     assert hook.to_transport_error(asyncio.CancelledError()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize("assigned_id", [None, "assigned-upstream"])
+async def test_session_capture_and_real_initialization_span(monkeypatch, transport, assigned_id):
+    """Capture upstream IDs during the handshake and finish initialization before tool execution."""
+    pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    # Standard
+    from contextlib import asynccontextmanager
+
+    # Third-Party
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    # First-Party
+    from mcpgateway import observability
+    from mcpgateway.utils.streamable_http_compat import UpstreamSessionInfo
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(observability, "_TRACER", provider.get_tracer(__name__))
+    info = UpstreamSessionInfo()
+
+    @asynccontextmanager
+    async def handshake(*_args, **_kwargs):
+        if assigned_id:
+            if transport == "sse":
+                info.capture_sse(assigned_id)
+            else:
+                await info.capture_response(httpx2.Response(200, headers={"Mcp-Session-Id": assigned_id}))
+        yield MagicMock()
+
+    client_cls = MagicMock()
+
+    async def enter(*_args):
+        async with handshake():
+            return MagicMock()
+
+    client_cls.return_value.__aenter__.side_effect = enter
+    with (
+        patch("mcpgateway.utils.mcp_proxy_client.Client", client_cls),
+        patch("mcpgateway.utils.mcp_proxy_client.sse_client", return_value=MagicMock()) as sse_mock,
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()),
+    ):
+        async with mcp_proxy_client(_URL, transport=transport, session_info=info):
+            spans = exporter.get_finished_spans()
+            assert len(spans) == 1
+            assert spans[0].name == "mcp.client.initialize"
+            assert spans[0].attributes.get("gateway.upstream.session_id") == (hashlib.sha256(assigned_id.encode()).hexdigest()[:16] if assigned_id else None)
+            assert info.session_id == assigned_id
+        if transport == "sse":
+            assert sse_mock.call_args.kwargs["on_session_created"] == info.capture_sse
+    provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_session_info_response_hook_retains_only_assigned_id():
+    """Capture IDs through real HTTP response hooks without replacing them on unrelated responses."""
+    # First-Party
+    from mcpgateway.utils.streamable_http_compat import UpstreamSessionInfo
+
+    info = UpstreamSessionInfo()
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: httpx2.Response(200, headers={"Mcp-Session-Id": "upstream"}))) as client:
+        info.install(client)
+        await client.get(_URL)
+    await info.capture_response(httpx2.Response(200))
+    await info.capture_response(httpx2.Response(503, headers={"Mcp-Session-Id": "unassigned"}))
+    assert info.session_id == "upstream"
+
+
+@pytest.mark.parametrize("enabled,external", [(False, False), (True, False), (True, True)])
+def test_upstream_request_context_limits_sdk_baggage(monkeypatch, enabled, external):
+    """Constrain SDK injection to external baggage policy and restore the caller context."""
+    pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    # Third-Party
+    from opentelemetry import baggage, context
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    # First-Party
+    from mcpgateway import observability
+    from mcpgateway.config import settings
+
+    monkeypatch.setattr(observability, "get_settings", lambda: settings)
+    monkeypatch.setattr(settings, "otel_baggage_enabled", enabled)
+    monkeypatch.setattr(settings, "otel_baggage_propagate_to_external", external)
+    token = context.attach(baggage.set_baggage("tenant.id", "tenant-a"))
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(observability.RequestRootFilteringSpanProcessor(SimpleSpanProcessor(exporter), system_traces_enabled=True))
+    try:
+        with provider.get_tracer(__name__).start_as_current_span("request") as parent:
+            with observability.upstream_request_context():
+                assert observability.trace.get_current_span() is parent
+                assert baggage.get_baggage("tenant.id") == ("tenant-a" if enabled and external else None)
+                with provider.get_tracer(__name__).start_as_current_span("sdk") as sdk_span:
+                    assert sdk_span.attributes["baggage.tenant.id"] == "tenant-a"
+            assert baggage.get_baggage("tenant.id") == "tenant-a"
+    finally:
+        context.detach(token)
+        provider.shutdown()
+
+
+def test_module_imports_in_a_fresh_interpreter() -> None:
+    """The module must not import ``mcpgateway.services`` at load time: that package imports this module back."""
+    result = subprocess.run([sys.executable, "-c", "import mcpgateway.utils.mcp_proxy_client"], check=False, capture_output=True, text=True)  # nosec B603
+    assert result.returncode == 0, result.stderr
+
+
+def _pinned_target(url: str = _URL):
+    """Build a pinned target for ``url`` that dials a documentation address.
+
+    Args:
+        url: URL the target was validated for.
+
+    Returns:
+        PinnedTarget: A pinned target for the URL's hostname.
+    """
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
+
+    parsed = urlparse(url)
+    return PinnedTarget(validated_url=url, hostname=parsed.hostname, original_authority=parsed.netloc, resolved_ips=("203.0.113.10",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["streamablehttp", "sse"])
+async def test_caller_pinned_target_skips_resolution_and_pins_client(transport) -> None:
+    """Given a target the caller already validated, no second DNS lookup runs and the client dials the pinned address."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import SniPinningTransport
+
+    target = _pinned_target()
+
+    with (
+        patch("mcpgateway.utils.ssrf_pinning.resolve_pinned_target") as resolve,
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()) as shc,
+        patch("mcpgateway.utils.mcp_proxy_client.sse_client", return_value=MagicMock()) as sse,
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+    ):
+        with pytest.raises(RuntimeError, match="stop"):
+            async with mcp_proxy_client(_URL, transport=transport, pinned_target=target):
+                pass
+
+    resolve.assert_not_called()
+    if transport == "sse":
+        client = sse.call_args.kwargs["httpx_client_factory"]()
+    else:
+        client = shc.call_args.kwargs["http_client"]
+    assert isinstance(client._transport, SniPinningTransport)  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_caller_pinned_target_for_another_host_is_refused() -> None:
+    """Given a target validated for another host, the connection is refused before any client is built."""
+    with (
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client") as shc,
+        pytest.raises(RuntimeError, match="different host"),
+    ):
+        async with mcp_proxy_client(_URL, pinned_target=_pinned_target("http://other.example.com/mcp")):
+            pass
+
+    shc.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_caller_pinned_target_leaves_prepinned_factory_unwrapped() -> None:
+    """Given a target and a factory that already pins, the factory's own transport and limits survive."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import SniPinningTransport
+
+    target = _pinned_target()
+    own_limits = httpx2.Limits(max_connections=7)
+    own_transport = SniPinningTransport(sni_hostname=target.hostname, pinned_hosts=target.resolved_ips, verify=True, limits=own_limits)
+
+    def factory(headers=None, timeout=None, auth=None):
+        return httpx2.AsyncClient(headers=headers, transport=own_transport)
+
+    with (
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()) as shc,
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        async with mcp_proxy_client(_URL, httpx_client_factory=factory, pinned_target=target):
+            pass
+
+    assert shc.call_args.kwargs["http_client"]._transport is own_transport  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_default_factory_path_honors_skip_ssl_verify(monkeypatch) -> None:
+    """Given SKIP_SSL_VERIFY=true and no factory, the pinned client is built with verification off."""
+    # First-Party
+    from mcpgateway.utils.ssrf_pinning import PinnedTarget
+
+    monkeypatch.setattr(settings, "skip_ssl_verify", True)
+    real_client_kwargs = PinnedTarget.client_kwargs
+    seen = {}
+
+    def spy(self, *, verify, limits=None):
+        seen["verify"] = verify
+        return real_client_kwargs(self, verify=verify, limits=limits)
+
+    with (
+        patch.object(PinnedTarget, "client_kwargs", spy),
+        patch("mcpgateway.utils.mcp_proxy_client.streamable_http_client", return_value=MagicMock()),
+        patch("mcpgateway.utils.mcp_proxy_client.Client", side_effect=RuntimeError("stop")),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        async with mcp_proxy_client(_URL, pinned_target=_pinned_target()):
+            pass
+
+    assert seen["verify"] is False

@@ -2556,6 +2556,36 @@ def validate_core_url(value: str, field_name: str = "URL") -> str:
     return SecurityValidator.validate_url(value, field_name)
 
 
+# Width of the a2a_agents.endpoint_url column. Operators can raise validation_max_url_length
+# above it, but PostgreSQL rejects anything longer than the column, so the A2A validator caps here.
+A2A_ENDPOINT_URL_MAX_LENGTH = 2048
+
+
+def validate_a2a_endpoint_url(value: str, field_name: str = "Agent endpoint URL") -> str:
+    """Validate an A2A endpoint URL and cap it at the database column length.
+
+    Args:
+        value: The URL string to validate.
+        field_name: Descriptive name for error messages.
+
+    Returns:
+        The validated URL string.
+
+    Raises:
+        ValueError: If the URL is longer than the endpoint_url column.
+
+    Examples:
+        >>> validate_a2a_endpoint_url("https://example.com/agent")
+        'https://example.com/agent'
+        >>> len(validate_a2a_endpoint_url("https://example.com/" + "a" * (A2A_ENDPOINT_URL_MAX_LENGTH - 20)))
+        2048
+    """
+    validated = validate_core_url(value, field_name)
+    if len(validated) > A2A_ENDPOINT_URL_MAX_LENGTH:
+        raise ValueError(f"{field_name} exceeds maximum length of {A2A_ENDPOINT_URL_MAX_LENGTH}")
+    return validated
+
+
 # CWE-400: Limits for user-supplied meta_data forwarded to upstream MCP servers.
 # Keeps arbitrarily large dicts from amplifying into downstream network/DB load.
 # These are now read from config (settings.meta_max_keys, etc.) but kept as
@@ -2570,6 +2600,31 @@ META_MAX_BYTES: int = settings.meta_max_bytes
 # never rejected. They keep a fixed depth cap and count toward the byte limit.
 MCP_ENVELOPE_META_KEYS = frozenset({PROTOCOL_VERSION_META_KEY, CLIENT_INFO_META_KEY, CLIENT_CAPABILITIES_META_KEY})
 MCP_ENVELOPE_META_MAX_DEPTH = 4
+
+
+def without_progress_token(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return ``meta`` without the client's progress token.
+
+    Drops both the SDK spelling (``progress_token``) and the wire spelling
+    (``progressToken``).
+
+    Args:
+        meta: The request ``_meta`` dictionary, or ``None``.
+
+    Returns:
+        A copy without the token keys, or ``None`` if nothing else remains.
+
+    Examples:
+        >>> without_progress_token({"progress_token": 1, "traceparent": "x"})
+        {'traceparent': 'x'}
+        >>> without_progress_token({"progressToken": "a"}) is None
+        True
+        >>> without_progress_token(None) is None
+        True
+    """
+    if not meta:
+        return None
+    return {k: v for k, v in meta.items() if k not in ("progress_token", "progressToken")} or None
 
 
 def validate_meta_data(meta_data: Optional[Dict[str, Any]]) -> None:

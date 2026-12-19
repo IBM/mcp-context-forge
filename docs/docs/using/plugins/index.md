@@ -352,6 +352,9 @@ The `conditions` array contains objects that specify when plugins should execute
 | `user_patterns` | `string[]` | Execute for users matching regex patterns | `["admin_.*", ".*@company.com"]` |
 | `content_types` | `string[]` | Execute for specific content types | `["application/json", "text/plain"]` |
 
+!!! note "`server_id` for A2A agent invocations"
+    For an A2A agent invocation, `GlobalContext.server_id` is `<team_id>::<agent_name>`. A tool with the same name has the same value. Do not use `server_id` to identify the asset kind.
+
 #### MCP Configuration Fields
 
 For external plugins (`kind: "external"`), the `mcp` object configures the MCP server connection:
@@ -589,7 +592,7 @@ For HTTP request processing and authentication, see the dedicated guide:
 The agent hooks allow plugins to intercept and modify Agent-to-Agent (A2A) interactions:
 
 - **`agent_pre_invoke`**: Receives agent invocation details before the agent processes the request. Can filter messages, restrict tools, override model settings, or block the request entirely.
-- **`agent_post_invoke`**: Receives the agent's response after processing. Can filter response content, redact sensitive information, or add audit metadata.
+- **`agent_post_invoke`**: Receives the agent's response after processing. Can filter response content, redact sensitive information, or add audit metadata. The `agent_post_invoke` hook now receives the JSON-RPC error envelope.
 
 Example Use Cases:
 

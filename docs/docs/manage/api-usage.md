@@ -16,6 +16,9 @@ Before upgrading, grant `tools.read` to each completion caller's role through th
 roles already include this permission. For tokens with explicit `scope.permissions`,
 include `tools.read` when creating replacement tokens. Empty token scopes inherit
 RBAC permissions. Token visibility still limits accessible prompts and resources.
+With a `server_id` (named in the `/rpc` request, set by a server-scoped token, or taken from the
+`/servers/{id}/mcp` path), completion covers only the prompts and resources attached to that server.
+`POST /protocol/completion/complete` stays gateway-wide.
 Verify an authorized completion request and an insufficient-permission request before
 moving production callers to the new release. No database migration is required.
 
@@ -36,10 +39,12 @@ The product calls a registered upstream an "MCP server" and a virtual server a "
 | `gateway_id` | `mcp_server_id` | Tool, resource, and prompt create and update bodies; the MCP-server handshake test body |
 | `gateway_id` | `mcp_server_id` | Query filter on `GET /tools`, `GET /resources`, `GET /prompts`, and `GET /v1/search` |
 | `server` | `virtual_server` | Top-level key of the `POST /servers` and `POST /v1/virtual-servers` body |
+| `server_id` | `virtual_server_id` | Body of `POST /tools/preview/{name}` (also `serverId` and `virtualServerId`) |
 
 Rules:
 
-- Both spellings work. Responses keep the original key names.
+- Both spellings work in requests.
+- Responses that carry `gatewayId` also carry `mcpServerId` with the same value: tool, resource, and prompt records, the MCP-server refresh result, and the impact preview. Each protocol interface in a virtual server record carries `virtual_server_id` next to `server_id`. Responses keep the original keys. The legacy keys stay until a later release announces their removal.
 - Camel-case bodies accept `mcpServerId` where they accept `gatewayId`.
 - A request that sends both spellings with different values returns `422`.
 - A request that sends both spellings with the same value is accepted.
@@ -364,7 +369,7 @@ When `GATEWAY_ASYNC_LIFECYCLE_ENABLED=false` (default), gateway registration rem
 
 When `GATEWAY_ASYNC_LIFECYCLE_ENABLED=true`, `POST /gateways` returns `202 Accepted` after the gateway row is persisted with `status="pending"`. `202 Accepted` means the work was accepted, not completed. The background lifecycle worker performs MCP initialization and catalog sync after the response returns. Async `POST`, `PUT`, and `DELETE` gateway lifecycle responses also include a `Retry-After` header derived from `GATEWAY_ASYNC_LIFECYCLE_POLL_INTERVAL` so clients have a polling hint.
 
-Gateway registration rejects a normalized federated tool-name collision with `409 Conflict`. Gateway refresh also rejects a newly discovered tool, rename, or visibility change that conflicts in the public, team, or private namespace. An ordinary refresh does not reject an unchanged existing tool because of a historical duplicate row. Review and repair historical duplicate rows with the scope-aware queries in the [changelog](../../../CHANGELOG.md#unreleased).
+Gateway registration rejects a normalized federated tool-name collision with `409 Conflict`. Gateway refresh also rejects a newly discovered tool, rename, or visibility change that conflicts in the public, team, or private namespace. An ordinary refresh does not reject an unchanged existing tool because of a historical duplicate row. Review and repair historical duplicate rows with the scope-aware queries in the [changelog](https://github.com/IBM/mcp-context-forge/blob/main/CHANGELOG.md).
 
 **Async create response example (`202 Accepted`):**
 
@@ -690,7 +695,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 
 #### Virtual-server-scoped preview
 
-Add `server_id` to preview a tool attached to a specific virtual server. The server must be
+Add `server_id` to preview a tool attached to a specific virtual server. The body also accepts
+`virtual_server_id` (and `serverId` or `virtualServerId`) with the same meaning. The server must be
 visible to the caller, and the tool must be attached to that server. Omitting `server_id` or
 setting it to `null` keeps the existing global tool lookup. Surrounding whitespace is
 stripped; the resulting ID must contain between 1 and 36 characters.
@@ -723,7 +729,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 | `401` | Authentication is missing or invalid. |
 | `403` | The caller lacks `tools.preview`, or token restrictions deny the request (including server-scoped API tokens). |
 | `404` | Preview is disabled, the tool is missing or inaccessible, or it is not attached to the requested server. Missing and inaccessible servers both return `{"detail":"Server not found: <server_id>"}`. |
-| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`. |
+| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`, or two spellings of the server ID with different values. |
 
 Response shape (`pre_hooks_run` lists the names of `preview_safe`-tagged plugins that actually
 ran — not a fixed set of built-in stages, so it's empty on a gateway with no such plugins
@@ -1767,8 +1773,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
           }
         ]
       }
-    },
-    "rekey_secret": null
+    }
   }' \
   "$BASE_URL/import" | jq '.'
 ```
@@ -1779,6 +1784,28 @@ A2A (Agent-to-Agent) enables integration with external AI agents.
 
 !!! note "A2A Feature Flag"
     A2A features must be enabled via `MCPGATEWAY_A2A_ENABLED=true` in your `.env` file.
+
+### Detect Whether A2A Is Enabled
+
+`GET /auth/email/me` returns a `features` object that any authenticated user can read:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" $BASE_URL/auth/email/me | jq '.features'
+# { "a2a": false }
+```
+
+When A2A is disabled, every A2A route returns 404 with `{"detail": {"error": "a2a_disabled", "message": "A2A is disabled on this gateway"}}`. Unauthenticated callers receive 401.
+
+Status changes from earlier releases:
+
+| Route | Before | After |
+|-------|--------|-------|
+| `/a2a/*`, `/v1/a2a/*` | 404, generic body | 404, typed body |
+| `GET /admin/a2a` | 200, empty page | 404, typed body |
+| `GET /admin/a2a/{agent_id}`, `/admin/a2a/ids`, `/admin/a2a/search`, `/admin/a2a/partial` | 500 or 200 | 404, typed body |
+| `POST /admin/a2a` | 403, `success: false` | 404, typed body |
+| `POST /admin/a2a/{agent_id}/test` | 403, `success: false` | 404, typed body |
+| `POST /metrics/reset`, entity `a2a` | 400, "A2A features are disabled" | 404, typed body |
 
 ### List All A2A Agents
 

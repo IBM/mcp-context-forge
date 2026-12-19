@@ -20,20 +20,23 @@ gateway-specific extensions for federation support.
 
 # Standard
 import base64
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 import logging
 import re
 from typing import Annotated, Any, Dict, List, Literal, Optional, Pattern, Self, Union
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 # Third-Party
 from mcp.shared.inbound import find_invalid_x_mcp_header
 import orjson
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AnyHttpUrl,
     BaseModel,
+    computed_field,
     ConfigDict,
     EmailStr,
     Field,
@@ -53,21 +56,30 @@ from mcpgateway.common.models import Resource as MCPResource
 from mcpgateway.common.models import ResourceContent, TextContent
 from mcpgateway.common.models import Tool as MCPTool
 from mcpgateway.common.models import ToolAnnotations
-from mcpgateway.common.oauth import normalize_token_endpoint_auth_method, OAUTH_SENSITIVE_KEYS, SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS, SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS
-from mcpgateway.common.validators import SecurityValidator, validate_core_url
+from mcpgateway.common.oauth import (
+    ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS,
+    ACTOR_TOKEN_SOURCES,
+    normalize_token_endpoint_auth_method,
+    OAUTH_SENSITIVE_KEYS,
+    SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS,
+    SUPPORTED_TOKEN_ENDPOINT_SIGNING_ALGS,
+)
+from mcpgateway.common.validators import SecurityValidator, validate_a2a_endpoint_url, validate_core_url
 from mcpgateway.config import settings
 from mcpgateway.utils.base_models import BaseModelWithConfigDict
-from mcpgateway.utils.jq_guard import assert_safe_jq_filter
+from mcpgateway.utils.cel_runner import CelError, check_expression, evaluate_expression, MAX_EXPRESSION_LENGTH
 from mcpgateway.utils.origin import is_allowed_redirect, origin_from_url
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
+from mcpgateway.utils.sigv4 import has_query_signature, SIGV4_SENSITIVE_KEYS, SigV4ConfigError, validate_sigv4_config
 from mcpgateway.validation.tags import validate_tags_field
 
 logger = logging.getLogger(__name__)
 
+_POLICY_SAMPLE_VARIABLES = {"description": "", "tool_name": ""}
 
-# ============================================================================
-# Shared validation helpers
-# ============================================================================
+
+# =====================================================================# Shared validation helpers
+# =====================================================================
 
 
 def _validate_association_ids(v: Any, field_name: str = "associated IDs") -> Any:
@@ -105,10 +117,8 @@ def _validate_association_ids(v: Any, field_name: str = "associated IDs") -> Any
     return v
 
 
-# ============================================================================
-# Precompiled regex patterns (compiled once at module load for performance)
-# ============================================================================
-# Note: Only truly static patterns are precompiled here. Settings-based patterns
+# =====================================================================# Precompiled regex patterns (compiled once at module load for performance)
+# =====================================================================# Note: Only truly static patterns are precompiled here. Settings-based patterns
 # (e.g., from settings.* or SecurityValidator.*) are NOT precompiled because tests
 # override class/settings attributes at runtime via monkeypatch.
 _HOSTNAME_RE: Pattern[str] = re.compile(r"^(https?://)?([a-zA-Z0-9.-]+)(:[0-9]+)?$")
@@ -188,6 +198,208 @@ def _validate_oauth_token_endpoint_auth(v: Dict[str, Any]) -> None:
             raise ValueError("oauth_config.private_key is required when token_endpoint_auth_method is private_key_jwt")
 
 
+OAUTH_DISCOVERY_GRANT_TYPES = ("client_credentials",)
+
+
+def _validate_oauth_discovery(discovery: Any) -> None:
+    """Validate the optional ``discovery`` object structurally, including its ``token_url`` override.
+
+    Args:
+        discovery: The ``oauth_config["discovery"]`` value, or ``None``.
+
+    Raises:
+        ValueError: If ``discovery`` is not an object, names an unsupported grant, or its ``token_url`` is not a string or fails validation.
+    """
+    if discovery is None:
+        return
+    if not isinstance(discovery, dict):
+        raise ValueError("oauth_config.discovery must be an object")
+    if discovery.get("grant_type") not in OAUTH_DISCOVERY_GRANT_TYPES:
+        raise ValueError(f"oauth_config.discovery.grant_type must be one of: {', '.join(OAUTH_DISCOVERY_GRANT_TYPES)}")
+    raw_value = discovery.get("token_url")
+    if raw_value not in (None, ""):
+        if not isinstance(raw_value, str):
+            raise ValueError("oauth_config.discovery.token_url must be a string URL")
+        validate_core_url(raw_value, "OAuth config discovery.token_url")
+
+
+TOKEN_EXCHANGE_ONLY_OAUTH_KEYS = ("discovery", "actor_token_source", "actor_token_type", "actor")
+_RFC8693_TOKEN_TYPE_PREFIX = "urn:ietf:params:oauth:token-type:"  # nosec B105 - RFC 8693 URI prefix
+
+
+def _validate_oauth_actor_token(v: Dict[str, Any]) -> None:
+    """Validate the RFC 8693 delegation keys structurally.
+
+    Defaults and the ``client_assertion`` key requirement are applied in
+    ``GatewayService._validate_token_exchange_config``, which can read the stored config.
+
+    Args:
+        v: OAuth configuration dict.
+
+    Raises:
+        ValueError: If ``actor_token_source`` is not a supported value, ``actor_token_type`` is not an RFC 8693 token type URI,
+            or the ``actor`` override is invalid.
+
+    Examples:
+        >>> _validate_oauth_actor_token({"actor_token_source": "client_credentials"})
+        >>> _validate_oauth_actor_token({"actor_token_source": "password"})
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor_token_source must be one of: none, client_credentials, client_assertion
+    """
+    source = v.get("actor_token_source")
+    if source is not None and source not in ACTOR_TOKEN_SOURCES:
+        raise ValueError(f"oauth_config.actor_token_source must be one of: {', '.join(ACTOR_TOKEN_SOURCES)}")
+    token_type = v.get("actor_token_type")
+    if token_type not in (None, "") and (not isinstance(token_type, str) or not token_type.startswith(_RFC8693_TOKEN_TYPE_PREFIX)):
+        raise ValueError(f"oauth_config.actor_token_type must be an RFC 8693 token type URI starting with '{_RFC8693_TOKEN_TYPE_PREFIX}'")
+    _validate_oauth_actor_override(v.get("actor"), source)
+
+
+def _validate_oauth_actor_override(actor: Any, source: Any) -> None:
+    """Validate the optional ``actor`` client override structurally.
+
+    Args:
+        actor: The ``oauth_config["actor"]`` value, or ``None``.
+        source: The raw ``actor_token_source`` value.
+
+    Raises:
+        ValueError: If ``actor`` is not an object, has no ``client_id``, names an unsupported
+            auth method, carries an invalid ``token_url``, or is used with a source other than ``client_credentials``.
+
+    Examples:
+        >>> _validate_oauth_actor_override(None, "none")
+        >>> _validate_oauth_actor_override({"client_id": "cf", "client_secret": "s"}, "client_credentials")
+        >>> _validate_oauth_actor_override("cf", "client_credentials")
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor must be an object
+        >>> _validate_oauth_actor_override({"client_secret": "s"}, "client_credentials")
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor.client_id is required
+        >>> _validate_oauth_actor_override({"client_id": "cf", "token_endpoint_auth_method": "tls"}, "client_credentials")
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor.token_endpoint_auth_method is not supported. Supported values: client_secret_basic, client_secret_post, none, private_key_jwt
+        >>> _validate_oauth_actor_override({"client_id": "cf"}, "client_assertion")
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor is only supported with actor_token_source client_credentials
+    """
+    if actor is None:
+        return
+    if not isinstance(actor, dict):
+        raise ValueError("oauth_config.actor must be an object")
+    client_id = actor.get("client_id")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise ValueError("oauth_config.actor.client_id is required")
+    raw_method = actor.get("token_endpoint_auth_method")
+    if raw_method is not None and normalize_token_endpoint_auth_method(raw_method) not in SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS:
+        raise ValueError(f"oauth_config.actor.token_endpoint_auth_method is not supported. Supported values: {', '.join(sorted(SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS))}")
+    token_url = actor.get("token_url")
+    if token_url not in (None, ""):
+        if not isinstance(token_url, str):
+            raise ValueError("oauth_config.actor.token_url must be a string URL")
+        validate_core_url(token_url, "OAuth config actor.token_url")
+    if source != ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS:
+        raise ValueError(f"oauth_config.actor is only supported with actor_token_source {ACTOR_TOKEN_SOURCE_CLIENT_CREDENTIALS}")
+
+
+def _reject_token_exchange_keys_outside_token_exchange(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Reject token-exchange-only keys (``discovery`` and the delegation keys) on any other grant.
+
+    Args:
+        v: OAuth configuration dict or ``None``.
+
+    Returns:
+        The original value when valid.
+
+    Raises:
+        ValueError: If a key in ``TOKEN_EXCHANGE_ONLY_OAUTH_KEYS`` is present and ``grant_type`` is not ``token-exchange``.
+
+    Examples:
+        >>> _reject_token_exchange_keys_outside_token_exchange({"grant_type": "token-exchange", "discovery": {}})
+        {'grant_type': 'token-exchange', 'discovery': {}}
+        >>> _reject_token_exchange_keys_outside_token_exchange({"grant_type": "client_credentials", "discovery": {}})
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.discovery is only supported for the token-exchange grant type
+        >>> _reject_token_exchange_keys_outside_token_exchange({"grant_type": "client_credentials", "actor_token_source": "none"})
+        Traceback (most recent call last):
+        ...
+        ValueError: oauth_config.actor_token_source is only supported for the token-exchange grant type
+    """
+    if not isinstance(v, dict) or v.get("grant_type") == "token-exchange":
+        return v
+    for key in TOKEN_EXCHANGE_ONLY_OAUTH_KEYS:
+        if v.get(key) is not None:
+            raise ValueError(f"oauth_config.{key} is only supported for the token-exchange grant type")
+    return v
+
+
+def _validate_sigv4_config_input(v: Optional[Dict[str, Any]], allow_unsigned_payload: bool = True) -> Optional[Dict[str, Any]]:
+    """Validate a ``sigv4_config`` payload, keeping masked placeholders on update.
+
+    Args:
+        v: The sigv4_config value, or None.
+        allow_unsigned_payload: False for a gateway, whose MCP transport signing ignores ``unsigned_payload``.
+
+    Returns:
+        The validated configuration, or None.
+
+    Raises:
+        ValueError: If the configuration is malformed, or sets ``unsigned_payload`` where it is not allowed.
+    """
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        raise ValueError("sigv4_config must be an object")
+    if not allow_unsigned_payload and "unsigned_payload" in v:
+        raise ValueError("sigv4_config.unsigned_payload is only supported on a REST tool")
+    placeholders = {key for key in SIGV4_SENSITIVE_KEYS if v.get(key) == settings.masked_auth_value}
+    candidate = {key: ("placeholder-secret" if key in placeholders else value) for key, value in v.items()}
+    try:
+        validate_sigv4_config(candidate)
+    except SigV4ConfigError as exc:
+        raise ValueError(str(exc)) from exc
+    return v
+
+
+class _SigV4ConfigValidatorMixin:
+    """Shared ``sigv4_config`` field validator for the REST tool schemas."""
+
+    @field_validator("sigv4_config", mode="before", check_fields=False)
+    @classmethod
+    def validate_sigv4_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the SigV4 configuration shape.
+
+        Args:
+            v: The sigv4_config value.
+
+        Returns:
+            The validated configuration, or None.
+        """
+        return _validate_sigv4_config_input(v)
+
+
+def mask_sigv4_config(sigv4_config: Any) -> Any:
+    """Mask the secret fields of a ``sigv4_config`` dict.
+
+    Args:
+        sigv4_config: The sigv4_config value to mask.
+
+    Returns:
+        The masked copy, or the input when it is not a dict.
+    """
+    if not isinstance(sigv4_config, dict):
+        return sigv4_config
+    return {key: (settings.masked_auth_value if key in SIGV4_SENSITIVE_KEYS and value else value) for key, value in sigv4_config.items()}
+
+
+_MAX_TOKEN_ISSUERS = 5
+
+
 def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Validate URL-bearing OAuth config entries against core URL/SSRF rules.
 
@@ -216,6 +428,15 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
         if not isinstance(raw_value, str):
             raise ValueError(f"oauth_config.{field_name} must be a string URL")
         validate_core_url(raw_value, f"OAuth config {field_name}")
+    raw_token_issuer = v.get("token_issuer")
+    if raw_token_issuer not in (None, ""):
+        token_issuers = raw_token_issuer if isinstance(raw_token_issuer, list) else [raw_token_issuer]
+        if not token_issuers or len(token_issuers) > _MAX_TOKEN_ISSUERS or not all(isinstance(item, str) and item for item in token_issuers):
+            raise ValueError(f"oauth_config.token_issuer must be a URL string or a list of 1-{_MAX_TOKEN_ISSUERS} URL strings")
+        for item in token_issuers:
+            validate_core_url(item, "OAuth config token_issuer")
+    _validate_oauth_discovery(v.get("discovery"))
+    _validate_oauth_actor_token(v)
     if "redirect_uri_after_oauth" in v:
         redirect_after_oauth = v["redirect_uri_after_oauth"]
         if not isinstance(redirect_after_oauth, str) or not redirect_after_oauth.strip():
@@ -231,6 +452,85 @@ def _validate_oauth_config_urls(v: Optional[Dict[str, Any]]) -> Optional[Dict[st
         if not isinstance(server, str):
             raise ValueError(f"oauth_config.authorization_servers[{idx}] must be a string URL")
         validate_core_url(server, f"OAuth config authorization_servers[{idx}]")
+    return v
+
+
+_A2A_OAUTH_GRANT_TYPE = "client_credentials"
+_A2A_REQUIRED_OAUTH_CREDENTIALS = {"none": (), "private_key_jwt": ("client_id",)}
+_A2A_DEFAULT_REQUIRED_OAUTH_CREDENTIALS = ("client_id", "client_secret")
+
+
+def first_missing_a2a_oauth_credential(config: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return the first client credential an A2A OAuth config lacks, or ``None``.
+
+    ``none`` sends no secret and needs no client_id. ``private_key_jwt`` signs with a key and needs a client_id only.
+    Every other method needs a client_id and a client_secret.
+
+    Args:
+        config: The ``oauth_config`` of an agent, or ``None``.
+
+    Returns:
+        The name of the first missing or blank credential, or ``None`` when all required ones are present.
+
+    Examples:
+        >>> first_missing_a2a_oauth_credential(None)
+        'client_id'
+        >>> first_missing_a2a_oauth_credential({"client_id": "c"})
+        'client_secret'
+        >>> first_missing_a2a_oauth_credential({"token_endpoint_auth_method": "none"}) is None
+        True
+        >>> first_missing_a2a_oauth_credential({"client_id": "c", "client_secret": "s"}) is None  # pragma: allowlist secret
+        True
+    """
+    config = config or {}
+    method = normalize_token_endpoint_auth_method(config.get("token_endpoint_auth_method"))
+    for field in _A2A_REQUIRED_OAUTH_CREDENTIALS.get(method, _A2A_DEFAULT_REQUIRED_OAUTH_CREDENTIALS):
+        value = config.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return field
+    return None
+
+
+def _validate_a2a_oauth_config(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Validate the OAuth configuration of an A2A agent.
+
+    The gateway requests an agent-level token with the ``client_credentials`` grant,
+    so ``token_url`` is an outbound target that receives the client secret.
+
+    Args:
+        v: OAuth configuration dict or ``None``.
+
+    Returns:
+        The original dict when valid.
+
+    Raises:
+        ValueError: If a URL fails the core URL rules or the grant type is not supported.
+
+    Examples:
+        >>> _validate_a2a_oauth_config(None) is None
+        True
+        >>> _validate_a2a_oauth_config({"grant_type": "client_credentials"})["grant_type"]
+        'client_credentials'
+        >>> _validate_a2a_oauth_config({"grant_type": "authorization_code"})
+        Traceback (most recent call last):
+            ...
+        ValueError: A2A agents support only the client_credentials OAuth grant type, got 'authorization_code'
+    """
+    v = _validate_oauth_config_urls(v)
+    if v is None:
+        return v
+    grant_type = v.get("grant_type", _A2A_OAUTH_GRANT_TYPE)
+    if grant_type != _A2A_OAUTH_GRANT_TYPE:
+        raise ValueError(f"A2A agents support only the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type, got '{grant_type}'")
+    discovery = v.get("discovery")
+    if discovery is not None and not isinstance(discovery, dict):
+        raise ValueError("oauth_config.discovery must be an object")
+    if isinstance(discovery, dict):
+        oidc_url = discovery.get("openIdConnectUrl")
+        if oidc_url not in (None, ""):
+            if not isinstance(oidc_url, str) or not oidc_url.strip():
+                raise ValueError("oauth_config.discovery.openIdConnectUrl must be a string URL")
+            validate_core_url(oidc_url, "OAuth config discovery.openIdConnectUrl")
     return v
 
 
@@ -267,6 +567,23 @@ def _validate_header_mapping_targets(v: dict | None) -> dict | None:
             raise ValueError(f"header_mapping targets sensitive header {repr(target[:64])}")
         if not _VALID_HTTP_HEADER_NAME.match(target):
             raise ValueError(f"header_mapping contains invalid header name {repr(target[:64])}")
+    return v
+
+
+def _require_claims_secret_for_signing(v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Reject per-gateway claim signing when no IDENTITY_CLAIMS_SECRET is configured.
+
+    Args:
+        v: Per-gateway identity propagation configuration.
+
+    Returns:
+        The unchanged configuration.
+
+    Raises:
+        ValueError: If ``sign_claims`` is true and ``IDENTITY_CLAIMS_SECRET`` is unset.
+    """
+    if v and v.get("sign_claims") is True and not settings.identity_claims_secret:
+        raise ValueError("identity_propagation.sign_claims requires IDENTITY_CLAIMS_SECRET to be configured")
     return v
 
 
@@ -570,9 +887,11 @@ class AuthenticationValues(BaseModelWithConfigDict):
     @field_validator("auth_type")
     @classmethod
     def reject_oauth_auth_type(cls, v: Optional[str]) -> Optional[str]:
-        """Reject oauth as a tool auth_type — OAuth must be configured on the gateway."""
+        """Reject tool OAuth and normalize the no-auth value."""
         if v is not None and v.lower() == "oauth":
             raise ValueError("auth_type 'oauth' is not supported on tools; configure OAuth on the gateway instead")
+        if v is not None and v.lower() == "none":
+            return ""
         return v
 
     # Only For tool read and view tool
@@ -590,6 +909,47 @@ _DEFAULT_INPUT_SCHEMA: dict = {"type": "object", "properties": {}}
 
 _GATEWAY_ID_ALIAS = AliasChoices("gateway_id", "mcp_server_id")
 _GATEWAY_ID_CAMEL_ALIAS = AliasChoices("gatewayId", "gateway_id", "mcpServerId", "mcp_server_id")
+# ``serverId`` comes first: pydantic names the OpenAPI property after the first choice, and the
+# camel-case name is the property name this request body has always had.
+_SERVER_ID_SPELLINGS = ("serverId", "server_id", "virtualServerId", "virtual_server_id")
+_SERVER_ID_ALIAS = AliasChoices(*_SERVER_ID_SPELLINGS)
+
+
+class McpServerIdResponseMixin(BaseModelWithConfigDict):
+    """Response mixin that emits ``mcp_server_id`` next to a nullable ``gateway_id``.
+
+    ``mcp_server_id`` is the product-terminology alias of ``gateway_id``. Both keys
+    carry the same value until the legacy name is removed. The subclass declares
+    ``gateway_id``.
+    """
+
+    @computed_field(description="Product-terminology alias of gateway_id")  # type: ignore[prop-decorator]
+    @property
+    def mcp_server_id(self) -> Optional[str]:
+        """Return the value of ``gateway_id`` under its product-terminology name.
+
+        Returns:
+            Optional[str]: The gateway ID, or None when the record has no gateway.
+        """
+        return getattr(self, "gateway_id", None)
+
+
+class RequiredMcpServerIdResponseMixin(BaseModelWithConfigDict):
+    """Response mixin that emits ``mcp_server_id`` next to a required ``gateway_id``.
+
+    The alias is non-null, so the OpenAPI type of ``mcpServerId`` matches ``gatewayId``.
+    The subclass declares ``gateway_id`` as ``str``.
+    """
+
+    @computed_field(description="Product-terminology alias of gateway_id")  # type: ignore[prop-decorator]
+    @property
+    def mcp_server_id(self) -> str:
+        """Return the value of ``gateway_id`` under its product-terminology name.
+
+        Returns:
+            str: The gateway ID.
+        """
+        return str(getattr(self, "gateway_id"))
 
 
 def _reject_conflicting_aliases(data: Any, *spellings: str) -> Any:
@@ -838,27 +1198,66 @@ def _assemble_tool_authheaders(values: Dict[str, Any]) -> Dict[str, Any]:
     return {"auth_type": "authheaders", "auth_value": None}
 
 
+# The name a response filter uses for the tool's response.
+RESPONSE_FILTER_VARIABLE = "response"
+
+
 def _validate_jsonpath_filter_value(value: Optional[str]) -> Optional[str]:
-    """Reject jq filters that use restricted built-ins.
+    """Prove a response filter is a CEL expression that can run.
 
     Shared by ``ToolCreate.validate_jsonpath_filter`` and
     ``ToolUpdate.validate_jsonpath_filter`` so the check has one implementation.
+    The filter is compiled and may reference only ``response``; it is not run,
+    because the response it will see is unknown until the tool is called.
 
     Args:
-        value: The submitted jq filter.
+        value: The submitted filter.
 
     Returns:
-        The filter unchanged when it is safe.
+        The filter unchanged when it compiles.
 
     Raises:
-        ValueError: If the filter uses a restricted jq built-in.
+        ValueError: If the filter is a jq or JSONPath path, or is not a CEL expression over ``response``.
     """
-    if value:
-        assert_safe_jq_filter(value)
+    if value and value.strip():
+        expression = value.strip()
+        if expression.startswith((".", "$")):
+            raise ValueError(
+                f"jsonpath_filter is a jq or JSONPath filter, which is no longer supported; write a CEL expression over '{RESPONSE_FILTER_VARIABLE}', for example '{RESPONSE_FILTER_VARIABLE}.items.map(i, i.name)'"
+            )
+        try:
+            check_expression(expression, {RESPONSE_FILTER_VARIABLE})
+        except CelError as exc:
+            raise ValueError(f"jsonpath_filter is not a valid CEL expression: {exc}") from exc
     return value
 
 
-class ToolCreate(BaseModel):
+def check_tool_validation_policy(value: Optional[str]) -> Optional[str]:
+    """Normalise a CEL tool-validation policy and prove it can run.
+
+    Args:
+        value: The policy text, or None.
+
+    Returns:
+        The stripped policy, or None when the value is empty.
+
+    Raises:
+        ValueError: If the expression cannot be evaluated to a boolean.
+    """
+    if value is None:
+        return None
+    policy = value.strip()
+    if not policy:
+        return None
+    try:
+        evaluate_expression(policy, _POLICY_SAMPLE_VARIABLES)
+    except CelError as exc:
+        logger.info("Rejected tool_validation_policy %r: %s", policy, exc)
+        raise ValueError(f"tool_validation_policy is not a valid policy expression: {exc}") from exc
+    return policy
+
+
+class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
     """
     Represents the configuration for creating a tool with various attributes and settings.
 
@@ -873,19 +1272,24 @@ class ToolCreate(BaseModel):
         input_schema (Optional[Dict[str, Any]]): JSON Schema for validating tool parameters. Alias 'inputSchema'.
         output_schema (Optional[Dict[str, Any]]): JSON Schema for validating tool output. Alias 'outputSchema'.
         annotations (Optional[Dict[str, Any]]): Tool annotations for behavior hints such as title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint.
-        jsonpath_filter (Optional[str]): JSON modification filter.
+        jsonpath_filter (Optional[str]): CEL expression applied to the tool response.
         auth (Optional[AuthenticationValues]): Authentication credentials (Basic or Bearer Token or custom headers) if required.
         gateway_id (Optional[str]): ID of the gateway for the tool.
     """
 
     model_config = ConfigDict(str_strip_whitespace=True, populate_by_name=True)
-    allow_auto: bool = False  # Internal flag to allow system-initiated A2A tool creation
 
     name: str = Field(..., description="Unique name for the tool")
     displayName: Optional[str] = Field(None, description="Display name for the tool (shown in UI)")  # noqa: N815
     title: Optional[str] = Field(None, max_length=255, description="Human-readable title for the tool (MCP BaseMetadata)")
     url: Optional[Union[str, AnyHttpUrl]] = Field(None, description="Tool endpoint URL")
     description: Optional[str] = Field(None, description="Tool description")
+    tool_validation_policy: Optional[str] = Field(
+        None,
+        max_length=MAX_EXPRESSION_LENGTH,
+        description="CEL expression that decides whether this tool may be registered or updated. Variables: description, tool_name. Must evaluate to a boolean; true allows. "
+        "Null inherits the gateway policy, then the global TOOL_DESCRIPTION_FORBIDDEN_PATTERNS settings.",
+    )
     integration_type: Literal["REST", "MCP", "A2A"] = Field("REST", description="'REST' for individual endpoints, 'MCP' for gateway-discovered tools, 'A2A' for A2A agents")
     request_type: Literal["GET", "POST", "PUT", "DELETE", "PATCH", "SSE", "STDIO", "STREAMABLEHTTP"] = Field("SSE", description="HTTP method to be used for invoking the tool")
     headers: Optional[Dict[str, str]] = Field(None, description="Additional headers to send when invoking the tool")
@@ -896,10 +1300,16 @@ class ToolCreate(BaseModel):
         description="Tool annotations for behavior hints (title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)",
     )
     extension_metadata: Optional[Dict[str, Any]] = Field(default=None, alias="extensionMetadata", description="Extension-specific metadata keyed by extension identifier")
-    jsonpath_filter: Optional[str] = Field(default="", description="JSON modification filter")
+    jsonpath_filter: Optional[str] = Field(default="", description="CEL expression applied to the tool response, which it sees as `response`")
     auth: Optional[AuthenticationValues] = Field(None, description="Authentication credentials (Basic or Bearer Token or custom headers) if required")
     # Declared for OpenAPI discoverability; consumed by the ``assemble_auth`` validator to build ``auth`` for the "authheaders" type.
     auth_headers: Optional[List[Dict[str, str]]] = Field(None, description="List of custom headers for 'authheaders' authentication (array of {'key': ..., 'value': ...} entries)")
+    sigv4_config: Optional[Dict[str, Any]] = Field(
+        None,
+        repr=False,
+        description="AWS SigV4 configuration for auth_type 'sigv4' on a REST tool: access_key_id, secret_access_key, region, service, optional session_token and optional unsigned_payload. "
+        "Secrets are stored encrypted. A SigV4 tool without this field uses the SigV4 configuration of its gateway.",
+    )
     gateway_id: Optional[str] = Field(None, description="id of gateway for the tool; also accepted as mcp_server_id", validation_alias=_GATEWAY_ID_ALIAS)
 
     @model_validator(mode="before")
@@ -914,6 +1324,47 @@ class ToolCreate(BaseModel):
             Any: ``data`` unchanged.
         """
         return _reject_conflicting_aliases(data, *("gateway_id", "mcp_server_id"))
+
+    @field_validator("sigv4_config", mode="before")
+    @classmethod
+    def validate_sigv4_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the SigV4 configuration shape.
+
+        Args:
+            v: The sigv4_config value.
+
+        Returns:
+            The validated configuration, or None.
+        """
+        return _validate_sigv4_config_input(v)
+
+    @model_validator(mode="after")
+    def validate_sigv4_auth(self) -> "ToolCreate":
+        """Tie ``sigv4_config`` to ``auth_type`` 'sigv4' on REST tools.
+
+        Returns:
+            ToolCreate: The validated tool.
+
+        Raises:
+            ValueError: If the SigV4 settings are incomplete, masked or unexpected.
+
+        Examples:
+            >>> ToolCreate(name="t", url="https://api.example.com/x", integration_type="REST", request_type="GET", auth_type="sigv4")
+            Traceback (most recent call last):
+                ...
+            pydantic_core._pydantic_core.ValidationError: ...
+        """
+        uses_sigv4 = self.auth is not None and (self.auth.auth_type or "").lower() == "sigv4"
+        if uses_sigv4:
+            if has_query_signature(str(self.url) if self.url else None):
+                raise ValueError("A presigned URL cannot be combined with auth_type 'sigv4'")
+            if not self.sigv4_config and not self.gateway_id:
+                raise ValueError("sigv4_config is required when auth_type is 'sigv4' and the tool has no gateway")
+            if self.sigv4_config and any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
+                raise ValueError("sigv4_config must carry the real secret_access_key on registration")
+        elif self.sigv4_config:
+            raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
+        return self
 
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(default_factory=list, description="Tags for categorizing the tool")
     deprecated: Optional[bool] = Field(default=False, description="Whether the tool is deprecated (visible but non-executable)")
@@ -990,6 +1441,19 @@ class ToolCreate(BaseModel):
             return v
         return validate_core_url(v, "Tool URL")
 
+    @field_validator("tool_validation_policy")
+    @classmethod
+    def validate_tool_validation_policy(cls, v: Optional[str]) -> Optional[str]:
+        """Reject a policy expression that cannot evaluate to a boolean.
+
+        Args:
+            v: The policy text, or None.
+
+        Returns:
+            The normalised policy, or None when empty.
+        """
+        return check_tool_validation_policy(v)
+
     @field_validator("description")
     @classmethod
     def validate_description(cls, v: Optional[str]) -> Optional[str]:
@@ -1024,21 +1488,6 @@ class ToolCreate(BaseModel):
         """
         if v is None:
             return v
-
-        # Note: backticks (`) and semicolons (;) are allowed as they are commonly used in Markdown
-        # for inline code examples in tool descriptions.
-        # When VALIDATION_STRICT=false these patterns produce a warning only so
-        # that MCP servers with Markdown-formatted descriptions (e.g. "> quote",
-        # "< input", "cmd | grep") can register without error.
-        if settings.tool_description_forbidden_patterns_enabled:
-            for pat in settings.tool_description_forbidden_patterns:
-                if not pat or not pat.strip():
-                    continue
-                if pat in v:
-                    if settings.validation_strict:
-                        raise ValueError(f"Description contains unsafe characters: '{pat}'")
-                    logger.warning("Description contains potentially unsafe characters: '%s' (VALIDATION_STRICT=false, proceeding)", pat)
-                    break
 
         if len(v) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
             # Truncate the description to the maximum allowed length
@@ -1079,16 +1528,16 @@ class ToolCreate(BaseModel):
     @field_validator("jsonpath_filter")
     @classmethod
     def validate_jsonpath_filter(cls, value: Optional[str]) -> Optional[str]:
-        """Reject jq filters that use restricted built-ins.
+        """Prove the response filter is a CEL expression over ``response``.
 
         Args:
-            value: The submitted jq filter.
+            value: The submitted filter.
 
         Returns:
-            The filter unchanged when it is safe.
+            The filter unchanged when it compiles.
 
         Raises:
-            ValueError: If the filter uses a restricted jq built-in.
+            ValueError: If the filter is not a CEL expression over ``response``.
         """
         return _validate_jsonpath_filter_value(value)
 
@@ -1283,31 +1732,34 @@ class ToolCreate(BaseModel):
                 values["auth"] = {"auth_type": "bearer", "auth_value": encoded_auth}
             elif auth_type.lower() == "authheaders":
                 values["auth"] = _assemble_tool_authheaders(values)
+            elif auth_type.lower() == "sigv4":
+                # SigV4 signs each request; credentials live in sigv4_config, never in auth_value.
+                values["auth"] = {"auth_type": "sigv4", "auth_value": None}
         return values
 
     @model_validator(mode="before")
     @classmethod
-    def prevent_manual_mcp_creation(cls, values: Dict[str, Any]) -> Dict[str, Any]:
+    def prevent_manual_mcp_creation(cls, values: Dict[str, Any], info: ValidationInfo) -> Dict[str, Any]:
         """
-        Prevent manual creation of MCP tools via API.
+        Prevent manual creation of MCP and A2A tools.
 
         MCP tools should only be created by the gateway service when discovering
         tools from MCP servers. Users should add MCP servers via the Gateways interface.
 
         Args:
             values: The input values
+            info: Validation context for gateway-managed A2A tools.
 
         Returns:
             Dict[str, Any]: The validated values
 
         Raises:
-            ValueError: If attempting to manually create MCP integration type
+            ValueError: If the request attempts to create a gateway-managed tool.
         """
         integration_type = values.get("integration_type")
-        allow_auto = values.get("allow_auto", False)
         if integration_type == "MCP":
             raise ValueError("Cannot manually create MCP tools. Add MCP servers via the Gateways interface - tools will be auto-discovered and registered with integration_type='MCP'.")
-        if integration_type == "A2A" and not allow_auto:
+        if integration_type == "A2A" and not (info.context or {}).get("trusted_a2a_agent"):
             raise ValueError("Cannot manually create A2A tools. Add A2A agents via the A2A interface - tools will be auto-created when agents are associated with servers.")
         return values
 
@@ -1490,7 +1942,7 @@ class ToolCreate(BaseModel):
         return self
 
 
-class ToolUpdate(BaseModelWithConfigDict):
+class ToolUpdate(_SigV4ConfigValidatorMixin, BaseModelWithConfigDict):
     """Schema for updating an existing tool.
 
     Similar to ToolCreate but all fields are optional to allow partial updates.
@@ -1502,6 +1954,12 @@ class ToolUpdate(BaseModelWithConfigDict):
     custom_name: Optional[str] = Field(None, description="Custom name for the tool")
     url: Optional[Union[str, AnyHttpUrl]] = Field(None, description="Tool endpoint URL")
     description: Optional[str] = Field(None, description="Tool description")
+    tool_validation_policy: Optional[str] = Field(
+        None,
+        max_length=MAX_EXPRESSION_LENGTH,
+        description="CEL expression that decides whether this tool may be registered or updated. Variables: description, tool_name. Must evaluate to a boolean; true allows. "
+        "Null inherits the gateway policy, then the global TOOL_DESCRIPTION_FORBIDDEN_PATTERNS settings.",
+    )
     integration_type: Optional[Literal["REST", "MCP", "A2A"]] = Field(None, description="Tool integration type")
     request_type: Optional[Literal["GET", "POST", "PUT", "DELETE", "PATCH"]] = Field(None, description="HTTP method to be used for invoking the tool")
     headers: Optional[Dict[str, str]] = Field(None, description="Additional headers to send when invoking the tool")
@@ -1509,11 +1967,43 @@ class ToolUpdate(BaseModelWithConfigDict):
     output_schema: Optional[Dict[str, Any]] = Field(None, description="JSON Schema for validating tool output")
     annotations: Optional[Dict[str, Any]] = Field(None, description="Tool annotations for behavior hints")
     extension_metadata: Optional[Dict[str, Any]] = Field(default=None, alias="extensionMetadata", description="Extension-specific metadata keyed by extension identifier")
-    jsonpath_filter: Optional[str] = Field(None, description="JSON path filter for rpc tool calls")
+    jsonpath_filter: Optional[str] = Field(None, description="CEL expression applied to the tool response, which it sees as `response`")
     auth: Optional[AuthenticationValues] = Field(None, description="Authentication credentials (Basic or Bearer Token or custom headers) if required")
     # Declared for OpenAPI discoverability; consumed by the ``assemble_auth`` validator to build ``auth`` for the "authheaders" type.
     auth_headers: Optional[List[Dict[str, str]]] = Field(None, description="List of custom headers for 'authheaders' authentication (array of {'key': ..., 'value': ...} entries)")
+    sigv4_config: Optional[Dict[str, Any]] = Field(
+        None,
+        repr=False,
+        description="AWS SigV4 configuration for a REST tool with auth_type 'sigv4'. A masked secret_access_key or session_token keeps the stored value.",
+    )
     gateway_id: Optional[str] = Field(None, description="id of gateway for the tool; also accepted as mcp_server_id", validation_alias=_GATEWAY_ID_CAMEL_ALIAS)
+
+    @field_validator("sigv4_config", mode="before")
+    @classmethod
+    def validate_sigv4_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the SigV4 configuration shape.
+
+        Args:
+            v: The sigv4_config value.
+
+        Returns:
+            The validated configuration, or None.
+        """
+        return _validate_sigv4_config_input(v)
+
+    @model_validator(mode="after")
+    def validate_sigv4_auth(self) -> "ToolUpdate":
+        """Reject a ``sigv4_config`` that arrives with a different ``auth_type``.
+
+        Returns:
+            ToolUpdate: The validated update.
+
+        Raises:
+            ValueError: If ``sigv4_config`` accompanies a non-SigV4 ``auth_type``.
+        """
+        if self.sigv4_config and self.auth is not None and self.auth.auth_type is not None and self.auth.auth_type.lower() != "sigv4":
+            raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1597,6 +2087,19 @@ class ToolUpdate(BaseModelWithConfigDict):
             return v
         return validate_core_url(v, "Tool URL")
 
+    @field_validator("tool_validation_policy")
+    @classmethod
+    def validate_tool_validation_policy(cls, v: Optional[str]) -> Optional[str]:
+        """Reject a policy expression that cannot evaluate to a boolean.
+
+        Args:
+            v: The policy text, or None.
+
+        Returns:
+            The normalised policy, or None when empty.
+        """
+        return check_tool_validation_policy(v)
+
     @field_validator("description")
     @classmethod
     def validate_description(cls, v: Optional[str]) -> Optional[str]:
@@ -1632,21 +2135,6 @@ class ToolUpdate(BaseModelWithConfigDict):
         if v is None:
             return v
 
-        # Note: backticks (`) and semicolons (;) are allowed as they are commonly used in Markdown
-        # for inline code examples in tool descriptions.
-        # When VALIDATION_STRICT=false these patterns produce a warning only so
-        # that MCP servers with Markdown-formatted descriptions (e.g. "> quote",
-        # "< input", "cmd | grep") can be updated without error.
-        if settings.tool_description_forbidden_patterns_enabled:
-            for pat in settings.tool_description_forbidden_patterns:
-                if not pat or not pat.strip():
-                    continue
-                if pat in v:
-                    if settings.validation_strict:
-                        raise ValueError(f"Description contains unsafe characters: '{pat}'")
-                    logger.warning("Description contains potentially unsafe characters: '%s' (VALIDATION_STRICT=false, proceeding)", pat)
-                    break
-
         if len(v) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
             # Truncate the description to the maximum allowed length
             truncated = v[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
@@ -1657,16 +2145,16 @@ class ToolUpdate(BaseModelWithConfigDict):
     @field_validator("jsonpath_filter")
     @classmethod
     def validate_jsonpath_filter(cls, value: Optional[str]) -> Optional[str]:
-        """Reject jq filters that use restricted built-ins.
+        """Prove the response filter is a CEL expression over ``response``.
 
         Args:
-            value: The submitted jq filter.
+            value: The submitted filter.
 
         Returns:
-            The filter unchanged when it is safe.
+            The filter unchanged when it compiles.
 
         Raises:
-            ValueError: If the filter uses a restricted jq built-in.
+            ValueError: If the filter is not a CEL expression over ``response``.
         """
         return _validate_jsonpath_filter_value(value)
 
@@ -1764,6 +2252,9 @@ class ToolUpdate(BaseModelWithConfigDict):
                 values["auth"] = {"auth_type": "bearer", "auth_value": encoded_auth}
             elif auth_type.lower() == "authheaders":
                 values["auth"] = _assemble_tool_authheaders(values)
+            elif auth_type.lower() == "sigv4":
+                # SigV4 signs each request; credentials live in sigv4_config, never in auth_value.
+                values["auth"] = {"auth_type": "sigv4", "auth_value": None}
         return values
 
     @model_validator(mode="before")
@@ -1841,8 +2332,6 @@ class ToolUpdate(BaseModelWithConfigDict):
         integration_type = values.get("integration_type")
         if integration_type == "MCP":
             raise ValueError("Cannot update tools to MCP integration type. MCP tools are managed by the gateway service.")
-        if integration_type == "A2A":
-            raise ValueError("Cannot update tools to A2A integration type. A2A tools are managed by the A2A service.")
         return values
 
     @field_validator("base_url")
@@ -1967,7 +2456,7 @@ class ToolUpdate(BaseModelWithConfigDict):
         return _validate_header_mapping_targets(v)
 
 
-class ToolRead(BaseModelWithConfigDict):
+class ToolRead(McpServerIdResponseMixin):
     """Schema for reading tool information.
 
     Includes all tool fields plus:
@@ -1985,6 +2474,8 @@ class ToolRead(BaseModelWithConfigDict):
     original_name: str
     url: Optional[str]
     description: Optional[str]
+    tool_validation_policy: Optional[str] = Field(None, description="CEL tool-validation policy; null inherits")
+    validation_refusal: Optional[str] = Field(None, description="Why the validation policy disabled this tool; null when it was not refused")
     original_description: Optional[str] = None
     title: Optional[str] = Field(None, max_length=255, description="Human-readable title for the tool (MCP BaseMetadata)")
     request_type: str
@@ -1996,6 +2487,7 @@ class ToolRead(BaseModelWithConfigDict):
     extension_metadata: Optional[Dict[str, Any]] = Field(default=None, alias="extensionMetadata", description="Extension-specific metadata keyed by extension identifier")
     jsonpath_filter: Optional[str]
     auth: Optional[AuthenticationValues]
+    sigv4_config: Optional[Dict[str, Any]] = Field(None, description="AWS SigV4 configuration of a REST tool. secret_access_key and session_token are masked.")
     created_at: datetime
     updated_at: datetime
     enabled: bool
@@ -2246,7 +2738,22 @@ class ToolPreviewRequest(BaseModelWithConfigDict):
     """
 
     arguments: Dict[str, Any] = Field(default_factory=dict, description="Arguments to validate against the tool's input schema")
-    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(None, description="Optional virtual server ID for server-scoped tool resolution")
+    server_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]] = Field(
+        None, description="Optional virtual server ID for server-scoped tool resolution; also accepted as virtual_server_id", validation_alias=_SERVER_ID_ALIAS
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_conflicting_server_id(cls, data: Any) -> Any:
+        """Reject a body that sends several spellings of the virtual server ID with different values.
+
+        Args:
+            data: Raw request body before field validation.
+
+        Returns:
+            Any: ``data`` unchanged.
+        """
+        return _reject_conflicting_aliases(data, *_SERVER_ID_SPELLINGS)
 
     @field_validator("arguments", mode="before")
     @classmethod
@@ -2640,7 +3147,7 @@ class ResourceUpdate(BaseModelWithConfigDict):
         return v
 
 
-class ResourceRead(BaseModelWithConfigDict):
+class ResourceRead(McpServerIdResponseMixin):
     """Schema for reading resource information.
 
     Includes all resource fields plus:
@@ -3248,7 +3755,7 @@ class PromptUpdate(BaseModelWithConfigDict):
         return v
 
 
-class PromptRead(BaseModelWithConfigDict):
+class PromptRead(McpServerIdResponseMixin):
     """Schema for reading prompt information.
 
     Includes all prompt fields plus:
@@ -3409,11 +3916,17 @@ class GatewayCreate(BaseModelWithConfigDict):
     name: str = Field(..., description="Unique name for the gateway")
     url: str = Field(..., description="Gateway endpoint URL")
     description: Optional[str] = Field(None, description="Gateway description")
+    tool_validation_policy: Optional[str] = Field(
+        None,
+        max_length=MAX_EXPRESSION_LENGTH,
+        description="CEL expression that decides whether a tool from this gateway may be registered or updated. Variables: description, tool_name. Must evaluate to a boolean; true allows. "
+        "Null inherits the global TOOL_DESCRIPTION_FORBIDDEN_PATTERNS settings.",
+    )
     transport: str = Field(default="SSE", description="Transport used by MCP server: SSE or STREAMABLEHTTP")
     passthrough_headers: Optional[List[str]] = Field(default=None, description="List of headers allowed to be passed through from client to target")
 
     # Authorizations
-    auth_type: Optional[str] = Field(None, description="Type of authentication: basic, bearer, authheaders, oauth, query_param, or none")
+    auth_type: Optional[str] = Field(None, description="Type of authentication: basic, bearer, authheaders, oauth, query_param, sigv4, or none")
     # Fields for various types of authentication
     auth_username: Optional[str] = Field(None, description="Username for basic authentication")
     auth_password: Optional[str] = Field(None, description="Password for basic authentication")
@@ -3430,6 +3943,13 @@ class GatewayCreate(BaseModelWithConfigDict):
         "token_endpoint_auth_signing_alg (RS256 default; RS384, RS512, ES256, ES384, ES512, PS256) and optional private_key_jwt_kid",
     )
 
+    # AWS Signature V4 configuration
+    sigv4_config: Optional[Dict[str, Any]] = Field(
+        None,
+        repr=False,
+        description="AWS SigV4 configuration for auth_type 'sigv4': access_key_id, secret_access_key, region, service and optional session_token. Secrets are stored encrypted.",
+    )
+
     # Query Parameter Authentication (INSECURE)
     auth_query_param_key: Optional[str] = Field(
         None,
@@ -3439,6 +3959,19 @@ class GatewayCreate(BaseModelWithConfigDict):
         None,
         description="Query parameter value (API key). Stored encrypted.",
     )
+
+    @field_validator("tool_validation_policy")
+    @classmethod
+    def validate_tool_validation_policy(cls, v: Optional[str]) -> Optional[str]:
+        """Reject a policy expression that cannot evaluate to a boolean.
+
+        Args:
+            v: The policy text, or None.
+
+        Returns:
+            The normalised policy, or None when empty.
+        """
+        return check_tool_validation_policy(v)
 
     @field_validator("auth_query_param_key")
     @classmethod
@@ -3496,8 +4029,8 @@ class GatewayCreate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field("ed25519", description="Algorithm used for signing the CA certificate")
 
     # mTLS client certificate/key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway refresh configuration
     refresh_interval_seconds: Optional[int] = Field(None, ge=60, description="Per-gateway refresh interval in seconds (minimum 60); uses global default if not set")
@@ -3507,6 +4040,8 @@ class GatewayCreate(BaseModelWithConfigDict):
 
     # Per-gateway identity propagation configuration
     identity_propagation: Optional[Dict[str, Any]] = Field(None, description="Per-gateway identity propagation config: {enabled, mode, headers_prefix, sign_claims, allowed_attributes}")
+
+    _validate_identity_propagation = field_validator("identity_propagation")(classmethod(lambda cls, v: _require_claims_secret_for_signing(v)))
 
     @field_validator("gateway_mode", mode="before")
     @classmethod
@@ -3569,10 +4104,23 @@ class GatewayCreate(BaseModelWithConfigDict):
         new MCP server registrations. Existing records keep working via
         ``GatewayUpdate`` (backwards compatibility).
         """
-        v = _validate_oauth_config_urls(v)
+        v = _reject_token_exchange_keys_outside_token_exchange(_validate_oauth_config_urls(v))
         if isinstance(v, dict) and v.get("grant_type") == "password":
             raise ValueError("The OAuth 2.1 resource owner password grant is not supported for new MCP servers. Use authorization_code or client_credentials instead.")
         return v
+
+    @field_validator("sigv4_config", mode="before")
+    @classmethod
+    def validate_sigv4_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the SigV4 configuration shape.
+
+        Args:
+            v: The sigv4_config value.
+
+        Returns:
+            The validated configuration.
+        """
+        return _validate_sigv4_config_input(v, allow_unsigned_payload=False)
 
     @field_validator("description")
     @classmethod
@@ -3726,11 +4274,34 @@ class GatewayCreate(BaseModelWithConfigDict):
             # Validation is handled by model_validator
             return None
 
+        if auth_type == "sigv4":
+            # SigV4 signs each request; credentials live in sigv4_config, not in a stored header.
+            return None
+
         # Handle no authentication (None or already normalized from "none")
         if auth_type is None or auth_type == "":
             return None
 
-        raise ValueError("Invalid 'auth_type'. Must be one of: basic, bearer, oauth, authheaders, query_param, or none.")
+        raise ValueError("Invalid 'auth_type'. Must be one of: basic, bearer, oauth, authheaders, query_param, sigv4, or none.")
+
+    @model_validator(mode="after")
+    def validate_sigv4_auth(self) -> "GatewayCreate":
+        """Require a complete sigv4_config when auth_type is 'sigv4', and reject it otherwise.
+
+        Returns:
+            GatewayCreate: The validated instance.
+
+        Raises:
+            ValueError: If the SigV4 configuration is missing, incomplete or unexpected.
+        """
+        if self.auth_type == "sigv4":
+            if not self.sigv4_config:
+                raise ValueError("sigv4_config is required when auth_type is 'sigv4'")
+            if any(self.sigv4_config.get(key) == settings.masked_auth_value for key in SIGV4_SENSITIVE_KEYS):
+                raise ValueError("sigv4_config must carry the real secret_access_key on registration")
+        elif self.sigv4_config:
+            raise ValueError("sigv4_config is only valid when auth_type is 'sigv4'")
+        return self
 
     @model_validator(mode="after")
     def validate_query_param_auth(self) -> "GatewayCreate":
@@ -3778,6 +4349,12 @@ class GatewayUpdate(BaseModelWithConfigDict):
     name: Optional[str] = Field(None, description="Unique name for the gateway")
     url: Optional[str] = Field(None, description="Gateway endpoint URL")
     description: Optional[str] = Field(None, description="Gateway description")
+    tool_validation_policy: Optional[str] = Field(
+        None,
+        max_length=MAX_EXPRESSION_LENGTH,
+        description="CEL expression that decides whether a tool from this gateway may be registered or updated. Variables: description, tool_name. Must evaluate to a boolean; true allows. "
+        "Null inherits the global TOOL_DESCRIPTION_FORBIDDEN_PATTERNS settings.",
+    )
     transport: Optional[str] = Field(None, description="Transport used by MCP server: SSE or STREAMABLEHTTP")
 
     passthrough_headers: Optional[List[str]] = Field(default=None, description="List of headers allowed to be passed through from client to target")
@@ -3793,6 +4370,39 @@ class GatewayUpdate(BaseModelWithConfigDict):
 
     # Adding `auth_value` as an alias for better access post-validation
     auth_value: Optional[str] = Field(None, validate_default=True)
+
+    @field_validator("tool_validation_policy")
+    @classmethod
+    def validate_tool_validation_policy(cls, v: Optional[str]) -> Optional[str]:
+        """Reject a policy expression that cannot evaluate to a boolean.
+
+        Args:
+            v: The policy text, or None.
+
+        Returns:
+            The normalised policy, or None when empty.
+        """
+        return check_tool_validation_policy(v)
+
+    # AWS Signature V4 configuration
+    sigv4_config: Optional[Dict[str, Any]] = Field(
+        None,
+        repr=False,
+        description="AWS SigV4 configuration for auth_type 'sigv4'. A masked secret_access_key or session_token keeps the stored value.",
+    )
+
+    @field_validator("sigv4_config", mode="before")
+    @classmethod
+    def validate_sigv4_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the SigV4 configuration shape.
+
+        Args:
+            v: The sigv4_config value.
+
+        Returns:
+            The validated configuration.
+        """
+        return _validate_sigv4_config_input(v, allow_unsigned_payload=False)
 
     @field_validator("auth_type", mode="before")
     @classmethod
@@ -3894,11 +4504,13 @@ class GatewayUpdate(BaseModelWithConfigDict):
     signing_algorithm: Optional[str] = Field(None, description="Algorithm used for signing the CA certificate")
 
     # mTLS client TLS certificate and key
-    client_cert: Optional[str] = Field(None, description="Client TLS certificate for mTLS gateway authentication")
-    client_key: Optional[str] = Field(None, description="Client TLS key for mTLS gateway authentication")
+    client_cert: Optional[str] = Field(None, description="Client TLS certificate as inline PEM, or a filesystem reference for platform administrators")
+    client_key: Optional[str] = Field(None, description="Client TLS key as inline PEM, or a filesystem reference for platform administrators")
 
     # Per-gateway identity propagation configuration
     identity_propagation: Optional[Dict[str, Any]] = Field(None, description="Per-gateway identity propagation config: {enabled, mode, headers_prefix, sign_claims, allowed_attributes}")
+
+    _validate_identity_propagation = field_validator("identity_propagation")(classmethod(lambda cls, v: _require_claims_secret_for_signing(v)))
 
     @field_validator("tags")
     @classmethod
@@ -3942,8 +4554,8 @@ class GatewayUpdate(BaseModelWithConfigDict):
     @field_validator("oauth_config", mode="before")
     @classmethod
     def validate_oauth_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """Validate URL-bearing OAuth configuration entries."""
-        return _validate_oauth_config_urls(v)
+        """Validate URL-bearing OAuth configuration entries and reject token-exchange-only keys on other grants."""
+        return _reject_token_exchange_keys_outside_token_exchange(_validate_oauth_config_urls(v))
 
     @field_validator("description", mode="before")
     @classmethod
@@ -4076,11 +4688,15 @@ class GatewayUpdate(BaseModelWithConfigDict):
             # Validation is handled by model_validator
             return None
 
+        if auth_type == "sigv4":
+            # SigV4 signs each request; credentials live in sigv4_config, not in a stored header.
+            return None
+
         # Handle no authentication (None or already normalized from "none")
         if auth_type is None or auth_type == "":
             return None
 
-        raise ValueError("Invalid 'auth_type'. Must be one of: basic, bearer, oauth, authheaders, query_param, or none.")
+        raise ValueError("Invalid 'auth_type'. Must be one of: basic, bearer, oauth, authheaders, query_param, sigv4, or none.")
 
     @model_validator(mode="after")
     def validate_query_param_auth(self) -> "GatewayUpdate":
@@ -4190,6 +4806,7 @@ class GatewayRead(BaseModelWithConfigDict):
     name: str = Field(..., description="Unique name for the gateway")
     url: str = Field(..., description="Gateway endpoint URL")
     description: Optional[str] = Field(None, description="Gateway description")
+    tool_validation_policy: Optional[str] = Field(None, description="CEL tool-validation policy; null inherits")
     transport: str = Field(default="SSE", description="Transport used by MCP server: SSE or STREAMABLEHTTP")
     capabilities: Dict[str, Any] = Field(default_factory=dict, description="Gateway capabilities")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), description="Creation timestamp")
@@ -4211,8 +4828,8 @@ class GatewayRead(BaseModelWithConfigDict):
     ca_certificate: Optional[str] = Field(default=None, description="Custom CA certificate for TLS verification")
     ca_certificate_sig: Optional[str] = Field(default=None, description="Signature of the custom CA certificate")
     signing_algorithm: Optional[str] = Field(default="ed25519", description="Algorithm used for signing the CA certificate")
-    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate for mTLS authentication")
-    client_key: Optional[str] = Field(default=None, description="Client TLS key for mTLS authentication")
+    client_cert: Optional[str] = Field(default=None, description="Client TLS certificate as inline PEM or a filesystem reference")
+    client_key: Optional[str] = Field(default=None, description="Masked client TLS key when configured")
     # Authorizations
     auth_type: Optional[str] = Field(None, description="auth_type: basic, bearer, authheaders, oauth, query_param, or None")
     auth_value: Optional[str] = Field(None, description="auth value: username/password or token or custom headers")
@@ -4223,6 +4840,14 @@ class GatewayRead(BaseModelWithConfigDict):
     oauth_config: Optional[Dict[str, Any]] = Field(
         None, description="OAuth 2.0 configuration including grant_type, client_id, encrypted client_secret, URLs, scopes, audience (for Atlassian/Auth0), and resource (RFC 8707)"
     )
+
+    registration_method: Optional[str] = Field(
+        None,
+        description="How the gateway registered as an OAuth client: auto, cimd, or dcr. Mirrors oauth_config.registration_method; null when none is recorded",
+    )
+
+    # AWS Signature V4 configuration (secret fields masked on every read)
+    sigv4_config: Optional[Dict[str, Any]] = Field(None, description="AWS SigV4 configuration. secret_access_key and session_token are masked.")
 
     # Query Parameter Authentication (masked for security)
     auth_query_param_key: Optional[str] = Field(
@@ -4343,6 +4968,17 @@ class GatewayRead(BaseModelWithConfigDict):
                 return data_dict
         return data
 
+    @model_validator(mode="after")
+    def _populate_registration_method(self) -> Self:
+        """Mirror ``oauth_config.registration_method`` into the top-level read field.
+
+        Returns:
+            Self: The instance with ``registration_method`` set from ``oauth_config``.
+        """
+        method = self.oauth_config.get("registration_method") if isinstance(self.oauth_config, dict) else None
+        self.registration_method = method if isinstance(method, str) else None
+        return self
+
     # This will be the main method to automatically populate fields
     @model_validator(mode="after")
     def _populate_auth(self) -> Self:
@@ -4430,6 +5066,10 @@ class GatewayRead(BaseModelWithConfigDict):
             # One-time auth gateways don't store auth_value
             return self
 
+        if auth_type == "sigv4":
+            # SigV4 gateways keep credentials in sigv4_config; there is no auth_value to decode
+            return self
+
         if auth_type == "query_param":
             # Query param auth is handled by the before validator
             # (auth_query_params from DB model is processed there)
@@ -4514,6 +5154,10 @@ class GatewayRead(BaseModelWithConfigDict):
         if masked_data.get("oauth_config"):
             masked_data["oauth_config"] = _mask_oauth_config(masked_data["oauth_config"])
 
+        # Mask SigV4 secret access key and session token
+        if masked_data.get("sigv4_config"):
+            masked_data["sigv4_config"] = mask_sigv4_config(masked_data["sigv4_config"])
+
         # SECURITY: Never expose unmasked credentials in API responses
         masked_data["auth_password_unmasked"] = None
         masked_data["auth_token_unmasked"] = None
@@ -4524,7 +5168,7 @@ class GatewayRead(BaseModelWithConfigDict):
         return GatewayRead.model_validate(masked_data)
 
 
-class GatewayRefreshResponse(BaseModelWithConfigDict):
+class GatewayRefreshResponse(RequiredMcpServerIdResponseMixin):
     """Response schema for manual gateway refresh API.
 
     Contains counts of added, updated, and removed items for tools, resources, and prompts,
@@ -4555,7 +5199,7 @@ class GatewayImpactServer(BaseModelWithConfigDict):
     name: str = Field(..., description="Name of the affected virtual server")
 
 
-class GatewayImpactPreview(BaseModelWithConfigDict):
+class GatewayImpactPreview(RequiredMcpServerIdResponseMixin):
     """Layer-1-scoped preview of virtual servers affected by gateway deletion."""
 
     gateway_id: str = Field(..., description="ID of the gateway being evaluated")
@@ -4840,6 +5484,134 @@ def _validate_instructions_length(value: Optional[str]) -> Optional[str]:
     return value
 
 
+class ServerInterfaceInput(BaseModel):
+    """Protocol interface declared on a virtual server through the server create and update schemas."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    protocol: str = Field(..., min_length=1, max_length=50, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", description="Interface protocol, for example 'a2a'")
+    binding: str = Field(..., min_length=1, max_length=255, description="Agent endpoint URL that the interface publishes, for example 'https://agent.example.com/a2a'")
+    version: Optional[str] = Field(None, max_length=20, pattern=r"^[0-9A-Za-z][0-9A-Za-z._+-]*$", description="Protocol version, for example '1.0'")
+    tenant: Optional[str] = Field(None, max_length=255, description="Optional tenant identifier")
+    enabled: bool = Field(True, description="Whether the interface is active")
+
+    @field_validator("binding")
+    @classmethod
+    def validate_binding(cls, v: str) -> str:
+        """Validate the binding as an endpoint URL.
+
+        Args:
+            v (str): Value to validate
+
+        Returns:
+            str: Value if validated as a safe URL
+
+        Examples:
+            >>> ServerInterfaceInput.validate_binding("https://8.8.8.8/a2a")
+            'https://8.8.8.8/a2a'
+            >>> try:
+            ...     ServerInterfaceInput.validate_binding("JSONRPC")
+            ... except ValueError:
+            ...     print("rejected")
+            rejected
+        """
+        return validate_core_url(v, "Interface binding")
+
+
+MAX_SERVER_INTERFACES = 10
+
+
+def interface_identity(protocol: str, binding: str) -> tuple[str, str]:
+    """Return the key that identifies an interface within one server.
+
+    The protocol, URL scheme, and host compare case-insensitively. The path and query keep their case.
+
+    Args:
+        protocol: Interface protocol.
+        binding: Interface endpoint URL.
+
+    Returns:
+        The protocol and normalized binding pair.
+
+    Examples:
+        >>> interface_identity("A2A", "HTTPS://Agent.Example.com/Path") == interface_identity("a2a", "https://agent.example.com/Path")
+        True
+        >>> interface_identity("a2a", "https://agent.example.com/Path") == interface_identity("a2a", "https://agent.example.com/path")
+        False
+    """
+    parts = urlsplit(binding)
+    return protocol.lower(), urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, parts.fragment))
+
+
+def _reject_duplicate_interfaces(interfaces: List["ServerInterfaceInput"]) -> List["ServerInterfaceInput"]:
+    """Reject interface lists that repeat a protocol and binding pair.
+
+    Args:
+        interfaces: Interfaces declared by the caller.
+
+    Returns:
+        The unchanged list.
+
+    Raises:
+        ValueError: If two entries share the same protocol and binding.
+    """
+    seen: set[tuple[str, str]] = set()
+    for item in interfaces:
+        key = interface_identity(item.protocol, item.binding)
+        if key in seen:
+            raise ValueError(f"Duplicate interface for protocol '{item.protocol}' and binding '{item.binding}'")
+        seen.add(key)
+    return interfaces
+
+
+ServerInterfaceList = Annotated[List[ServerInterfaceInput], Field(max_length=MAX_SERVER_INTERFACES), AfterValidator(_reject_duplicate_interfaces)]
+
+
+class ServerInterfaceCreate(BaseModel):
+    """Schema for creating a server interface."""
+
+    server_id: str
+    protocol: str
+    binding: str
+    version: Optional[str] = None
+    tenant: Optional[str] = None
+    enabled: bool = True
+    config: Optional[Dict[str, Any]] = None
+
+
+class ServerInterfaceRead(BaseModel):
+    """Schema for reading a server interface."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    server_id: str
+    protocol: str
+    binding: str
+    version: Optional[str] = None
+    tenant: Optional[str] = None
+    enabled: bool
+    config: Optional[Dict[str, Any]] = None
+    created_at: datetime
+    updated_at: datetime
+
+    @computed_field(description="Product-terminology alias of server_id")  # type: ignore[prop-decorator]
+    @property
+    def virtual_server_id(self) -> str:
+        """Return the value of ``server_id`` under its product-terminology name.
+
+        Returns:
+            str: The virtual server ID.
+        """
+        return self.server_id
+
+
+class ServerOAuthApprovalRequest(BaseModel):
+    """Identify the server version reviewed for OAuth approval."""
+
+    version: int = Field(ge=1, description="Server version reviewed by the administrator")
+
+
 class ServerCreate(BaseModel):
     """
     Schema for creating a new server.
@@ -4897,6 +5669,7 @@ class ServerCreate(BaseModel):
     associated_resources: Optional[List[str]] = Field(None, description="Comma-separated resource IDs")
     associated_prompts: Optional[List[str]] = Field(None, description="Comma-separated prompt IDs")
     associated_a2a_agents: Optional[List[str]] = Field(None, description="Comma-separated A2A agent IDs")
+    interfaces: Optional[ServerInterfaceList] = Field(None, description="Protocol interfaces published by this server, for example an A2A interface")
 
     # Team scoping fields
     team_id: Optional[str] = Field(None, description="Team ID for resource organization")
@@ -5127,6 +5900,7 @@ class ServerUpdate(BaseModelWithConfigDict):
     associated_resources: Optional[List[str]] = Field(None, description="Comma-separated resource IDs")
     associated_prompts: Optional[List[str]] = Field(None, description="Comma-separated prompt IDs")
     associated_a2a_agents: Optional[List[str]] = Field(None, description="Comma-separated A2A agent IDs")
+    interfaces: Optional[ServerInterfaceList] = Field(None, description="Protocol interfaces published by this server, for example an A2A interface")
 
     @field_validator("name")
     @classmethod
@@ -5238,6 +6012,7 @@ class ServerRead(BaseModelWithConfigDict):
     associated_resources: List[str] = []
     associated_prompts: List[str] = []
     associated_a2a_agents: List[str] = []
+    interfaces: List[ServerInterfaceRead] = Field(default_factory=list, description="Protocol interfaces published by this server")
     metrics: Optional[ServerMetrics] = Field(None, description="Server metrics (may be None in list operations)")
     tags: List[Dict[str, str]] = Field(default_factory=list, description="Tags for categorizing the server")
 
@@ -5265,6 +6040,7 @@ class ServerRead(BaseModelWithConfigDict):
     # OAuth 2.0 configuration for RFC 9728 Protected Resource Metadata
     oauth_enabled: bool = Field(False, description="Whether OAuth 2.0 is enabled for MCP client authentication")
     oauth_config: Optional[Dict[str, Any]] = Field(None, description="OAuth 2.0 configuration (authorization_server, scopes_supported, etc.)")
+    oauth_config_approved: bool = Field(False, description="Whether an unrestricted administrator approved the current OAuth configuration")
 
     instructions: Optional[str] = Field(None, description="Operator-set instructions text. Null: not set. Empty string: send no instructions")
 
@@ -5346,6 +6122,9 @@ class GatewayTestResponse(BaseModelWithConfigDict):
     body: Optional[Union[str, Dict[str, Any]]] = Field(None, description="Response body, can be a string or JSON object")
 
 
+GatewayValidationStage = Literal["gateway", "token", "negotiation", "tools_list"]
+
+
 class GatewayHandshakeRequest(BaseModelWithConfigDict):
     """Request to run an MCP handshake test against a server URL."""
 
@@ -5373,6 +6152,15 @@ class GatewayHandshakeRequest(BaseModelWithConfigDict):
         """
         return _reject_conflicting_aliases(data, *("gatewayId", "gateway_id", "mcpServerId", "mcp_server_id"))
 
+    validation_mode: Literal["handshake", "post_authorization"] = Field(
+        "handshake",
+        description=(
+            "'handshake' preserves existing negotiation success semantics. "
+            "'post_authorization' requires an exact enabled OAuth authorization_code gateway, gateways.read and gateways.update, "
+            "and the caller's stored token without refresh. A live tools/list must succeed within ten seconds. "
+            "No tokens or registered components are changed. Legacy Vault records without an exact gateway binding require authorization again."
+        ),
+    )
     credential_mode: Literal["stored_with_override", "candidate_only"] = Field(
         "stored_with_override",
         description=(
@@ -5383,15 +6171,20 @@ class GatewayHandshakeRequest(BaseModelWithConfigDict):
     )
 
     @model_validator(mode="after")
-    def validate_candidate_only_gateway(self) -> "GatewayHandshakeRequest":
-        """Require exact gateway selection for candidate-only validation.
+    def validate_credential_contract(self) -> "GatewayHandshakeRequest":
+        """Require exact gateway selection and compatible validation credentials.
 
         Returns:
             The validated request.
 
         Raises:
-            ValueError: If candidate-only validation omits the gateway ID.
+            ValueError: If the mode omits its gateway ID or accepts incompatible credential overrides.
         """
+        if self.validation_mode == "post_authorization":
+            if not self.gateway_id:
+                raise ValueError("gateway_id is required for post_authorization validation")
+            if self.credential_mode != "stored_with_override" or self.headers:
+                raise ValueError("post_authorization validation requires stored credentials and does not accept header overrides")
         if self.credential_mode == "candidate_only" and not self.gateway_id:
             raise ValueError("gateway_id is required when credential_mode is candidate_only")
         return self
@@ -5431,6 +6224,21 @@ class GatewayHandshakeResponse(BaseModelWithConfigDict):
     failure_class: Optional[Literal["transport", "protocol", "auth", "invalid_response"]] = None
     error: Optional[str] = None
     raw_preview: Optional[str] = Field(None, description="Size-capped JSON preview of the final handshake payload")
+
+    stages: Optional[Dict[Literal["token", "negotiation", "tools_list"], Literal["ok", "failed", "skipped", "unsupported"]]] = Field(
+        None, description="Post-authorization stage outcomes. Skipped or unsupported listing never proves live tools access."
+    )
+    failed_stage: Optional[GatewayValidationStage] = None
+    error_code: Optional[str] = Field(
+        None,
+        description=(
+            "Stable post-authorization codes: gateway_unavailable, permission_denied, unsupported_auth, authorization_missing, token_expired, "
+            "invalid_token, token_storage_unavailable, insufficient_scope, tools_unsupported, tools_list_failed, "
+            "mcp_handshake_failed, timeout, blocked, validation_failed. Callback codes also include redirect_uri_mismatch, "
+            "token_exchange_failed, token_url_unreachable, invalid_client, oauth_error."
+        ),
+    )
+    reauthorization_required: bool = Field(False, description="Whether the caller must authorize this gateway again")
 
 
 class ServerHandshakeRequest(BaseModelWithConfigDict):
@@ -5505,6 +6313,341 @@ class TopPerformer(BaseModelWithConfigDict):
 # --- A2A Agent Schemas ---
 
 
+MAX_A2A_AGENT_SKILLS = 100
+MAX_A2A_SKILL_TAGS = 50
+
+
+class A2AAgentSkill(BaseModel):
+    """A skill an A2A agent advertises on its Agent Card.
+
+    Attributes:
+        id (str): Unique skill identifier.
+        name (str): Human-readable skill name.
+        description (str): What the skill does.
+        tags (List[str]): Keywords describing the skill.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = Field(..., min_length=1, max_length=SecurityValidator.MAX_NAME_LENGTH, description="Unique skill identifier")
+    name: str = Field(..., min_length=1, max_length=SecurityValidator.MAX_NAME_LENGTH, description="Human-readable skill name")
+    description: str = Field(..., max_length=SecurityValidator.MAX_DESCRIPTION_LENGTH, description="What the skill does")
+    tags: List[str] = Field(..., max_length=MAX_A2A_SKILL_TAGS, description="Keywords describing the skill")
+
+    @field_validator("id", "name")
+    @classmethod
+    def validate_display_text(cls, v: str, info: ValidationInfo) -> str:
+        """Reject markup in skill identifiers and names.
+
+        Args:
+            v (str): Value to validate.
+            info (ValidationInfo): Field context.
+
+        Returns:
+            str: Sanitized value.
+
+        Examples:
+            >>> A2AAgentSkill(id="a", name="Summarize", description="d", tags=[]).name
+            'Summarize'
+            >>> try:
+            ...     A2AAgentSkill(id="a", name="<script>alert(1)</script>", description="d", tags=[])
+            ... except ValueError as e:
+            ...     "HTML tags" in str(e)
+            True
+        """
+        return SecurityValidator.sanitize_display_text(v, f"Skill {info.field_name}")
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, v: str) -> str:
+        """Reject markup in the skill description.
+
+        Args:
+            v (str): Value to validate.
+
+        Returns:
+            str: Sanitized value.
+        """
+        return SecurityValidator.sanitize_display_text(v, "Skill description")
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: List[str]) -> List[str]:
+        """Reject markup and oversized entries in skill tags.
+
+        Args:
+            v (List[str]): Value to validate.
+
+        Returns:
+            List[str]: Sanitized tags.
+
+        Raises:
+            ValueError: When a tag exceeds the name length limit.
+        """
+        for tag in v:
+            if len(tag) > SecurityValidator.MAX_NAME_LENGTH:
+                raise ValueError(f"Skill tag exceeds {SecurityValidator.MAX_NAME_LENGTH} characters")
+        return [SecurityValidator.sanitize_display_text(tag, "Skill tag") for tag in v]
+
+    @model_validator(mode="after")
+    def validate_extra_depth(self) -> "A2AAgentSkill":
+        """Limit the nesting depth of extra skill fields.
+
+        Returns:
+            A2AAgentSkill: The validated skill.
+        """
+        SecurityValidator.validate_json_depth(self.model_extra or {})
+        return self
+
+
+def validate_a2a_skills(skills: Optional[List[A2AAgentSkill]]) -> Optional[List[A2AAgentSkill]]:
+    """Validate the size and uniqueness of an agent skill list.
+
+    Args:
+        skills: Skills submitted with an agent create or update request.
+
+    Returns:
+        The skills unchanged.
+
+    Raises:
+        ValueError: When the list is too long or repeats a skill ``id``.
+
+    Examples:
+        >>> validate_a2a_skills(None) is None
+        True
+        >>> dup = [A2AAgentSkill(id="a", name="n", description="d", tags=[])] * 2
+        >>> validate_a2a_skills(dup)
+        Traceback (most recent call last):
+            ...
+        ValueError: Duplicate skill id: a
+    """
+    if skills is None:
+        return None
+    if len(skills) > MAX_A2A_AGENT_SKILLS:
+        raise ValueError(f"An agent can advertise at most {MAX_A2A_AGENT_SKILLS} skills")
+    seen: set[str] = set()
+    for skill in skills:
+        if skill.id in seen:
+            raise ValueError(f"Duplicate skill id: {skill.id}")
+        seen.add(skill.id)
+    return skills
+
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_A2A_CARD_PATH_RE = re.compile(r"^[A-Za-z0-9._~!$&'()*+,;=:@/-]*$")
+_A2A_FETCH_BLOCKED_HEADERS = frozenset({"content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "keep-alive", "expect", "accept-encoding"})
+_A2A_FETCH_MAX_HEADERS = 20
+_A2A_FETCH_MAX_HEADER_BYTES = 8192
+
+
+def validate_a2a_card_path(path: str) -> str:
+    """Validate a caller-supplied Agent Card path.
+
+    Args:
+        path: Path appended to the base URL.
+
+    Returns:
+        The unchanged path.
+
+    Raises:
+        ValueError: If the path contains a query, fragment, percent-encoding, traversal or unsafe character.
+
+    Examples:
+        >>> validate_a2a_card_path("/x/card.json")
+        '/x/card.json'
+        >>> validate_a2a_card_path("/%2e%2e/etc")
+        Traceback (most recent call last):
+            ...
+        ValueError: Card path is not allowed
+    """
+    if not _A2A_CARD_PATH_RE.match(path) or any(segment in ("..", ".") for segment in path.split("/")):
+        raise ValueError("Card path is not allowed")
+    return path
+
+
+class A2AStoredCardRead(BaseModelWithConfigDict):
+    """The current stored Agent Card of a registered agent, as fetched."""
+
+    version: int = Field(..., description="Stored card version, starting at 1")
+    kind: Literal["public", "extended"] = Field("public", description="public for the card read without credentials, extended for the authenticated extended card")
+    status: Literal["applied", "pending", "rejected", "superseded"] = Field("applied", description="applied cards are current or earlier versions. A pending card waits for apply or reject")
+    card: Dict[str, Any] = Field(..., description="Card document as fetched")
+    detected_version: str = Field(..., description="Card format version detected at fetch time: 1.0 or 0.3")
+    source_url: str = Field(..., description="URL the card was fetched from")
+    etag: Optional[str] = Field(None, description="ETag returned with the card")
+    max_age: Optional[int] = Field(None, description="Cache-Control max-age in seconds returned with the card")
+    fetched_at: datetime = Field(..., description="When the card was fetched")
+    checked_at: Optional[datetime] = Field(None, description="When a re-fetch last found the card unchanged")
+
+
+class A2ACardRefreshRequest(BaseModelWithConfigDict):
+    """Request to re-fetch the Agent Card of a registered agent.
+
+    Both fields are optional. An empty request re-fetches from the stored ``source_url``,
+    or from the URLs derived from the agent ``endpoint_url`` when no card is stored.
+    """
+
+    base_url: Optional[AnyHttpUrl] = Field(None, description="Agent endpoint or card URL to fetch from instead of the stored source. Requires a2a.create")
+    headers: Optional[Dict[str, str]] = Field(None, description="Headers for this request only. Requires base_url. Never stored")
+
+    @model_validator(mode="after")
+    def validate_request(self) -> "A2ACardRefreshRequest":
+        """Validate the URL and headers with the rules of ``A2AFetchCardRequest``.
+
+        Returns:
+            The validated request.
+
+        Raises:
+            ValueError: If ``headers`` has no ``base_url``.
+        """
+        if self.headers and self.base_url is None:
+            raise ValueError("headers require base_url")
+        if self.base_url is not None:
+            A2AFetchCardRequest(base_url=self.base_url, headers=self.headers)
+        return self
+
+
+class A2ACardRefreshResponse(BaseModelWithConfigDict):
+    """Outcome of re-fetching the Agent Card of a registered agent."""
+
+    status: Literal["unchanged", "pending", "created"] = Field(..., description="Card unchanged, a changed card stored as a pending version, or the first card stored and applied")
+    version: int = Field(..., description="Current applied card version after the call")
+    pending_version: Optional[int] = Field(None, description="Version waiting for apply or reject, when status is pending")
+    changed_keys: List[str] = Field(default_factory=list, description="Dotted card paths that differ from the current card, for example capabilities.streaming")
+    drifted: bool = Field(False, description="True when the remote card differs from the card the agent runs on and the change was rejected")
+    source_url: str = Field(..., description="URL the card came from")
+    checked_at: datetime = Field(..., description="When this check ran")
+
+
+class A2APendingCardRead(BaseModelWithConfigDict):
+    """A pending Agent Card beside the current one, with the paths that differ."""
+
+    current: Optional[A2AStoredCardRead] = Field(None, description="Current applied card, or null when the agent has none")
+    pending: A2AStoredCardRead = Field(..., description="Card waiting for apply or reject")
+    changed_keys: List[str] = Field(default_factory=list, description="Dotted card paths where the pending card differs from the current card")
+
+
+class A2ACardVersionRead(BaseModelWithConfigDict):
+    """One stored version of the public Agent Card, without the card document."""
+
+    version: int = Field(..., description="Stored card version")
+    status: Literal["applied", "pending", "rejected", "superseded"] = Field(..., description="Version status")
+    source_url: str = Field(..., description="URL the card was fetched from")
+    fetched_at: datetime = Field(..., description="When the card was fetched")
+    checked_at: Optional[datetime] = Field(None, description="When a re-fetch last found this card unchanged")
+
+
+class A2ACardDecisionRequest(BaseModelWithConfigDict):
+    """Decision on the pending Agent Card version."""
+
+    version: int = Field(..., ge=1, description="Pending version the caller reviewed. A newer pending version makes the call fail")
+
+
+class A2ACardDecisionResponse(BaseModelWithConfigDict):
+    """Outcome of applying or rejecting a pending Agent Card version."""
+
+    status: Literal["applied", "rejected"] = Field(..., description="Decision taken")
+    version: int = Field(..., description="Version the decision applies to")
+    drifted: bool = Field(..., description="Agent drift flag after the decision")
+    applied_fields: List[str] = Field(default_factory=list, description="Agent fields changed by applying the card")
+    warnings: List[str] = Field(default_factory=list, description="Card changes applying did not map onto the agent")
+
+
+class A2AFetchCardRequest(BaseModelWithConfigDict):
+    """Request to fetch an A2A Agent Card from an endpoint that is not yet registered."""
+
+    base_url: AnyHttpUrl = Field(..., description="Agent base endpoint, or a direct URL to the card document")
+    path: Optional[str] = Field(None, description="Card path appended to the base URL; defaults to the well-known locations")
+    headers: Optional[Dict[str, str]] = Field(None, description="Optional headers, for example credentials for an authenticated card")
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, v: AnyHttpUrl) -> AnyHttpUrl:
+        """Reject a base URL that carries userinfo, a query or a fragment.
+
+        Args:
+            v: Parsed base URL.
+
+        Returns:
+            The validated URL.
+
+        Raises:
+            ValueError: If the URL has userinfo, a query or a fragment.
+        """
+        if v.username or v.password or v.query or v.fragment:
+            raise ValueError("Base URL must not include credentials, a query or a fragment")
+        return v
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, v: Optional[str]) -> Optional[str]:
+        """Reject an unsafe card path.
+
+        Args:
+            v: Optional card path.
+
+        Returns:
+            The validated path.
+        """
+        return validate_a2a_card_path(v) if v else v
+
+    @field_validator("headers")
+    @classmethod
+    def validate_headers(cls, v: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+        """Reject malformed header names, header injection, framing headers and oversized sets.
+
+        Args:
+            v: Optional header mapping.
+
+        Returns:
+            The validated mapping.
+
+        Raises:
+            ValueError: If a header name or value is unsafe.
+        """
+        if len(v or {}) > _A2A_FETCH_MAX_HEADERS or sum(len(name) + len(value) for name, value in (v or {}).items()) > _A2A_FETCH_MAX_HEADER_BYTES:
+            raise ValueError("Too many or too large headers")
+        for name, value in (v or {}).items():
+            lowered = name.lower()
+            if not _HEADER_NAME_RE.match(name) or lowered == "host" or lowered in _A2A_FETCH_BLOCKED_HEADERS or lowered.startswith("proxy-"):
+                raise ValueError("Invalid header name")
+            if any(char in value for char in ("\r", "\n", "\x00")):
+                raise ValueError("Invalid header value")
+        return v
+
+
+class A2AFetchCardResponse(BaseModelWithConfigDict):
+    """Result of fetching an Agent Card.
+
+    ``card`` is the card normalized to the A2A 1.0 shape, ``raw_card`` is the document as
+    fetched when it differs from ``card``, and ``suggested_agent`` maps the card onto ``A2AAgentCreate`` fields without
+    credential values, team, visibility or tags.
+    """
+
+    found: bool = Field(..., description="Whether a valid A2A Agent Card was found")
+    outcome: Literal["found", "no_card", "auth_required", "unreachable", "not_modified"] = Field(
+        ..., description="Why the fetch ended: card returned, no card at the location, credentials needed, host blocked or unreachable, or card unchanged since the supplied ETag"
+    )
+    reason: Optional[str] = Field(None, description="Fixed explanation when no card was found")
+    auth_scheme: Optional[str] = Field(None, description="Scheme name from the WWW-Authenticate header when outcome is auth_required")
+    source_url: Optional[str] = Field(None, description="URL the card was fetched from")
+    detected_version: Optional[Literal["1.0", "0.3"]] = Field(None, description="Card format version detected: 1.0 or 0.3")
+    card: Optional[Dict[str, Any]] = Field(None, description="Card normalized to the A2A 1.0 shape")
+    raw_card: Optional[Dict[str, Any]] = Field(None, description="Card as fetched; omitted when identical to card")
+    suggested_agent: Optional[Dict[str, Any]] = Field(None, description="Suggested A2AAgentCreate fields derived from the card")
+    warnings: List[str] = Field(default_factory=list, description="Notes on card content that ContextForge could not map")
+    etag: Optional[str] = Field(None, description="ETag the agent returned with the card")
+    max_age: Optional[int] = Field(None, description="Cache-Control max-age in seconds the agent returned with the card")
+    extended_outcome: Optional[Literal["found", "auth_rejected", "unavailable"]] = Field(
+        None, description="Result of fetching the authenticated extended card. Set only when credentials were supplied and the card declares one"
+    )
+    extended_card: Optional[Dict[str, Any]] = Field(None, description="Extended card normalized to the A2A 1.0 shape")
+    extended_raw_card: Optional[Dict[str, Any]] = Field(None, description="Extended card as fetched; omitted when identical to extended_card")
+    extended_etag: Optional[str] = Field(None, description="ETag the agent returned with the extended card")
+    extended_max_age: Optional[int] = Field(None, description="Cache-Control max-age in seconds the agent returned with the extended card")
+    extended_additions: List[str] = Field(default_factory=list, description="Dotted card field paths that the extended card adds or changes")
+
+
 class A2AAgentCreate(BaseModel):
     """
     Schema for creating a new A2A (Agent-to-Agent) compatible agent.
@@ -5538,8 +6681,10 @@ class A2AAgentCreate(BaseModel):
     description: Optional[str] = Field(None, description="Agent description")
     endpoint_url: str = Field(..., description="URL endpoint for the agent")
     agent_type: str = Field(default="generic", description="Type of agent (e.g., 'openai', 'anthropic', 'custom')")
+    protocol_binding: Optional[Literal["jsonrpc", "http_json"]] = Field(None, description="Wire binding used to invoke the agent. Unset keeps the agent_type and trailing slash heuristic")
     protocol_version: str = Field(default="1.0", description="A2A protocol version supported")
     capabilities: Dict[str, Any] = Field(default_factory=dict, description="Agent capabilities and features")
+    skills: Optional[List[A2AAgentSkill]] = Field(default=None, description="Skills the agent advertises on its Agent Card")
     config: Dict[str, Any] = Field(default_factory=dict, description="Agent-specific configuration parameters")
     passthrough_headers: Optional[List[str]] = Field(default=None, description="List of headers allowed to be passed through from client to target")
     # Authorizations
@@ -5602,6 +6747,44 @@ class A2AAgentCreate(BaseModel):
     uaid_skills: Optional[list[int]] = Field(default_factory=list, description="Skill IDs for UAID hash generation (deterministic identity)")
     version: Optional[str] = Field(default="1.0.0", description="Agent version for UAID generation")
     uaid_native_id_override: Optional[str] = Field(None, description="Override nativeId in UAID for cross-gateway routing (defaults to endpoint_url if not provided)")
+    card_url: Optional[str] = Field(
+        None,
+        description="Agent Card endpoint or card URL. The gateway fetches the card itself and stores it as fetched; a card supplied by the client is never accepted. Registration fails when no card is found",
+    )
+
+    @field_validator("oauth_config", mode="before")
+    @classmethod
+    def validate_oauth_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the OAuth configuration URLs and grant type.
+
+        Args:
+            v: OAuth configuration dict or ``None``.
+
+        Returns:
+            The validated configuration.
+        """
+        return _validate_a2a_oauth_config(v)
+
+    @model_validator(mode="after")
+    def require_oauth_client_credentials(self) -> "A2AAgentCreate":
+        """Require client credentials for an OAuth agent, unless the token auth method sends none.
+
+        ``none`` sends no secret and needs no client_id; ``private_key_jwt`` signs with a key, so it needs a client_id only.
+        Runs only for ``auth_type == "oauth"`` so a partial ``oauth_config`` on another auth type is not rejected.
+        An absent or empty ``oauth_config`` fails like a config without credentials.
+
+        Returns:
+            The validated model.
+
+        Raises:
+            ValueError: If a required credential is missing or blank.
+        """
+        if self.auth_type != "oauth":
+            return self
+        missing = first_missing_a2a_oauth_credential(self.oauth_config)
+        if missing:
+            raise ValueError(f"oauth_config.{missing} is required for the {_A2A_OAUTH_GRANT_TYPE} OAuth grant type")
+        return self
 
     @field_validator("passthrough_headers")
     @classmethod
@@ -5664,7 +6847,7 @@ class A2AAgentCreate(BaseModel):
         Returns:
             str: Value if validated as safe
         """
-        return validate_core_url(v, "Agent endpoint URL")
+        return validate_a2a_endpoint_url(v)
 
     @field_validator("description")
     @classmethod
@@ -5700,6 +6883,19 @@ class A2AAgentCreate(BaseModel):
             logger.info(f"Description too long, truncated to {SecurityValidator.MAX_DESCRIPTION_LENGTH} characters.")
             return SecurityValidator.sanitize_display_text(truncated, "Description")
         return SecurityValidator.sanitize_display_text(v, "Description")
+
+    @field_validator("skills")
+    @classmethod
+    def validate_skills(cls, v: Optional[List[A2AAgentSkill]]) -> Optional[List[A2AAgentSkill]]:
+        """Validate skill list size and id uniqueness.
+
+        Args:
+            v (Optional[List[A2AAgentSkill]]): Value to validate
+
+        Returns:
+            Optional[List[A2AAgentSkill]]: Value if validated as safe
+        """
+        return validate_a2a_skills(v)
 
     @field_validator("capabilities", "config")
     @classmethod
@@ -5880,8 +7076,10 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
     description: Optional[str] = Field(None, description="Agent description")
     endpoint_url: Optional[str] = Field(None, description="URL endpoint for the agent")
     agent_type: Optional[str] = Field(None, description="Type of agent")
+    protocol_binding: Optional[Literal["jsonrpc", "http_json"]] = Field(None, description="Wire binding used to invoke the agent")
     protocol_version: Optional[str] = Field(None, description="A2A protocol version supported")
     capabilities: Optional[Dict[str, Any]] = Field(None, description="Agent capabilities and features")
+    skills: Optional[List[A2AAgentSkill]] = Field(None, description="Skills the agent advertises on its Agent Card")
     config: Optional[Dict[str, Any]] = Field(None, description="Agent-specific configuration parameters")
     passthrough_headers: Optional[List[str]] = Field(default=None, description="List of headers allowed to be passed through from client to target")
     auth_type: Optional[str] = Field(None, description="Type of authentication")
@@ -5923,6 +7121,19 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
     uaid_protocol: Optional[str] = Field(default=None, description="Protocol for UAID (a2a, mcp, rest, grpc)")
     version: Optional[str] = Field(default=None, description="Agent version for UAID generation")
     uaid_native_id_override: Optional[str] = Field(None, description="Override nativeId in UAID for cross-gateway routing (defaults to endpoint_url if not provided)")
+
+    @field_validator("oauth_config", mode="before")
+    @classmethod
+    def validate_oauth_config(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Validate the OAuth configuration URLs and grant type.
+
+        Args:
+            v: OAuth configuration dict or ``None``.
+
+        Returns:
+            The validated configuration.
+        """
+        return _validate_a2a_oauth_config(v)
 
     @field_validator("passthrough_headers")
     @classmethod
@@ -6005,7 +7216,7 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
         Returns:
             str: Value if validated as safe
         """
-        return validate_core_url(v, "Agent endpoint URL")
+        return validate_a2a_endpoint_url(v)
 
     @field_validator("description")
     @classmethod
@@ -6041,6 +7252,19 @@ class A2AAgentUpdate(BaseModelWithConfigDict):
             logger.info(f"Description too long, truncated to {SecurityValidator.MAX_DESCRIPTION_LENGTH} characters.")
             return SecurityValidator.sanitize_display_text(truncated, "Description")
         return SecurityValidator.sanitize_display_text(v, "Description")
+
+    @field_validator("skills")
+    @classmethod
+    def validate_skills(cls, v: Optional[List[A2AAgentSkill]]) -> Optional[List[A2AAgentSkill]]:
+        """Validate skill list size and id uniqueness.
+
+        Args:
+            v (Optional[List[A2AAgentSkill]]): Value to validate
+
+        Returns:
+            Optional[List[A2AAgentSkill]]: Value if validated as safe
+        """
+        return validate_a2a_skills(v)
 
     @field_validator("capabilities", "config")
     @classmethod
@@ -6230,8 +7454,9 @@ class A2AAgentRead(BaseModelWithConfigDict):
     - Database ID
     - Slug
     - Creation/update timestamps
-    - Enabled/reachable status
+    - Enabled status, last observed reachability and the time of that observation (``last_seen``)
     - Metrics
+    - Stored Agent Card version (card_version): the highest version in a2a_agent_cards for the agent across every card kind (public and extended) and status, or null when no card is stored
     - Authentication type: basic, bearer, authheaders, oauth, query_param
     - Authentication value: username/password or token or custom headers
     - OAuth configuration for OAuth 2.0 authentication
@@ -6252,12 +7477,22 @@ class A2AAgentRead(BaseModelWithConfigDict):
     slug: Optional[str] = Field(None, description="Slug for a2a agent endpoint URL")
     description: Optional[str] = Field(None, description="a2a agent description")
     endpoint_url: str = Field(..., description="a2a agent endpoint URL")
+    tool_id: Optional[str] = Field(None, description="ID of the tool derived from this agent, or None when registration did not create one")
     agent_type: str
+    protocol_binding: Optional[str] = Field(None, description="Wire binding used to invoke the agent")
     protocol_version: str
     capabilities: Dict[str, Any]
+    skills: Optional[List[Dict[str, Any]]] = Field(default=None, description="Skills the agent advertises; falls back to capabilities.skills for older agents")
+    card_version: Optional[int] = Field(
+        None,
+        description="Highest stored Agent Card version for this agent across every card kind (public and extended) and status, or null when no card is stored. This can differ from the public card version returned by GET /a2a/{id}/stored-card.",
+    )
     config: Dict[str, Any]
     enabled: bool
-    reachable: bool
+    reachable: Optional[bool] = Field(default=None, description="Last observed reachability. None means the gateway has made no observation.")
+    last_seen: Optional[datetime] = Field(default=None, description="When the gateway last observed the agent's reachability")
+    drifted: bool = Field(False, description="True when the remote Agent Card differs from the card the agent runs on and the change was rejected")
+    unverified: bool = Field(False, description="True when the agent has a credential that no accepted extended card request has checked")
     created_at: datetime
     updated_at: datetime
     last_interaction: Optional[datetime]
@@ -6319,6 +7554,7 @@ class A2AAgentRead(BaseModelWithConfigDict):
     uaid_native_id: Optional[str] = Field(None, description="Native endpoint from UAID for cross-gateway routing")
 
     _normalize_visibility = field_validator("visibility", mode="before")(classmethod(lambda cls, v: _coerce_visibility(v)))
+    _default_card_flags = field_validator("drifted", "unverified", mode="before")(classmethod(lambda cls, v: False if v is None else v))
 
     @model_validator(mode="before")
     @classmethod
@@ -6627,6 +7863,38 @@ class A2AInvocationResponse(BaseModel):
     id: Any = Field(default=None, description="Request id this response correlates to, omitted for notifications")
 
 
+class A2ATestRequest(BaseModel):
+    """Schema for the optional body of ``POST /v1/a2a/{agent_id}/test``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: Optional[str] = Field(None, max_length=4096, description="Test message. A neutral default is used when omitted or empty.")
+
+
+class A2ATestResponse(BaseModel):
+    """Schema for a successful ``POST /v1/a2a/{agent_id}/test`` response."""
+
+    success: bool = Field(True, description="Always true on success")
+    result: Any = Field(..., description="Agent response")
+    agent_name: str = Field(..., description="Name of the tested agent")
+    test_timestamp: float = Field(..., description="Unix timestamp of the test")
+
+
+class A2ATestError(BaseModel):
+    """Schema for the ``detail`` of a failed ``POST /v1/a2a/{agent_id}/test`` response."""
+
+    success: bool = Field(False, description="Always false on failure")
+    error: str = Field(..., description="Sanitized error message")
+    error_type: Literal["not_found", "agent_error", "agent_disabled", "validation_error", "internal_error"] = Field(..., description="Error classification")
+    agent_id: str = Field(..., description="ID of the agent that was tested")
+
+
+class A2ATestErrorResponse(BaseModel):
+    """Schema for the wire body of a failed ``POST /v1/a2a/{agent_id}/test`` response."""
+
+    detail: A2ATestError = Field(..., description="Failure envelope")
+
+
 class A2AInvokeResponse(A2AInvocationResponse):
     """Schema for ``POST /v1/a2a/{agent_name}/invoke`` and ``POST /v1/a2a/invoke``.
 
@@ -6717,6 +7985,62 @@ class A2ATaskRead(BaseModel):
     completed_at: Optional[datetime] = None
 
 
+A2ATaskSeverity = Literal["success", "info", "warning", "error"]
+
+
+class A2ATaskStatus(BaseModel):
+    """Status of an A2A task in the v1 wire format.
+
+    ``timestamp`` holds the time of the last state change.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    state: str
+    message: Optional[Dict[str, Any]] = None
+    timestamp: Optional[datetime] = None
+
+
+class A2ATaskResponseMetadata(BaseModel):
+    """Gateway metadata on an A2A task in the v1 wire format.
+
+    ``severity`` follows the app status vocabulary. ``completedAt`` is absent until the task reaches a terminal state.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    severity: A2ATaskSeverity
+    createdAt: Optional[datetime] = None
+    completedAt: Optional[datetime] = None
+
+
+class A2ATaskResponse(BaseModel):
+    """A2A task in the v1 wire format, as the task routes return it.
+
+    ``history`` and ``artifacts`` appear on a single task read and not on a list summary.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    contextId: Optional[str] = None
+    status: A2ATaskStatus
+    metadata: A2ATaskResponseMetadata
+    history: Optional[List[Any]] = None
+    artifacts: Optional[List[Any]] = None
+
+
+class A2ATaskListResponse(BaseModel):
+    """Page of A2A task summaries. An empty ``nextPageToken`` marks the last page."""
+
+    tasks: List[A2ATaskResponse]
+    nextPageToken: str = ""
+    stateCounts: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Number of the agent's tasks in each state across all pages, keyed by the stored state without normalization, so a legacy value such as TASK_STATE_INPUT_REQUIRED has its own key. A caller who does not manage the agent gets only the tasks they created. The counts ignore pageSize, pageToken and the state filter.",
+    )
+
+
 class A2ATaskUpdate(BaseModel):
     """Schema for updating A2A task state.
 
@@ -6744,35 +8068,6 @@ class A2ATaskUpdate(BaseModel):
 # ---------------------------------------------------------------------------
 # Server Interface Schemas
 # ---------------------------------------------------------------------------
-
-
-class ServerInterfaceCreate(BaseModel):
-    """Schema for creating a server interface."""
-
-    server_id: str
-    protocol: str
-    binding: str
-    version: Optional[str] = None
-    tenant: Optional[str] = None
-    enabled: bool = True
-    config: Optional[Dict[str, Any]] = None
-
-
-class ServerInterfaceRead(BaseModel):
-    """Schema for reading a server interface."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    server_id: str
-    protocol: str
-    binding: str
-    version: Optional[str] = None
-    tenant: Optional[str] = None
-    enabled: bool
-    config: Optional[Dict[str, Any]] = None
-    created_at: datetime
-    updated_at: datetime
 
 
 # ---------------------------------------------------------------------------
@@ -6815,6 +8110,56 @@ class A2APushNotificationConfigRequest(BaseModel):
         return validate_core_url(v, "Webhook URL")
 
 
+MAX_A2A_TASK_MESSAGE_PARTS = 50
+MAX_A2A_TASK_MESSAGE_TEXT = 65536
+_A2A_TASK_MESSAGE_FIELDS = frozenset({"parts", "metadata", "extensions", "referenceTaskIds", "messageId", "role", "taskId", "contextId", "kind"})
+
+
+class A2ATaskMessageRequest(BaseModel):
+    """Schema for a follow-up message sent to an existing A2A task.
+
+    Send either ``message`` (an A2A message object, in the 0.3 or 1.0 shape) or
+    ``text`` (shorthand for a single text part). The gateway binds the message to the
+    task from the URL path and converts it to the agent's protocol version.
+    """
+
+    message: Optional[Dict[str, Any]] = None
+    text: Optional[str] = Field(default=None, min_length=1, max_length=MAX_A2A_TASK_MESSAGE_TEXT)
+
+    @model_validator(mode="after")
+    def validate_exactly_one_payload(self) -> "A2ATaskMessageRequest":
+        """Require exactly one of ``message`` and ``text``, and a bounded message.
+
+        Returns:
+            A2ATaskMessageRequest: The validated request.
+
+        Raises:
+            ValueError: If both or neither payload is set, ``message`` holds an unknown field,
+                ``parts`` is empty or too long, or a text part exceeds the size limit.
+        """
+        if (self.message is None) == (self.text is None):
+            raise ValueError("Provide exactly one of 'message' or 'text'")
+        if self.message is None:
+            return self
+        unknown = sorted(set(self.message) - _A2A_TASK_MESSAGE_FIELDS)
+        if unknown:
+            raise ValueError(f"message has unsupported fields: {', '.join(unknown)}")
+        parts = self.message.get("parts")
+        if not (isinstance(parts, list) and parts):
+            raise ValueError("message.parts must be a non-empty list")
+        if len(parts) > MAX_A2A_TASK_MESSAGE_PARTS:
+            raise ValueError(f"message.parts holds at most {MAX_A2A_TASK_MESSAGE_PARTS} parts")
+        if any(isinstance(part, dict) and isinstance(part.get("text"), str) and len(part["text"]) > MAX_A2A_TASK_MESSAGE_TEXT for part in parts):
+            raise ValueError(f"A text part holds at most {MAX_A2A_TASK_MESSAGE_TEXT} characters")
+        return self
+
+    def to_message(self) -> Dict[str, Any]:
+        """Return the A2A message object, expanding ``text`` into a single text part."""
+        if self.message is not None:
+            return dict(self.message)
+        return {"parts": [{"text": self.text}]}
+
+
 class A2APushNotificationConfigRead(BaseModel):
     """Schema for reading a push notification webhook configuration."""
 
@@ -6829,6 +8174,18 @@ class A2APushNotificationConfigRead(BaseModel):
     enabled: bool
     created_at: datetime
     updated_at: datetime
+
+
+class A2APushNotificationConfigListResponse(BaseModel):
+    """List of push notification configs for a task."""
+
+    configs: List[A2APushNotificationConfigRead]
+
+
+class A2APushNotificationConfigDeleteResponse(BaseModel):
+    """Result of deleting a push notification config."""
+
+    deleted: bool
 
 
 class A2ATaskEventCreate(BaseModel):
@@ -7131,6 +8488,30 @@ class EmailUserResponse(BaseModel):
             locked_until=locked_until,
             is_locked=is_locked,
         )
+
+
+class FeatureFlags(BaseModel):
+    """Deployment feature flags readable by any authenticated user.
+
+    Attributes:
+        a2a: Whether A2A is enabled on this gateway.
+        query_param_auth: Whether the deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.
+    """
+
+    a2a: bool = Field(description="Whether A2A is enabled on this gateway")
+    query_param_auth: bool = Field(description="The deployment allows query parameter authentication. An allowed-host list can still reject a specific URL.")
+
+
+class CurrentUserResponse(EmailUserResponse):
+    """Response schema for ``GET /auth/email/me``.
+
+    Adds deployment feature flags that any authenticated user may read.
+
+    Attributes:
+        features: Deployment feature flags.
+    """
+
+    features: FeatureFlags = Field(description="Deployment feature flags readable by any authenticated user")
 
 
 class AuthenticationResponse(BaseModel):
@@ -8097,7 +9478,7 @@ class TokenCreateRequest(BaseModel):
         scope: Optional token scoping configuration
         tags: Optional organizational tags
         team_id: Optional team ID for team-scoped tokens
-        is_active: Token active status (defaults to True)
+        is_active: Must be True (the default). A token cannot be created in an inactive state.
         user_email: Optional email of user to create token for (admin only)
 
     Examples:
@@ -8117,7 +9498,7 @@ class TokenCreateRequest(BaseModel):
     scope: Optional[TokenScopeRequest] = Field(None, description="Token scoping configuration")
     tags: List[Union[str, Dict[str, str]]] = Field(default_factory=list, description="Organizational tags")
     team_id: Optional[str] = Field(None, description="Team ID for team-scoped tokens")
-    is_active: bool = Field(default=True, description="Token active status")
+    is_active: bool = Field(default=True, description="Must be true. A token cannot be created in an inactive state.")
     user_email: Optional[EmailStr] = Field(None, description="Email of user to create token for (admin only)")
 
 
@@ -8127,9 +9508,11 @@ class TokenUpdateRequest(BaseModel):
     Attributes:
         name: New token name
         description: New token description
-        scope: New token scoping configuration
+        scope: Token scoping configuration. Must match the scope the token was issued with. Every scope
+            field, including usage limits, is fixed once issued.
         tags: New organizational tags
-        is_active: New token active status
+        is_active: Set to false to deactivate (revoke) the token. Deactivation is permanent and requires
+            the ``tokens.revoke`` permission as well as ``tokens.update``.
 
     Examples:
         >>> request = TokenUpdateRequest(
@@ -8142,9 +9525,13 @@ class TokenUpdateRequest(BaseModel):
 
     name: Optional[str] = Field(None, description="New token name", min_length=1, max_length=255)
     description: Optional[str] = Field(None, description="New token description", max_length=1000)
-    scope: Optional[TokenScopeRequest] = Field(None, description="New token scoping configuration")
+    scope: Optional[TokenScopeRequest] = Field(
+        None, description="Token scoping configuration. Must match the scope the token was issued with. The scope of an issued token cannot be changed, and that includes usage limits."
+    )
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="New organizational tags")
-    is_active: Optional[bool] = Field(None, description="New token active status")
+    is_active: Optional[bool] = Field(
+        None, description="Set to false to deactivate (revoke) the token. Requires the tokens.revoke permission. Deactivation is permanent; a deactivated token cannot be reactivated."
+    )
 
 
 class TokenResponse(BaseModel):
@@ -8576,9 +9963,8 @@ class PermissionListResponse(BaseModel):
     total_count: int = Field(..., description="Total number of permissions")
 
 
-# ==============================================================================
-# SSO Authentication Schemas
-# ==============================================================================
+# =======================================================================# SSO Authentication Schemas
+# =======================================================================
 
 
 class SSOProviderResponse(BaseModelWithConfigDict):
@@ -8677,7 +10063,7 @@ class GrpcServiceCreate(BaseModel):
 
     # Team scoping fields
     team_id: Optional[str] = Field(None, description="ID of the team that owns this resource")
-    owner_email: Optional[str] = Field(None, description="Email of the user who owns this resource")
+    owner_email: Optional[str] = Field(None, deprecated=True, description="Ignored. Ownership comes from the authenticated caller.")
     visibility: Literal["private", "team", "public"] = Field(default="public", description="Visibility level: private, team, or public")
 
     @field_validator("name")
@@ -8741,7 +10127,7 @@ class GrpcServiceUpdate(BaseModel):
     tls_enabled: Optional[bool] = Field(None, description="Enable TLS")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="gRPC metadata headers")
+    grpc_metadata: Optional[Dict[str, str]] = Field(None, description="Metadata replacement. Omit to preserve. An existing masked value preserves its stored value. An empty object clears metadata.")
     tags: Optional[List[Union[str, Dict[str, str]]]] = Field(None, description="Service tags")
     visibility: Optional[Literal["private", "team", "public"]] = Field(None, description="Visibility level: private, team, or public")
 
@@ -8816,7 +10202,24 @@ class GrpcServiceRead(BaseModel):
     tls_enabled: bool = Field(..., description="TLS enabled")
     tls_cert_path: Optional[str] = Field(None, description="TLS certificate path")
     tls_key_path: Optional[str] = Field(None, description="TLS key path")
-    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="gRPC metadata")
+    grpc_metadata: Dict[str, str] = Field(default_factory=dict, description="Metadata header names with every value replaced by the configured masked_auth_value.")
+
+    @field_validator("grpc_metadata", mode="before")
+    @classmethod
+    def mask_grpc_metadata(cls, value: Optional[Mapping[str, str]]) -> Dict[str, str]:
+        """Mask every metadata value because header names cannot reliably identify credentials.
+
+        The configured mask is a reserved update marker for existing headers. Unknown masked headers are rejected.
+
+        Args:
+            value: Stored metadata headers.
+
+        Returns:
+            Header names with masked values.
+        """
+        if value is not None and not isinstance(value, Mapping):
+            raise ValueError("gRPC metadata must be an object")
+        return {key: settings.masked_auth_value for key in (value or {})}
 
     # Status
     enabled: bool = Field(..., description="Service enabled")
@@ -8929,6 +10332,22 @@ class PluginStatsResponse(BaseModel):
     disabled_plugins: int = Field(..., description="Number of disabled plugins")
     plugins_by_hook: Dict[str, int] = Field(default_factory=dict, description="Plugin count by hook type")
     plugins_by_mode: Dict[str, int] = Field(default_factory=dict, description="Plugin count by mode")
+
+
+class OAuthAccessTokenResponse(BaseModel):
+    """Response for ``GET /oauth/token/{gateway_id}``.
+
+    The model has no ``refresh_token`` field and forbids extra fields,
+    so a refresh token cannot reach the response.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    gateway_id: str = Field(..., description="Gateway the access token belongs to")
+    access_token: str = Field(..., description="The caller's current OAuth access token")
+    token_type: str = Field(..., description="Type of the stored token, always Bearer")
+    expires_at: Optional[str] = Field(None, description="ISO 8601 expiry of the access token, or null when the provider gave no lifetime")
+    scopes: Optional[List[str]] = Field(None, description="Scopes granted to the access token")
 
 
 # MCP Server Catalog Schemas
@@ -9166,9 +10585,8 @@ class CatalogBulkRegisterResponse(BaseModel):
     total_successful: int = Field(..., description="Total successful registrations")
 
 
-# ===================================
-# Pagination Schemas
-# ===================================
+# ============================# Pagination Schemas
+# ============================
 
 
 class PaginationMeta(BaseModel):
@@ -9269,9 +10687,8 @@ class PaginatedResponse(BaseModel):
     links: Optional[PaginationLinks] = Field(None, description="Navigation links")
 
 
-# ============================================================================
-# Cursor Pagination Response Schemas (for main API endpoints)
-# ============================================================================
+# =====================================================================# Cursor Pagination Response Schemas (for main API endpoints)
+# =====================================================================
 
 
 class CursorPaginatedToolsResponse(BaseModel):
@@ -9330,9 +10747,8 @@ class CursorPaginatedUsersResponse(BaseModel):
     next_cursor: Optional[str] = Field(None, alias="nextCursor", description="Cursor for the next page, null if no more pages")
 
 
-# ============================================================================
-# Observability Schemas (OpenTelemetry-style traces, spans, events, metrics)
-# ============================================================================
+# =====================================================================# Observability Schemas (OpenTelemetry-style traces, spans, events, metrics)
+# =====================================================================
 
 
 class ObservabilityTraceBase(BaseModel):
@@ -9390,7 +10806,7 @@ class ObservabilitySpanBase(BaseModel):
     start_time: datetime = Field(..., description="Span start timestamp")
     end_time: Optional[datetime] = Field(None, description="Span end timestamp")
     duration_ms: Optional[float] = Field(None, description="Span duration in milliseconds")
-    status: str = Field("unset", description="Span status (unset, ok, error)")
+    status: str = Field("unset", description="Span status (unset, ok, error, cancelled)")
     status_message: Optional[str] = Field(None, description="Status message")
     attributes: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Span attributes")
     resource_name: Optional[str] = Field(None, description="Resource name")
@@ -9892,24 +11308,48 @@ class PydanticA2AAgent(BaseModelWithConfigDict):
     endpoint_url: Optional[str] = Field(None, description="Registered endpoint URL for the agent, as configured at registration time")
 
 
+class A2AAgentPluginBindingMode(str, Enum):
+    """A2A plugin binding modes that the runtime can actually apply.
+
+    Only the four keys in ``_LEGACY_MODE_TO_PLUGIN_MODE`` are accepted. The
+    wider ``PluginBindingMode`` vocabulary includes values the A2A path maps
+    to ``mode=None``, which is the failure issue #7590 describes.
+    """
+
+    ENFORCE = "enforce"
+    ENFORCE_IGNORE_ERROR = "enforce_ignore_error"
+    PERMISSIVE = "permissive"
+    DISABLED = "disabled"
+
+
 class A2AAgentPluginBindingRequest(BaseModelWithConfigDict):
     """Request schema for creating/updating A2A agent plugin bindings.
 
     Attributes:
         agent_name: Agent name (or "*" for team-wide policies).
         plugin_id: Plugin identifier.
-        mode: Plugin execution mode (enforce, detect).
-        priority: Execution priority (lower runs first).
+        mode: Plugin execution mode (the four values mapped at runtime).
+        priority: Execution priority (1-1000; lower runs first).
         config: Plugin-specific configuration.
         on_error: Error handling policy (fail, ignore, disable).
+        binding_reference_id: Optional external reference ID.
     """
 
     agent_name: str = Field(..., min_length=1, max_length=255, description="Agent name or '*' for team-wide")
     plugin_id: str = Field(..., min_length=1, max_length=64, description="Plugin identifier")
-    mode: str = Field(default="enforce", description="Plugin execution mode")
-    priority: int = Field(default=50, description="Execution priority")
+    mode: A2AAgentPluginBindingMode = Field(
+        default=A2AAgentPluginBindingMode.ENFORCE,
+        description="Execution mode: enforce, enforce_ignore_error, permissive, or disabled",
+    )
+    priority: int = Field(default=50, ge=1, le=1000, description="Execution priority; lower numbers run first")
     config: Dict[str, Any] = Field(default_factory=dict, description="Plugin-specific configuration")
-    on_error: Optional[str] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    on_error: Optional[Literal["fail", "ignore", "disable"]] = Field(None, description="Error handling policy (fail, ignore, disable)")
+    binding_reference_id: Optional[str] = Field(
+        None,
+        max_length=255,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+        description="Optional external reference ID for correlating with an upstream system",
+    )
 
 
 class A2AAgentPluginBindingResponse(BaseModelWithConfigDict):

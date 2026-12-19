@@ -7,8 +7,10 @@ Additional tests to improve coverage for session_registry.py.
 Targets specific uncovered lines and branches.
 """
 
+# Future
 from __future__ import annotations
 
+# Standard
 import asyncio
 import json
 import logging
@@ -16,8 +18,11 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+# Third-Party
+from fastapi import HTTPException
 import pytest
 
+# First-Party
 from mcpgateway.cache.session_registry import SessionRegistry
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS
 from mcpgateway.config import settings
@@ -2033,6 +2038,8 @@ class TestGetOauthExperimentalConfig:
         caplog.set_level(logging.DEBUG, logger="mcpgateway.cache.session_registry")
         mock_server = Mock()
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_servers": ["https://auth.example.com"],
             "scopes_supported": ["read", "write"],
@@ -2060,6 +2067,8 @@ class TestGetOauthExperimentalConfig:
         """Lines 1722-1723: oauth_config with authorization_server (singular)."""
         mock_server = Mock()
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_server": "https://auth.example.com",
             "scopes": ["read"],
@@ -2085,6 +2094,8 @@ class TestGetOauthExperimentalConfig:
         """Lines 1733: No authorization_servers key - returns None."""
         mock_server = Mock()
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "scopes": ["read"],
         }
@@ -2122,6 +2133,23 @@ class TestHandleInitializeLogicEdgeCases:
 
         caps = await registry.get_client_capabilities("sess1")
         assert caps == {"elicitation": True}
+
+    @pytest.mark.asyncio
+    async def test_initialize_does_not_advertise_tasks_capability(self, registry):
+        """The gateway does not implement ``tasks/*``, so ``initialize`` must not advertise it."""
+        result = await registry.handle_initialize_logic({"protocol_version": settings.protocol_version})
+
+        assert "tasks" not in result.capabilities.model_dump(by_alias=True, exclude_none=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, {"protocol_version": ""}, {"capabilities": {}}])
+    async def test_initialize_without_protocol_version_is_rejected(self, registry, body):
+        """A missing protocol version returns HTTP 400 with the MCP error code header."""
+        with pytest.raises(HTTPException) as exc_info:
+            await registry.handle_initialize_logic(body)
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.headers == {"MCP-Error-Code": "-32002"}
 
     @pytest.mark.asyncio
     async def test_initialize_with_server_id_oauth(self, registry, monkeypatch):
@@ -2518,6 +2546,8 @@ class TestOauthConfigScopesBranch:
         """Lines 1726-1728: No scopes_supported or scopes in config."""
         mock_server = Mock()
         mock_server.oauth_enabled = True
+        mock_server.oauth_config_approved = True
+        mock_server.oauth_config_generation = "approved-generation"
         mock_server.oauth_config = {
             "authorization_servers": ["https://auth.example.com"],
             # No scopes at all

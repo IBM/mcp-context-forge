@@ -7,8 +7,8 @@ Unit tests for mcpgateway.utils.ssl_context_cache.
 """
 
 # Standard
-import hashlib
 from datetime import datetime, timedelta
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -253,44 +253,15 @@ def test_is_expired_returns_true_when_entry_ttl_elapsed(monkeypatch):
     assert ssl_context_cache._is_expired(key) is True
 
 
-def test_ssl_context_cache_ttl_invalid_value_raises_error():
-    """Test that invalid SSL_CONTEXT_CACHE_TTL raises ValueError during module import."""
+def test_ssl_context_cache_ttl_invalid_value_raises_error(monkeypatch):
+    """Invalid cache TTL fails settings validation during module initialization."""
     import importlib
-    import os
-    import sys
 
-    # Save original module if loaded
-    original_module = sys.modules.get("mcpgateway.utils.ssl_context_cache")
-
-    try:
-        # Remove module from cache to force reload
-        if "mcpgateway.utils.ssl_context_cache" in sys.modules:
-            del sys.modules["mcpgateway.utils.ssl_context_cache"]
-
-        # Set invalid TTL value
-        os.environ["SSL_CONTEXT_CACHE_TTL"] = "not-a-number"
-
-        # Import should raise ValueError
-        with patch.dict(os.environ, {"SSL_CONTEXT_CACHE_TTL": "not-a-number"}):
-            try:
-                import mcpgateway.utils.ssl_context_cache
-
-                # If we get here, manually trigger the validation logic
-                ttl_val = os.getenv("SSL_CONTEXT_CACHE_TTL")
-                if ttl_val and ttl_val.strip():
-                    int(ttl_val)  # Should raise ValueError
-                assert False, "Expected ValueError was not raised"
-            except ValueError as e:
-                assert "SSL_CONTEXT_CACHE_TTL must be an integer" in str(e) or "invalid literal" in str(e).lower()
-    finally:
-        # Restore original module and clean up environment
-        if "SSL_CONTEXT_CACHE_TTL" in os.environ:
-            del os.environ["SSL_CONTEXT_CACHE_TTL"]
-        if original_module:
-            sys.modules["mcpgateway.utils.ssl_context_cache"] = original_module
-        else:
-            if "mcpgateway.utils.ssl_context_cache" in sys.modules:
-                del sys.modules["mcpgateway.utils.ssl_context_cache"]
+    with monkeypatch.context() as config_env:
+        config_env.setenv("SSL_CONTEXT_CACHE_TTL", "not-a-number")
+        with pytest.raises(ValueError, match="ssl_context_cache_ttl"):
+            importlib.reload(ssl_context_cache)
+    importlib.reload(ssl_context_cache)
 
 
 def test_ttl_env_var_parsing_with_invalid_value(monkeypatch):
@@ -366,3 +337,131 @@ def test_is_expired_returns_false_when_no_timestamp(monkeypatch):
     monkeypatch.setattr(ssl_context_cache, "_SSL_CONTEXT_CACHE_TTL", 60)
     result = ssl_context_cache._is_expired("nonexistent-key")
     assert result is False
+
+
+# ---------------------------------------------------------------------------
+# build_client_ssl_context
+#
+# Regression coverage: gating an SSL context on the CA certificate alone drops
+# the configured mTLS client identity whenever the peer's server certificate
+# chains to the system trust store.
+# ---------------------------------------------------------------------------
+
+
+def test_build_client_ssl_context_mtls_without_custom_ca() -> None:
+    """Client cert/key with no custom CA still yields a context (the regression)."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        ctx = Mock()
+        mock_create.return_value = ctx
+
+        result = ssl_context_cache.build_client_ssl_context(
+            "https://api.example.com/sse",
+            None,
+            client_cert="/path/to/cert.pem",
+            client_key="/path/to/key.pem",
+        )
+
+    assert result is ctx
+    # System trust store is kept for verification: no custom CA is loaded...
+    ctx.load_verify_locations.assert_not_called()
+    # ...but the client identity is presented.
+    ctx.load_cert_chain.assert_called_once_with(certfile="/path/to/cert.pem", keyfile="/path/to/key.pem")
+
+
+def test_build_client_ssl_context_mtls_with_custom_ca() -> None:
+    """A custom CA and client cert/key are both applied."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        ctx = Mock()
+        mock_create.return_value = ctx
+
+        result = ssl_context_cache.build_client_ssl_context(
+            "https://api.example.com/sse",
+            "CA_PEM",
+            client_cert="/path/to/cert.pem",
+            client_key="/path/to/key.pem",
+        )
+
+    assert result is ctx
+    ctx.load_verify_locations.assert_called_once_with(cadata="CA_PEM")
+    ctx.load_cert_chain.assert_called_once_with(certfile="/path/to/cert.pem", keyfile="/path/to/key.pem")
+
+
+def test_build_client_ssl_context_custom_ca_only() -> None:
+    """A custom CA with no client cert still yields a context."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        ctx = Mock()
+        mock_create.return_value = ctx
+
+        result = ssl_context_cache.build_client_ssl_context("https://api.example.com/sse", "CA_PEM")
+
+    assert result is ctx
+    ctx.load_cert_chain.assert_not_called()
+
+
+def test_build_client_ssl_context_returns_none_without_tls_material() -> None:
+    """No CA and no client cert means the caller's default verification applies."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        assert ssl_context_cache.build_client_ssl_context("https://api.example.com/sse", None) is None
+
+    mock_create.assert_not_called()
+
+
+def test_build_client_ssl_context_returns_none_for_plaintext_http() -> None:
+    """Plaintext http:// targets never build a context, even with full mTLS material."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        result = ssl_context_cache.build_client_ssl_context(
+            "http://api.example.com/sse",
+            "CA_PEM",
+            client_cert="/path/to/cert.pem",
+            client_key="/path/to/key.pem",
+        )
+
+    assert result is None
+    mock_create.assert_not_called()
+
+
+@pytest.mark.parametrize("url", ["HTTP://api.example.com/sse", "Http://api.example.com/sse"])
+def test_build_client_ssl_context_plaintext_scheme_is_case_insensitive(url: str) -> None:
+    """Scheme matching ignores case, matching the behaviour of the previous inline checks."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context"):
+        assert ssl_context_cache.build_client_ssl_context(url, "CA_PEM") is None
+
+
+@pytest.mark.parametrize(
+    ("client_cert", "client_key"),
+    [("/path/to/cert.pem", None), (None, "/path/to/key.pem")],
+)
+def test_build_client_ssl_context_rejects_incomplete_mtls(client_cert, client_key) -> None:
+    """Reject incomplete credentials before creating a TLS connection."""
+    with patch("mcpgateway.utils.ssl_context_cache.ssl.create_default_context") as mock_create:
+        with pytest.raises(ValueError, match="mTLS requires both"):
+            ssl_context_cache.build_client_ssl_context("https://api.example.com", None, client_cert=client_cert, client_key=client_key)
+    mock_create.assert_not_called()
+
+
+@pytest.mark.parametrize("client_cert,client_key", [(None, None), ("client-cert", "client-key")])
+def test_build_client_ssl_context_rejected_ca_signature(client_cert, client_key):
+    """Preserve default verification for plain TLS and reject client credentials if the CA signature failed."""
+    with patch.object(ssl_context_cache, "get_cached_ssl_context") as build:
+        if client_cert:
+            with pytest.raises(ValueError, match="unverified CA"):
+                ssl_context_cache.build_client_ssl_context("https://example.com", "custom-ca", client_cert, client_key, ca_signature_valid=False)
+        else:
+            assert ssl_context_cache.build_client_ssl_context("https://example.com", "custom-ca", ca_signature_valid=False) is None
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cert,key,expected",
+    [
+        (None, None, False),
+        ("", "", False),
+        ("  " + "-----BEGIN CERTIFICATE-----", _fake_pem_key(), False),
+        ("/operator/cert.pem", _fake_pem_key(), True),
+        ("-----BEGIN CERTIFICATE-----", "/operator/key.pem", True),
+        (None, "/operator/key.pem", True),
+    ],
+)
+def test_client_credentials_use_paths(cert, key, expected):
+    """Classify each optional input independently."""
+    assert ssl_context_cache.client_credentials_use_paths(cert, key) is expected

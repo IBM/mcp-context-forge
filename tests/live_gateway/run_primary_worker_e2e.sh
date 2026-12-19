@@ -41,7 +41,6 @@ PRIMARY_WORKER_REDIS_KEY="$REDIS_KEY" \
 DATABASE_URL="sqlite:///$DB" \
 HOST=127.0.0.1 PORT="$PORT" \
   gunicorn -c gunicorn.config.py \
-    --worker-class uvicorn.workers.UvicornWorker \
     --workers "$WORKERS" --bind "127.0.0.1:$PORT" --timeout 600 \
     --error-logfile "$LOG" --access-logfile /dev/null \
     mcpgateway.main:app &

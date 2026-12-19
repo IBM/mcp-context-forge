@@ -76,11 +76,13 @@ from sqlalchemy.orm import Session
 from mcpgateway.config import settings
 from mcpgateway.db import SSOProvider
 from mcpgateway.services.logging_service import LoggingService
-from mcpgateway.services.sso_service import _NoRedirectPyJWKClient, resolve_trusted_provider_by_issuer
+from mcpgateway.services.oidc_tls import _NoRedirectPyJWKClient, provider_http_client, provider_ssl_context, tls_cache_key
+from mcpgateway.services.sso_service import resolve_trusted_provider_by_issuer
 from mcpgateway.utils.jwt_config_helper import validate_jwt_algo_and_keys
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.paths import resolve_root_path
 from mcpgateway.utils.redis_client import get_redis_client
+from mcpgateway.utils.security_cookies import GATEWAY_AUTH_COOKIE_NAMES
 from mcpgateway.utils.time_restrictions import validate_time_restrictions
 
 basic_security = HTTPBasic(auto_error=False)
@@ -193,7 +195,7 @@ def get_request_cookie_token(request: Any) -> Optional[str]:
     cookies = getattr(request, "cookies", None)
     if not cookies:
         return None
-    for name in ("jwt_token", "access_token"):
+    for name in GATEWAY_AUTH_COOKIE_NAMES:
         value = cookies.get(name)
         if isinstance(value, str) and value.strip():
             return value.strip()
@@ -453,6 +455,67 @@ async def verify_jwt_token(token: str) -> dict:
         )
 
 
+def get_cached_verified_jwt_payload(request: Optional[Request], token: str) -> Optional[dict[str, Any]]:
+    """Return a verified payload cached for the selected token.
+
+    Args:
+        request: Request that carries the verified payload cache.
+        token: Selected token.
+
+    Returns:
+        The cached payload for the token, or None.
+    """
+    cached = getattr(getattr(request, "state", None), "_jwt_verified_payload", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == token and isinstance(cached[1], dict):
+        return cached[1]
+    return None
+
+
+def is_scoped_jwt_for_admin_csrf(payload: dict[str, Any]) -> bool:
+    """Return whether a verified JWT needs scoped Admin CSRF validation.
+
+    Args:
+        payload: Claims of the selected, verified JWT.
+
+    Returns:
+        True when API or legacy token team scope restricts the caller.
+    """
+    # First-Party
+    from mcpgateway.auth_context import normalize_token_teams  # pylint: disable=import-outside-toplevel
+
+    return payload.get("token_use") != "session" and normalize_token_teams(payload) is not None
+
+
+async def resolve_jwt_csrf_binding(payload: dict[str, Any], authenticated_email: Optional[str] = None) -> Optional[tuple[str, str]]:
+    """Resolve the email and token ID for a verified browser JWT.
+
+    Args:
+        payload: Claims of the selected, verified JWT.
+        authenticated_email: Canonical email already resolved for this JWT.
+
+    Returns:
+        The authenticated email and token ID, or None for an incomplete binding.
+    """
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        return None
+
+    # First-Party
+    from mcpgateway.auth import _get_email_by_id_sync  # pylint: disable=import-outside-toplevel
+    from mcpgateway.auth_context import resolve_jwt_user_email_from_payload  # pylint: disable=import-outside-toplevel
+
+    async def resolve_uuid(uuid_subject: str) -> Optional[str]:
+        """Resolve an opaque JWT subject to the account email."""
+        if authenticated_email:
+            return authenticated_email
+        return await asyncio.to_thread(_get_email_by_id_sync, uuid_subject)
+
+    email = await resolve_jwt_user_email_from_payload(payload, uuid_email_resolver=resolve_uuid)
+    if not email or (authenticated_email and email != authenticated_email):
+        return None
+    return email, jti
+
+
 async def verify_jwt_token_cached(token: str, request: Optional[Request] = None) -> dict:
     """Verify JWT token with request-level caching.
 
@@ -472,13 +535,9 @@ async def verify_jwt_token_cached(token: str, request: Optional[Request] = None)
         HTTPException: If token is invalid, expired, or missing required claims.
     """
     # Check request.state cache first (safely handle non-Request objects)
-    if request is not None and hasattr(request, "state"):
-        cached = getattr(request.state, "_jwt_verified_payload", None)
-        # Verify cache is a valid tuple of (token, payload) before unpacking
-        if cached is not None and isinstance(cached, tuple) and len(cached) == 2:
-            cached_token, cached_payload = cached
-            if cached_token == token:
-                return cached_payload
+    cached_payload = get_cached_verified_jwt_payload(request, token)
+    if cached_payload is not None:
+        return cached_payload
 
     # Verify token (single decode)
     payload = await verify_jwt_token(token)
@@ -931,6 +990,7 @@ async def _authenticate_proxy_user(request: Request, proxy_user: str) -> dict:
                 "is_admin": user_info.is_admin,
                 "teams": token_teams,  # None for admin bypass, [] for public-only, or list of team IDs
                 "email": proxy_user,
+                "user_id": proxy_user,  # canonical user_id, phase-1 value = e-mail
                 # token_use: "session" signals DB-backed team resolution to downstream dispatchers
                 # (main.py:2870, streamablehttp_transport.py:1998) so they route via resolve_session_teams
                 # rather than treating the proxy payload as an API-token payload with embedded teams.
@@ -948,6 +1008,7 @@ async def _authenticate_proxy_user(request: Request, proxy_user: str) -> dict:
                     "is_admin": True,
                     "teams": None,  # Admin bypass
                     "email": proxy_user,
+                    "user_id": proxy_user,  # canonical user_id, phase-1 value = e-mail
                     "token_use": "session",  # nosec B105 - Not a password; JWT claim type
                 }
             else:
@@ -1884,7 +1945,7 @@ def _build_metadata_urls(issuer: str) -> list[str]:
     return list(dict.fromkeys([oauth_url, oidc_url]))
 
 
-async def _discover_oidc_metadata(issuer: str) -> Optional[dict[str, Any]]:
+async def _discover_oidc_metadata(issuer: str, ca_certificate: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Fetch and cache authorization-server metadata via RFC 8414 / OIDC discovery.
 
     Tries both the RFC 8414 OAuth authorization server metadata endpoint
@@ -1901,68 +1962,67 @@ async def _discover_oidc_metadata(issuer: str) -> Optional[dict[str, Any]]:
 
     Args:
         issuer: Authorization server issuer URL.
+        ca_certificate: Optional provider CA bundle (PEM) trusted for the discovery requests.
 
     Returns:
         Provider metadata dict, or None on failure.
     """
     normalized = issuer.rstrip("/")
-    cached = _oauth_oidc_metadata_cache.get(normalized)
+    cache_key = tls_cache_key(normalized, ca_certificate)
+    cached = _oauth_oidc_metadata_cache.get(cache_key)
     if cached is not None:
         cached_at, metadata, ttl = cached
         if monotonic() - cached_at < ttl:
             return metadata
-        _oauth_oidc_metadata_cache.pop(normalized, None)
+        _oauth_oidc_metadata_cache.pop(cache_key, None)
 
-    # First-Party
-    from mcpgateway.services.http_client_service import get_http_client  # pylint: disable=import-outside-toplevel
-
-    client = await get_http_client()
     probe_errors: list[str] = []
     saw_transient = False
-    for url in _build_metadata_urls(normalized):
-        try:
-            resp = await client.get(url, timeout=10)
-        except Exception as exc:
-            # Network errors (DNS, connection refused, TLS, timeout) are
-            # transient — the IdP may recover within seconds.
-            probe_errors.append(f"{url}: {type(exc).__name__}: {exc}")
-            logger.debug("OAuth metadata probe errored for %s: %s", url, exc)
-            saw_transient = True
-            continue
-
-        if resp.status_code != 200:
-            # 5xx is transient (server-side outage); 404 / other 4xx is
-            # permanent (URL is simply wrong for this issuer).
-            probe_errors.append(f"{url}: HTTP {resp.status_code}")
-            logger.debug("OAuth metadata probe returned %s for %s", resp.status_code, url)
-            if resp.status_code >= 500 or resp.status_code in {408, 429}:
+    async with provider_http_client(ca_certificate) as client:
+        for url in _build_metadata_urls(normalized):
+            try:
+                resp = await client.get(url, timeout=10)
+            except Exception as exc:
+                # Network errors (DNS, connection refused, TLS, timeout) are
+                # transient — the IdP may recover within seconds.
+                probe_errors.append(f"{url}: {type(exc).__name__}: {exc}")
+                logger.debug("OAuth metadata probe errored for %s: %s", url, exc)
                 saw_transient = True
-            continue
+                continue
 
-        try:
-            metadata = resp.json()
-        except Exception as exc:
-            # Malformed JSON is permanent — fix the IdP config.
-            probe_errors.append(f"{url}: invalid JSON: {exc}")
-            logger.debug("OAuth metadata probe returned invalid JSON for %s: %s", url, exc)
-            continue
+            if resp.status_code != 200:
+                # 5xx is transient (server-side outage); 404 / other 4xx is
+                # permanent (URL is simply wrong for this issuer).
+                probe_errors.append(f"{url}: HTTP {resp.status_code}")
+                logger.debug("OAuth metadata probe returned %s for %s", resp.status_code, url)
+                if resp.status_code >= 500 or resp.status_code in {408, 429}:
+                    saw_transient = True
+                continue
 
-        if not isinstance(metadata, dict):
-            probe_errors.append(f"{url}: metadata is not a JSON object")
-            continue
+            try:
+                metadata = resp.json()
+            except Exception as exc:
+                # Malformed JSON is permanent — fix the IdP config.
+                probe_errors.append(f"{url}: invalid JSON: {exc}")
+                logger.debug("OAuth metadata probe returned invalid JSON for %s: %s", url, exc)
+                continue
 
-        # RFC 8414 §3.3: verify the metadata ``issuer`` matches what we
-        # expected. A compromised CDN/proxy could serve metadata for a
-        # different issuer; caching it would let an attacker control the
-        # jwks_uri for a legitimate issuer.
-        metadata_issuer = metadata.get("issuer", "")
-        if isinstance(metadata_issuer, str) and metadata_issuer.rstrip("/") != normalized:
-            probe_errors.append(f"{url}: metadata issuer {metadata_issuer!r} does not match expected {normalized!r}")
-            logger.debug("Metadata issuer mismatch at %s: got %s, expected %s", url, metadata_issuer, normalized)
-            continue
+            if not isinstance(metadata, dict):
+                probe_errors.append(f"{url}: metadata is not a JSON object")
+                continue
 
-        _oauth_oidc_metadata_cache[normalized] = (monotonic(), metadata, _OAUTH_OIDC_METADATA_TTL)
-        return metadata
+            # RFC 8414 §3.3: verify the metadata ``issuer`` matches what we
+            # expected. A compromised CDN/proxy could serve metadata for a
+            # different issuer; caching it would let an attacker control the
+            # jwks_uri for a legitimate issuer.
+            metadata_issuer = metadata.get("issuer", "")
+            if isinstance(metadata_issuer, str) and metadata_issuer.rstrip("/") != normalized:
+                probe_errors.append(f"{url}: metadata issuer {metadata_issuer!r} does not match expected {normalized!r}")
+                logger.debug("Metadata issuer mismatch at %s: got %s, expected %s", url, metadata_issuer, normalized)
+                continue
+
+            _oauth_oidc_metadata_cache[cache_key] = (monotonic(), metadata, _OAUTH_OIDC_METADATA_TTL)
+            return metadata
 
     # All probes failed. Choose TTL based on whether any probe looked
     # transient: if yes, cache for the short transient window so a brief
@@ -1975,7 +2035,7 @@ async def _discover_oidc_metadata(issuer: str) -> Optional[dict[str, Any]]:
         ttl_on_failure,
         probe_errors,
     )
-    _oauth_oidc_metadata_cache[normalized] = (monotonic(), None, ttl_on_failure)
+    _oauth_oidc_metadata_cache[cache_key] = (monotonic(), None, ttl_on_failure)
     return None
 
 
@@ -1985,6 +2045,7 @@ async def verify_oauth_access_token(
     *,
     expected_audience: Optional[Union[str, list[str]]] = None,
     jwks_uri_override: Optional[str] = None,
+    ca_certificate: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Verify an OAuth access token issued by a configured authorization server.
 
@@ -2009,6 +2070,8 @@ async def verify_oauth_access_token(
             it (there's no live discovery response to have been tampered
             with) and it may legitimately live on a different, internal-only
             origin than the issuer (split internal/public IdP hostnames).
+        ca_certificate: Optional PEM CA bundle of the admin-configured SSOProvider,
+            trusted for metadata discovery and the JWKS fetch.
 
     Returns:
         Verified claims dict on success, None on failure.
@@ -2033,7 +2096,7 @@ async def verify_oauth_access_token(
         jwks_uri = jwks_uri_override.strip()
     else:
         # Discover OIDC metadata and resolve JWKS URI
-        metadata = await _discover_oidc_metadata(normalized_issuer)
+        metadata = await _discover_oidc_metadata(normalized_issuer, ca_certificate)
         if not metadata:
             return None
 
@@ -2099,9 +2162,10 @@ async def verify_oauth_access_token(
 
     try:
         jwks_uri = jwks_uri.strip()
-        if jwks_uri not in _oauth_jwks_client_cache:
-            _oauth_jwks_client_cache[jwks_uri] = _NoRedirectPyJWKClient(jwks_uri)
-        jwks_client = _oauth_jwks_client_cache[jwks_uri]
+        jwks_key = tls_cache_key(jwks_uri, ca_certificate)
+        if jwks_key not in _oauth_jwks_client_cache:
+            _oauth_jwks_client_cache[jwks_key] = _NoRedirectPyJWKClient(jwks_uri, ssl_context=provider_ssl_context(ca_certificate))
+        jwks_client = _oauth_jwks_client_cache[jwks_key]
 
         signing_key = await asyncio.to_thread(jwks_client.get_signing_key_from_jwt, token)
         decode_options = {"verify_signature": True, "verify_exp": True, "verify_iat": True, "verify_iss": False, "verify_aud": bool(expected_audience)}
@@ -2181,6 +2245,7 @@ async def verify_external_idp_token(token: str, db: Session) -> tuple[Optional[d
         authorization_servers=[provider.issuer],
         expected_audience=provider.api_audience,
         jwks_uri_override=provider.jwks_uri or None,
+        ca_certificate=provider.ca_certificate,
     )
     if claims is None:
         logger.warning("external-idp auth denied: token validation failed (iss=%s)", sanitize_for_log(issuer))
@@ -2348,6 +2413,7 @@ async def build_external_identity(provider: SSOProvider, verified_claims: dict, 
     payload: dict = {
         "sub": email,
         "email": email,
+        "user_id": email,  # canonical user_id, phase-1 value = e-mail
         "token": token,
         "token_use": "session",  # nosec B105 - JWT claim type, not a password
         "source": "external_idp",  # audit/telemetry only -- never drives authz

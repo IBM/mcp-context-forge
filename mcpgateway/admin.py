@@ -21,6 +21,8 @@ import asyncio
 import base64
 import binascii
 from collections import defaultdict
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
@@ -66,19 +68,24 @@ from mcpgateway import version as version_module
 
 # Authentication and password-related imports
 from mcpgateway.auth import get_current_user, get_user_team_roles
-from mcpgateway.auth_user_helpers import is_passwordless_user
 
 # Re-export canonical get_user_email from auth_context for backward compatibility.
 from mcpgateway.auth_context import (
     configuration_export_includes_roots,
     extract_token_team_ids,
+    get_import_request_scope,
     get_scoped_resource_access_context,
     get_token_teams_from_request,
     get_user_email,
+)
+from mcpgateway.auth_context import (
     import_envelope_includes_roots,
     is_unrestricted_platform_admin,
+    require_server_oauth_admin,
     selective_selection_includes_roots,
 )
+from mcpgateway.auth_context import get_user_id as get_canonical_user_id
+from mcpgateway.auth_user_helpers import is_passwordless_user
 from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import LogLevel
@@ -113,11 +120,21 @@ from mcpgateway.db import Server as DbServer
 from mcpgateway.db import SessionLocal
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import utc_now
-from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG, get_current_user_with_permissions, require_admin_permission, require_any_permission, require_permission
+from mcpgateway.middleware.rbac import (
+    _ACCESS_DENIED_MSG,
+    check_admin_a2a_binding_permission,
+    get_current_user_with_permissions,
+    get_team_management_scope,
+    require_any_permission,
+    require_permission,
+    require_team_scope,
+)
+from mcpgateway.routers.a2a_agent_plugin_bindings import invalidate_committed_bindings
 from mcpgateway.routers.email_auth import create_access_token
 from mcpgateway.schemas import (
     _encode_auth_headers_list,
     A2AAgentCreate,
+    A2AAgentPluginBindingRequest,
     A2AAgentRead,
     A2AAgentUpdate,
     CatalogBulkRegisterRequest,
@@ -160,13 +177,28 @@ from mcpgateway.schemas import (
     ToolRead,
     ToolUpdate,
 )
-from mcpgateway.services.a2a_agent_plugin_binding_service import A2AAgentPluginBindingForbiddenError, A2AAgentPluginBindingNotFoundError, A2AAgentPluginBindingService
-from mcpgateway.services.a2a_service import A2AAgentError, A2AAgentNameConflictError, A2AAgentNotFoundError, A2AAgentService
+from mcpgateway.services.a2a_agent_plugin_binding_service import (
+    a2a_binding_team_scope,
+    A2AAgentPluginBindingForbiddenError,
+    A2AAgentPluginBindingNotFoundError,
+    A2AAgentPluginBindingService,
+    visible_a2a_binding_targets,
+)
+from mcpgateway.services.a2a_service import (
+    a2a_enabled,
+    A2AAgentError,
+    A2AAgentNameConflictError,
+    A2AAgentNotFoundError,
+    A2AAgentService,
+    A2ARegistrationToolConflictError,
+    raise_if_a2a_disabled,
+    require_a2a_registration_scope,
+)
 from mcpgateway.services.argon2_service import Argon2PasswordService
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.catalog_service import catalog_service, CatalogRegistrationPermissionError
 from mcpgateway.services.content_security import ContentSizeError, ContentTypeError, TemplateValidationError
-from mcpgateway.services.csrf_service import get_csrf_service
+from mcpgateway.services.csrf_service import ADMIN_CSRF_COOKIE_NAME, get_csrf_service
 from mcpgateway.services.email_auth_service import AuthenticationError, EmailAuthService, PasswordValidationError
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.export_service import ExportError, ExportService
@@ -182,30 +214,32 @@ from mcpgateway.services.gateway_service import (
     GatewayToolNameConflictError,
     test_gateway_connectivity,
 )
-from mcpgateway.services.import_service import ConflictStrategy
+from mcpgateway.services.import_service import ConflictStrategy, import_service, ImportConflictError
 from mcpgateway.services.import_service import ImportError as ImportServiceError
-from mcpgateway.services.import_service import ImportService, ImportValidationError
+from mcpgateway.services.import_service import ImportValidationError, REKEY_SECRET_REMOVED
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.observability_service import ensure_timezone_aware
 from mcpgateway.services.openapi_service import fetch_and_extract_schemas
 from mcpgateway.services.password_policy_service import PasswordPolicyService
 from mcpgateway.services.performance_service import get_performance_service
-from mcpgateway.services.permission_service import PermissionService
+from mcpgateway.services.permission_service import PermissionService, restricted_platform_permission
 from mcpgateway.services.plugin_service import get_plugin_service, sync_plugin_service_from_runtime
 from mcpgateway.services.prompt_service import PromptArgumentsJSONError, PromptNameConflictError, PromptNotFoundError, PromptService
 from mcpgateway.services.resource_service import ResourceError, ResourceNotFoundError, ResourceService, ResourceURIConflictError, ResourceValidationError
-from mcpgateway.services.root_service import RootService, RootServiceError, RootServiceNotFoundError, RootServiceValidationError
-from mcpgateway.services.server_service import ServerError, ServerLockConflictError, ServerNameConflictError, ServerNotFoundError, ServerService
+from mcpgateway.services.root_service import get_root_service, RootServiceError, RootServiceNotFoundError, RootServiceValidationError
+from mcpgateway.services.server_service import ServerAssociationVisibilityError, ServerError, ServerLockConflictError, ServerNameConflictError, ServerNotFoundError, ServerService
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.tag_service import TagService
 from mcpgateway.services.team_management_service import JoinRequestNotFoundError, TeamManagementService, UNSET
 from mcpgateway.services.token_catalog_service import TokenCatalogService
-from mcpgateway.services.tool_service import ToolError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolService
+from mcpgateway.services.tool_service import ToolError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolService, ToolValidationError
 from mcpgateway.utils.create_jwt_token import create_jwt_token, get_jwt_token
-from mcpgateway.utils.error_formatter import ErrorFormatter, safe_error_detail, sanitize_validation_error_for_log, unexpected_error_detail
+from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationError, safe_error_detail, sanitize_validation_error_for_log, unexpected_error_detail
+from mcpgateway.utils.grpc_validation import GrpcServiceValidationError
 from mcpgateway.utils.log_sanitizer import sanitize_for_log
 from mcpgateway.utils.metadata_capture import MetadataCapture
 from mcpgateway.utils.oauth_resource import parse_oauth_resource_form
+from mcpgateway.utils.origin import is_allowed_redirect, normalize_origin_parts, origin_from_url
 from mcpgateway.utils.orjson_response import ORJSONResponse
 from mcpgateway.utils.pagination import paginate_query
 from mcpgateway.utils.passthrough_headers import PassthroughHeadersError
@@ -216,8 +250,16 @@ from mcpgateway.utils.security_cookies import clear_auth_cookie, CookieTooLargeE
 from mcpgateway.utils.services_auth import encode_auth
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.validate_signature import sign_data
-from mcpgateway.utils.origin import is_allowed_redirect, normalize_origin_parts, origin_from_url
-from mcpgateway.utils.verify_credentials import verify_jwt_token_cached
+from mcpgateway.utils.verify_credentials import (
+    get_auth_bearer_token_from_request,
+    get_cached_verified_jwt_payload,
+    get_request_cookie_token,
+    is_proxy_auth_trust_active,
+    is_scoped_jwt_for_admin_csrf,
+    resolve_jwt_csrf_binding,
+    verify_credentials_cached,
+    verify_jwt_token_cached,
+)
 
 # Conditional imports for gRPC support (only if grpcio is installed)
 try:
@@ -649,6 +691,7 @@ async def get_hidden_sections_for_user(
     is_admin: bool,
     token_teams: Optional[List[str]],
     static_hidden: set[str],
+    token_use: Optional[str] = None,
 ) -> set[str]:
     """Determine which menu sections should be hidden based on user permissions.
 
@@ -662,6 +705,7 @@ async def get_hidden_sections_for_user(
         is_admin: Whether the user is a platform admin
         token_teams: Normalized token team scope (None for unrestricted admin, [] for public-only)
         static_hidden: Sections already hidden by static configuration (UI_HIDDEN_SECTIONS)
+        token_use: Verified token provenance.
 
     Returns:
         set[str]: Complete set of sections to hide (static + permission-based)
@@ -714,9 +758,7 @@ async def get_hidden_sections_for_user(
             continue
 
         if user_permissions is not None:
-            # SECURITY: Mirror check_permission() behavior — public-only tokens
-            # (token_teams=[]) must never satisfy admin.* permissions.
-            if required_permission.startswith("admin.") and token_teams is not None and len(token_teams) == 0:
+            if restricted_platform_permission(required_permission, token_teams, token_use):
                 has_permission = False
             else:
                 # In-memory check after a single batched permission fetch.
@@ -727,6 +769,7 @@ async def get_hidden_sections_for_user(
                     user_email=user_email,
                     permission=required_permission,
                     token_teams=token_teams,
+                    token_use=token_use,
                     allow_admin_bypass=False,
                     check_any_team=True,
                 )
@@ -773,6 +816,7 @@ async def get_user_action_permissions(
     user_email: str,
     is_admin: bool,
     token_teams: Optional[List[str]],
+    token_use: Optional[str] = None,
 ) -> Dict[str, bool]:
     """Batch-check all UI action permissions for a user.
 
@@ -784,6 +828,7 @@ async def get_user_action_permissions(
         user_email: User's email
         is_admin: Whether user is platform admin
         token_teams: Normalized token team scope (None for unrestricted admin, [] for public-only)
+        token_use: Verified token provenance.
 
     Returns:
         Dict mapping permission flags (e.g., "can_create_team") to bool
@@ -814,6 +859,7 @@ async def get_user_action_permissions(
                 user_email=user_email,
                 permission=permission,
                 token_teams=token_teams,
+                token_use=token_use,
                 allow_admin_bypass=False,  # UI visibility matches team-scoped permissions (no admin bypass)
                 check_any_team=True,
             )
@@ -876,11 +922,10 @@ tool_service: ToolService = ToolService()
 prompt_service: PromptService = PromptService()
 gateway_service: GatewayService = GatewayService()
 resource_service: ResourceService = ResourceService()
-root_service: RootService = RootService()
+root_service = get_root_service()
 export_service: ExportService = ExportService()
-import_service: ImportService = ImportService()
-# Initialize A2A service only if A2A features are enabled
-a2a_service: Optional[A2AAgentService] = A2AAgentService() if settings.mcpgateway_a2a_enabled else None
+# Created only when A2A is enabled. A2A admin handlers call raise_if_a2a_disabled() first, so they treat it as present.
+a2a_service: A2AAgentService = typing_cast(A2AAgentService, A2AAgentService() if settings.mcpgateway_a2a_enabled else None)
 # Initialize gRPC service only if gRPC features are enabled AND grpcio is installed
 grpc_service_mgr: Optional[Any] = GrpcService() if (settings.mcpgateway_grpc_enabled and GRPC_AVAILABLE and GrpcService is not None) else None
 
@@ -968,6 +1013,30 @@ def _form_team_id(form: Any) -> Optional[str]:
     return str(raw).strip() or None
 
 
+def _tool_validation_policy_from_form(form: Any) -> Dict[str, Any]:
+    """Return the policy field only when the form submitted it.
+
+    A form that omits the field leaves the stored policy unchanged, because passing
+    None explicitly would land in ``model_fields_set`` and clear it. An empty
+    submitted field clears the policy, which the schema normalises to None.
+
+    Args:
+        form: The submitted form data.
+
+    Returns:
+        A kwargs dict with ``tool_validation_policy`` when present, else empty.
+
+    Examples:
+        >>> _tool_validation_policy_from_form({"name": "x"})
+        {}
+        >>> _tool_validation_policy_from_form({"tool_validation_policy": "true"})
+        {'tool_validation_policy': 'true'}
+    """
+    if "tool_validation_policy" not in form:
+        return {}
+    return {"tool_validation_policy": form.get("tool_validation_policy")}
+
+
 def _form_instructions(form: Any) -> Optional[str]:
     """Extract the server ``instructions`` text from form data.
 
@@ -986,6 +1055,122 @@ def _form_instructions(form: Any) -> Optional[str]:
     return str(raw)
 
 
+_TOKEN_EXCHANGE_FORM_FIELDS: Dict[str, str] = {
+    "oauth_target_audience": "target_audience",
+    "oauth_subject_token_type": "subject_token_type",
+    "oauth_requested_token_type": "requested_token_type",
+    "oauth_subject_token_source": "subject_token_source",
+    "oauth_token_endpoint_auth_method": "token_endpoint_auth_method",
+    "oauth_actor_token_source": "actor_token_source",
+    "oauth_actor_token_type": "actor_token_type",
+}
+
+_OAUTH_REGISTRATION_METHODS = ("auto", "cimd", "dcr")
+
+_DISCOVERY_OVERRIDE_FORM_FIELDS: Dict[str, str] = {
+    "oauth_discovery_token_url": "token_url",
+    "oauth_discovery_client_id": "client_id",
+}
+
+
+async def _assemble_discovery_from_fields(fields: Any, *, encrypt_secret: bool) -> Optional[Dict[str, Any]]:
+    """Assemble the token-exchange ``discovery`` object from the Admin UI discovery fields.
+
+    Args:
+        fields: Mapping with ``.get()`` containing the ``oauth_discovery_*`` keys.
+        encrypt_secret: Whether to encrypt a submitted ``client_secret``.
+
+    Returns:
+        The ``discovery`` dict, or ``None`` when the discovery checkbox is not set.
+
+    Examples:
+        >>> import asyncio
+        >>> asyncio.run(_assemble_discovery_from_fields({"oauth_discovery_enabled": "on", "oauth_discovery_scopes": "mcp.discover"}, encrypt_secret=False))
+        {'grant_type': 'client_credentials', 'scopes': ['mcp.discover']}
+        >>> asyncio.run(_assemble_discovery_from_fields({"oauth_discovery_scopes": "mcp.discover"}, encrypt_secret=False)) is None
+        True
+    """
+    if not fields.get("oauth_discovery_enabled"):
+        return None
+    discovery: Dict[str, Any] = {"grant_type": "client_credentials"}
+    scopes = [s.strip() for s in str(fields.get("oauth_discovery_scopes", "")).replace(",", " ").split() if s.strip()]
+    if scopes:
+        discovery["scopes"] = scopes
+    for form_key, config_key in _DISCOVERY_OVERRIDE_FORM_FIELDS.items():
+        value = str(fields.get(form_key, "")).strip()
+        if value:
+            discovery[config_key] = value
+    secret = str(fields.get("oauth_discovery_client_secret", ""))
+    if secret == settings.masked_auth_value:
+        # Encryption downstream swaps the masked placeholder for the stored secret.
+        discovery["client_secret"] = secret
+    elif secret:
+        discovery["client_secret"] = await get_encryption_service(settings.auth_encryption_secret).encrypt_secret_async(secret) if encrypt_secret else secret
+    return discovery
+
+
+_ACTOR_OVERRIDE_FORM_FIELDS: Dict[str, str] = {
+    "oauth_actor_client_id": "client_id",
+    "oauth_actor_token_url": "token_url",
+    "oauth_actor_token_endpoint_auth_method": "token_endpoint_auth_method",
+}
+
+
+async def _assemble_actor_from_fields(fields: Any, *, encrypt_secret: bool) -> Optional[Dict[str, Any]]:
+    """Assemble the token-exchange ``actor`` client override from the Admin UI actor fields.
+
+    Args:
+        fields: Mapping with ``.get()`` containing the ``oauth_actor_*`` keys.
+        encrypt_secret: Whether to encrypt a submitted ``client_secret``.
+
+    Returns:
+        The ``actor`` dict, or ``None`` when the actor token source is not
+        ``client_credentials`` or the actor client ID is empty.
+
+    Examples:
+        >>> import asyncio
+        >>> fields = {"oauth_actor_token_source": "client_credentials", "oauth_actor_client_id": " contextforge ", "oauth_actor_token_url": ""}
+        >>> asyncio.run(_assemble_actor_from_fields(fields, encrypt_secret=False))
+        {'client_id': 'contextforge'}
+        >>> asyncio.run(_assemble_actor_from_fields({**fields, "oauth_actor_client_id": ""}, encrypt_secret=False)) is None
+        True
+        >>> asyncio.run(_assemble_actor_from_fields({**fields, "oauth_actor_token_source": "none"}, encrypt_secret=False)) is None
+        True
+    """
+    if str(fields.get("oauth_actor_token_source", "")).strip() != "client_credentials":
+        return None
+    actor: Dict[str, Any] = {}
+    for form_key, config_key in _ACTOR_OVERRIDE_FORM_FIELDS.items():
+        value = str(fields.get(form_key, "")).strip()
+        if value:
+            actor[config_key] = value
+    if "client_id" not in actor:
+        return None
+    secret = str(fields.get("oauth_actor_client_secret", ""))
+    if secret == settings.masked_auth_value:
+        # Encryption downstream swaps the masked placeholder for the stored secret.
+        actor["client_secret"] = secret
+    elif secret:
+        actor["client_secret"] = await get_encryption_service(settings.auth_encryption_secret).encrypt_secret_async(secret) if encrypt_secret else secret
+    return actor
+
+
+_CLEARABLE_OAUTH_FORM_FIELDS: Dict[str, str] = {
+    "oauth_issuer": "issuer",
+    "oauth_token_issuer": "token_issuer",
+    "oauth_token_url": "token_url",
+    "oauth_authorization_url": "authorization_url",
+    "oauth_redirect_uri": "redirect_uri",
+    "redirect_uri_after_success": "redirect_uri_after_oauth",
+    "oauth_client_id": "client_id",
+    "oauth_username": "username",
+    "oauth_scopes": "scopes",
+    "oauth_audience": "audience",
+    "oauth_resource": "resource",
+    **_TOKEN_EXCHANGE_FORM_FIELDS,
+}
+
+
 async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: bool, include_resource: bool = True) -> Optional[Dict[str, Any]]:
     """Assemble an ``oauth_config`` dict from individual OAuth form/JSON fields.
 
@@ -998,8 +1183,8 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
       :func:`mcpgateway.utils.oauth_resource.parse_oauth_resource_form`
       (single URI → ``str``, multiple → ``list[str]``, RFC 7519 §4.1.3 shapes).
       Pass ``include_resource=False`` for entity types that do not consume
-      ``oauth_config["resource"]`` (A2A agents) so the value is neither
-      assembled nor able to trigger assembly on its own.
+      ``oauth_config["resource"]`` so the value is neither assembled nor able
+      to trigger assembly on its own.
     * ``encrypt_secret=True`` encrypts ``client_secret`` before storage
       (UI edit/add handlers); ``False`` stores it as submitted (the gateway
       create path, where encryption happens downstream in the service layer).
@@ -1016,6 +1201,7 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
     """
     oauth_grant_type = str(fields.get("oauth_grant_type", ""))
     oauth_issuer = str(fields.get("oauth_issuer", ""))
+    oauth_token_issuers = str(fields.get("oauth_token_issuer", "")).replace(",", " ").split()
     oauth_token_url = str(fields.get("oauth_token_url", ""))
     oauth_authorization_url = str(fields.get("oauth_authorization_url", ""))
     oauth_redirect_uri = str(fields.get("oauth_redirect_uri", ""))
@@ -1026,7 +1212,9 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
     oauth_password = str(fields.get("oauth_password", ""))
     oauth_scopes_str = str(fields.get("oauth_scopes", ""))
     oauth_audience = str(fields.get("oauth_audience", "")).strip()
+    oauth_registration_method = str(fields.get("oauth_registration_method", "")).strip()
     oauth_resource = parse_oauth_resource_form(fields.get("oauth_resource")) if include_resource else None
+    token_exchange_values = {config_key: str(fields.get(form_key, "")).strip() for form_key, config_key in _TOKEN_EXCHANGE_FORM_FIELDS.items()} if oauth_grant_type == "token-exchange" else {}
 
     if not any([oauth_grant_type, oauth_issuer, oauth_token_url, oauth_authorization_url, oauth_client_id, oauth_resource]):
         return None
@@ -1036,6 +1224,8 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
         oauth_config["grant_type"] = oauth_grant_type
     if oauth_issuer:
         oauth_config["issuer"] = oauth_issuer
+    if oauth_token_issuers:
+        oauth_config["token_issuer"] = oauth_token_issuers[0] if len(oauth_token_issuers) == 1 else oauth_token_issuers
     if oauth_token_url:
         oauth_config["token_url"] = oauth_token_url
     if oauth_authorization_url:
@@ -1048,7 +1238,11 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
         oauth_config["redirect_uri_after_oauth"] = oauth_redirect_uri_after_oauth
     if oauth_client_id:
         oauth_config["client_id"] = oauth_client_id
-    if oauth_client_secret:
+    if oauth_client_secret == settings.masked_auth_value:
+        if oauth_grant_type == "token-exchange":
+            # Encryption downstream swaps the masked placeholder for the stored secret.
+            oauth_config["client_secret"] = oauth_client_secret
+    elif oauth_client_secret:
         if encrypt_secret:
             encryption = get_encryption_service(settings.auth_encryption_secret)
             oauth_config["client_secret"] = await encryption.encrypt_secret_async(oauth_client_secret)
@@ -1066,7 +1260,235 @@ async def _assemble_oauth_config_from_fields(fields: Any, *, encrypt_secret: boo
             oauth_config["scopes"] = scopes
     if oauth_resource:
         oauth_config["resource"] = oauth_resource
+    if oauth_registration_method in _OAUTH_REGISTRATION_METHODS:
+        oauth_config["registration_method"] = oauth_registration_method
+    oauth_config.update({key: value for key, value in token_exchange_values.items() if value})
+    if oauth_grant_type == "token-exchange":
+        discovery = await _assemble_discovery_from_fields(fields, encrypt_secret=encrypt_secret)
+        if discovery is not None:
+            oauth_config["discovery"] = discovery
+        actor = await _assemble_actor_from_fields(fields, encrypt_secret=encrypt_secret)
+        if actor is not None:
+            oauth_config["actor"] = actor
     return oauth_config
+
+
+def _require_token_exchange_client_secret(oauth_config: Any, existing_oauth_config: Any = None) -> None:
+    """Reject an Admin UI token-exchange config that has no usable client credential.
+
+    The REST API keeps accepting a token-exchange config without ``client_secret``;
+    this check applies only to the Admin UI form handlers.
+
+    Args:
+        oauth_config: Submitted oauth_config.
+        existing_oauth_config: Stored oauth_config on edit. Its secret counts only when it is also a token-exchange config.
+
+    Raises:
+        PublicValidationError: If ``client_secret`` is missing and the auth method needs one.
+
+    Examples:
+        >>> _require_token_exchange_client_secret({"grant_type": "client_credentials"})
+        >>> _require_token_exchange_client_secret({"grant_type": "token-exchange", "token_endpoint_auth_method": "private_key_jwt"})
+        >>> _require_token_exchange_client_secret({"grant_type": "token-exchange"}, {"grant_type": "token-exchange", "client_secret": "stored"})  # pragma: allowlist secret
+        >>> _require_token_exchange_client_secret({"grant_type": "token-exchange"}, {"grant_type": "client_credentials", "client_secret": "stored"})  # pragma: allowlist secret
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: client_secret is required for token-exchange grant type unless token_endpoint_auth_method is private_key_jwt or none
+        >>> _require_token_exchange_client_secret({"grant_type": "token-exchange"})
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: client_secret is required for token-exchange grant type unless token_endpoint_auth_method is private_key_jwt or none
+    """
+    if not isinstance(oauth_config, dict) or oauth_config.get("grant_type") != "token-exchange":
+        return
+    if oauth_config.get("token_endpoint_auth_method") in ("private_key_jwt", "none"):
+        return
+    submitted = oauth_config.get("client_secret")
+    if submitted and submitted != settings.masked_auth_value:
+        return
+    if isinstance(existing_oauth_config, dict) and existing_oauth_config.get("grant_type") == "token-exchange" and existing_oauth_config.get("client_secret"):
+        return
+    raise PublicValidationError("client_secret is required for token-exchange grant type unless token_endpoint_auth_method is private_key_jwt or none")
+
+
+def _merge_token_exchange_edit(submitted: Dict[str, Any], existing: Any, form: Any) -> Dict[str, Any]:
+    """Overlay a token-exchange edit-form submission onto the stored oauth_config.
+
+    The edit form renders only some oauth_config keys. When the stored and the
+    submitted grant are both ``token-exchange``, keys the form does not render
+    (for example ``private_key``) keep their stored value. A rendered text field
+    submitted blank clears its key. A blank secret field keeps the stored secret.
+    When the grant changes, a masked ``client_secret`` placeholder is dropped so
+    the secret of another grant is never kept.
+
+    Args:
+        submitted: oauth_config assembled from the edit form fields.
+        existing: Stored oauth_config of the gateway.
+        form: Submitted form, used to tell a blank rendered field from an absent one.
+
+    Returns:
+        The merged oauth_config, or ``submitted`` unchanged when the grant changes.
+
+    Examples:
+        >>> stored = {"grant_type": "token-exchange", "private_key": "enc", "audience": "old", "target_audience": "a"}  # pragma: allowlist secret
+        >>> form = {"oauth_grant_type": "token-exchange", "oauth_audience": "", "oauth_target_audience": "b"}
+        >>> sorted(_merge_token_exchange_edit({"grant_type": "token-exchange", "target_audience": "b"}, stored, form).items())
+        [('grant_type', 'token-exchange'), ('private_key', 'enc'), ('target_audience', 'b')]
+        >>> _merge_token_exchange_edit({"grant_type": "client_credentials"}, stored, form)
+        {'grant_type': 'client_credentials'}
+        >>> _merge_token_exchange_edit({"grant_type": "token-exchange", "client_secret": settings.masked_auth_value}, {"grant_type": "client_credentials"}, form)
+        {'grant_type': 'token-exchange'}
+    """
+    if not isinstance(existing, dict) or existing.get("grant_type") != "token-exchange" or submitted.get("grant_type") != "token-exchange":
+        if submitted.get("client_secret") == settings.masked_auth_value:
+            return {key: value for key, value in submitted.items() if key != "client_secret"}
+        return submitted
+    merged = dict(existing)
+    merged.update(submitted)
+    for form_key, config_key in _CLEARABLE_OAUTH_FORM_FIELDS.items():
+        if form_key in form and not str(form.get(form_key) or "").strip() and config_key not in submitted:
+            merged.pop(config_key, None)
+    _merge_discovery_edit(merged, submitted, existing, form)
+    _merge_actor_edit(merged, submitted, existing, form)
+    return merged
+
+
+def _merge_discovery_edit(merged: Dict[str, Any], submitted: Dict[str, Any], existing: Dict[str, Any], form: Any) -> None:
+    """Merge the ``discovery`` object of a token-exchange edit one level deep, in place.
+
+    A form without the discovery field group keeps the stored object. A cleared
+    checkbox removes it. Keys the form does not render (for example
+    ``token_endpoint_auth_method``) keep their stored value, and a blank secret
+    keeps the stored secret. A rendered override submitted blank clears its key.
+    A stored secret is removed when the discovery identity changes without a new
+    secret (see ``_drop_stale_discovery_secret``).
+
+    Args:
+        merged: oauth_config being built from the stored and submitted configs.
+        submitted: oauth_config assembled from the edit form fields.
+        existing: Stored oauth_config of the gateway.
+        form: Submitted form.
+
+    Raises:
+        PublicValidationError: If a discovery ``client_id`` override changes and no new secret is submitted.
+
+    Examples:
+        >>> stored = {"discovery": {"grant_type": "client_credentials", "client_secret": "enc", "client_id": "svc", "token_endpoint_auth_method": "client_secret_post"}}  # pragma: allowlist secret
+        >>> merged = {"discovery": {"grant_type": "client_credentials"}}
+        >>> _merge_discovery_edit(merged, dict(merged), stored, {"oauth_discovery_present": "1", "oauth_discovery_enabled": "on", "oauth_discovery_client_id": ""})
+        >>> sorted(merged["discovery"].items())
+        [('grant_type', 'client_credentials'), ('token_endpoint_auth_method', 'client_secret_post')]
+        >>> merged = dict(stored)
+        >>> _merge_discovery_edit(merged, {}, stored, {"oauth_discovery_present": "1"})
+        >>> "discovery" in merged
+        False
+    """
+    if "oauth_discovery_present" not in form:
+        if isinstance(existing.get("discovery"), dict):
+            merged["discovery"] = existing["discovery"]
+        return
+    submitted_discovery = submitted.get("discovery")
+    if not isinstance(submitted_discovery, dict):
+        merged.pop("discovery", None)
+        return
+    stored_discovery = existing.get("discovery") if isinstance(existing.get("discovery"), dict) else {}
+    discovery = {**stored_discovery, **submitted_discovery}
+    for form_key, config_key in _DISCOVERY_OVERRIDE_FORM_FIELDS.items():
+        if form_key in form and config_key not in submitted_discovery:
+            discovery.pop(config_key, None)
+    if "scopes" not in submitted_discovery:
+        discovery.pop("scopes", None)
+    _drop_stale_discovery_secret(discovery, stored_discovery, submitted_discovery, merged)
+    merged["discovery"] = discovery
+
+
+def _drop_stale_discovery_secret(discovery: Dict[str, Any], stored_discovery: Dict[str, Any], submitted_discovery: Dict[str, Any], merged: Dict[str, Any]) -> None:
+    """Remove a stored discovery secret that no longer matches the discovery identity, in place.
+
+    The stored secret belongs to the stored ``client_id`` and ``token_url``. When either
+    override changes without a new secret, the stored secret is removed so discovery
+    inherits the parent secret together with the parent client ID. A remaining
+    ``client_id`` override then needs its own secret, unless the effective
+    ``token_endpoint_auth_method`` is ``private_key_jwt`` or ``none``.
+
+    Args:
+        discovery: Merged discovery object being built.
+        stored_discovery: Stored discovery object, or an empty dict.
+        submitted_discovery: Discovery object assembled from the edit form.
+        merged: Merged parent oauth_config, used for the inherited auth method.
+
+    Raises:
+        PublicValidationError: If a ``client_id`` override changes and no new secret is submitted.
+
+    Examples:
+        >>> stored = {"client_id": "svc", "token_url": "https://as/t", "client_secret": "enc"}  # pragma: allowlist secret
+        >>> discovery = {"grant_type": "client_credentials", "client_secret": "enc"}  # pragma: allowlist secret
+        >>> _drop_stale_discovery_secret(discovery, stored, {"grant_type": "client_credentials"}, {})
+        >>> discovery
+        {'grant_type': 'client_credentials'}
+        >>> discovery = {"grant_type": "client_credentials", "client_id": "other", "token_url": "https://as/t", "client_secret": "enc"}  # pragma: allowlist secret
+        >>> _drop_stale_discovery_secret(discovery, stored, {"client_id": "other"}, {})
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: A discovery client_secret is required when the discovery client_id or token_url changes
+        >>> discovery = {"client_id": "svc", "token_url": "https://as/t", "client_secret": "enc"}  # pragma: allowlist secret
+        >>> _drop_stale_discovery_secret(discovery, stored, {"client_id": "svc"}, {})
+        >>> discovery["client_secret"]
+        'enc'
+    """
+    identity_changed = any(discovery.get(key) != stored_discovery.get(key) for key in ("client_id", "token_url"))
+    submitted_secret = submitted_discovery.get("client_secret")
+    has_new_secret = bool(submitted_secret) and submitted_secret != settings.masked_auth_value
+    if not identity_changed or has_new_secret:
+        return
+    discovery.pop("client_secret", None)
+    auth_method = discovery.get("token_endpoint_auth_method") or merged.get("token_endpoint_auth_method")
+    if discovery.get("client_id") and auth_method not in ("private_key_jwt", "none"):
+        raise PublicValidationError("A discovery client_secret is required when the discovery client_id or token_url changes")
+
+
+def _merge_actor_edit(merged: Dict[str, Any], submitted: Dict[str, Any], existing: Dict[str, Any], form: Any) -> None:
+    """Merge the ``actor`` client override of a token-exchange edit one level deep, in place.
+
+    A form without the actor field group keeps the stored object. A cleared
+    actor client ID removes it. A blank secret keeps the stored secret, and a
+    rendered override submitted blank clears its key.
+
+    Args:
+        merged: oauth_config being built from the stored and submitted configs.
+        submitted: oauth_config assembled from the edit form fields.
+        existing: Stored oauth_config of the gateway.
+        form: Submitted form.
+
+    Examples:
+        >>> stored = {"actor": {"client_id": "cf", "client_secret": "enc", "token_url": "https://as/token"}}  # pragma: allowlist secret
+        >>> merged = {"actor": {"client_id": "cf"}}
+        >>> _merge_actor_edit(merged, dict(merged), stored, {"oauth_actor_present": "1", "oauth_actor_token_url": ""})
+        >>> sorted(merged["actor"].items())
+        [('client_id', 'cf'), ('client_secret', 'enc')]
+        >>> merged = dict(stored)
+        >>> _merge_actor_edit(merged, {}, stored, {"oauth_actor_present": "1"})
+        >>> "actor" in merged
+        False
+        >>> merged = {}
+        >>> _merge_actor_edit(merged, {}, stored, {})
+        >>> merged["actor"]["client_id"]
+        'cf'
+    """
+    if "oauth_actor_present" not in form:
+        if isinstance(existing.get("actor"), dict):
+            merged["actor"] = existing["actor"]
+        return
+    submitted_actor = submitted.get("actor")
+    if not isinstance(submitted_actor, dict):
+        merged.pop("actor", None)
+        return
+    stored_actor = existing.get("actor") if isinstance(existing.get("actor"), dict) else {}
+    actor = {**stored_actor, **submitted_actor}
+    for form_key, config_key in _ACTOR_OVERRIDE_FORM_FIELDS.items():
+        if form_key in form and config_key not in submitted_actor:
+            actor.pop(config_key, None)
+    merged["actor"] = actor
 
 
 async def _parse_gateway_data_from_request(request: Request) -> dict[str, Any]:
@@ -1229,6 +1651,10 @@ def _build_admin_redirect(
 def get_client_ip(request: Request) -> str:
     """Extract client IP address from request.
 
+    ``request.client`` is already resolved from X-Forwarded-For by
+    ``ProxyHeadersMiddleware`` for peers in ``FORWARDED_ALLOW_IPS``; raw
+    forwarding headers are never read here.
+
     Args:
         request: FastAPI request object
 
@@ -1238,19 +1664,9 @@ def get_client_ip(request: Request) -> str:
     Examples:
         >>> from unittest.mock import MagicMock
         >>>
-        >>> # Test with X-Forwarded-For header
+        >>> # Forwarding headers are ignored
         >>> mock_request = MagicMock()
         >>> mock_request.headers = {"X-Forwarded-For": "192.168.1.1, 10.0.0.1"}
-        >>> get_client_ip(mock_request)
-        '192.168.1.1'
-        >>>
-        >>> # Test with X-Real-IP header
-        >>> mock_request.headers = {"X-Real-IP": "10.0.0.5"}
-        >>> get_client_ip(mock_request)
-        '10.0.0.5'
-        >>>
-        >>> # Test with direct client IP
-        >>> mock_request.headers = {}
         >>> mock_request.client.host = "127.0.0.1"
         >>> get_client_ip(mock_request)
         '127.0.0.1'
@@ -1260,17 +1676,6 @@ def get_client_ip(request: Request) -> str:
         >>> get_client_ip(mock_request)
         'unknown'
     """
-    # Check for X-Forwarded-For header (proxy/load balancer)
-    forwarded_for = request.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-
-    # Check for X-Real-IP header
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip:
-        return real_ip
-
-    # Fall back to direct client IP
     return request.client.host if request.client else "unknown"
 
 
@@ -1733,7 +2138,6 @@ def validate_password_strength(password: str, email: str = "", is_admin: bool = 
             return False, str(e)
 
 
-ADMIN_CSRF_COOKIE_NAME = "mcpgateway_csrf_token"
 ADMIN_CSRF_HEADER_NAME = "x-csrf-token"
 ADMIN_CSRF_FORM_FIELD = "csrf_token"
 
@@ -1885,7 +2289,10 @@ async def enforce_admin_csrf(request: Request) -> None:
     if request.method.upper() in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         return
 
-    session_cookie = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+    session_cookie = get_request_cookie_token(request)
+    proxy_auth = is_proxy_auth_trust_active(settings) and bool(request.headers.get(settings.proxy_user_header))
+    if not proxy_auth and get_auth_bearer_token_from_request(request):
+        session_cookie = None
     request_path = getattr(request.url, "path", "") or ""
     is_login_post = request_path.rstrip("/").endswith("/admin/login")
     if not session_cookie and not is_login_post:
@@ -1917,6 +2324,25 @@ async def enforce_admin_csrf(request: Request) -> None:
 
     if not isinstance(submitted_token, str) or not submitted_token or not secrets.compare_digest(submitted_token, csrf_cookie):
         raise HTTPException(status_code=403, detail="CSRF token validation failed")
+
+    if session_cookie and not proxy_auth and not is_login_post:
+        # The legacy Admin mount relies on this dependency for CSRF checks.
+        try:
+            payload = get_cached_verified_jwt_payload(request, session_cookie)
+            authenticated_email = None
+            if payload is None:
+                payload = await verify_credentials_cached(session_cookie, request)
+            elif getattr(request.state, "bearer_token", None) == session_cookie:
+                authenticated_user = getattr(request.state, "user", None)
+                if authenticated_user:
+                    authenticated_email = get_user_email(authenticated_user)
+            if not is_scoped_jwt_for_admin_csrf(payload):
+                return
+            binding = await resolve_jwt_csrf_binding(payload, authenticated_email)
+        except Exception as exc:
+            raise HTTPException(status_code=403, detail="CSRF token validation failed") from exc
+        if binding is None or not get_csrf_service().validate_csrf_token(csrf_cookie, *binding):
+            raise HTTPException(status_code=403, detail="CSRF token validation failed")
 
 
 admin_router = APIRouter(
@@ -2115,6 +2541,7 @@ async def _has_permission(
         permission=permission,
         team_id=team_id,
         token_teams=user.get("token_teams"),
+        token_use=user.get("token_use"),
         ip_address=user.get("ip_address"),
         user_agent=user.get("user_agent"),
         allow_admin_bypass=allow_admin_bypass,
@@ -2690,6 +3117,20 @@ async def get_a2a_stats_cache_stats(
     return a2a_stats_cache.stats()
 
 
+def _redact_connection_url(url: Optional[str]) -> Optional[str]:
+    """Hide a connection URL, because any part of it can carry a credential.
+
+    Args:
+        url: Connection URL, or None.
+
+    Returns:
+        The input when it is empty. Otherwise the configured mask value.
+    """
+    if not url:
+        return url
+    return settings.masked_auth_value
+
+
 @admin_router.get("/config/settings")
 @require_permission("admin.system_config", allow_admin_bypass=False)
 async def get_configuration_settings(
@@ -2770,9 +3211,9 @@ async def get_configuration_settings(
             "platform_admin_password": mask_sensitive(settings.platform_admin_password, "password"),
         },
         "Database & Cache": {
-            "database_url": settings.database_url.replace("://", "://***@") if "@" in settings.database_url else settings.database_url,
+            "database_url": _redact_connection_url(settings.database_url),
             "cache_type": settings.cache_type,
-            "redis_url": settings.redis_url.replace("://", "://***@") if settings.redis_url and "@" in settings.redis_url else settings.redis_url,
+            "redis_url": _redact_connection_url(settings.redis_url),
             "db_pool_size": settings.db_pool_size,
             "db_max_overflow": settings.db_max_overflow,
         },
@@ -2967,6 +3408,7 @@ async def admin_servers_partial_html(
         with_loader_criteria(DbPrompt, DbPrompt.enabled.is_(True)),
         selectinload(DbServer.a2a_agents),
         with_loader_criteria(DbA2AAgent, DbA2AAgent.enabled.is_(True)),
+        selectinload(DbServer.interfaces),
         joinedload(DbServer.email_team),
     )
 
@@ -3049,9 +3491,10 @@ async def admin_servers_partial_html(
     # This eliminates the N+1 query problem from calling get_server_details() in a loop
     servers_pydantic = []
     failed_count = 0
+    scoped_email, token_teams = get_scoped_resource_access_context(request, user)
     for s in servers_db:
         try:
-            servers_pydantic.append(server_service.convert_server_to_read(s, include_metrics=False))
+            servers_pydantic.append(server_service.convert_server_to_read(s, include_metrics=False, db=db, user_email=scoped_email, token_teams=token_teams))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert server {getattr(s, 'id', 'unknown')} ({getattr(s, 'name', 'unknown')}): {e}")
@@ -3185,6 +3628,7 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
         True
     """
     form = await request.form()
+    oauth_authorized = await require_server_oauth_admin(request, user, db, form.keys())
     # is_inactive_checked = form.get("is_inactive_checked", "false")
     team_id = _form_team_id(form)
 
@@ -3262,15 +3706,19 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
 
         # Ensure default visibility is private and assign to personal team when available
         team_id_cast = typing_cast(Optional[str], team_id)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await server_service.register_server(
             db,
             server,
-            created_by=user_email,  # Use the consistent user_email
+            created_by=user_email,
+            owner_email=user_email,
             created_from_ip=creation_metadata["created_from_ip"],
             created_via=creation_metadata["created_via"],
             created_user_agent=creation_metadata["created_user_agent"],
             team_id=team_id_cast,
             visibility=visibility,
+            oauth_authorized=oauth_authorized,
+            token_teams=token_teams,
         )
         return ORJSONResponse(
             content={"message": "Server created successfully!", "success": True},
@@ -3281,6 +3729,8 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
     except ServerNameConflictError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ServerAssociationVisibilityError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ServerError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     # NOTE: Pydantic validation errors subclass ValueError; CoreValidationError must be handled first.
@@ -3291,6 +3741,37 @@ async def admin_add_server(request: Request, db: Session = Depends(get_db), user
     except Exception as ex:
         LOGGER.exception(f"Unexpected error in admin_add_server: {ex}")
         return ORJSONResponse(content={"message": "An unexpected error occurred. Please try again or contact support.", "success": False}, status_code=500)
+
+
+def _merge_server_oauth_form_config(existing: Dict[str, Any], submitted: Dict[str, Any]) -> Dict[str, Any]:
+    """Preserve OAuth settings that the edit form does not expose.
+
+    Args:
+        existing: Stored OAuth settings.
+        submitted: OAuth settings parsed from editable controls.
+
+    Returns:
+        Stored settings with changed controls applied.
+    """
+    merged = dict(existing)
+    issuers = existing.get("authorization_servers")
+    if not isinstance(issuers, list) or not issuers:
+        issuers = [existing.get("authorization_server", "")]
+    issuer = submitted["authorization_servers"][0]
+    if issuer != issuers[0]:
+        merged.pop("authorization_server", None)
+        merged["authorization_servers"] = [issuer, *issuers[1:]]
+    for key, alias in (("scopes_supported", "scopes"), ("token_endpoint", "token_endpoint"), ("audience", "audience")):
+        value = submitted.get(key)
+        previous = existing.get(key) or existing.get(alias)
+        if key == "scopes_supported":
+            previous = previous.split() if isinstance(previous, str) else previous
+        if (value or None) != (previous or None):
+            merged.pop(alias, None)
+            merged.pop(key, None)
+            if value:
+                merged[key] = value
+    return merged
 
 
 @admin_router.post("/servers/{server_id}/edit")
@@ -3336,6 +3817,7 @@ async def admin_edit_server(
         'admin_edit_server'
     """
     form = await request.form()
+    oauth_authorized = await require_server_oauth_admin(request, user, db, form.keys())
     team_id = _form_team_id(form)
 
     # Parse tags from comma-separated string
@@ -3410,9 +3892,14 @@ async def admin_edit_server(
             "visibility": visibility,
             "team_id": team_id,
             "owner_email": user_email,
-            "oauth_enabled": oauth_enabled,
-            "oauth_config": oauth_config,
         }
+        if oauth_authorized:
+            if oauth_config:
+                existing_server = db.get(DbServer, server_id)
+                existing_config = getattr(existing_server, "oauth_config", None)
+                if isinstance(existing_config, dict):
+                    oauth_config = _merge_server_oauth_form_config(existing_config, oauth_config)
+            server_kwargs.update(oauth_enabled=oauth_enabled, oauth_config=oauth_config)
         # Only include instructions when the form field was submitted; omitting it leaves the
         # stored override unchanged.  Passing None explicitly would land in model_fields_set
         # and clear a previously saved override.
@@ -3420,6 +3907,7 @@ async def admin_edit_server(
             server_kwargs["instructions"] = _form_instructions(form)
         server = ServerUpdate(**server_kwargs)
 
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await server_service.update_server(
             db,
             server_id,
@@ -3429,6 +3917,8 @@ async def admin_edit_server(
             modified_from_ip=mod_metadata["modified_from_ip"],
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
+            oauth_authorized=oauth_authorized,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse(
@@ -3440,6 +3930,8 @@ async def admin_edit_server(
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
     except ServerNameConflictError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ServerAssociationVisibilityError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ServerError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     except ValueError as ex:
@@ -3457,6 +3949,41 @@ async def admin_edit_server(
     except Exception as ex:
         LOGGER.exception(f"Unexpected error in admin_edit_server: {ex}")
         return ORJSONResponse(content={"message": "An unexpected error occurred. Please try again or contact support.", "success": False}, status_code=500)
+
+
+@admin_router.post("/servers/{server_id}/oauth/approve")
+@require_permission("servers.update", allow_admin_bypass=False)
+async def admin_approve_server_oauth(request: Request, server_id: str, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)) -> JSONResponse:
+    """Approve reviewed server OAuth settings through the Admin UI.
+
+    Args:
+        request: Authenticated request containing the reviewed version.
+        server_id: Reviewed server identifier.
+        db: Active database session.
+        user: Authenticated principal.
+
+    Returns:
+        Approval status or an authorization, validation, or version error.
+
+    Raises:
+        HTTPException: If the caller lacks OAuth administration authority.
+    """
+    await require_server_oauth_admin(request, user, db, {"oauth_config"})
+    form = await request.form()
+    try:
+        version = int(str(form.get("version", "")))
+        if version < 1:
+            raise ValueError("Invalid reviewed version")
+        result = await server_service.approve_oauth_config(db, server_id, version, user_id=get_user_id(user))
+        return ORJSONResponse(content=result)
+    except (TypeError, ValueError):
+        return ORJSONResponse(content={"detail": "A positive reviewed version is required"}, status_code=422)
+    except ServerNotFoundError as exc:
+        return ORJSONResponse(content={"detail": str(exc)}, status_code=404)
+    except ServerLockConflictError as exc:
+        return ORJSONResponse(content={"detail": str(exc)}, status_code=409)
+    except ServerError as exc:
+        return ORJSONResponse(content={"detail": str(exc)}, status_code=422)
 
 
 @admin_router.post("/servers/{server_id}/state")
@@ -3498,7 +4025,7 @@ async def admin_set_server_state(
     activate = str(form.get("activate", "true")).lower() == "true"
     is_inactive_checked = str(form.get("is_inactive_checked", "false"))
     try:
-        await server_service.set_server_state(db, server_id, activate, user_email=user_email)
+        await server_service.set_server_state(db, server_id, activate, user_email=user_email, token_teams=get_scoped_resource_access_context(request, user)[1])
     except PermissionError as e:
         LOGGER.warning("Permission denied for user %s setting server %s state: %s", SecurityValidator.sanitize_log_message(user_email), SecurityValidator.sanitize_log_message(server_id), e)
         error_code = "permission_denied"
@@ -3771,7 +4298,7 @@ async def admin_set_gateway_state(
     is_inactive_checked = str(form.get("is_inactive_checked", "false"))
 
     try:
-        await gateway_service.set_gateway_state(db, gateway_id, activate, user_email=user_email)
+        await gateway_service.set_gateway_state(db, gateway_id, activate, user_email=user_email, user_id=get_canonical_user_id(user))
     except PermissionError as e:
         LOGGER.warning("Permission denied for user %s setting gateway state %s: %s", SecurityValidator.sanitize_log_message(user_email), SecurityValidator.sanitize_log_message(gateway_id), e)
         error_code = "permission_denied"
@@ -3810,8 +4337,8 @@ async def admin_ui(
     service listing functions (preferred). If the service API does not accept a
     team_id parameter we fall back to post-filtering the returned items.
 
-    The endpoint also sets a JWT token as a cookie for authentication in subsequent
-    requests. This token is HTTP-only for security reasons.
+    The endpoint sets an HTTP-only session cookie for eligible authentication methods.
+    Scoped API and legacy tokens keep their existing authentication.
 
     Args:
         request (Request): FastAPI request object.
@@ -3863,14 +4390,20 @@ async def admin_ui(
     # --------------------------------------------------------------------------------
     is_admin_user = bool(user.get("is_admin", False) if isinstance(user, dict) else getattr(user, "is_admin", False))
     token_teams = user.get("token_teams") if isinstance(user, dict) else getattr(user, "token_teams", None)
+    token_use = user.get("token_use") if isinstance(user, dict) else getattr(user, "token_use", None)
+    scoped_api_teams = token_teams if token_use != "session" else None
+    resource_scope = {"token_teams": scoped_api_teams} if scoped_api_teams is not None else {}
+    if scoped_api_teams is not None and team_id is not None and team_id not in scoped_api_teams:
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
 
-    if getattr(settings, "email_auth_enabled", False):
+    if getattr(settings, "email_auth_enabled", False) or resource_scope:
         permission_hidden_sections = await get_hidden_sections_for_user(
             db=db,
             user_email=user_email,
             is_admin=is_admin_user,
             token_teams=token_teams,
             static_hidden=hidden_sections,
+            token_use=token_use,
         )
 
         # Merge permission-based hiding with query-param and static config
@@ -3879,18 +4412,21 @@ async def admin_ui(
     can_manage_roots = await is_unrestricted_platform_admin(request, user, db)
     if not can_manage_roots:
         hidden_sections.add("roots")
+    if a2a_enabled() and "a2a_agent_plugin_bindings" not in hidden_sections and not await _can_show_a2a_bindings(request, db, user):
+        hidden_sections.add("a2a_agent_plugin_bindings")
 
     # --------------------------------------------------------------------------------
     # Get user action permissions for UI button visibility
     # Only check permissions when email auth is enabled (same as section hiding)
     # When email auth is disabled, default to all permissions enabled
     # --------------------------------------------------------------------------------
-    if getattr(settings, "email_auth_enabled", False):
+    if getattr(settings, "email_auth_enabled", False) or resource_scope:
         user_permissions = await get_user_action_permissions(
             db=db,
             user_email=user_email,
             is_admin=is_admin_user,
             token_teams=token_teams,
+            token_use=token_use,
         )
     else:
         # Default to all permissions enabled when email auth is disabled
@@ -3908,6 +4444,8 @@ async def admin_ui(
             team_service = TeamManagementService(db)
             if user_email and "@" in user_email:
                 raw_teams = await team_service.get_user_teams(user_email)
+                if scoped_api_teams is not None:
+                    raw_teams = [team for team in raw_teams if team.id in scoped_api_teams]
 
                 # Batch fetch all data in 2 queries instead of 2N queries (N+1 elimination)
                 team_ids = [str(team.id) for team in raw_teams]
@@ -3936,10 +4474,8 @@ async def admin_ui(
 
     # --------------------------------------------------------------------------------
     # Validate team_id if provided (only when email-based teams are enabled).
-    # Platform admins with unrestricted tokens (is_admin AND token_teams is None)
-    # bypass the membership check. Team-scoped admin tokens can still view any
-    # team for governance. Non-admins get their team filter reset when they
-    # supply a team_id they do not belong to.
+    # Unrestricted platform admins bypass this membership check. Scoped API
+    # and legacy credentials already passed the token-team check above.
     # --------------------------------------------------------------------------------
     selected_team_id = team_id
     admin_viewing_non_member_team = False
@@ -3967,7 +4503,7 @@ async def admin_ui(
     # If the method signature doesn't accept team_id, fall back to calling it without
     # and then (optionally) filter the returned results.
     # --------------------------------------------------------------------------------
-    async def _call_list_with_team_support(method, *args, **kwargs):
+    async def _call_list_with_team_support(method: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """
         Attempt to call a method with an optional `team_id` parameter.
 
@@ -4114,7 +4650,7 @@ async def admin_ui(
     raw_tools = []
     if "tools" not in hidden_sections:
         try:
-            raw_tools = await _call_list_with_team_support(tool_service.list_tools, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_tools = await _call_list_with_team_support(tool_service.list_tools, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             if isinstance(raw_tools, tuple):
                 raw_tools = raw_tools[0]
         except Exception as e:
@@ -4123,7 +4659,7 @@ async def admin_ui(
     raw_servers = []
     if "servers" not in hidden_sections:
         try:
-            raw_servers = await _call_list_with_team_support(server_service.list_servers, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_servers = await _call_list_with_team_support(server_service.list_servers, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(raw_servers, tuple):
                 raw_servers = raw_servers[0]
@@ -4133,7 +4669,7 @@ async def admin_ui(
     raw_resources = []
     if "resources" not in hidden_sections:
         try:
-            raw_resources = await _call_list_with_team_support(resource_service.list_resources, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_resources = await _call_list_with_team_support(resource_service.list_resources, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             if isinstance(raw_resources, tuple):
                 raw_resources = raw_resources[0]
         except Exception as e:
@@ -4142,7 +4678,7 @@ async def admin_ui(
     raw_prompts = []
     if "prompts" not in hidden_sections:
         try:
-            raw_prompts = await _call_list_with_team_support(prompt_service.list_prompts, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            raw_prompts = await _call_list_with_team_support(prompt_service.list_prompts, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(raw_prompts, tuple):
                 raw_prompts = raw_prompts[0]
@@ -4152,7 +4688,7 @@ async def admin_ui(
     gateways_raw = []
     if "gateways" not in hidden_sections:
         try:
-            gateways_raw = await _call_list_with_team_support(gateway_service.list_gateways, db, include_inactive=include_inactive, user_email=user_email, limit=0)
+            gateways_raw = await _call_list_with_team_support(gateway_service.list_gateways, db, include_inactive=include_inactive, user_email=user_email, limit=0, **resource_scope)
             # Handle tuple return (list, cursor)
             if isinstance(gateways_raw, tuple):
                 gateways_raw = gateways_raw[0]
@@ -4236,11 +4772,11 @@ async def admin_ui(
     # Load A2A agents if enabled
     a2a_agents = []
     if "agents" not in hidden_sections and a2a_service and settings.mcpgateway_a2a_enabled:
-        a2a_agents_raw = await a2a_service.list_agents_for_user(
-            db,
-            user_info=user_email,
-            include_inactive=include_inactive,
-        )
+        if scoped_api_teams is not None:
+            a2a_result = await a2a_service.list_agents(db, user_email=user_email, include_inactive=include_inactive, limit=100, token_teams=scoped_api_teams)
+            a2a_agents_raw = a2a_result[0] if isinstance(a2a_result, tuple) else []
+        else:
+            a2a_agents_raw = await a2a_service.list_agents_for_user(db, user_info={"email": user_email}, include_inactive=include_inactive)
         a2a_agents = [agent.model_dump(by_alias=True) for agent in a2a_agents_raw]
         a2a_agents = _to_dict_and_filter(a2a_agents) if isinstance(a2a_agents, (list, tuple)) else a2a_agents
 
@@ -4248,11 +4784,13 @@ async def admin_ui(
     grpc_services = []
     try:
         if "grpc-services" not in hidden_sections and GRPC_AVAILABLE and grpc_service_mgr and settings.mcpgateway_grpc_enabled:
-            grpc_services_raw = await grpc_service_mgr.list_services(
+            grpc_user_email, grpc_token_teams = get_scoped_resource_access_context(request, user)
+            grpc_services_raw, _ = await grpc_service_mgr.list_services(
                 db,
                 include_inactive=include_inactive,
-                user_email=user_email,
+                user_email=grpc_user_email,
                 team_id=selected_team_id,
+                token_teams=grpc_token_teams,
             )
             grpc_services = [service.model_dump(by_alias=True) for service in grpc_services_raw]
             grpc_services = _to_dict_and_filter(grpc_services) if isinstance(grpc_services, (list, tuple)) else grpc_services
@@ -4309,6 +4847,7 @@ async def admin_ui(
             "ui_hidden_header_items": ui_visibility_config["hidden_header_items"],
             "ui_hidden_tabs": ui_visibility_config["hidden_tabs"],
             "user_permissions": user_permissions,
+            "can_manage_server_oauth": can_manage_roots,
             # Password policy - pass actual requirements dict for user creation
             "password_requirements": PasswordPolicyService.get_password_requirements(is_privileged=False),
             "password_policy_enabled": getattr(settings, "password_policy_enabled", True),
@@ -4319,6 +4858,42 @@ async def admin_ui(
             "oauth_redirect_allowed_origin": settings.oauth_redirect_allowed_origin,
         },
     )
+
+    cookie_action = ui_visibility_config.get("cookie_action")
+    if cookie_action:
+        scope_root_path = _resolve_root_path(request)
+        ui_cookie_path = f"{scope_root_path}/admin" if scope_root_path else "/admin"
+        use_secure = (settings.environment == "production") or settings.secure_cookies
+        samesite = settings.cookie_samesite
+        if cookie_action == "set":
+            response.set_cookie(
+                key=UI_HIDE_SECTIONS_COOKIE_NAME,
+                value=ui_visibility_config.get("cookie_value", ""),
+                max_age=UI_HIDE_SECTIONS_COOKIE_MAX_AGE,
+                path=ui_cookie_path,
+                httponly=True,
+                secure=use_secure,
+                samesite=samesite,
+            )
+        elif cookie_action == "delete":
+            response.delete_cookie(
+                key=UI_HIDE_SECTIONS_COOKIE_NAME,
+                path=ui_cookie_path,
+                secure=use_secure,
+                httponly=True,
+                samesite=samesite,
+            )
+
+    # Session tokens resolve team scope from the database.
+    if scoped_api_teams is not None:
+        if not get_auth_bearer_token_from_request(request):
+            cookie_token = get_request_cookie_token(request)
+            payload = get_cached_verified_jwt_payload(request, cookie_token) if cookie_token else None
+            if payload is not None:
+                binding = await resolve_jwt_csrf_binding(payload, user_email)
+                if binding is not None:
+                    _set_admin_csrf_cookie(request, response, user_id=binding[0], session_id=binding[1])
+        return response
 
     csrf_user_id: str | None = None
     csrf_session_id: str | None = None
@@ -4348,7 +4923,7 @@ async def admin_ui(
         # Fall back to the current jwt_token cookie payload before refreshing it,
         # but only reuse cookie metadata after confirming it matches this user.
         existing_payload: dict[str, Any] | None = None
-        jwt_cookie = request.cookies.get("jwt_token")
+        jwt_cookie = get_request_cookie_token(request)
         if isinstance(jwt_cookie, str) and jwt_cookie:
             try:
                 existing_payload = await verify_jwt_token_cached(jwt_cookie, request)
@@ -4418,31 +4993,6 @@ async def admin_ui(
         LOGGER.exception("Failed to initialize admin browser session for user %s", get_user_email(user))
         raise HTTPException(status_code=500, detail="Unable to initialize admin session") from e
 
-    cookie_action = ui_visibility_config.get("cookie_action")
-    if cookie_action:
-        scope_root_path = _resolve_root_path(request)
-        ui_cookie_path = f"{scope_root_path}/admin" if scope_root_path else "/admin"
-        use_secure = (settings.environment == "production") or settings.secure_cookies
-        samesite = settings.cookie_samesite
-        if cookie_action == "set":
-            response.set_cookie(
-                key=UI_HIDE_SECTIONS_COOKIE_NAME,
-                value=ui_visibility_config.get("cookie_value", ""),
-                max_age=UI_HIDE_SECTIONS_COOKIE_MAX_AGE,
-                path=ui_cookie_path,
-                httponly=True,
-                secure=use_secure,
-                samesite=samesite,
-            )
-        elif cookie_action == "delete":
-            response.delete_cookie(
-                key=UI_HIDE_SECTIONS_COOKIE_NAME,
-                path=ui_cookie_path,
-                secure=use_secure,
-                httponly=True,
-                samesite=samesite,
-            )
-
     _set_admin_csrf_cookie(request, response, user_id=csrf_user_id, session_id=csrf_session_id)
     return response
 
@@ -4494,7 +5044,7 @@ async def admin_login_page(request: Request) -> Response:
     # intentionally (e.g. admin_required, account_disabled).
     clear_invalid_cookies = False
     if not request.query_params.get("error"):
-        jwt_token = request.cookies.get("jwt_token") or request.cookies.get("access_token")
+        jwt_token = get_request_cookie_token(request)
         if jwt_token:
             try:
                 # First-Party
@@ -4502,20 +5052,21 @@ async def admin_login_page(request: Request) -> Response:
 
                 auth_user = await validate_token_user(request, jwt_token)
                 token_teams = getattr(request.state, "token_teams", None)
+                token_use = getattr(request.state, "token_use", None)
 
                 # Preserve public-only denial invariant — same as AdminAuthMiddleware
                 if token_teams is not None and len(token_teams) == 0:
                     pass  # Render login page; do not redirect to /admin
-                elif auth_user.is_admin:
+                elif auth_user.is_admin and (token_teams is None or token_use == "session"):
                     return RedirectResponse(url=f"{root_path}/admin", status_code=303)
                 else:
-                    # Non-admin with valid token: check RBAC admin permission
                     with SessionLocal() as db:
                         permission_service = PermissionService(db)
                         has_admin_access = await permission_service.has_admin_permission(
                             auth_user.email,
                             team_id=None,
                             token_teams=token_teams,
+                            token_use=token_use,
                         )
                         if has_admin_access:
                             return RedirectResponse(url=f"{root_path}/admin", status_code=303)
@@ -5598,10 +6149,13 @@ async def admin_get_all_team_ids(
     q: Optional[str] = Query(None, max_length=500, description="Search query"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
+    *,
+    request: Request,
 ):
     """Return all team IDs accessible to the current user.
 
     Args:
+        request: Incoming request context.
         include_inactive (bool): Whether to include inactive teams.
         visibility (Optional[str]): Filter by team visibility.
         q (Optional[str]): Search query string.
@@ -5611,6 +6165,7 @@ async def admin_get_all_team_ids(
     Returns:
         JSONResponse: Dictionary with list of team IDs and count.
     """
+    token_teams = await get_team_management_scope(request, user, db)
     team_service = TeamManagementService(db)
     user_email = get_user_email(user)
 
@@ -5629,7 +6184,9 @@ async def admin_get_all_team_ids(
     # Check admin
     if current_user.is_admin:
         # Admin sees all non-personal teams plus their own personal team (single query)
-        team_ids = await team_service.get_all_team_ids(include_inactive=include_inactive, visibility_filter=visibility, include_personal=False, search_query=q, personal_owner_email=user_email)
+        team_ids = await team_service.get_all_team_ids(
+            include_inactive=include_inactive, visibility_filter=visibility, include_personal=False, search_query=q, personal_owner_email=user_email, team_ids=token_teams
+        )
     else:
         # For non-admins, get user's teams + public teams logic?
         # get_user_teams gets all teams user is in.
@@ -5643,8 +6200,11 @@ async def admin_get_all_team_ids(
         # But we might need public teams too?
         # Let's align with list_teams logic.
 
+        allowed_team_ids = set(token_teams) if token_teams is not None else None
         filtered = []
         for t in all_teams:
+            if allowed_team_ids is not None and str(t.id) not in allowed_team_ids:
+                continue
             if not include_inactive and not t.is_active:
                 continue
             if visibility and t.visibility != visibility:
@@ -6255,6 +6815,8 @@ async def admin_view_team_members(
     Returns:
         HTMLResponse: Rendered unified team members management view
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         response = HTMLResponse(
             content='<div class="text-red-500 p-3 bg-red-50 dark:bg-red-900/20 rounded-md mb-4">Email authentication is disabled</div>',
@@ -6412,6 +6974,8 @@ async def admin_add_team_members_view(
     Returns:
         HTMLResponse: Rendered add members interface
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -6529,6 +7093,27 @@ async def admin_add_team_members_view(
         return HTMLResponse(content=f'<div class="text-red-500">Error loading add members view: {html.escape(unexpected_error_detail(e))}</div>', status_code=500)
 
 
+async def _require_team_owner_or_admin(team_id: str, user: dict, db: Session) -> bool:
+    """Require team ownership or platform-administrator permission.
+
+    Args:
+        team_id: Authoritative target team ID.
+        user: Authenticated principal with resolved team scope.
+        db: Database session for role and permission checks.
+
+    Returns:
+        Whether the caller has platform-administrator permission.
+
+    Raises:
+        HTTPException: If the caller has neither authority.
+    """
+    user_email = get_user_email(user)
+    is_admin = await PermissionService(db).check_platform_admin_permission(user_email, token_teams=user.get("token_teams"), token_use=user.get("token_use"))
+    if not is_admin and await TeamManagementService(db).get_user_role_in_team(user_email, team_id) != "owner":
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
+    return is_admin
+
+
 @admin_router.get("/teams/{team_id}/edit")
 @require_permission("teams.update", allow_admin_bypass=False)
 async def admin_get_team_edit(
@@ -6546,6 +7131,8 @@ async def admin_get_team_edit(
     Returns:
         HTMLResponse: Rendered team edit form
     """
+    await require_team_scope(_request, _user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -6562,9 +7149,10 @@ async def admin_get_team_edit(
         if team.is_personal:
             return HTMLResponse(content='<div class="text-red-500">Personal teams cannot be edited</div>', status_code=403)
 
+        is_admin_edit = await _require_team_owner_or_admin(team_id, _user, db)
+
         safe_team_name = html.escape(team.name, quote=True)
         safe_description = html.escape(team.description or "")
-        is_admin_edit = isinstance(_user, dict) and _user.get("is_admin")
         max_members_limit = settings.max_members_per_team
         current_exceeds_limit = bool(team.max_members is not None and team.max_members > max_members_limit)
         max_attr = "" if is_admin_edit else f'max="{max_members_limit}"'
@@ -6643,6 +7231,8 @@ async def admin_get_team_edit(
         """
         return HTMLResponse(content=edit_form)
 
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error getting team edit form for {team_id}: {e}")
         return HTMLResponse(content=f'<div class="text-red-500">Error loading team: {html.escape(unexpected_error_detail(e))}</div>', status_code=500)
@@ -6667,13 +7257,15 @@ async def admin_update_team(
     Returns:
         Response: Result of team update operation
     """
-    # Ensure root_path is available for URL construction in all branches
+    await require_team_scope(request, user, team_id, db)
+
     root_path = _resolve_root_path(request) if request else ""
 
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
     try:
+        is_admin = await _require_team_owner_or_admin(team_id, user, db)
         team_service = TeamManagementService(db)
 
         form = await request.form()
@@ -6733,8 +7325,7 @@ async def admin_update_team(
             return RedirectResponse(_build_admin_redirect(root_path, "teams", error="invalid_input"), status_code=303)
 
         # Update team
-        user_email = getattr(user, "email", None) or str(user)
-        is_admin = isinstance(user, dict) and user.get("is_admin")
+        user_email = get_user_email(user)
         # Three-way max_members resolution:
         #   checkbox checked  → None  (clear per-team override, revert to global default)
         #   number provided   → int   (set explicit per-team limit)
@@ -6775,6 +7366,8 @@ async def admin_update_team(
         # For regular form submission, redirect to admin page with teams section
         return RedirectResponse(url=f"{root_path}/admin/#teams", status_code=303)
 
+    except HTTPException:
+        raise
     except ValueError as e:
         # Rollback to discard any partial mutations (e.g. name/description set before max_members check failed)
         db.rollback()
@@ -6817,10 +7410,13 @@ async def admin_delete_team(
     Returns:
         HTMLResponse: Success message or error response
     """
+    await require_team_scope(_request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
     try:
+        await _require_team_owner_or_admin(team_id, user, db)
         team_service = TeamManagementService(db)
 
         # Get team name for success message
@@ -6849,6 +7445,8 @@ async def admin_delete_team(
         response.headers["HX-Trigger"] = orjson.dumps({"adminTeamAction": {"refreshUnifiedTeamsList": True, "delayMs": 1000}}).decode()
         return response
 
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error deleting team {team_id}: {e}")
         return HTMLResponse(content=f'<div class="text-red-500">Error deleting team: {html.escape(unexpected_error_detail(e))}</div>', status_code=400)
@@ -6875,6 +7473,8 @@ async def admin_add_team_members(
     Returns:
         HTMLResponse: Success message or error response
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7027,7 +7627,7 @@ async def admin_add_team_members(
         if errors:
             result_parts.append(f'<p class="text-red-600 dark:text-red-400">✗ {len(errors)} error(s)</p>')
             for error in errors[:5]:  # Show first 5 errors
-                result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">• {error}</p>')
+                result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">• {html.escape(error)}</p>')
             if len(errors) > 5:
                 result_parts.append(f'<p class="text-xs text-red-500 dark:text-red-400 ml-4">... and {len(errors) - 5} more</p>')
 
@@ -7093,6 +7693,8 @@ async def admin_update_team_member_role(
     Returns:
         HTMLResponse: Success message or error response
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7128,7 +7730,7 @@ async def admin_update_team_member_role(
         # Return success message with auto-close and refresh
         success_html = f"""
         <div class="text-green-500 text-center p-4">
-            <p>Role updated successfully for {user_email}</p>
+            <p>Role updated successfully for {html.escape(user_email)}</p>
         </div>
         """
         response = HTMLResponse(content=success_html)
@@ -7169,6 +7771,8 @@ async def admin_remove_team_member(
     Returns:
         HTMLResponse: Success message or error response
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7206,7 +7810,7 @@ async def admin_remove_team_member(
         # Return success message with script to refresh modal
         success_html = f"""
         <div class="text-green-500 text-center p-4">
-            <p>Member {user_email} removed successfully</p>
+            <p>Member {html.escape(user_email)} removed successfully</p>
         </div>
         """
         response = HTMLResponse(content=success_html)
@@ -7246,6 +7850,8 @@ async def admin_leave_team(
     Returns:
         HTMLResponse: Success message or error response
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not settings.email_auth_enabled:
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7416,9 +8022,9 @@ async def admin_cancel_join_request(
         user_email = get_user_email(user)
 
         # Cancel the join request
-        success = await team_service.cancel_join_request(request_id, user_email)
+        success = await team_service.cancel_join_request(request_id, user_email, team_id)
         if not success:
-            return HTMLResponse(content='<div class="text-red-500">Failed to cancel join request</div>', status_code=400)
+            return HTMLResponse(content='<div class="text-red-500">Join request not found or unavailable</div>', status_code=404)
 
         # Return the "Request to Join" button with HX-Trigger for list refresh
         # Check if join requests are currently enabled
@@ -7468,6 +8074,8 @@ async def admin_list_join_requests(
     Returns:
         HTML response with join requests list
     """
+    await require_team_scope(_request, user, team_id, db)
+
     if not getattr(settings, "email_auth_enabled", False):
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7540,15 +8148,11 @@ async def admin_list_join_requests(
 
 @admin_router.post("/teams/{team_id}/join-requests/{request_id}/approve")
 @require_permission("teams.manage_members", allow_admin_bypass=False)
-async def admin_approve_join_request(
-    team_id: str,
-    request_id: str,
-    db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),
-) -> HTMLResponse:
+async def admin_approve_join_request(team_id: str, request_id: str, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions), *, request: Request) -> HTMLResponse:
     """Approve a join request via admin UI.
 
     Args:
+        request: Incoming request context.
         team_id: ID of the team
         request_id: ID of the join request to approve
         db: Database session
@@ -7557,6 +8161,8 @@ async def admin_approve_join_request(
     Returns:
         HTML response with success message
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not getattr(settings, "email_auth_enabled", False):
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7575,7 +8181,7 @@ async def admin_approve_join_request(
         response = HTMLResponse(
             content=f"""
         <div class="text-green-600 text-center p-4">
-            <p>Join request approved! {member.user_email} is now a team member.</p>
+            <p>Join request approved! {html.escape(member.user_email)} is now a team member.</p>
         </div>
         """,
             status_code=200,
@@ -7594,15 +8200,11 @@ async def admin_approve_join_request(
 
 @admin_router.post("/teams/{team_id}/join-requests/{request_id}/reject")
 @require_permission("teams.manage_members", allow_admin_bypass=False)
-async def admin_reject_join_request(
-    team_id: str,
-    request_id: str,
-    db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),
-) -> HTMLResponse:
+async def admin_reject_join_request(team_id: str, request_id: str, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions), *, request: Request) -> HTMLResponse:
     """Reject a join request via admin UI.
 
     Args:
+        request: Incoming request context.
         team_id: ID of the team
         request_id: ID of the join request to reject
         db: Database session
@@ -7611,6 +8213,8 @@ async def admin_reject_join_request(
     Returns:
         HTML response with success message
     """
+    await require_team_scope(request, user, team_id, db)
+
     if not getattr(settings, "email_auth_enabled", False):
         return HTMLResponse(content='<div class="text-red-500">Email authentication is disabled</div>', status_code=403)
 
@@ -7869,6 +8473,9 @@ async def admin_users_partial_html(
     Returns:
         Response: HTML response with users list and pagination controls
     """
+    if team_id and render == "selector":
+        await require_team_scope(request, user, team_id, db)
+
     try:
         if not settings.email_auth_enabled:
             return HTMLResponse(
@@ -8025,20 +8632,22 @@ async def admin_team_members_partial_html(
     Returns:
         Response: HTML response with team members and pagination data.
     """
-    try:
-        if not settings.email_auth_enabled:
-            return HTMLResponse(
-                content='<div class="text-center py-8"><p class="text-gray-500">Email authentication is disabled.</p></div>',
-                status_code=200,
-            )
+    if not settings.email_auth_enabled:
+        return HTMLResponse(
+            content='<div class="text-center py-8"><p class="text-gray-500">Email authentication is disabled.</p></div>',
+            status_code=200,
+        )
 
+    try:
+        team_id = _normalize_team_id(team_id)
+    except ValueError:
+        return HTMLResponse(content='<div class="text-red-500">Invalid team ID</div>', status_code=400)
+
+    await require_team_scope(request, user, team_id, db)
+
+    try:
         team_service = TeamManagementService(db)
         current_user_email = get_user_email(user)
-
-        try:
-            team_id = _normalize_team_id(team_id)
-        except ValueError:
-            return HTMLResponse(content='<div class="text-red-500">Invalid team ID</div>', status_code=400)
 
         team = await team_service.get_team_by_id(team_id)
         if not team:
@@ -8120,21 +8729,23 @@ async def admin_team_non_members_partial_html(
     Returns:
         Response: HTML response with non-members and pagination data.
     """
-    try:
-        if not settings.email_auth_enabled:
-            return HTMLResponse(
-                content='<div class="text-center py-8"><p class="text-gray-500">Email authentication is disabled.</p></div>',
-                status_code=200,
-            )
+    if not settings.email_auth_enabled:
+        return HTMLResponse(
+            content='<div class="text-center py-8"><p class="text-gray-500">Email authentication is disabled.</p></div>',
+            status_code=200,
+        )
 
+    try:
+        team_id = _normalize_team_id(team_id)
+    except ValueError:
+        return HTMLResponse(content='<div class="text-red-500">Invalid team ID</div>', status_code=400)
+
+    await require_team_scope(request, user, team_id, db)
+
+    try:
         auth_service = EmailAuthService(db)
         team_service = TeamManagementService(db)
         current_user_email = get_user_email(user)
-
-        try:
-            team_id = _normalize_team_id(team_id)
-        except ValueError:
-            return HTMLResponse(content='<div class="text-red-500">Invalid team ID</div>', status_code=400)
 
         team = await team_service.get_team_by_id(team_id)
         if not team:
@@ -8221,6 +8832,8 @@ async def admin_search_users(
     Returns:
         JSONResponse: Dictionary containing list of matching users and count
     """
+    if restricted_platform_permission("admin.user_management", user.get("token_teams"), user.get("token_use")):
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
     search_query = _normalize_search_query(q)
     if not settings.email_auth_enabled:
         return _build_search_response(entity_key="users", entity_type="users", items=[], query=search_query, tags="", tag_groups=[])
@@ -8402,20 +9015,23 @@ async def admin_get_user_edit(
             # This is not a password value; suppress Bandit false positive B105.
             password_requirements_html = ""  # nosec B105
 
-        # Create edit form HTML
+        safe_email = html.escape(user_obj.email)
+        safe_full_name = html.escape(user_obj.full_name or "")
+        safe_update_url = html.escape(f"{root_path}/admin/users/{urllib.parse.quote(decoded_email, safe='')}/update")
+
         edit_form = f"""
         <div id="user-edit-modal-content" class="space-y-4">
             <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Edit User</h3>
             <div id="edit-user-error"></div>
-            <form hx-post="{root_path}/admin/users/{user_email}/update" hx-target="#edit-user-error" hx-swap="innerHTML" class="space-y-4">
+            <form hx-post="{safe_update_url}" hx-target="#edit-user-error" hx-swap="innerHTML" class="space-y-4">
                 <div>
                     <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">Email</label>
-                    <input type="email" name="email" value="{user_obj.email}" readonly
+                    <input type="email" name="email" value="{safe_email}" readonly
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white">
                 </div>
                 <div>
                     <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">Full Name</label>
-                    <input type="text" name="full_name" value="{user_obj.full_name or ""}" required
+                    <input type="text" name="full_name" value="{safe_full_name}" required
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 dark:bg-gray-700 text-gray-900 dark:text-white">
                 </div>
                 {
@@ -11279,6 +11895,7 @@ async def admin_a2a_partial_html(
         items depending on ``render``. The response contains JSON-serializable
         encoded a2a agent data when templates expect it.
     """
+    raise_if_a2a_disabled()
     LOGGER.debug(
         f"User {get_user_email(user)} requested a2a_agents HTML partial (page={page}, per_page={per_page}, include_inactive={include_inactive}, render={render}, gateway_id={gateway_id}, team_id={team_id})"
     )
@@ -11386,13 +12003,17 @@ async def admin_a2a_partial_html(
     for p in a2a_agents_db:
         p.team = team_map.get(p.team_id) if p.team_id else None
 
+    # Batch-fetch stored card versions so the list view does not fall through
+    # to card_version=null when an agent has a stored card.
+    card_version_map = a2a_service.batch_get_card_versions(db, [a.id for a in a2a_agents_db])
+
     # Batch convert to Pydantic models using a2a service
     # This eliminates the N+1 query problem from calling get_a2a_details() in a loop
     a2a_agents_pydantic = []
     failed_count = 0
     for a in a2a_agents_db:
         try:
-            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False))
+            a2a_agents_pydantic.append(a2a_service.convert_agent_to_read(a, include_metrics=False, card_version_map=card_version_map))
         except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
             failed_count += 1
             LOGGER.exception(f"Failed to convert a2a agent {getattr(a, 'id', 'unknown')} ({getattr(a, 'name', 'unknown')}): {e}")
@@ -11474,6 +12095,7 @@ async def admin_get_all_agent_ids(
             - "agent_ids": List[str] of accessible agent IDs.
             - "count": int number of IDs returned.
     """
+    raise_if_a2a_disabled()
     user_email = get_user_email(user)
     team_ids = await _get_user_team_ids(user, db)
 
@@ -11541,6 +12163,7 @@ async def admin_search_a2a_agents(
             - "agents": List[dict] where each dict has keys "id", "name", "description".
             - "count": int number of matched a2a agents returned.
     """
+    raise_if_a2a_disabled()
     user_email = get_user_email(user)
     search_query = _normalize_search_query(q)
     normalized_tags = _normalize_tags_query(tags)
@@ -12044,7 +12667,7 @@ async def admin_get_tool(tool_id: str, request: Request, db: Session = Depends(g
         raise e  # Re-raise for now, or return a 500 JSONResponse if preferred for API consistency
 
 
-def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
+def _build_auth_obj_from_form(form: Any, *, preserve_masked: bool = False) -> Optional[dict[str, Any]]:
     """Parse auth fields from a form and return a serialized auth object, or None.
 
     Custom headers are validated by the same ``_encode_auth_headers_list`` helper the JSON
@@ -12055,6 +12678,7 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
 
     Args:
         form: Multipart form data containing auth_type and credential fields.
+        preserve_masked: Keep the credential for an A2A form that sends a mask.
 
     Returns:
         A dict with auth_type and encrypted auth_value, or None if no valid auth provided.
@@ -12079,24 +12703,25 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
     if auth_type and auth_type.lower() == "oauth":
         raise HTTPException(status_code=422, detail="auth_type 'oauth' is not supported on tools; configure OAuth on the gateway instead")
     auth_obj: Optional[dict[str, Any]] = None
+    masks = (settings.masked_auth_value, "*****") if preserve_masked else ()
     if auth_type:
         if auth_type == "basic":
             username = form.get("auth_username", "")
             password = form.get("auth_password", "")
             if username and password:
                 creds = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode()
-                auth_value = encode_auth({"Authorization": f"Basic {creds}"})
+                auth_value = settings.masked_auth_value if password in masks else encode_auth({"Authorization": f"Basic {creds}"})
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
         elif auth_type == "bearer":
             token = form.get("auth_token", "")
             if token:
-                auth_value = encode_auth({"Authorization": f"Bearer {token}"})
+                auth_value = settings.masked_auth_value if token in masks else encode_auth({"Authorization": f"Bearer {token}"})
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
         elif auth_type == "authheaders":
             populated_headers = [h for h in auth_headers if isinstance(h, dict) and h.get("key")]
             if populated_headers:
                 try:
-                    auth_value = _encode_auth_headers_list(populated_headers)
+                    auth_value = settings.masked_auth_value if all(header.get("value") in masks for header in populated_headers) else _encode_auth_headers_list(populated_headers)
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
                 auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
@@ -12104,7 +12729,7 @@ def _build_auth_obj_from_form(form: Any) -> Optional[dict[str, Any]]:
                 header_key = form.get("auth_header_key", "")
                 header_value = form.get("auth_header_value", "")
                 if header_key and header_value:
-                    auth_value = encode_auth({header_key: header_value})
+                    auth_value = settings.masked_auth_value if header_value in masks else encode_auth({header_key: header_value})
                     auth_obj = {"auth_type": auth_type, "auth_value": auth_value}
     return auth_obj
 
@@ -12234,6 +12859,7 @@ async def admin_add_tool(
     }
     LOGGER.debug(f"Tool data built: {tool_data}")
     try:
+        tool_data.update(_tool_validation_policy_from_form(form))
         tool = ToolCreate(**tool_data)
         LOGGER.debug(f"Validated tool data: {tool.model_dump(by_alias=True)}")
 
@@ -12252,11 +12878,15 @@ async def admin_add_tool(
             team_id=team_id,
             owner_email=user_email,
             visibility=visibility,
+            user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(
             content={"message": "Tool registered successfully!", "success": True},
             status_code=200,
         )
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
     except IntegrityError as ex:
         error_message = ErrorFormatter.format_database_error(ex)
         LOGGER.error(f"IntegrityError in admin_add_tool: {error_message}")
@@ -12264,6 +12894,8 @@ async def admin_add_tool(
     except ToolNameConflictError as ex:
         LOGGER.error(f"ToolNameConflictError in admin_add_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ToolValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ToolError as ex:
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
     except ValidationError as ex:  # This block should catch ValidationError
@@ -12334,9 +12966,6 @@ async def admin_edit_tool(
     tags_str = str(form.get("tags", ""))
     tags: list[str] = [tag.strip() for tag in tags_str.split(",") if tag.strip()] if tags_str else []
 
-    # Build auth object from form fields
-    auth_obj = _build_auth_obj_from_form(form)
-
     visibility = str(form.get("visibility", "private"))
     _check_public_visibility_allowed(visibility, team_id=team_id)
 
@@ -12374,7 +13003,6 @@ async def admin_edit_tool(
         "output_schema": output_schema,
         "annotations": annotations,
         "jsonpath_filter": form.get("jsonpathFilter", ""),
-        "auth": auth_obj,
         "tags": tags,
         "visibility": visibility,
         "owner_email": user_email,
@@ -12388,10 +13016,12 @@ async def admin_edit_tool(
         tool_data["request_type"] = form.get("requestType")
     LOGGER.debug(f"Tool update data built: {tool_data}")
     try:
+        current_tool = db.get(DbTool, tool_id)
+        tool_data["auth"] = _build_auth_obj_from_form(form, preserve_masked=getattr(current_tool, "integration_type", None) == "A2A")
+        tool_data.update(_tool_validation_policy_from_form(form))
         tool = ToolUpdate(**tool_data)  # Pydantic validation happens here
 
         # Get current tool to extract current version
-        current_tool = db.get(DbTool, tool_id)
         current_version = getattr(current_tool, "version", 0) if current_tool else 0
 
         # Extract modification metadata
@@ -12406,8 +13036,12 @@ async def admin_edit_tool(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
+            user_id=get_canonical_user_id(user),
+            token_teams=get_scoped_resource_access_context(request, user)[1],
         )
         return ORJSONResponse(content={"message": "Edit tool successfully", "success": True}, status_code=200)
+    except HTTPException:
+        raise
     except PermissionError as e:
         LOGGER.info(f"Permission denied for user {get_user_email(user)}: {e}")
         return ORJSONResponse(
@@ -12421,6 +13055,8 @@ async def admin_edit_tool(
     except ToolNameConflictError as ex:
         LOGGER.error(f"ToolNameConflictError in admin_edit_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
+    except ToolValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except ToolError as ex:
         LOGGER.error(f"ToolError in admin_edit_tool: {str(ex)}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=500)
@@ -12586,7 +13222,7 @@ async def admin_delete_tool(tool_id: str, request: Request, db: Session = Depend
     LOGGER.debug(f"User {user_email} is deleting tool ID {tool_id}")
     error_code = None
     try:
-        await tool_service.delete_tool(db, tool_id, user_email=user_email, purge_metrics=purge_metrics)
+        await tool_service.delete_tool(db, tool_id, user_email=user_email, purge_metrics=purge_metrics, user_id=get_canonical_user_id(user))
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {user_email} deleting tool {tool_id}: {e}")
         error_code = "permission_denied"
@@ -12639,7 +13275,7 @@ async def admin_set_tool_state(
     activate = str(form.get("activate", "true")).lower() == "true"
     is_inactive_checked = str(form.get("is_inactive_checked", "false"))
     try:
-        await tool_service.set_tool_state(db, tool_id, activate, reachable=activate, user_email=user_email)
+        await tool_service.set_tool_state(db, tool_id, activate, reachable=activate, user_email=user_email, user_id=get_canonical_user_id(user))
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {user_email} setting tool state {tool_id}: {e}")
         error_code = "permission_denied"
@@ -12925,10 +13561,13 @@ async def admin_add_gateway(
     team_id = await team_service.verify_team_for_user(user_email, team_id)
 
     try:
+        _require_token_exchange_client_secret(gateway.oauth_config)
+
         # Extract creation metadata
         metadata = MetadataCapture.extract_creation_metadata(request, user)
 
         team_id_cast = typing_cast(Optional[str], team_id)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.register_gateway(
             db,
             gateway,
@@ -12940,6 +13579,8 @@ async def admin_add_gateway(
             team_id=team_id_cast,
             owner_email=user_email,
             initialize_timeout=settings.httpx_admin_read_timeout,
+            user_id=get_canonical_user_id(user),
+            token_teams=token_teams,
         )
 
         # Provide specific guidance for OAuth Authorization Code flow
@@ -13087,6 +13728,7 @@ async def admin_update_gateway_rest(
         gateway = GatewayUpdate(**data)
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -13096,6 +13738,8 @@ async def admin_update_gateway_rest(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
+            user_id=get_canonical_user_id(user),
+            token_teams=token_teams,
         )
         is_pending = _gateway_result_status(result) == "pending"
         # Keep accepted/success text in `message`; reserve `error` for failures.
@@ -13167,7 +13811,7 @@ async def admin_delete_gateway_rest(
     LOGGER.debug(f"User {user_email} is deleting gateway ID {gateway_id}")
 
     try:
-        result = await gateway_service.delete_gateway(db, gateway_id, user_email=user_email)
+        result = await gateway_service.delete_gateway(db, gateway_id, user_email=user_email, user_id=get_canonical_user_id(user))
         if getattr(result, "status", None) == "deleting":
             return ORJSONResponse(
                 content={
@@ -13193,7 +13837,7 @@ async def admin_delete_gateway_rest(
 
 # Ownership transfer endpoint for gateways
 @admin_router.post("/gateways/{gateway_id}/transfer-ownership", response_model=GatewayRead)
-@require_admin_permission()
+@require_permission("admin.user_management")
 async def transfer_gateway_ownership(
     gateway_id: str,
     transfer: GatewayOwnershipTransferRequest,
@@ -13314,7 +13958,8 @@ async def admin_edit_gateway(
                 oauth_config = None
 
         # Option 2: Assemble from individual UI form fields
-        if not oauth_config:
+        oauth_config_from_fields = not oauth_config
+        if oauth_config_from_fields:
             oauth_config = await _assemble_oauth_config_from_fields(form, encrypt_secret=True)
             if oauth_config:
                 LOGGER.info(f"✅ Assembled OAuth config from UI form fields (edit): grant_type={oauth_config.get('grant_type')}, issuer={oauth_config.get('issuer')}")
@@ -13338,6 +13983,9 @@ async def admin_edit_gateway(
             existing_oauth: dict = existing_gateway.oauth_config or {}
             if "redirect_uri_after_success" not in form and "redirect_uri_after_oauth" not in oauth_config and "redirect_uri_after_oauth" in existing_oauth:
                 oauth_config["redirect_uri_after_oauth"] = existing_oauth["redirect_uri_after_oauth"]
+            if oauth_config_from_fields:
+                oauth_config = _merge_token_exchange_edit(oauth_config, existing_oauth, form)
+                _require_token_exchange_client_secret(oauth_config, existing_oauth)
 
         team_service = TeamManagementService(db)
         team_id = await team_service.verify_team_for_user(user_email, team_id)
@@ -13348,13 +13996,20 @@ async def admin_edit_gateway(
             auth_type_from_form = "oauth"
             LOGGER.info("Auto-detected OAuth configuration in edit, setting auth_type='oauth'")
 
+        # The edit form has no SigV4 option and submits an empty auth_type for these gateways.
+        # Keep the stored SigV4 auth instead of clearing it.
+        if existing_gateway is not None and getattr(existing_gateway, "auth_type", None) == "sigv4" and not auth_type_from_form:
+            auth_type_for_update: Optional[str] = None
+        else:
+            auth_type_for_update = auth_type_from_form
+
         gateway = GatewayUpdate(  # Pydantic validation happens here
             name=form.get("name"),
             url=form.get("url"),
             description=str(form.get("description")),
             transport=str(form.get("transport", "SSE")),
             tags=tags,
-            auth_type=auth_type_from_form,
+            auth_type=auth_type_for_update,
             auth_username=str(form.get("auth_username", "")),
             auth_password=str(form.get("auth_password", "")),
             auth_token=str(form.get("auth_token", "")),
@@ -13370,9 +14025,11 @@ async def admin_edit_gateway(
             visibility=visibility,
             owner_email=user_email,
             team_id=team_id,
+            **_tool_validation_policy_from_form(form),
         )
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         result = await gateway_service.update_gateway(
             db,
             gateway_id,
@@ -13382,6 +14039,8 @@ async def admin_edit_gateway(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
+            user_id=get_canonical_user_id(user),
+            token_teams=token_teams,
         )
         is_pending = _gateway_result_status(result) == "pending"
         # Keep accepted/success text in `message`; reserve `error` for failures.
@@ -13453,7 +14112,7 @@ async def admin_delete_gateway(gateway_id: str, request: Request, db: Session = 
     error_code = None
     accepted_message = None
     try:
-        result = await gateway_service.delete_gateway(db, gateway_id, user_email=user_email)
+        result = await gateway_service.delete_gateway(db, gateway_id, user_email=user_email, user_id=get_canonical_user_id(user))
         if getattr(result, "status", None) == "deleting":
             accepted_message = "gateway_delete_pending"
     except PermissionError as e:
@@ -15337,6 +15996,8 @@ async def admin_import_tools(
                     federation_source=base_metadata["federation_source"],
                     team_id=team_id,
                     owner_email=user_email,
+                    user_id=get_canonical_user_id(user),
+                    token_teams=token_teams,
                 )
                 created.append({"index": i, "name": name})
             except IntegrityError as ex:
@@ -16120,171 +16781,183 @@ async def admin_export_selective(request: Request, db: Session = Depends(get_db)
         raise HTTPException(status_code=500, detail="Export failed")
 
 
+def _admin_import_options(body: Dict[str, Any]) -> tuple[ConflictStrategy, Optional[str], Optional[Dict[str, List[str]]]]:
+    """Validate options shared by Admin import and preview.
+
+    Args:
+        body: Import or preview request body.
+
+    Returns:
+        Conflict strategy, destination team name, and selection.
+
+    Raises:
+        HTTPException: If an import option is invalid.
+    """
+    if "rekey_secret" in body:
+        raise HTTPException(status_code=400, detail=REKEY_SECRET_REMOVED)
+    try:
+        strategy = ConflictStrategy(body.get("conflict_strategy", "update").lower())
+    except (AttributeError, ValueError):
+        allowed = [strategy.value for strategy in ConflictStrategy]
+        raise HTTPException(status_code=400, detail=f"Invalid conflict strategy. Must be one of: {allowed}") from None
+    team_name = body.get("team_name")
+    if team_name is not None and not isinstance(team_name, str):
+        raise HTTPException(status_code=400, detail="team_name must be a string")
+    selected = body.get("selected_entities")
+    if selected is not None and (not isinstance(selected, dict) or any(not isinstance(items, list) or any(not isinstance(item, str) for item in items) for items in selected.values())):
+        raise HTTPException(status_code=400, detail="selected_entities must map entity types to lists of names or IDs")
+    return strategy, team_name, selected
+
+
 @admin_router.post("/import/preview")
 @require_permission("admin.system_config", allow_admin_bypass=False)
 async def admin_import_preview(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)):
-    """
-    Preview import file to show available items for selective import.
+    """Preview import outcomes for the supplied configuration and options.
 
     Args:
-        request: FastAPI request object with import file data
-        db: Database session
-        user: Authenticated user
+        request: Request with file content in "data" and optional import options.
+        db: Database session.
+        user: Authenticated user.
 
     Returns:
-        JSON response with categorized import preview data
+        Categorized preview data.
 
     Raises:
-        HTTPException: 400 for invalid JSON or missing data field, validation errors;
-                      500 for unexpected preview failures
-
-    Expects JSON body:
-    {
-        "data": { ... }  // The import file content
-    }
+        HTTPException: If the request, authorization, or preview fails.
     """
     try:
-        LOGGER.info(f"Admin import preview requested by user: {user}")
-
-        # Parse request data
         try:
-            data = await _read_request_json(request)
+            body = await _read_request_json(request)
         except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid JSON in request body")
-
-        # Extract import data
-        import_data = data.get("data")
+            raise HTTPException(status_code=400, detail="Invalid JSON in request body") from None
+        import_data = body.get("data") if isinstance(body, dict) else None
         if not import_data:
             raise HTTPException(status_code=400, detail="Missing 'data' field with import content")
-
         if import_envelope_includes_roots(import_data):
             await _require_unrestricted_root_admin(request, user, db)
 
-        # Validate user permissions for import preview
-        username = user if isinstance(user, str) else user.get("username", "unknown")
-        LOGGER.info(f"Processing import preview for user: {username}")
-
-        # Generate preview
-        preview_data = await import_service.preview_import(db=db, import_data=import_data)
-
-        return ORJSONResponse(content={"success": True, "preview": preview_data, "message": f"Import preview generated. Found {preview_data['summary']['total_items']} total items."})
-
-    except ImportValidationError as e:
-        LOGGER.error(f"Import validation failed for user {user}: {str(e)}")
-        raise HTTPException(status_code=400, detail="Invalid import data")
+        strategy, team_name, selected = _admin_import_options(body)
+        actor, token_teams, unrestricted_admin = await get_import_request_scope(request, user, db)
+        preview = await import_service.preview_import(
+            db=db,
+            import_data=import_data,
+            conflict_strategy=strategy,
+            imported_by=actor,
+            selected_entities=selected,
+            team_name=team_name,
+            token_teams=token_teams,
+            unrestricted_admin=unrestricted_admin,
+        )
+        return ORJSONResponse(content={"success": True, "preview": preview, "message": f"Import preview generated. Found {preview['summary']['total_items']} total items."})
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from None
+    except ImportConflictError:
+        raise HTTPException(status_code=409, detail="Import conflict detected") from None
+    except ImportValidationError:
+        raise HTTPException(status_code=400, detail="Invalid import data") from None
     except HTTPException:
         raise
     except Exception as e:
-        LOGGER.error(f"Import preview failed for user {user}: {str(e)}")
-        raise HTTPException(status_code=500, detail="Preview failed")
+        LOGGER.error("Admin import preview failed: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Preview failed") from None
 
 
 @admin_router.post("/import/configuration")
 @require_permission("admin.system_config", allow_admin_bypass=False)
 async def admin_import_configuration(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)):
-    """
-    Import configuration via Admin UI.
+    """Import configuration or run a preview without writing.
 
     Args:
-        request: FastAPI request object
-        db: Database session
-        user: Authenticated user
+        request: Request with file content in "import_data" and optional import options.
+        db: Database session.
+        user: Authenticated user.
 
     Returns:
-        JSON response with import status
+        Import status.
 
     Raises:
-        HTTPException: If import fails
-
-    Expects JSON body with import data and options:
-    {
-        "import_data": { ... },
-        "conflict_strategy": "update",
-        "dry_run": false,
-        "rekey_secret": "optional-new-secret",  # pragma: allowlist secret
-        "selected_entities": { ... }
-    }
+        HTTPException: If the request, authorization, or import fails.
     """
     try:
-        LOGGER.info(f"Admin user {user} requested configuration import")
-
-        body = await _read_request_json(request)
-        import_data = body.get("import_data")
+        try:
+            body = await _read_request_json(request)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON in request body") from None
+        import_data = body.get("import_data") if isinstance(body, dict) else None
         if not import_data:
             raise HTTPException(status_code=400, detail="Missing import_data in request body")
-
-        conflict_strategy_str = body.get("conflict_strategy", "update")
-        dry_run = body.get("dry_run", False)
-        rekey_secret = body.get("rekey_secret")
-        selected_entities = body.get("selected_entities")
-
-        if import_envelope_includes_roots(import_data, selected_entities):
+        if import_envelope_includes_roots(import_data):
             await _require_unrestricted_root_admin(request, user, db)
 
-        # Validate conflict strategy
-        try:
-            conflict_strategy = ConflictStrategy(conflict_strategy_str.lower())
-        except ValueError:
-            allowed = [s.value for s in ConflictStrategy.__members__.values()]
-            raise HTTPException(status_code=400, detail=f"Invalid conflict strategy. Must be one of: {allowed}")
-
-        # Perform import
+        strategy, team_name, selected = _admin_import_options(body)
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise HTTPException(status_code=400, detail="dry_run must be a boolean")
+        actor, token_teams, unrestricted_admin = await get_import_request_scope(request, user, db)
         status = await import_service.import_configuration(
-            db=db, import_data=import_data, conflict_strategy=conflict_strategy, dry_run=dry_run, rekey_secret=rekey_secret, imported_by=get_user_email(user), selected_entities=selected_entities
+            db=db,
+            import_data=import_data,
+            conflict_strategy=strategy,
+            dry_run=dry_run,
+            imported_by=actor,
+            selected_entities=selected,
+            team_name=team_name,
+            token_teams=token_teams,
+            unrestricted_admin=unrestricted_admin,
         )
-
         return ORJSONResponse(content=status.to_dict())
-
-    except ImportServiceError as e:
-        LOGGER.error(f"Admin import failed for user {user}: {str(e)}")
-        raise HTTPException(status_code=400, detail="Import failed")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from None
+    except ImportConflictError:
+        raise HTTPException(status_code=409, detail="Import conflict detected") from None
+    except ImportServiceError:
+        raise HTTPException(status_code=400, detail="Import failed") from None
     except HTTPException:
         raise
     except Exception as e:
-        LOGGER.error(f"Unexpected admin import error for user {user}: {str(e)}")
-        raise HTTPException(status_code=500, detail="Import failed")
+        LOGGER.error("Unexpected Admin import error: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Import failed") from None
 
 
 @admin_router.get("/import/status/{import_id}")
 @require_permission("admin.system_config", allow_admin_bypass=False)
-async def admin_get_import_status(import_id: str, user=Depends(get_current_user_with_permissions), _db: Session = Depends(get_db)):
-    """Get import status via Admin UI.
+async def admin_get_import_status(import_id: str, request: Request, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)):
+    """Get a visible import status via Admin UI.
 
     Args:
-        import_id: Import operation ID
-        user: Authenticated user
-        _db: Database session for permission checks.
+        import_id: Import operation ID.
+        request: Current request.
+        user: Authenticated user.
+        db: Database session for permission checks.
 
     Returns:
-        JSON response with import status
+        Import status.
 
     Raises:
-        HTTPException: If import not found
+        HTTPException: If the import is outside scope or does not exist.
     """
-    LOGGER.debug(f"Admin user {user} requested import status for {import_id}")
-
-    status = import_service.get_import_status(import_id)
+    actor, token_teams, unrestricted_admin = await get_import_request_scope(request, user, db)
+    status = import_service.get_import_status(import_id, imported_by=actor, token_teams=token_teams, unrestricted_admin=unrestricted_admin)
     if not status:
         raise HTTPException(status_code=404, detail=f"Import {import_id} not found")
-
     return ORJSONResponse(content=status.to_dict())
 
 
 @admin_router.get("/import/status")
 @require_permission("admin.system_config", allow_admin_bypass=False)
-async def admin_list_import_statuses(user=Depends(get_current_user_with_permissions), _db: Session = Depends(get_db)):
-    """List all import statuses via Admin UI.
+async def admin_list_import_statuses(request: Request, user=Depends(get_current_user_with_permissions), db: Session = Depends(get_db)):
+    """List visible import statuses via Admin UI.
 
     Args:
-        user: Authenticated user
-        _db: Database session for permission checks.
+        request: Current request.
+        user: Authenticated user.
+        db: Database session for permission checks.
 
     Returns:
-        JSON response with list of import statuses
+        Visible import statuses.
     """
-    LOGGER.debug(f"Admin user {user} requested all import statuses")
-
-    statuses = import_service.list_import_statuses()
+    actor, token_teams, unrestricted_admin = await get_import_request_scope(request, user, db)
+    statuses = import_service.list_import_statuses(imported_by=actor, token_teams=token_teams, unrestricted_admin=unrestricted_admin)
     return ORJSONResponse(content=[status.to_dict() for status in statuses])
 
 
@@ -16322,6 +16995,7 @@ async def admin_get_agent(
         >>> admin_get_agent.__name__
         'admin_get_agent'
     """
+    raise_if_a2a_disabled()
     LOGGER.debug(f"User {get_user_email(user)} requested details for agent ID {agent_id}")
     user_email = get_user_email(user)
     token_teams = get_token_teams_from_request(request)
@@ -16368,6 +17042,7 @@ async def admin_list_a2a_agents(
             - links: Pagination links (optional)
 
     Raises:
+        HTTPException (404): ``detail.error == "a2a_disabled"`` when A2A is disabled.
         HTTPException (500): If an error occurs while retrieving the agent list.
 
     Examples:
@@ -16376,15 +17051,7 @@ async def admin_list_a2a_agents(
         >>> admin_list_a2a_agents.__name__
         'admin_list_a2a_agents'
     """
-    if a2a_service is None:
-        LOGGER.warning("A2A features are disabled, returning empty paginated response")
-        # First-Party
-
-        return {
-            "data": [],
-            "pagination": PaginationMeta(page=page, per_page=per_page, total_items=0, total_pages=0, has_next=False, has_prev=False).model_dump(),
-            "links": None,
-        }
+    raise_if_a2a_disabled()
 
     LOGGER.debug(f"User {get_user_email(user)} requested A2A Agent list (page={page}, per_page={per_page})")
     user_email = get_user_email(user)
@@ -16430,23 +17097,22 @@ async def admin_add_a2a_agent(
     """
     LOGGER.info(f"A2A agent creation request from user {user}")
 
-    if not a2a_service or not settings.mcpgateway_a2a_enabled:
-        LOGGER.warning("A2A agent creation attempted but A2A features are disabled")
-        return ORJSONResponse(
-            content={"message": "A2A features are disabled!", "success": False},
-            status_code=403,
-        )
+    raise_if_a2a_disabled()
 
     form = await request.form()
     team_id = _form_team_id(form)
     try:
-        LOGGER.info(f"A2A agent creation form data: {dict(form)}")
+        LOGGER.info("A2A agent creation form fields: %s", sorted(str(key) for key in form.keys()))
 
-        _check_public_visibility_allowed(str(form.get("visibility", "private")), team_id=team_id)
-
-        user_email = get_user_email(user)
-        team_service = TeamManagementService(db)
-        team_id = await team_service.verify_team_for_user(user_email, team_id)
+        visibility = str(form.get("visibility", "private"))
+        _check_public_visibility_allowed(visibility, team_id=team_id)
+        scoped_email, token_teams = get_scoped_resource_access_context(request, user)
+        user_email = scoped_email or get_user_email(user)
+        requested_team_id = team_id or getattr(request.state, "team_id", None)
+        requested_team_id = requested_team_id if isinstance(requested_team_id, str) else None
+        team_id = requested_team_id
+        if team_id is None and token_teams != []:
+            team_id = await TeamManagementService(db).verify_team_for_user(user_email) or None
 
         # Process tags
         ts_val = form.get("tags", "")
@@ -16466,7 +17132,7 @@ async def admin_add_a2a_agent(
         oauth_config_json = str(form.get("oauth_config"))
         oauth_config: Optional[dict[str, Any]] = None
 
-        LOGGER.info(f"DEBUG: oauth_config_json from form = '{oauth_config_json}'")
+        LOGGER.info("DEBUG: oauth_config_json from form present: %s", oauth_config_json != "None")
         LOGGER.info(f"DEBUG: Individual OAuth fields - grant_type='{form.get('oauth_grant_type')}', issuer='{form.get('oauth_issuer')}'")
 
         # Option 1: Pre-assembled oauth_config JSON (from API calls)
@@ -16482,11 +17148,8 @@ async def admin_add_a2a_agent(
                 oauth_config = None
 
         # Option 2: Assemble from individual UI form fields.
-        # include_resource=False: A2A agents do not consume oauth_config["resource"]
-        # (no per-user token storage / audience validation on the A2A path), so the
-        # field is not offered on A2A forms and is not assembled here.
         if not oauth_config:
-            oauth_config = await _assemble_oauth_config_from_fields(form, encrypt_secret=True, include_resource=False)
+            oauth_config = await _assemble_oauth_config_from_fields(form, encrypt_secret=True)
             if oauth_config:
                 LOGGER.info(f"✅ Assembled OAuth config from UI form fields: grant_type={oauth_config.get('grant_type')}, issuer={oauth_config.get('issuer')}")
 
@@ -16534,7 +17197,7 @@ async def admin_add_a2a_agent(
                 "auth_query_param_key": str(form.get("auth_query_param_key", "")) or None,
                 "auth_query_param_value": str(form.get("auth_query_param_value", "")) or None,
                 "tags": tags,
-                "visibility": form.get("visibility", "private"),
+                "visibility": visibility,
                 "team_id": team_id,
                 "owner_email": user_email,
                 "passthrough_headers": passthrough_headers,
@@ -16546,6 +17209,7 @@ async def admin_add_a2a_agent(
             }
         )
 
+        require_a2a_registration_scope(db, user_email, token_teams, team_id, visibility)
         LOGGER.info(f"Creating A2A agent: {agent_data.name} at {agent_data.endpoint_url}")
 
         # Extract metadata from request
@@ -16562,7 +17226,8 @@ async def admin_add_a2a_agent(
             federation_source=metadata["federation_source"],
             team_id=team_id,
             owner_email=user_email,
-            visibility=form.get("visibility", "private"),
+            visibility=visibility,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse(
@@ -16570,9 +17235,13 @@ async def admin_add_a2a_agent(
             status_code=200,
         )
 
+    except PermissionError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=403)
+    except PublicValidationError as ex:
+        return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=400)
     except CoreValidationError as ex:
         return ORJSONResponse(content=ErrorFormatter.format_validation_error(ex), status_code=422)
-    except A2AAgentNameConflictError as ex:
+    except (A2AAgentNameConflictError, A2ARegistrationToolConflictError) as ex:
         LOGGER.error(f"A2A agent name conflict: {ex}")
         return ORJSONResponse(content={"message": str(ex), "success": False}, status_code=409)
     except A2AAgentError as ex:
@@ -16630,6 +17299,7 @@ async def admin_edit_a2a_agent(
         JSONResponse: A JSON response indicating success or failure.
 
     Raises:
+        HTTPException: 404 with ``detail.error == "a2a_disabled"`` if A2A is disabled.
         HTTPException: 422 when public visibility is disabled and request is team-scoped.
 
     Examples:
@@ -16638,6 +17308,7 @@ async def admin_edit_a2a_agent(
         >>> admin_edit_a2a_agent.__name__
         'admin_edit_a2a_agent'
     """
+    raise_if_a2a_disabled()
 
     try:
         form = await request.form()
@@ -16709,11 +17380,8 @@ async def admin_edit_a2a_agent(
                 oauth_config = None
 
         # Option 2: Assemble from individual UI form fields.
-        # include_resource=False: A2A agents do not consume oauth_config["resource"]
-        # (no per-user token storage / audience validation on the A2A path), so the
-        # field is not offered on A2A forms and is not assembled here.
         if not oauth_config:
-            oauth_config = await _assemble_oauth_config_from_fields(form, encrypt_secret=True, include_resource=False)
+            oauth_config = await _assemble_oauth_config_from_fields(form, encrypt_secret=True)
             if oauth_config:
                 LOGGER.info(f"✅ Assembled OAuth config from UI form fields (edit): grant_type={oauth_config.get('grant_type')}, issuer={oauth_config.get('issuer')}")
 
@@ -16779,6 +17447,7 @@ async def admin_edit_a2a_agent(
             agent_update.protocol_version = str(form["protocol_version"])
 
         mod_metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
+        _, token_teams = get_scoped_resource_access_context(request, user)
         await a2a_service.update_agent(
             db=db,
             agent_id=agent_id,
@@ -16788,6 +17457,7 @@ async def admin_edit_a2a_agent(
             modified_via=mod_metadata["modified_via"],
             modified_user_agent=mod_metadata["modified_user_agent"],
             user_email=user_email,
+            token_teams=token_teams,
         )
 
         return ORJSONResponse({"message": "A2A agent updated successfully", "success": True}, status_code=200)
@@ -16838,7 +17508,7 @@ async def admin_set_a2a_agent_state(
     Raises:
         HTTPException: If A2A features are disabled
     """
-    if not a2a_service or not settings.mcpgateway_a2a_enabled:
+    if not a2a_enabled():
         root_path = _resolve_root_path(request)
         return RedirectResponse(f"{root_path}/admin#a2a-agents", status_code=303)
 
@@ -16853,7 +17523,8 @@ async def admin_set_a2a_agent_state(
         is_inactive_checked = str(form.get("is_inactive_checked", "false"))
         team_id = str(form.get("team_id", "") or "")
 
-        await a2a_service.set_agent_state(db, agent_id, activate, user_email=user_email)
+        _, token_teams = get_scoped_resource_access_context(request, user)
+        await a2a_service.set_agent_state(db, agent_id, activate, user_email=user_email, token_teams=token_teams)
 
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {user_email} setting A2A agent state {agent_id}: {e}")
@@ -16874,7 +17545,7 @@ async def admin_set_a2a_agent_state(
 @require_permission("a2a.delete", allow_admin_bypass=False)
 async def admin_delete_a2a_agent(
     agent_id: str,
-    request: Request,  # pylint: disable=unused-argument
+    request: Request,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
 ) -> RedirectResponse:
@@ -16892,7 +17563,7 @@ async def admin_delete_a2a_agent(
     Raises:
         HTTPException: If A2A features are disabled
     """
-    if not a2a_service or not settings.mcpgateway_a2a_enabled:
+    if not a2a_enabled():
         root_path = _resolve_root_path(request)
         return RedirectResponse(f"{root_path}/admin#a2a-agents", status_code=303)
 
@@ -16905,7 +17576,8 @@ async def admin_delete_a2a_agent(
         is_inactive_checked = str(form.get("is_inactive_checked", "false"))
         team_id = str(form.get("team_id", "") or "")
         user_email = get_user_email(user)
-        await a2a_service.delete_agent(db, agent_id, user_email=user_email, purge_metrics=purge_metrics)
+        _, token_teams = get_scoped_resource_access_context(request, user)
+        await a2a_service.delete_agent(db, agent_id, user_email=user_email, purge_metrics=purge_metrics, token_teams=token_teams)
     except PermissionError as e:
         LOGGER.warning(f"Permission denied for user {get_user_email(user)} deleting A2A agent {agent_id}: {e}")
         error_code = "permission_denied"
@@ -16958,91 +17630,77 @@ async def admin_test_a2a_agent(
         - agent_id: ID of the agent that was tested
 
     Raises:
-        HTTPException: If A2A features are disabled (403)
+        HTTPException: 404 with ``detail.error == "a2a_disabled"`` if A2A is disabled
 
     Note:
         Error messages are sanitized by a2a_service to prevent credential leakage.
         Returns 404 (not 403) for access denied to avoid leaking agent existence.
     """
-    if not a2a_service or not settings.mcpgateway_a2a_enabled:
-        return ORJSONResponse(content={"success": False, "error": "A2A features are disabled"}, status_code=403)
+    raise_if_a2a_disabled()
 
+    user_email = get_user_email(user)
+    is_admin = user.get("is_admin", False) if isinstance(user, dict) else False
+    token_teams = user.get("token_teams") if isinstance(user, dict) else None
+    # Missing token_teams key for non-admin = public-only (per normalize_token_teams rules).
+    # Only admin users retain None (admin bypass); all others default to [].
+    if not is_admin and token_teams is None:
+        token_teams = []
+    # Admin users with unrestricted tokens get full bypass (both None);
+    # non-admin users pass their actual email and team scoping.
+    invoke_user_email = None if (is_admin and token_teams is None) else user_email
+
+    default_message = "Hello from ContextForge Admin UI test!"
     try:
-        user_email = get_user_email(user)
-        is_admin = user.get("is_admin", False) if isinstance(user, dict) else False
-        token_teams = user.get("token_teams") if isinstance(user, dict) else None
-        # Missing token_teams key for non-admin = public-only (per normalize_token_teams rules).
-        # Only admin users retain None (admin bypass); all others default to [].
-        if not is_admin and token_teams is None:
-            token_teams = []
-        # Admin users with unrestricted tokens get full bypass (both None);
-        # non-admin users pass their actual email and team scoping.
-        invoke_user_email = None if (is_admin and token_teams is None) else user_email
-        # Get the agent by ID
-        agent = await a2a_service.get_agent(db, agent_id, user_email=invoke_user_email, token_teams=token_teams)
+        body = await _read_request_json(request)
+        user_query = (body.get("query") if body else None) or default_message
+    except Exception:
+        user_query = default_message
 
-        # Parse request body to get user-provided query
-        default_message = "Hello from ContextForge Admin UI test!"
-        try:
-            body = await _read_request_json(request)
-            # Use 'or' to also handle empty string queries
-            user_query = (body.get("query") if body else None) or default_message
-        except Exception:
-            user_query = default_message
-
-        # Prepare test parameters based on agent type and endpoint
-        if agent.agent_type in ["generic", "jsonrpc"] or agent.endpoint_url.endswith("/"):
-            # Let the A2A protocol helper choose v1 or legacy wire format from the agent record.
-            test_params = {"query": user_query}
-        else:
-            # Generic test format
-            test_params = {"query": user_query, "message": user_query, "test": True, "timestamp": int(time.time())}
-
-        # Invoke the agent
-        result = await a2a_service.invoke_agent(
-            db,
-            agent.name,
-            test_params,
-            "admin_test",
-            user_email=invoke_user_email,
-            user_id=user_email,
-            token_teams=token_teams,
-        )
-
-        return ORJSONResponse(content={"success": True, "result": result, "agent_name": agent.name, "test_timestamp": time.time()})
-
-    except A2AAgentNotFoundError as e:
-        LOGGER.warning(f"A2A agent not found or access denied for {agent_id}: {e}")
-        return ORJSONResponse(
-            content={"success": False, "error": str(e), "error_type": "not_found", "agent_id": agent_id},
-            status_code=404,
-        )
-    except A2AAgentError as e:
-        LOGGER.error(f"A2A agent error for {agent_id}: {e}")
-        return ORJSONResponse(
-            content={"success": False, "error": str(e), "error_type": "agent_error", "agent_id": agent_id},
-            status_code=502,
-        )
-    except ValidationError as e:
-        LOGGER.warning(f"Validation error testing A2A agent {agent_id}: {e}")
-        return ORJSONResponse(
-            content={"success": False, "error": ErrorFormatter.format_validation_error(e)["message"], "error_type": "validation_error", "agent_id": agent_id},
-            status_code=422,
-        )
-    except Exception as e:
-        LOGGER.error(f"Unexpected error testing A2A agent {agent_id}: {e}")
-        return ORJSONResponse(
-            content={"success": False, "error": unexpected_error_detail(e), "error_type": "internal_error", "agent_id": agent_id},
-            status_code=500,
-        )
+    outcome = await a2a_service.test_agent(
+        db,
+        agent_id,
+        query=user_query,
+        interaction_type="admin_test",
+        user_email=invoke_user_email,
+        user_id=user_email,
+        token_teams=token_teams,
+        include_agent_error_detail=True,
+    )
+    return ORJSONResponse(content=outcome.body, status_code=outcome.status_code)
 
 
 # gRPC Service Management Endpoints
 
 
+@contextmanager
+def _handle_grpc_service_errors() -> Iterator[None]:
+    """Map gRPC service errors to safe, consistent HTTP responses.
+
+    Yields:
+        The protected route operation.
+
+    Raises:
+        HTTPException: The public status and detail for a service error.
+    """
+    try:
+        yield
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    except GrpcServiceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GrpcServiceNameConflictError as exc:
+        raise HTTPException(status_code=409, detail="gRPC service name is already in use") from exc
+    except GrpcServiceValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GrpcServiceError as exc:
+        LOGGER.error("gRPC service error: %s", exc)
+        raise HTTPException(status_code=500, detail="gRPC service error") from exc
+
+
 @admin_router.get("/grpc", response_model=PaginatedResponse)
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_list_grpc_services(
+    request: Request,
     page: int = Query(1, ge=1, description="Page number (1-indexed)"),
     per_page: int = Query(settings.pagination_default_page_size, ge=1, le=settings.pagination_max_page_size, description="Items per page"),
     include_inactive: bool = False,
@@ -17057,6 +17715,7 @@ async def admin_list_grpc_services(
     Uses offset-based (page/per_page) pagination.
 
     Args:
+        request: Incoming request context.
         page: Page number (1-indexed) for offset pagination
         per_page: Number of items per page
         include_inactive: Whether to include inactive services in the results
@@ -17076,17 +17735,19 @@ async def admin_list_grpc_services(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    user_email = get_user_email(user)
+    user_email, token_teams = get_scoped_resource_access_context(request, user)
 
     # Call grpc_service_mgr.list_services with page-based pagination
-    paginated_result = await grpc_service_mgr.list_services(
-        db=db,
-        include_inactive=include_inactive,
-        page=page,
-        per_page=per_page,
-        user_email=user_email,
-        team_id=team_id,
-    )
+    with _handle_grpc_service_errors():
+        paginated_result = await grpc_service_mgr.list_services(
+            db=db,
+            include_inactive=include_inactive,
+            page=page,
+            per_page=per_page,
+            user_email=user_email,
+            team_id=team_id,
+            token_teams=token_teams,
+        )
 
     # Return standardized paginated response
     return {
@@ -17097,7 +17758,7 @@ async def admin_list_grpc_services(
 
 
 @admin_router.post("/grpc")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_create_grpc_service(
     service: GrpcServiceCreate,
     request: Request,
@@ -17116,31 +17777,24 @@ async def admin_create_grpc_service(
         Created gRPC service
 
     Raises:
-        HTTPException: If gRPC support is disabled or creation fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 when disabled, 409 for a name conflict, or 500 for runtime failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
+    with _handle_grpc_service_errors():
         _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
         metadata = MetadataCapture.extract_creation_metadata(request, user)
-        user_email = get_user_email(user)
-        requested_team_id = getattr(service, "team_id", None)
-        if requested_team_id and await TeamManagementService(db).verify_team_for_user(user_email, requested_team_id) != requested_team_id:
-            raise HTTPException(status_code=403, detail="Access issue: the caller is not a member of the requested team.")
-        result = await grpc_service_mgr.register_service(db, service, user_email, metadata)
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.register_service(db, service, user_email, metadata, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result), status_code=201)
-    except GrpcServiceNameConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.get("/grpc/{service_id}", response_model=GrpcServiceRead)
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_get_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user=Depends(get_current_user_with_permissions),
 ):
@@ -17148,6 +17802,7 @@ async def admin_get_grpc_service(
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17160,15 +17815,13 @@ async def admin_get_grpc_service(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        user_email = get_user_email(user)
-        return await grpc_service_mgr.get_service(db, service_id, user_email)
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        return await grpc_service_mgr.get_service(db, service_id, user_email=user_email, token_teams=token_teams)
 
 
 @admin_router.put("/grpc/{service_id}")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_update_grpc_service(
     service_id: str,
     service: GrpcServiceUpdate,
@@ -17189,38 +17842,35 @@ async def admin_update_grpc_service(
         Updated gRPC service
 
     Raises:
-        HTTPException: If gRPC support is disabled or update fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 for a hidden service, 409 for a conflict, or 500 for runtime failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        _check_public_visibility_allowed(service.visibility or "", team_id=getattr(service, "team_id", None))
+    with _handle_grpc_service_errors():
         metadata = MetadataCapture.extract_modification_metadata(request, user, 0)
-        user_email = get_user_email(user)
-        result = await grpc_service_mgr.update_service(db, service_id, service, user_email, metadata)
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        if service.visibility == "public" and not settings.allow_public_visibility:
+            stored_service = await grpc_service_mgr.get_service(db, service_id, user_email=user_email, token_teams=token_teams)
+            _check_public_visibility_allowed(service.visibility, team_id=stored_service.team_id)
+        result = await grpc_service_mgr.update_service(db, service_id, service, user_email, metadata, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except GrpcServiceNameConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.post("/grpc/{service_id}/state")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_set_grpc_service_state(
     service_id: str,
+    request: Request,
     activate: Optional[bool] = Query(None, description="Set enabled state. If not provided, inverts current state."),
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Set a gRPC service's enabled state.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         activate: If provided, sets enabled to this value. If None, inverts current state (legacy behavior).
         db: Database session
         user: Authenticated user
@@ -17234,28 +17884,25 @@ async def admin_set_grpc_service_state(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        if activate is None:
-            # Legacy toggle behavior - invert current state
-            service = await grpc_service_mgr.get_service(db, service_id)
-            activate = not service.enabled
-        result = await grpc_service_mgr.set_service_state(db, service_id, activate)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.set_service_state(db, service_id, activate, user_email=user_email, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.post("/grpc/{service_id}/delete")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_delete_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Delete a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17268,24 +17915,25 @@ async def admin_delete_grpc_service(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        await grpc_service_mgr.delete_service(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        await grpc_service_mgr.delete_service(db, service_id, user_email=user_email, token_teams=token_teams, user_context=user)
         return Response(status_code=204)
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.post("/grpc/{service_id}/reflect")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_reflect_grpc_service(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Trigger re-reflection on a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17293,32 +17941,30 @@ async def admin_reflect_grpc_service(
         Updated gRPC service with reflection results
 
     Raises:
-        HTTPException: If gRPC support is disabled or reflection fails
+        HTTPException: 400 for invalid configuration, 403 for denied management, 404 for a hidden service, or 500 for reflection failure.
     """
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        result = await grpc_service_mgr.reflect_service(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        result = await grpc_service_mgr.reflect_service(db, service_id, user_email=user_email, token_teams=token_teams, user_context=user)
         return ORJSONResponse(content=jsonable_encoder(result))
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except GrpcServiceError as e:
-        LOGGER.error(f"gRPC service error: {e}")
-        raise HTTPException(status_code=500, detail="gRPC service error")
 
 
 @admin_router.get("/grpc/{service_id}/methods")
-@require_permission("admin.grpc", allow_admin_bypass=False)
+@require_permission("admin.grpc", resource_type="grpc_service", allow_admin_bypass=False)
 async def admin_get_grpc_methods(
     service_id: str,
+    request: Request,
     db: Session = Depends(get_db),
-    user=Depends(get_current_user_with_permissions),  # pylint: disable=unused-argument
+    user=Depends(get_current_user_with_permissions),
 ):
     """Get methods for a gRPC service.
 
     Args:
         service_id: Service ID
+        request: Incoming request context.
         db: Database session
         user: Authenticated user
 
@@ -17331,11 +17977,10 @@ async def admin_get_grpc_methods(
     if not GRPC_AVAILABLE or not settings.mcpgateway_grpc_enabled:
         raise HTTPException(status_code=404, detail="gRPC support is not available or disabled")
 
-    try:
-        methods = await grpc_service_mgr.get_service_methods(db, service_id)
+    with _handle_grpc_service_errors():
+        user_email, token_teams = get_scoped_resource_access_context(request, user)
+        methods = await grpc_service_mgr.get_service_methods(db, service_id, user_email=user_email, token_teams=token_teams)
         return ORJSONResponse(content={"methods": methods})
-    except GrpcServiceNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 @admin_router.get("/sections/resources")
@@ -17628,7 +18273,6 @@ async def get_plugins_partial(request: Request, db: Session = Depends(get_db), u
 
 
 @admin_router.get("/a2a/plugin-bindings/partial")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def get_a2a_plugin_bindings_partial(
     request: Request,
     team_id: Optional[str] = None,
@@ -17649,10 +18293,14 @@ async def get_a2a_plugin_bindings_partial(
     Returns:
         HTMLResponse with rendered partial template.
     """
+    raise_if_a2a_disabled()
     LOGGER.debug(f"User {get_user_email(user)} requested A2A plugin bindings partial")
+    allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+    if allowed_teams == set():
+        raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
 
     try:
-        return await _render_a2a_plugin_bindings_partial(request, db, team_id=team_id)
+        return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id)
 
     except Exception as e:
         LOGGER.error(f"Error rendering A2A plugin bindings partial: {e}")
@@ -17665,22 +18313,72 @@ async def get_a2a_plugin_bindings_partial(
         return HTMLResponse(content=error_html, status_code=500)
 
 
-async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, team_id: Optional[str] = None) -> HTMLResponse:
-    """Build and return the A2A agent plugin bindings partial template."""
+async def _can_show_a2a_bindings(request: Request, db: Session, user: dict[str, Any]) -> bool:
+    """Check for one authorized team before showing the binding tab."""
+    teams = a2a_binding_team_scope(user)
+    if teams is None:
+        return await check_admin_a2a_binding_permission(user, None, db=db, request=request)
+    for team_id in sorted(teams):
+        if await check_admin_a2a_binding_permission(user, team_id, db=db, request=request):
+            return True
+    return False
+
+
+async def _authorized_a2a_binding_teams(request: Request, db: Session, user: dict[str, Any], team_id: Optional[str] = None) -> Optional[set[str]]:
+    """Return teams where the caller has the Admin UI binding permission.
+
+    Args:
+        request: Authenticated Admin UI request.
+        db: Database session.
+        user: Verified permission context.
+        team_id: Selected team ID, or None for all eligible teams.
+
+    Returns:
+        None for unrestricted authority, or the set of authorized team IDs.
+    """
+    teams = a2a_binding_team_scope(user)
+    if teams is None:
+        return None if await check_admin_a2a_binding_permission(user, team_id, db=db, request=request) else set()
+    if team_id is not None:
+        teams &= {team_id}
+    return {team for team in sorted(teams) if await check_admin_a2a_binding_permission(user, team, db=db, request=request)}
+
+
+async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, user: dict[str, Any], allowed_teams: Optional[set[str]], team_id: Optional[str] = None) -> HTMLResponse:
+    """Render the authorized binding rows and form choices.
+
+    Args:
+        request: Authenticated Admin UI request.
+        db: Database session.
+        user: Verified permission context.
+        allowed_teams: Authorized teams, or None for unrestricted access.
+        team_id: Selected team ID, if present.
+
+    Returns:
+        The rendered Admin UI partial.
+    """
     plugin_service = get_plugin_service()
     await sync_plugin_service_from_runtime(request, plugin_service)
     binding_service = A2AAgentPluginBindingService()
-    bindings, _ = binding_service.list_bindings(db, team_id=team_id)
-    agents = db.query(DbA2AAgent.name).distinct().order_by(DbA2AAgent.name).all()
-    agent_names = [a[0] for a in agents]
-    plugin_ids = [p["name"] for p in plugin_service.get_all_plugins()]
-    teams = db.execute(select(EmailTeam.id, EmailTeam.name).where(EmailTeam.is_active.is_(True))).all()
+    bindings, _ = binding_service.list_bindings(db, team_id=team_id, allowed_teams=allowed_teams)
+    teams_query = select(EmailTeam.id, EmailTeam.name).where(EmailTeam.is_active.is_(True))
+    agent_choices: list[tuple[str, str]] = []
+    if allowed_teams is None:
+        agent_names = list(db.scalars(select(DbA2AAgent.name).distinct().order_by(DbA2AAgent.name)))
+    else:
+        targets = visible_a2a_binding_targets(db, allowed_teams, get_user_email(user))
+        bindings = [binding for binding in bindings if binding.agent_name == "*" or (binding.team_id, binding.agent_name) in targets]
+        agent_names = []
+        agent_choices = sorted(targets, key=lambda target: (target[1], target[0]))
+        teams_query = teams_query.where(EmailTeam.id.in_(allowed_teams))
+    display_fields = {"id", "team_id", "agent_name", "plugin_id", "mode", "priority", "on_error", "created_by"}
     context = {
         "request": request,
-        "bindings": bindings,
+        "bindings": [binding.model_dump(include=display_fields) for binding in bindings],
         "agent_names": agent_names,
-        "plugin_ids": plugin_ids,
-        "teams": teams,
+        "agent_choices": agent_choices,
+        "plugin_ids": sorted({name for plugin in plugin_service.get_all_plugins() if isinstance(name := plugin.get("name"), str) and 1 <= len(name) <= 64}),
+        "teams": db.execute(teams_query.order_by(EmailTeam.name, EmailTeam.id)).all(),
         "selected_team_id": team_id,
         "root_path": _resolve_root_path(request),
     }
@@ -17688,7 +18386,6 @@ async def _render_a2a_plugin_bindings_partial(request: Request, db: Session, tea
 
 
 @admin_router.post("/a2a/plugin-bindings")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def admin_create_a2a_plugin_binding(
     request: Request,
     db: Session = Depends(get_db),
@@ -17698,9 +18395,14 @@ async def admin_create_a2a_plugin_binding(
 
     Returns the refreshed partial on success or an error HTML fragment.
     """
+    raise_if_a2a_disabled()
     try:
         form = await request.form()
-        team_id = form.get("team_id", "")
+        team_value = form.get("team_id")
+        team_id = team_value if isinstance(team_value, str) else ""
+        allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+        if allowed_teams == set():
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         agent_name = form.get("agent_name", "")
         plugin_id = form.get("plugin_id", "")
         mode = form.get("mode", "enforce")
@@ -17728,32 +18430,55 @@ async def admin_create_a2a_plugin_binding(
                 status_code=400,
             )
 
-        if mode not in {"enforce", "report", "disabled"}:
-            return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid mode: {html.escape(mode)}</div>',
-                status_code=400,
+        try:
+            binding_request = A2AAgentPluginBindingRequest(
+                agent_name=agent_name,
+                plugin_id=plugin_id,
+                mode=mode,
+                priority=priority,
+                config=config,
+                on_error=on_error,
             )
-        if on_error not in {"fail", "ignore", "disable", None}:
+        except ValidationError as exc:
+            parts = []
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                field = loc[-1] if loc else "request"
+                parts.append(f"Invalid {field}: {err.get('msg', 'validation error')}")
             return HTMLResponse(
-                content=f'<div class="bg-red-50 p-4 rounded text-red-700">Invalid on_error: {html.escape(on_error)}</div>',
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape("; ".join(parts) or "Invalid request")}</div>',
                 status_code=400,
             )
 
         caller_email = get_user_email(user)
+        if (
+            allowed_teams is not None
+            and binding_request.agent_name != "*"
+            and (team_id, binding_request.agent_name) not in visible_a2a_binding_targets(db, allowed_teams, caller_email, binding_request.agent_name)
+        ):
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
         service = A2AAgentPluginBindingService()
-        service.upsert_binding(
-            db=db,
-            team_id=team_id,
-            agent_name=agent_name,
-            plugin_id=plugin_id,
-            mode=mode,
-            priority=priority,
-            config=config,
-            on_error=on_error,
-            caller_email=caller_email,
-        )
+        try:
+            saved_binding = service.upsert_binding(
+                db=db,
+                team_id=team_id,
+                agent_name=binding_request.agent_name,
+                plugin_id=binding_request.plugin_id,
+                mode=binding_request.mode,
+                priority=binding_request.priority,
+                config=binding_request.config,
+                on_error=binding_request.on_error,
+                caller_email=caller_email,
+            )
+        except ValueError as exc:
+            return HTMLResponse(
+                content=f'<div class="bg-red-50 p-4 rounded text-red-700">{html.escape(str(exc))}</div>',
+                status_code=400,
+            )
         db.commit()
 
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error creating A2A plugin binding: {e}")
         return HTMLResponse(
@@ -17761,11 +18486,11 @@ async def admin_create_a2a_plugin_binding(
             status_code=500,
         )
 
-    return await _render_a2a_plugin_bindings_partial(request, db)
+    await invalidate_committed_bindings([saved_binding])
+    return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id if allowed_teams is not None else None)
 
 
 @admin_router.post("/a2a/plugin-bindings/{binding_id}/delete")
-@require_permission("admin.plugins", allow_admin_bypass=False)
 async def admin_delete_a2a_plugin_binding(
     request: Request,
     binding_id: str,
@@ -17777,6 +18502,10 @@ async def admin_delete_a2a_plugin_binding(
     POST endpoint (HTMX-compatible) that deletes a binding and returns
     the refreshed partial.
     """
+    raise_if_a2a_disabled()
+    credential_teams = a2a_binding_team_scope(user)
+    team_id = None
+    target = None
     try:
         # Validate that binding_id is a valid UUID
         try:
@@ -17787,25 +18516,37 @@ async def admin_delete_a2a_plugin_binding(
                 status_code=400,
             )
 
-        # Derive team-scoped access from the authenticated user
-        is_admin = user.get("is_admin", False)
-        token_teams = user.get("token_teams")
-        allowed_teams = None if (is_admin and token_teams is None) else set(token_teams or [])
-
         service = A2AAgentPluginBindingService()
-        service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
+        if credential_teams is not None:
+            target = service.get_scoped_binding_target(db, binding_id, credential_teams)
+            if target is None:
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
+            team_id = target.team_id
+        allowed_teams = await _authorized_a2a_binding_teams(request, db, user, team_id)
+        if allowed_teams == set():
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG)
+        if target is not None and allowed_teams is not None:
+            deleted_binding = service.delete_scoped_binding(db, target, allowed_teams, get_user_email(user))
+        else:
+            deleted_binding = service.delete_binding(db, binding_id, allowed_teams=allowed_teams)
         db.commit()
 
     except A2AAgentPluginBindingNotFoundError as e:
+        if credential_teams is not None:
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from e
         return HTMLResponse(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Not found: {html.escape(str(e))}</div>',
             status_code=404,
         )
     except A2AAgentPluginBindingForbiddenError as e:
+        if credential_teams is not None:
+            raise HTTPException(status_code=403, detail=_ACCESS_DENIED_MSG) from e
         return HTMLResponse(
             content=f'<div class="bg-red-50 p-4 rounded text-red-700">Forbidden: {html.escape(str(e))}</div>',
             status_code=403,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.error(f"Error deleting A2A plugin binding {binding_id}: {e}")
         return HTMLResponse(
@@ -17813,7 +18554,8 @@ async def admin_delete_a2a_plugin_binding(
             status_code=500,
         )
 
-    return await _render_a2a_plugin_bindings_partial(request, db)
+    await invalidate_committed_bindings([deleted_binding])
+    return await _render_a2a_plugin_bindings_partial(request, db, user, allowed_teams, team_id=team_id)
 
 
 @admin_router.get("/plugins", response_model=PluginListResponse)
@@ -18075,7 +18817,7 @@ async def get_plugin_details(name: str, request: Request, db: Session = Depends(
             },
         )
 
-        # Create audit trail for plugin access
+        # Plugins belong to the platform; NULL team_id preserves their platform audit scope.
         audit_service.log_audit(
             user_id=get_user_id(user), user_email=get_user_email(user), resource_type="plugin", resource_id=name, action="view", description=f"Viewed plugin '{name}' details in marketplace"
         )

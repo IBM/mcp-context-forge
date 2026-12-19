@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import ssl
 import sys
+import time
 from types import SimpleNamespace
 from typing import TypeVar
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -55,11 +56,15 @@ from mcpgateway.services.gateway_service import (
     GatewayNameConflictError,
     GatewayNotFoundError,
     GatewayService,
+    HEALTH_LOOP_JITTER_FRACTION,
     MCP_SYNC_CREATED_VIA_VALUES,
     GatewayToolNameConflictError,
     OAuthToolValidationError,
     _build_gateway_tool_invocation_name,
+    _jittered_tick,
+    _refresh_backoff_seconds,
 )
+from mcpgateway.services.gateway_service_token_cache import GatewayServiceTokenCache
 from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 from mcpgateway.utils.create_slug import slugify
 from mcpgateway.utils.services_auth import encode_auth
@@ -448,6 +453,7 @@ def _make_gateway(**overrides):
         "auth_query_param_value": None,
         "auth_query_params": None,
         "oauth_config": None,
+        "sigv4_config": None,
         "one_time_auth": False,
         "ca_certificate": None,
         "ca_certificate_sig": None,
@@ -561,6 +567,8 @@ def mock_gateway():
     gw.federated_tools = []
     gw.transport = "sse"
     gw.auth_value = {}
+    gw.client_cert = None
+    gw.client_key = None
     gw.team_id = 1  # Ensure team_id is a real value, not a MagicMock
 
     # Mock email_team relationship and team property
@@ -642,11 +650,13 @@ class TestGatewayService:
             name="test_gateway",
             url=url,
             description="A test gateway",
+            refresh_interval_seconds=120,
         )
 
         result = await gateway_service.register_gateway(test_db, gateway_create)
 
         test_db.add.assert_called_once()
+        assert test_db.add.call_args.args[0].refresh_interval_seconds == 120
         test_db.commit.assert_called_once()
         test_db.refresh.assert_called_once()
         gateway_service._initialize_gateway.assert_called_once()
@@ -696,7 +706,7 @@ class TestGatewayService:
         test_db.refresh = Mock()
         test_db.query = Mock(return_value=Mock(filter=Mock(return_value=Mock(all=Mock(return_value=[])))))
 
-        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock())
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock())
         tool_lookup_cache = SimpleNamespace(invalidate_gateway=AsyncMock())
         monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
@@ -722,7 +732,7 @@ class TestGatewayService:
             lambda x: mock_model,
         )
 
-        gateway_create = GatewayCreate(name="test_gateway", url=url_normalize("example.com"), description="A test gateway")
+        gateway_create = GatewayCreate(name="test_gateway", url=url_normalize("example.com"), description="A test gateway", refresh_interval_seconds=120)
 
         result = await gateway_service.register_gateway(test_db, gateway_create, owner_email="owner@example.com")
 
@@ -735,6 +745,7 @@ class TestGatewayService:
         assert captured_gateway["gateway"].status == "pending"
         assert captured_gateway["gateway"].status_message == "Gateway registration accepted and pending initialization"
         assert captured_gateway["gateway"].reachable is False
+        assert captured_gateway["gateway"].refresh_interval_seconds == 120
         assert result.status == "pending"
 
     @pytest.mark.asyncio
@@ -1358,7 +1369,8 @@ class TestGatewayService:
         assert result == already_encrypted
 
     @pytest.mark.asyncio
-    async def test_register_gateway_encrypts_client_key(self, gateway_service, test_db, monkeypatch):
+    @pytest.mark.parametrize("use_paths", [False, True])
+    async def test_register_gateway_encrypts_client_key(self, gateway_service, test_db, monkeypatch, use_paths):
         """register_gateway encrypts client_key before persistence."""
         test_db.execute = Mock(return_value=_make_execute_result(scalar=None))
         test_db.flush = Mock()
@@ -1383,20 +1395,30 @@ class TestGatewayService:
             name="mtls_gateway",
             url="https://example.com/gateway",
             description="mTLS gateway",
-            client_cert="/path/to/cert.pem",
+            client_cert="-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
             client_key=_fake_pem_key("SECRET"),
         )
 
-        await gateway_service.register_gateway(test_db, gateway_create)
+        if use_paths:
+            gateway_create.client_cert = "/operator/client.crt"
+            gateway_create.client_key = "/operator/client.key"
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            await gateway_service.register_gateway(test_db, gateway_create, created_by="admin@example.com", token_teams=None)
+        if use_paths:
+            permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
         stored_gateway = captured_gateway.get("gateway")
         assert stored_gateway is not None
-        assert stored_gateway.client_cert == "/path/to/cert.pem"
+        assert stored_gateway.client_cert == gateway_create.client_cert
         encryption = get_encryption_service(settings.auth_encryption_secret)
         assert encryption.is_encrypted(stored_gateway.client_key)
 
     @pytest.mark.asyncio
-    async def test_update_gateway_persists_ca_and_mtls_fields(self, gateway_service, mock_gateway, test_db):
+    @pytest.mark.parametrize("use_paths", [False, True])
+    async def test_update_gateway_persists_ca_and_mtls_fields(self, gateway_service, mock_gateway, test_db, use_paths):
         """update_gateway persists ca_certificate, ca_certificate_sig, signing_algorithm, client_cert, and client_key."""
         mock_gateway.team_id = 1
         execute_results = [_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)]
@@ -1414,20 +1436,29 @@ class TestGatewayService:
             ca_certificate="-----BEGIN CERTIFICATE-----\nNEWCA\n-----END CERTIFICATE-----",
             ca_certificate_sig="newsig123",
             signing_algorithm="sha256",
-            client_cert="/path/to/new-cert.pem",
+            client_cert="-----BEGIN CERTIFICATE-----\nNEWCERT\n-----END CERTIFICATE-----",
             client_key=_fake_pem_key("NEWKEY"),
         )
 
         mock_gateway_read = MagicMock()
         mock_gateway_read.masked.return_value = mock_gateway_read
 
-        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
-            await gateway_service.update_gateway(test_db, 1, gateway_update)
+        if use_paths:
+            gateway_update.client_cert = "/operator/client.crt"
+            gateway_update.client_key = "/operator/client.key"
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+                await gateway_service.update_gateway(test_db, 1, gateway_update, modified_by="admin@example.com", token_teams=None)
+        if use_paths:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
 
         assert mock_gateway.ca_certificate == "-----BEGIN CERTIFICATE-----\nNEWCA\n-----END CERTIFICATE-----"
         assert mock_gateway.ca_certificate_sig == "newsig123"
         assert mock_gateway.signing_algorithm == "sha256"
-        assert mock_gateway.client_cert == "/path/to/new-cert.pem"
+        assert mock_gateway.client_cert == gateway_update.client_cert
         # client_key should be encrypted
         encryption = get_encryption_service(settings.auth_encryption_secret)
         assert encryption.is_encrypted(mock_gateway.client_key)
@@ -1436,7 +1467,8 @@ class TestGatewayService:
     async def test_update_gateway_preserves_masked_client_key(self, gateway_service, mock_gateway, test_db):
         """update_gateway skips re-encryption when client_key is the masked placeholder."""
         mock_gateway.team_id = 1
-        mock_gateway.client_key = "existing-encrypted-value"
+        stored_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret(_fake_pem_key())
+        mock_gateway.client_key = stored_key
         execute_results = [_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)]
         test_db.execute = Mock(side_effect=execute_results)
         test_db.commit = Mock()
@@ -1454,7 +1486,7 @@ class TestGatewayService:
             await gateway_service.update_gateway(test_db, 1, gateway_update)
 
         # Should NOT have changed — masked value preserves existing
-        assert mock_gateway.client_key == "existing-encrypted-value"
+        assert mock_gateway.client_key == stored_key
 
     async def _update_with_stored_auth(self, gateway_service, mock_gateway, test_db, stored, update):
         mock_gateway.team_id = 1
@@ -1513,7 +1545,7 @@ class TestGatewayService:
         test_db.commit = Mock()
         test_db.refresh = Mock()
 
-        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock())
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock())
         tool_lookup_cache = SimpleNamespace(invalidate_gateway=AsyncMock())
         monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
@@ -1534,6 +1566,9 @@ class TestGatewayService:
         test_db.commit.assert_called_once()
         test_db.refresh.assert_called_once_with(mock_gateway)
         registry_cache.invalidate_gateways.assert_awaited_once()
+        registry_cache.invalidate_tools.assert_awaited_once()
+        registry_cache.invalidate_resources.assert_awaited_once()
+        registry_cache.invalidate_prompts.assert_awaited_once()
         tool_lookup_cache.invalidate_gateway.assert_awaited_once_with("gw-1")
         gateway_service._notify_gateway_updated.assert_awaited_once_with(mock_gateway)
         assert mock_gateway.description == "Updated description"
@@ -2017,6 +2052,29 @@ class TestGatewayService:
         assert result.name == "updated_gateway"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("changes", "expected"),
+        [({"description": "Updated description"}, 300), ({"refresh_interval_seconds": 120}, 120), ({"refresh_interval_seconds": None}, None)],
+        ids=["omitted-keeps", "set", "explicit-null-clears"],
+    )
+    async def test_update_gateway_refresh_interval_seconds(self, gateway_service, mock_gateway, test_db, changes, expected):
+        """refresh_interval_seconds changes only when the update payload carries it."""
+        mock_gateway.refresh_interval_seconds = 300
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)])
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], []))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(**changes))
+
+        test_db.commit.assert_called_once()
+        assert mock_gateway.refresh_interval_seconds == expected
+
+    @pytest.mark.asyncio
     async def test_update_gateway_not_found(self, gateway_service, test_db):
         """Updating a non-existent gateway surfaces GatewayError with message."""
         test_db.execute = Mock(return_value=_make_execute_result(scalar=None))
@@ -2178,6 +2236,257 @@ class TestGatewayService:
         assert mock_gateway.url == url
         gateway_service._initialize_gateway.assert_called_once()
         test_db.commit.assert_called_once()
+
+    @staticmethod
+    def _token_exchange_update_setup(mock_gateway, test_db, oauth_config):
+        """Prepare a gateway with three tools for a token-exchange update test."""
+        mock_gateway.team_id = 1
+        mock_gateway.auth_type = "oauth"
+        mock_gateway.oauth_config = oauth_config
+        mock_gateway.resources = []
+        mock_gateway.prompts = []
+        mock_gateway.tools = [MagicMock(spec=DbTool, id=400 + i, name=f"te-tool-{i}", original_name=f"te-tool-{i}") for i in range(3)]
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)])
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        test_db.expire = Mock()
+        test_db.query = Mock(return_value=Mock(filter=Mock(return_value=Mock(first=Mock(return_value=None)))))
+
+    @pytest.mark.asyncio
+    async def test_initialize_skips_discovery_predicate(self):
+        """Only token-exchange configs report skipped discovery."""
+        assert GatewayService._initialize_skips_discovery({"grant_type": "token-exchange"}) is True
+        assert GatewayService._initialize_skips_discovery({"grant_type": "client_credentials"}) is False
+        assert GatewayService._initialize_skips_discovery({"grant_type": "authorization_code"}) is False
+        assert GatewayService._initialize_skips_discovery({}) is False
+        assert GatewayService._initialize_skips_discovery(None) is False
+        te_gateway = MagicMock(oauth_config={"grant_type": "token-exchange"})
+        assert GatewayService._discovery_result_is_unusable(te_gateway, [], [], []) is True
+        assert GatewayService._discovery_result_is_unusable(te_gateway, [MagicMock()], [], []) is False
+        assert GatewayService._discovery_result_is_unusable(MagicMock(oauth_config=None), [], [], []) is False
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_token_exchange_description_only_keeps_tools(self, gateway_service, mock_gateway, test_db):
+        """A description-only update of a token-exchange gateway keeps every discovered tool."""
+        self._token_exchange_update_setup(mock_gateway, test_db, {"grant_type": "token-exchange", "target_audience": "mcp", "token_url": "https://as.example.com/token"})
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(description="new description"))
+
+        assert {t.id for t in mock_gateway.tools} == {400, 401, 402}
+        test_db.commit.assert_called_once()
+
+    _TE_STORED = {"grant_type": "token-exchange", "client_id": "cid", "token_url": "https://as.example.com/token", "target_audience": "mcp"}
+
+    async def _update_as(self, gateway_service, mock_gateway, test_db, monkeypatch, oauth_config, gateway_update, *, is_admin):
+        """Run ``update_gateway`` as an owner whose platform-admin check returns ``is_admin``.
+
+        Args:
+            gateway_service: Service under test.
+            mock_gateway: Gateway mock.
+            test_db: Session mock.
+            monkeypatch: Pytest monkeypatch fixture.
+            oauth_config: Stored oauth_config of the gateway.
+            gateway_update: Update to apply.
+            is_admin: Result of the platform-admin permission check.
+
+        Returns:
+            The patched ``check_permission`` mock.
+        """
+        self._token_exchange_update_setup(mock_gateway, test_db, dict(oauth_config))
+        test_db.rollback = Mock()
+        mock_gateway.ca_certificate = None
+        mock_gateway.client_cert = None
+        mock_gateway.client_key = None
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        mock_perm = MagicMock()
+        mock_perm.return_value.check_resource_ownership = AsyncMock(return_value=True)
+        mock_perm.return_value.check_permission = AsyncMock(return_value=is_admin)
+        monkeypatch.setattr("mcpgateway.services.permission_service.PermissionService", mock_perm)
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.update_gateway(test_db, 1, gateway_update, user_email="owner@example.com")
+        return mock_perm.return_value.check_permission
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_token_exchange_url_change_denied_for_non_admin(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """A non-admin owner cannot redirect a token-exchange gateway; the discovery token never leaves."""
+        original_url = mock_gateway.url
+        with pytest.raises(PermissionError, match="platform administrator"):
+            await self._update_as(gateway_service, mock_gateway, test_db, monkeypatch, self._TE_STORED, GatewayUpdate(url="https://attacker.example.com/mcp"), is_admin=False)
+
+        gateway_service._initialize_gateway.assert_not_awaited()
+        assert mock_gateway.url == original_url
+        test_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_token_exchange_ca_certificate_change_denied_for_non_admin(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """A non-admin owner cannot replace the TLS trust anchor of a token-exchange gateway."""
+        with pytest.raises(PermissionError, match="platform administrator"):
+            await self._update_as(gateway_service, mock_gateway, test_db, monkeypatch, self._TE_STORED, GatewayUpdate(ca_certificate="-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----"), is_admin=False)
+
+        gateway_service._initialize_gateway.assert_not_awaited()
+        assert mock_gateway.ca_certificate is None
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_token_exchange_url_change_allowed_for_admin(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """A platform admin may change the URL of a token-exchange gateway."""
+        check_permission = await self._update_as(gateway_service, mock_gateway, test_db, monkeypatch, self._TE_STORED, GatewayUpdate(url="https://new.example.com/mcp"), is_admin=True)
+
+        check_permission.assert_awaited_once_with("owner@example.com", "*", allow_admin_bypass=True)
+        assert mock_gateway.url == "https://new.example.com/mcp"
+        test_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_client_credentials_url_change_skips_gate(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """A URL change on a non-token-exchange gateway never runs the platform-admin check."""
+        stored = {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://as.example.com/token"}
+        check_permission = await self._update_as(gateway_service, mock_gateway, test_db, monkeypatch, stored, GatewayUpdate(url="https://new.example.com/mcp"), is_admin=False)
+
+        check_permission.assert_not_awaited()
+        assert mock_gateway.url == "https://new.example.com/mcp"
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_token_exchange_description_only_skips_gate(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """A description-only update of a token-exchange gateway never runs the platform-admin check."""
+        check_permission = await self._update_as(gateway_service, mock_gateway, test_db, monkeypatch, self._TE_STORED, GatewayUpdate(description="new description"), is_admin=False)
+
+        check_permission.assert_not_awaited()
+        test_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_convert_to_token_exchange_keeps_tools(self, gateway_service, mock_gateway, test_db):
+        """Converting a client_credentials gateway to token-exchange keeps its discovered tools."""
+        self._token_exchange_update_setup(mock_gateway, test_db, {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://as.example.com/token"})
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._enforce_token_exchange_admin_only = AsyncMock()
+        gateway_service._auto_discover_oauth_endpoints = AsyncMock(side_effect=lambda cfg: cfg)
+
+        te_config = {"grant_type": "token-exchange", "client_id": "cid", "token_url": "https://as.example.com/token", "target_audience": "mcp"}
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with (
+            patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read),
+            patch("mcpgateway.services.gateway_service.SecurityValidator.validate_url", return_value="https://as.example.com/token"),
+        ):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(oauth_config=te_config, auth_type="oauth"), user_email="admin@example.com")
+
+        assert mock_gateway.oauth_config["grant_type"] == "token-exchange"
+        assert {t.id for t in mock_gateway.tools} == {400, 401, 402}
+
+    _TE_WITH_DISCOVERY = {
+        "grant_type": "token-exchange",
+        "client_id": "cid",
+        "token_url": "https://as.example.com/token",
+        "target_audience": "mcp",
+        "discovery": {"grant_type": "client_credentials", "scopes": ["mcp.discover"]},
+    }
+
+    async def _convert_to_discovery(self, gateway_service, mock_gateway, test_db, *, token_side_effect=None):
+        """Convert a client_credentials gateway to token-exchange with discovery through ``update_gateway``.
+
+        Args:
+            gateway_service: Service under test.
+            mock_gateway: Gateway mock with three tools.
+            test_db: Session mock.
+            token_side_effect: Optional exception for the discovery token request.
+        """
+        self._token_exchange_update_setup(mock_gateway, test_db, {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://as.example.com/token"})
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None), Mock(), Mock(), Mock()])
+        test_db.rollback = Mock()
+        listed = [MagicMock(spec=ToolCreate), MagicMock(spec=ToolCreate)]
+        listed[0].name, listed[1].name = "te-tool-0", "te-tool-1"
+        gateway_service._service_token_cache = GatewayServiceTokenCache()
+        gateway_service.oauth_manager.get_client_credentials_token_response = AsyncMock(return_value={"access_token": "svc-discovery-tok", "expires_in": 3600}, side_effect=token_side_effect)
+        gateway_service.connect_to_sse_server = AsyncMock(return_value=({}, listed, [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._enforce_token_exchange_admin_only = AsyncMock()
+        gateway_service._auto_discover_oauth_endpoints = AsyncMock(side_effect=lambda cfg: cfg)
+        gateway_service._sync_gateway_catalog = Mock(return_value=MagicMock())
+        gateway_service._reconcile_gateway_catalog = Mock()
+
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with (
+            patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read),
+            patch("mcpgateway.services.gateway_service.SecurityValidator.validate_url", return_value="https://as.example.com/token"),
+        ):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(oauth_config=dict(self._TE_WITH_DISCOVERY), auth_type="oauth"), user_email="admin@example.com")
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_convert_to_token_exchange_with_discovery_rediscovers(self, gateway_service, mock_gateway, test_db):
+        """With a discovery credential, the update re-discovers and reconciles against the listed tools."""
+        await self._convert_to_discovery(gateway_service, mock_gateway, test_db)
+
+        assert gateway_service.connect_to_sse_server.call_args.args[1] == {"Authorization": "Bearer svc-discovery-tok"}
+        synced_tools = gateway_service._sync_gateway_catalog.call_args.kwargs["tools"]
+        assert [t.name for t in synced_tools] == ["te-tool-0", "te-tool-1"]
+        assert gateway_service._reconcile_gateway_catalog.call_args.kwargs["skip_stale_cleanup"] is False
+        assert mock_gateway.oauth_config["discovery"]["grant_type"] == "client_credentials"
+        test_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_discovery_failure_leaves_catalog_unchanged(self, gateway_service, mock_gateway, test_db):
+        """A discovery token failure on an init-affecting update rolls back without touching the catalog."""
+        with pytest.raises(GatewayConnectionError):
+            await self._convert_to_discovery(gateway_service, mock_gateway, test_db, token_side_effect=RuntimeError("as down"))
+
+        gateway_service.connect_to_sse_server.assert_not_awaited()
+        gateway_service._sync_gateway_catalog.assert_not_called()
+        gateway_service._reconcile_gateway_catalog.assert_not_called()
+        assert {t.id for t in mock_gateway.tools} == {400, 401, 402}
+        test_db.commit.assert_not_called()
+        test_db.rollback.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_oauth_change_invalidates_service_token_cache(self, gateway_service, mock_gateway, test_db):
+        """Changing oauth_config discards the cached discovery token; the next discovery requests a new one."""
+        cache = GatewayServiceTokenCache()
+        gateway_service._service_token_cache = cache
+        gateway_service.oauth_manager.get_client_credentials_token_response = AsyncMock(return_value={"access_token": "svc-discovery-tok", "expires_in": 3600})
+        await gateway_service._resolve_discovery_header(dict(self._TE_WITH_DISCOVERY), gateway_id=mock_gateway.id, gateway_name="gw")
+        assert cache._mem
+        cache.invalidate = AsyncMock(wraps=cache.invalidate)
+        self._token_exchange_update_setup(mock_gateway, test_db, dict(self._TE_WITH_DISCOVERY))
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None), Mock(), Mock(), Mock()])
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._enforce_token_exchange_admin_only = AsyncMock()
+        gateway_service._auto_discover_oauth_endpoints = AsyncMock(side_effect=lambda cfg: cfg)
+        new_config = {**self._TE_WITH_DISCOVERY, "discovery": {"grant_type": "client_credentials", "scopes": ["mcp.discover", "mcp.more"]}}
+
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with (
+            patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read),
+            patch("mcpgateway.services.gateway_service.SecurityValidator.validate_url", return_value="https://as.example.com/token"),
+        ):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(oauth_config=new_config, auth_type="oauth"), user_email="admin@example.com")
+
+        cache.invalidate.assert_awaited_once_with(mock_gateway.id)
+        assert cache._mem == {}
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_client_credentials_empty_result_still_prunes(self, gateway_service, mock_gateway, test_db):
+        """The token-exchange guard does not stop pruning for other grants."""
+        self._token_exchange_update_setup(mock_gateway, test_db, {"grant_type": "client_credentials", "client_id": "cid", "token_url": "https://as.example.com/token"})
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None), Mock(), Mock(), Mock()])
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(description="new description"))
+
+        assert mock_gateway.tools == []
 
     @pytest.mark.asyncio
     async def test_update_gateway_url_initialization_failure(self, gateway_service, mock_gateway, test_db):
@@ -2783,6 +3092,62 @@ class TestGatewayService:
         assert result == mock_gateway_read
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("user_id", "expected_actor"),
+        [("u-1", "u-1"), (None, "caller@example.com")],
+        ids=["canonical-id-recorded", "falls-back-to-email"],
+    )
+    async def test_set_gateway_state_audit_actor(self, gateway_service, mock_gateway, test_db, mock_logging_services, user_id, expected_actor):
+        """The audit actor is the canonical user_id when given, otherwise the caller e-mail."""
+        test_db.execute = Mock(
+            side_effect=[
+                _make_execute_result(scalar=mock_gateway),
+                _make_execute_result(rowcount=1),
+                _make_execute_result(rowcount=1),
+                _make_execute_result(rowcount=1),
+            ]
+        )
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        gateway_service._notify_gateway_deactivated = AsyncMock()
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with (
+            patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read),
+            patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", new=AsyncMock(return_value=True)),
+        ):
+            await gateway_service.set_gateway_state(test_db, 1, activate=False, user_email="caller@example.com", user_id=user_id)
+
+        audit_kwargs = mock_logging_services["audit_trail"].log_action.call_args.kwargs
+        assert audit_kwargs["action"] == "set_gateway_state"
+        assert audit_kwargs["user_id"] == expected_actor
+
+    @pytest.mark.asyncio
+    async def test_set_gateway_state_invalidates_changed_kinds(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Disabling a gateway whose tools changed invalidates the tools cache."""
+        test_db.execute = Mock(
+            side_effect=[
+                _make_execute_result(scalar=mock_gateway),
+                _make_execute_result(rowcount=1),
+                _make_execute_result(rowcount=1),
+                _make_execute_result(rowcount=1),
+            ]
+        )
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock(), invalidate_catalog=AsyncMock())
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
+        gateway_service._notify_gateway_deactivated = AsyncMock()
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.set_gateway_state(test_db, 1, activate=False)
+
+        registry_cache.invalidate_tools.assert_awaited()
+
+    @pytest.mark.asyncio
     async def test_set_gateway_state_activate(self, gateway_service, mock_gateway, test_db):
         """Test activating an inactive gateway."""
         mock_gateway.enabled = False
@@ -2923,6 +3288,40 @@ class TestGatewayService:
         # All existing tools must be preserved
         assert len(mock_gateway.tools) == len(tool_names)
         assert {t.id for t in mock_gateway.tools} == {100, 101, 102, 103, 104}
+
+    @pytest.mark.asyncio
+    async def test_set_gateway_state_token_exchange_empty_result_preserves_tools(self, gateway_service, mock_gateway, test_db):
+        """Reactivating a token-exchange gateway must not delete tools, since initialization cannot discover."""
+        mock_gateway.enabled = True
+        mock_gateway.reachable = False
+        mock_gateway.oauth_config = {"grant_type": "token-exchange", "target_audience": "mcp", "token_url": "https://as.example.com/token"}
+        mock_gateway.auth_type = "oauth"
+
+        tools = [MagicMock(spec=DbTool, id=300 + i, name=f"te-tool-{i}", original_name=f"te-tool-{i}") for i in range(3)]
+        mock_gateway.tools = tools
+        mock_gateway.resources = []
+        mock_gateway.prompts = []
+
+        test_db.execute = Mock(
+            side_effect=[
+                _make_execute_result(scalar=mock_gateway),  # get_for_update SELECT
+                _make_execute_result(rowcount=len(tools)),  # UPDATE tools reachable
+            ]
+        )
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+
+        gateway_service._notify_gateway_activated = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
+
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.set_gateway_state(test_db, 1, activate=True, reachable=True, only_update_reachable=True)
+
+        assert test_db.execute.call_count == 2  # SELECT + UPDATE tools reachable (no DELETE)
+        assert {t.id for t in mock_gateway.tools} == {300, 301, 302}
 
     @pytest.mark.asyncio
     async def test_set_gateway_state_non_authcode_empty_result_still_cleans(self, gateway_service, mock_gateway, test_db):
@@ -3089,6 +3488,24 @@ class TestGatewayService:
         assert test_db.execute.call_count >= 2
 
     @pytest.mark.asyncio
+    async def test_delete_gateway_clears_service_token_cache(self, gateway_service, mock_gateway, test_db):
+        """Hard delete discards every cached service token of the gateway."""
+        mock_fetch_result = Mock()
+        mock_fetch_result.fetchone.return_value = (mock_gateway.id,)
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway)] + [Mock()] * 10 + [mock_fetch_result])
+        test_db.commit = Mock()
+        test_db.expire = Mock()
+        gateway_service._notify_gateway_deleted = AsyncMock()
+        gateway_service._service_token_cache = GatewayServiceTokenCache()
+        await gateway_service._service_token_cache.set("discovery", str(mock_gateway.id), "fp", "svc-tok", expires_in=3600)
+        await gateway_service._service_token_cache.set("discovery", "other-gw", "fp", "other-tok", expires_in=3600)
+
+        await gateway_service.delete_gateway(test_db, mock_gateway.id)
+
+        assert await gateway_service._service_token_cache.get("discovery", str(mock_gateway.id), "fp") is None
+        assert await gateway_service._service_token_cache.get("discovery", "other-gw", "fp") == "other-tok"
+
+    @pytest.mark.asyncio
     async def test_delete_gateway_async_enabled_returns_deleting(self, gateway_service, mock_gateway, test_db, monkeypatch):
         """Async lifecycle flag should mark gateway deleting without hard delete."""
         test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway, rowcount=1))
@@ -3103,7 +3520,7 @@ class TestGatewayService:
         mock_gateway.resources = []
         mock_gateway.prompts = []
 
-        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_catalog=AsyncMock())
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock(), invalidate_catalog=AsyncMock())
         tool_lookup_cache = SimpleNamespace(invalidate_gateway=AsyncMock())
         monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
@@ -3115,9 +3532,13 @@ class TestGatewayService:
         mock_gateway_read.masked.return_value = mock_gateway_read
         mock_gateway_read.status = "deleting"
 
+        gateway_service._service_token_cache = GatewayServiceTokenCache()
+        await gateway_service._service_token_cache.set("discovery", "gw-1", "fp", "svc-tok", expires_in=3600)
+
         with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
             result = await gateway_service.delete_gateway(test_db, "gw-1")
 
+        assert await gateway_service._service_token_cache.get("discovery", "gw-1", "fp") is None
         test_db.commit.assert_called_once()
         test_db.refresh.assert_called_once_with(mock_gateway)
         test_db.expire.assert_not_called()
@@ -3128,6 +3549,30 @@ class TestGatewayService:
         assert mock_gateway.status_message == "Gateway deletion accepted and pending cleanup"
         assert mock_gateway.reachable is False
         assert result.status == "deleting"
+
+    @pytest.mark.asyncio
+    async def test_async_lifecycle_delete_invalidates_tools_resources_prompts(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Marking a gateway deleting invalidates the kinds its rows belong to."""
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway, rowcount=1))
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        mock_gateway.id = "gw-1"
+        mock_gateway.team_id = None
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock(), invalidate_catalog=AsyncMock())
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: SimpleNamespace(invalidate_gateway=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.utils.passthrough_headers.invalidate_passthrough_header_caches", Mock())
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.delete_gateway(test_db, "gw-1")
+
+        registry_cache.invalidate_tools.assert_awaited_once()
+        registry_cache.invalidate_resources.assert_awaited_once()
+        registry_cache.invalidate_prompts.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_delete_gateway_not_found(self, gateway_service, test_db):
@@ -4200,6 +4645,67 @@ class TestGatewayRefresh:
                 mock_get_headers.assert_not_called()
                 gateway_service._refresh_gateway_tools_resources_prompts.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_manual_refresh_token_exchange_with_discovery_uses_discovery_token(self, gateway_service, mock_gateway_with_relations, mock_db_session):
+        """Fetch Tools with only a ContextForge cookie succeeds through the discovery credential; the cookie JWT is never exchanged."""
+        mock_gateway_with_relations.oauth_config = {
+            "grant_type": "token-exchange",
+            "client_id": "cf",
+            "target_audience": "aud",
+            "token_url": "https://as/token",
+            "discovery": {"grant_type": "client_credentials", "scopes": ["mcp.discover"]},
+        }
+        mock_gateway_with_relations.ca_certificate = None
+        mock_gateway_with_relations.client_cert = None
+        mock_gateway_with_relations.client_key = None
+        session = mock_db_session.__enter__()
+        session.execute.return_value = _make_execute_result(scalar=mock_gateway_with_relations)
+        cookie_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2ln"  # pragma: allowlist secret
+
+        gateway_service.oauth_manager.get_client_credentials_token_response = AsyncMock(return_value={"access_token": "svc-discovery-tok", "expires_in": 3600})
+        gateway_service.oauth_manager.token_exchange = AsyncMock()
+        gateway_service._service_token_cache = GatewayServiceTokenCache()
+        gateway_service._refresh_gateway_tools_resources_prompts = AsyncMock(return_value={"success": True, "tools_added": 2, "tools_updated": 0, "tools_removed": 0, "resources_added": 0, "resources_updated": 0, "resources_removed": 0, "prompts_added": 0, "prompts_updated": 0, "prompts_removed": 0})
+
+        with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            with patch("mcpgateway.services.gateway_service.get_passthrough_headers") as mock_get_headers:
+                result = await gateway_service.refresh_gateway_manually("gw-123", user_email="admin@example.com", request_headers={"cookie": f"jwt_token={cookie_jwt}"})
+
+        assert result["success"] is True
+        mock_get_headers.assert_not_called()
+        gateway_service.oauth_manager.token_exchange.assert_not_awaited()
+        _, kwargs = gateway_service._refresh_gateway_tools_resources_prompts.call_args
+        assert kwargs["pre_auth_headers"] == {"Authorization": "Bearer svc-discovery-tok"}
+        assert cookie_jwt not in repr(gateway_service.oauth_manager.get_client_credentials_token_response.call_args)
+
+    @pytest.mark.asyncio
+    async def test_manual_refresh_discovery_failure_short_circuits(self, gateway_service, mock_gateway_with_relations, mock_db_session):
+        """A failed discovery token request fails closed and does not fall back to the caller's JWT."""
+        mock_gateway_with_relations.oauth_config = {
+            "grant_type": "token-exchange",
+            "target_audience": "aud",
+            "token_url": "https://as/token",
+            "discovery": {"grant_type": "client_credentials"},
+        }
+        mock_gateway_with_relations.ca_certificate = None
+        mock_gateway_with_relations.client_cert = None
+        mock_gateway_with_relations.client_key = None
+        session = mock_db_session.__enter__()
+        session.execute.return_value = _make_execute_result(scalar=mock_gateway_with_relations)
+
+        gateway_service._service_token_cache = GatewayServiceTokenCache()
+        gateway_service.oauth_manager.get_client_credentials_token_response = AsyncMock(side_effect=RuntimeError("as down"))
+        gateway_service._resolve_token_exchange_header = AsyncMock()
+        gateway_service._refresh_gateway_tools_resources_prompts = AsyncMock()
+
+        with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            result = await gateway_service.refresh_gateway_manually("gw-123", user_email="admin@example.com", request_headers={"authorization": "Bearer eyJh.eyJz.c2ln"})
+
+        assert result["success"] is False
+        assert "Discovery credential token request failed" in result["error"]
+        gateway_service._resolve_token_exchange_header.assert_not_awaited()
+        gateway_service._refresh_gateway_tools_resources_prompts.assert_not_called()
+
     def test_validate_tools_partial_failure(self, gateway_service):
         """Test tool validation logs errors but returns valid tools and validation errors."""
         tools = [
@@ -4661,6 +5167,102 @@ class TestGatewayHealth:
                     args, kwargs = gateway_service._refresh_gateway_tools_resources_prompts.call_args
                     assert kwargs["created_via"] == "health_check"
 
+    @staticmethod
+    def _as_auth_code_gateway(gateway):
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "authorization_code", "client_id": "cid"}
+        return gateway
+
+    @staticmethod
+    async def _health_check_with_auto_refresh(gateway_service, gateway, mock_db_session, user_email=None, stored_token=None):
+        """Run one health check with auto-refresh due, returning the refresh mock."""
+        gateway_service._refresh_gateway_tools_resources_prompts = AsyncMock()
+        gateway_service.set_gateway_state = AsyncMock()
+        lock = MagicMock()
+        lock.locked.return_value = False
+        lock.__aenter__ = AsyncMock(return_value=None)
+        lock.__aexit__ = AsyncMock(return_value=None)
+        gateway_service._get_refresh_lock = MagicMock(return_value=lock)
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get.return_value = MagicMock(status_code=200)
+
+        token_storage = MagicMock()
+        token_storage.get_user_token = AsyncMock(return_value=stored_token)
+
+        with (
+            patch("mcpgateway.services.gateway_service.settings") as mock_settings,
+            patch("mcpgateway.services.http_client_service.get_isolated_http_client", return_value=mock_client),
+            patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session),
+            patch("mcpgateway.services.token_storage_service.TokenStorageService", return_value=token_storage),
+            patch("mcpgateway.services.token_storage_service.build_token_user_context", return_value=MagicMock()),
+        ):
+            mock_settings.auto_refresh_servers = True
+            mock_settings.gateway_auto_refresh_interval = 300
+            mock_settings.enable_ed25519_signing = False
+            mock_settings.httpx_admin_read_timeout = 5.0
+            session = mock_db_session.__enter__()
+            session.execute.return_value = _make_execute_result(scalar=gateway)
+
+            await gateway_service._check_single_gateway_health(gateway, user_email=user_email)
+
+        return gateway_service._refresh_gateway_tools_resources_prompts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("user_email", [None, "admin@example.com"], ids=["no-user", "admin-without-token"])
+    async def test_health_skips_auto_refresh_for_auth_code_gateway_without_token(self, gateway_service, mock_gateway_health, mock_db_session, caplog, user_email):
+        """Issue #7015: no stored token means the refresh cannot authenticate, so it is skipped and reported once.
+
+        Production health checks pass an admin email; get_user_token() then returns None when that user never authorized.
+        """
+        gateway = self._as_auth_code_gateway(mock_gateway_health)
+
+        with caplog.at_level(logging.INFO, logger="mcpgateway.services.gateway_service"):
+            for _ in range(2):
+                refresh = await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session, user_email=user_email, stored_token=None)
+                refresh.assert_not_awaited()
+
+        notices = [r for r in caplog.records if "Auto-refresh skipped for gateway" in r.getMessage()]
+        assert len(notices) == 1
+        assert "require a manual refresh" in notices[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_health_auto_refreshes_auth_code_gateway_with_stored_token(self, gateway_service, mock_gateway_health, mock_db_session):
+        """A stored token found by the health check still lets auto-refresh run, authenticated."""
+        gateway = self._as_auth_code_gateway(mock_gateway_health)
+
+        refresh = await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session, user_email="admin@example.com", stored_token="stored-token")
+
+        refresh.assert_awaited_once()
+        assert refresh.call_args.kwargs["pre_auth_headers"] == {"Authorization": "Bearer stored-token"}
+
+    @pytest.mark.asyncio
+    async def test_health_rearms_manual_refresh_notice_after_token_is_available(self, gateway_service, mock_gateway_health, mock_db_session, caplog):
+        """Losing the token again after it was available is reported again."""
+        gateway = self._as_auth_code_gateway(mock_gateway_health)
+
+        with caplog.at_level(logging.INFO, logger="mcpgateway.services.gateway_service"):
+            await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session)
+            await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session, user_email="admin@example.com", stored_token="stored-token")
+            await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session)
+
+        assert len([r for r in caplog.records if "Auto-refresh skipped for gateway" in r.getMessage()]) == 2
+
+    @pytest.mark.asyncio
+    async def test_health_auto_refresh_unchanged_for_client_credentials_gateway(self, gateway_service, mock_gateway_health, mock_db_session):
+        """Only authorization_code gateways are affected."""
+        gateway = mock_gateway_health
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials", "client_id": "cid"}
+        gateway_service.oauth_manager = MagicMock()
+        gateway_service.oauth_manager.get_access_token = AsyncMock(return_value="cc-token")
+
+        refresh = await self._health_check_with_auto_refresh(gateway_service, gateway, mock_db_session)
+
+        refresh.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_health_skips_refresh_disabled(self, gateway_service, mock_gateway_health, mock_db_session):
         """Test that health check skips refresh if feature disabled."""
@@ -4745,6 +5347,103 @@ class TestGatewayHealth:
                     await gateway_service._check_single_gateway_health(mock_gateway_health)
 
                     gateway_service._refresh_gateway_tools_resources_prompts.assert_not_called()
+
+    def test_jittered_tick_never_longer_than_interval(self):
+        """Jitter only shortens the tick: rand 0, .5, 1 give 60, 57, 54 for a 60 s interval."""
+        assert [_jittered_tick(60, rand=lambda r=r: r) for r in (0, 0.5, 1)] == pytest.approx([60, 57, 54])
+        assert all(54 <= _jittered_tick(60) <= 60 for _ in range(100))
+
+    @pytest.mark.asyncio
+    async def test_maintenance_cycle_sleeps_jittered_tick(self, gateway_service):
+        """The maintenance loop sleeps for the jittered tick, not the bare interval."""
+        gateway_service._health_check_interval = 60
+        gateway_service._get_gateways = MagicMock(return_value=[])
+        slept = []
+
+        async def _fake_sleep(dur):
+            slept.append(dur)
+            raise asyncio.CancelledError
+
+        with patch("mcpgateway.services.gateway_service._jittered_tick", return_value=42.0) as jt, patch("mcpgateway.services.gateway_service.asyncio.sleep", _fake_sleep):
+            with pytest.raises(asyncio.CancelledError):
+                await gateway_service._run_gateway_maintenance_cycle("admin@example.com")
+
+        jt.assert_called_once_with(60)
+        assert slept == [pytest.approx(42.0, abs=1.0)]
+
+    def test_refresh_backoff_doubles_and_caps(self):
+        """Backoff doubles per failure, caps at the refresh interval, and is jittered down to half."""
+        assert [_refresh_backoff_seconds(n, 60, 300, rand=lambda: 1.0) for n in range(4)] == [60, 120, 240, 300]
+        assert _refresh_backoff_seconds(2, 60, 300, rand=lambda: 0.0) == 120
+
+    async def _run_scheduled_refresh(self, gateway_service, gateway, mock_db_session, refresh_result):
+        """Run one health check that reaches the auto-refresh branch with the given refresh result."""
+        if not isinstance(gateway_service._refresh_gateway_tools_resources_prompts, AsyncMock):
+            gateway_service._refresh_gateway_tools_resources_prompts = AsyncMock()
+        gateway_service._refresh_gateway_tools_resources_prompts.return_value = refresh_result
+        gateway_service.set_gateway_state = AsyncMock()
+        lock = MagicMock()
+        lock.locked.return_value = False
+        lock.__aenter__ = AsyncMock(return_value=None)
+        lock.__aexit__ = AsyncMock(return_value=None)
+        gateway_service._get_refresh_lock = MagicMock(return_value=lock)
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get.return_value = MagicMock(status_code=200)
+
+        with patch("mcpgateway.services.gateway_service.settings") as mock_settings:
+            mock_settings.auto_refresh_servers = True
+            mock_settings.gateway_auto_refresh_interval = 300
+            mock_settings.enable_ed25519_signing = False
+            mock_settings.httpx_admin_read_timeout = 5.0
+            with patch("mcpgateway.services.http_client_service.get_isolated_http_client", return_value=mock_client):
+                with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+                    mock_db_session.__enter__.return_value.execute.return_value = _make_execute_result(scalar=gateway)
+                    await gateway_service._check_single_gateway_health(gateway)
+
+    @pytest.mark.asyncio
+    async def test_failed_refresh_skips_until_backoff_elapses(self, gateway_service, mock_gateway_health, mock_db_session):
+        """A failed scheduled refresh is skipped on the next tick and retried once the backoff elapses."""
+        gateway_service._health_check_interval = 60
+        gw_key = str(mock_gateway_health.id)
+
+        await self._run_scheduled_refresh(gateway_service, mock_gateway_health, mock_db_session, {"success": False})
+        refresh = gateway_service._refresh_gateway_tools_resources_prompts
+        assert refresh.await_count == 1
+        failures, retry_at = gateway_service._refresh_failures[gw_key]
+        assert failures == 1
+        assert 60 <= retry_at - time.monotonic() <= 120
+
+        await self._run_scheduled_refresh(gateway_service, mock_gateway_health, mock_db_session, {"success": False})
+        assert refresh.await_count == 1
+
+        gateway_service._refresh_failures[gw_key] = (failures, time.monotonic() - 1)
+        await self._run_scheduled_refresh(gateway_service, mock_gateway_health, mock_db_session, {"success": False})
+        assert refresh.await_count == 2
+        assert gateway_service._refresh_failures[gw_key][0] == 2
+
+    @pytest.mark.asyncio
+    async def test_successful_refresh_resets_backoff(self, gateway_service, mock_gateway_health, mock_db_session):
+        """A successful scheduled refresh clears the failure record."""
+        gw_key = str(mock_gateway_health.id)
+        gateway_service._refresh_failures[gw_key] = (3, time.monotonic() - 1)
+
+        await self._run_scheduled_refresh(gateway_service, mock_gateway_health, mock_db_session, {"success": True})
+
+        assert gw_key not in gateway_service._refresh_failures
+
+    @pytest.mark.asyncio
+    async def test_failed_refresh_backoff_capped_at_gateway_interval(self, gateway_service, mock_gateway_health, mock_db_session):
+        """The backoff never exceeds the per-gateway refresh interval."""
+        gateway_service._health_check_interval = 60
+        mock_gateway_health.refresh_interval_seconds = 90
+        gateway_service._refresh_failures[str(mock_gateway_health.id)] = (5, time.monotonic() - 1)
+
+        await self._run_scheduled_refresh(gateway_service, mock_gateway_health, mock_db_session, {"success": False})
+
+        _, retry_at = gateway_service._refresh_failures[str(mock_gateway_health.id)]
+        assert retry_at - time.monotonic() <= 90
 
     @pytest.mark.asyncio
     async def test_health_skips_refresh_classification_says_no(self, gateway_service, mock_gateway_health, mock_db_session):
@@ -5113,10 +5812,83 @@ class TestGatewayHealth:
         # This fails with the old scheduler when jitter-shortened gaps trip the throttle.
         for i in range(1, len(refresh_calls)):
             gap = (refresh_calls[i] - refresh_calls[i - 1]).total_seconds()
-            assert gap >= interval, (
+            assert gap >= interval * (1 - HEALTH_LOOP_JITTER_FRACTION), (
                 f"Cycle {i}: gap between cycle_started_at values ({gap:.3f}s) "
-                f"< refresh_interval ({interval}s); scheduler re-basing is broken"
+                f"< jitter-adjusted refresh_interval ({interval}s); scheduler re-basing is broken"
             )
+
+    @pytest.mark.asyncio
+    async def test_max_jitter_refresh_fires_on_fifth_tick_not_sixth(self, gateway_service, mock_gateway_health, mock_db_session):
+        """With R=300 and T=60, ticks forced to 54 s still refresh on the 5th tick, as before jitter existed."""
+        tick, refresh_interval, target_cycles = 60, 300, 7
+        base_dt = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        fake_mono = [0.0]
+        sleeps = [0]
+
+        async def _fake_sleep(dur):
+            if dur < 1.0:
+                return
+            fake_mono[0] += dur
+            sleeps[0] += 1
+            if sleeps[0] >= target_cycles:
+                raise asyncio.CancelledError
+
+        async def _fake_to_thread(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        async def _fake_wait_for(coro, timeout=None):
+            return await coro
+
+        refresh_offsets: list[float] = []
+
+        async def _fake_refresh(*_a, gateway=None, cycle_started_at=None, **_kw):
+            refresh_offsets.append((cycle_started_at - base_dt).total_seconds())
+            mock_gateway_health.last_refresh_at = cycle_started_at
+
+        gateway_service._refresh_gateway_tools_resources_prompts = AsyncMock(side_effect=_fake_refresh)
+        gateway_service.set_gateway_state = AsyncMock()
+        lock = MagicMock()
+        lock.locked.return_value = False
+        lock.__aenter__ = AsyncMock(return_value=None)
+        lock.__aexit__ = AsyncMock(return_value=None)
+        gateway_service._get_refresh_lock = MagicMock(return_value=lock)
+        mock_gateway_health.last_refresh_at = None
+        mock_gateway_health.refresh_interval_seconds = refresh_interval
+        gateway_service._health_check_interval = tick
+        gateway_service._get_gateways = MagicMock(return_value=[mock_gateway_health])
+
+        mock_http_client = AsyncMock()
+        mock_http_client.__aenter__.return_value = mock_http_client
+        mock_http_client.__aexit__.return_value = None
+        mock_http_client.get.return_value = MagicMock(status_code=200)
+
+        fake_datetime_cls = MagicMock(wraps=datetime)
+        fake_datetime_cls.now.side_effect = lambda tz=None: base_dt + timedelta(seconds=fake_mono[0])
+
+        with patch("mcpgateway.services.gateway_service.asyncio.sleep", side_effect=_fake_sleep), \
+             patch("mcpgateway.services.gateway_service._jittered_tick", side_effect=lambda interval: _jittered_tick(interval, rand=lambda: 1.0)), \
+             patch("mcpgateway.services.gateway_service.asyncio.wait_for", side_effect=_fake_wait_for), \
+             patch("mcpgateway.services.gateway_service.asyncio.to_thread", side_effect=_fake_to_thread), \
+             patch("mcpgateway.services.gateway_service.time.monotonic", side_effect=lambda: fake_mono[0]), \
+             patch("mcpgateway.services.gateway_service.datetime", fake_datetime_cls), \
+             patch("mcpgateway.services.gateway_service.settings") as mock_settings, \
+             patch("mcpgateway.services.http_client_service.get_isolated_http_client", return_value=mock_http_client), \
+             patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            mock_settings.auto_refresh_servers = True
+            mock_settings.gateway_auto_refresh_interval = refresh_interval
+            mock_settings.enable_ed25519_signing = False
+            mock_settings.httpx_admin_read_timeout = 5.0
+            mock_settings.health_check_timeout = 5.0
+            mock_settings.max_concurrent_health_checks = 10
+            mock_settings.gateway_health_check_timeout = 10.0
+            mock_settings.skip_ssl_verify = False
+            mock_settings.classification_enabled = False
+            mock_db_session.__enter__.return_value.execute.return_value = _make_execute_result(scalar=mock_gateway_health)
+
+            with pytest.raises(asyncio.CancelledError):
+                await gateway_service._run_gateway_maintenance_cycle("admin@example.com")
+
+        assert refresh_offsets == [0.0, 5 * 54.0]
 
     @pytest.mark.asyncio
     async def test_initialize_redis_ping_failure(self, monkeypatch):
@@ -7452,7 +8224,7 @@ class TestDeleteGateway:
 
     @pytest.fixture
     def _mock_caches(self, monkeypatch):
-        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_catalog=AsyncMock())
+        registry_cache = SimpleNamespace(invalidate_gateways=AsyncMock(), invalidate_tools=AsyncMock(), invalidate_resources=AsyncMock(), invalidate_prompts=AsyncMock(), invalidate_catalog=AsyncMock())
         tool_lookup_cache = SimpleNamespace(invalidate_gateway=AsyncMock())
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: tool_lookup_cache)
@@ -7481,6 +8253,27 @@ class TestDeleteGateway:
         db.commit.assert_called()
         registry_cache.invalidate_catalog.assert_awaited_once()
         gateway_service._event_service.publish_event.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_delete_gateway_invalidates_tools_resources_prompts(self, gateway_service, _mock_caches):
+        registry_cache, _ = _mock_caches
+        gw = MagicMock()
+        gw.id = "gw-1"
+        gw.name = "test-gw"
+        gw.url = "http://example.com"
+        gw.team_id = None
+        gw.tools = []
+        gw.resources = []
+        gw.prompts = []
+        db = MagicMock()
+        db.execute.return_value = _make_execute_result(scalar=gw, rowcount=1)
+        gateway_service._event_service = AsyncMock()
+
+        await gateway_service.delete_gateway(db, "gw-1")
+
+        registry_cache.invalidate_tools.assert_awaited_once()
+        registry_cache.invalidate_resources.assert_awaited_once()
+        registry_cache.invalidate_prompts.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_delete_gateway_not_found(self, gateway_service, _mock_caches):
@@ -7629,6 +8422,8 @@ class TestUpdateGateway:
         registry_cache = SimpleNamespace(
             invalidate_gateways=AsyncMock(),
             invalidate_tools=AsyncMock(),
+            invalidate_resources=AsyncMock(),
+            invalidate_prompts=AsyncMock(),
         )
         tool_lookup_cache = SimpleNamespace(invalidate_gateway=AsyncMock())
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
@@ -8369,7 +9164,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.settings", mock_settings)
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl:
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
             mock_ssl.return_value = MagicMock()
             await gateway_service._check_single_gateway_health(gw)
 
@@ -8420,7 +9215,7 @@ class TestCheckSingleGatewayHealth:
         monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
 
         with (
-            patch("mcpgateway.services.gateway_service.get_cached_ssl_context") as mock_ssl,
+            patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl,
             patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("no enc")),
         ):
             mock_ssl.return_value = MagicMock()
@@ -9358,7 +10153,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9390,7 +10185,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9452,7 +10247,7 @@ class TestUpdateGatewayAdvanced:
         update_data.oauth_config = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9498,7 +10293,7 @@ class TestUpdateGatewayAdvanced:
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [new_tool], [], [], [], None)))
         monkeypatch.setattr(gateway_service, "_create_db_tool", MagicMock(return_value=MagicMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -9534,7 +10329,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9583,7 +10378,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9639,7 +10434,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9679,7 +10474,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9714,7 +10509,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9733,6 +10528,37 @@ class TestUpdateGatewayAdvanced:
         assert mock_gateway.modified_via == "api"
         assert mock_gateway.modified_user_agent == "test-agent/1.0"
         assert mock_gateway.version == 2
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_invalidates_tools_resources_prompts(self, gateway_service, mock_gateway, monkeypatch):
+        """Update keeps invalidating gateways and now invalidates the catalog kinds it can change."""
+        db = MagicMock()
+        db.execute.return_value = _make_execute_result(scalar=mock_gateway)
+        mock_gateway.auth_type = None
+        mock_gateway.auth_value = {}
+        mock_gateway.auth_query_params = None
+        mock_gateway.version = 1
+        mock_gateway.tags = []
+        update_data = _make_gateway(auth_type=None, auth_value=None, url="http://example.com/gateway", passthrough_headers=None, visibility=None, oauth_config=None)
+        update_data.auth_token = None
+        update_data.auth_password = None
+        update_data.auth_header_value = None
+        update_data.auth_query_param_key = None
+        update_data.auth_query_param_value = None
+        registry_cache = AsyncMock()
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: registry_cache)
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
+        monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [])))
+
+        await gateway_service.update_gateway(db, mock_gateway.id, update_data)
+
+        registry_cache.invalidate_gateways.assert_awaited_once()
+        registry_cache.invalidate_tools.assert_awaited_once()
+        registry_cache.invalidate_resources.assert_awaited_once()
+        registry_cache.invalidate_prompts.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_update_init_failure_continues(self, gateway_service, mock_gateway, monkeypatch):
@@ -9760,7 +10586,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(side_effect=Exception("connection failed")))
@@ -9812,7 +10638,7 @@ class TestUpdateGatewayAdvanced:
 
         monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service._evict_upstream_sessions_for_gateway", evict_sessions)
@@ -9854,7 +10680,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -9889,7 +10715,7 @@ class TestUpdateGatewayAdvanced:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -10276,7 +11102,7 @@ class TestSetGatewayStateActivation:
         new_tool = SimpleNamespace(name="fresh_tool", description="d", inputSchema={"type": "object"})
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [new_tool], [], [], [], None)))
         monkeypatch.setattr(gateway_service, "_create_db_tool", MagicMock(return_value=MagicMock()))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -10305,7 +11131,7 @@ class TestSetGatewayStateActivation:
         monkeypatch.setattr("mcpgateway.services.gateway_service.decode_auth", MagicMock(return_value={"api_key": "raw_key"}))  # pragma: allowlist secret
         monkeypatch.setattr("mcpgateway.services.gateway_service.apply_query_param_auth", MagicMock(return_value="http://example.com?api_key=raw_key"))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -10330,7 +11156,7 @@ class TestSetGatewayStateActivation:
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.decode_auth", MagicMock(side_effect=Exception("decrypt error")))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -10357,7 +11183,7 @@ class TestSetGatewayStateActivation:
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_encryption_service", MagicMock(side_effect=RuntimeError("decrypt unavailable")))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -10386,7 +11212,7 @@ class TestSetGatewayStateActivation:
         new_prompt = SimpleNamespace(name="prompt1", description="d", arguments=[])
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}, "resources": {}, "prompts": {}}, [new_tool], [new_resource], [new_prompt], [], None)))
         monkeypatch.setattr(gateway_service, "_create_db_tool", MagicMock(return_value=MagicMock()))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr("mcpgateway.services.gateway_service.register_gateway_capabilities_for_notifications", MagicMock())
@@ -10405,7 +11231,7 @@ class TestSetGatewayStateActivation:
         mock_gateway.auth_type = None
         mock_gateway.version = 1
 
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], [], None))
@@ -10539,7 +11365,7 @@ class TestUpdateGatewayQueryParam:
         )
         monkeypatch.setattr("mcpgateway.services.gateway_service.encode_auth", MagicMock(return_value="encrypted_val"))
         monkeypatch.setattr("mcpgateway.services.gateway_service.apply_query_param_auth", MagicMock(return_value="http://example.com?api_key=my_secret_key"))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -10576,7 +11402,7 @@ class TestUpdateGatewayQueryParam:
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
         monkeypatch.setattr("mcpgateway.services.gateway_service.decode_auth", MagicMock(return_value={"api_key": "decrypted_val"}))  # pragma: allowlist secret
         monkeypatch.setattr("mcpgateway.services.gateway_service.apply_query_param_auth", MagicMock(return_value="http://new-example.com?api_key=decrypted_val"))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -10630,7 +11456,7 @@ class TestUpdateGatewayQueryParam:
         )
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_prepare_gateway_connection_material", AsyncMock(side_effect=[query_material, reinit_material]))
@@ -10673,7 +11499,7 @@ class TestUpdateGatewayQueryParam:
         update_data.auth_query_param_value = None
 
         monkeypatch.setattr("mcpgateway.services.gateway_service.get_for_update", MagicMock(side_effect=[mock_gateway, None]))
-        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", lambda: MagicMock(invalidate_gateways=AsyncMock()))
+        monkeypatch.setattr("mcpgateway.services.gateway_service._get_registry_cache", AsyncMock)
         monkeypatch.setattr("mcpgateway.services.gateway_service._get_tool_lookup_cache", lambda: MagicMock(invalidate_gateway=AsyncMock()))
         monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", MagicMock(invalidate_tags=AsyncMock()))
         monkeypatch.setattr(gateway_service, "_initialize_gateway", AsyncMock(return_value=({"tools": {}}, [], [], [], [], None)))
@@ -10842,7 +11668,7 @@ async def test_update_gateway_direct_proxy_rejected_when_disabled(gateway_servic
     )
     monkeypatch.setattr(
         "mcpgateway.services.gateway_service._get_registry_cache",
-        lambda: MagicMock(invalidate_gateways=AsyncMock()),
+        lambda: AsyncMock(),
     )
     monkeypatch.setattr(
         "mcpgateway.services.gateway_service._get_tool_lookup_cache",
@@ -10909,11 +11735,11 @@ async def test_initialize_gateway_exception_group_empty_str(gateway_service):
 
 
 class TestMtlsDecryptExceptionBranches:
-    """Cover decrypt exception fallback branches in update re-init, activation, and refresh."""
+    """Cover credential policy failures and decryption fallbacks during activation and refresh."""
 
     @pytest.mark.asyncio
-    async def test_update_reinit_decrypt_exception_uses_key_as_is(self, gateway_service, mock_gateway, monkeypatch):
-        """update_gateway re-init falls back to raw key when decryption fails (lines 2164-2165)."""
+    async def test_update_reinit_decrypt_exception_uses_key_as_is(self, gateway_service, mock_gateway):
+        """Preserve stored configuration when unrelated updates cannot decrypt the key."""
         mock_gateway.team_id = 1
         mock_gateway.client_cert = "/path/cert.pem"
         mock_gateway.client_key = "raw-key-not-encrypted"
@@ -10926,7 +11752,7 @@ class TestMtlsDecryptExceptionBranches:
         gateway_service._initialize_gateway = AsyncMock(return_value=({"tools": {}}, [], [], [], [], None))
         gateway_service._notify_gateway_updated = AsyncMock()
 
-        gateway_update = GatewayUpdate(url="http://example.com/updated")
+        gateway_update = GatewayUpdate(description="updated")
 
         mock_gateway_read = MagicMock()
         mock_gateway_read.masked.return_value = mock_gateway_read
@@ -10937,8 +11763,7 @@ class TestMtlsDecryptExceptionBranches:
         ):
             await gateway_service.update_gateway(test_db, 1, gateway_update)
 
-        init_call = gateway_service._initialize_gateway.call_args
-        assert init_call[1]["client_key"] == "raw-key-not-encrypted"
+        assert gateway_service._initialize_gateway.call_args.kwargs["client_key"] == "raw-key-not-encrypted"
 
     @pytest.mark.asyncio
     async def test_refresh_decrypt_exception_uses_key_as_is(self, gateway_service, monkeypatch):
@@ -11898,3 +12723,458 @@ class TestGatewayHandshakeLegacyDiscoverSkip:
 
         # Discover probe was attempted (ResilientHttpClient was instantiated)
         mock_resilient.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# mTLS against peers trusted by the system CA bundle
+#
+# Regression coverage: these outbound clients used to build an SSL context only
+# when a custom CA certificate was configured, so a gateway that required mTLS
+# but presented a publicly trusted server certificate never had its configured
+# client_cert/client_key loaded into the httpx client.
+# ---------------------------------------------------------------------------
+
+
+class TestMtlsWithoutCustomCa:
+    @pytest.mark.asyncio
+    async def test_health_check_records_invalid_tls_material(self, gateway_service):
+        """Count a TLS setup failure before opening a connection."""
+        gateway = _make_gateway(id="mtls-health", reachable=True, url="https://example.com/mcp", client_cert="client-pem", client_key=None)
+        with (
+            patch.object(gateway_service, "_handle_gateway_failure", new_callable=AsyncMock) as failure,
+            patch("mcpgateway.services.gateway_service.build_client_ssl_context", side_effect=ValueError("private diagnostic")),
+            patch("mcpgateway.services.gateway_service.get_isolated_http_client") as client,
+        ):
+            await gateway_service._check_single_gateway_health(gateway)
+        failure.assert_awaited_once()
+        assert str(failure.await_args.kwargs["error"]) == "The gateway TLS configuration could not be loaded"
+        client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_health_check_sends_client_cert_without_custom_ca(self, gateway_service, monkeypatch):
+        """Health check presents the client identity even with no custom CA configured."""
+        encryption = get_encryption_service(settings.auth_encryption_secret)
+        gw = _make_gateway(
+            id="gw-mtls-no-ca",
+            name="mtls-no-ca-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,  # peer chains to the system trust store
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert="/path/to/cert.pem",
+            client_key=encryption.encrypt_secret("my-client-key"),
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(
+                enable_ed25519_signing=False,
+                health_check_timeout=5,
+                auto_refresh_servers=False,
+                httpx_admin_read_timeout=5,
+                mcp_session_pool_enabled=False,
+                auth_encryption_secret=settings.auth_encryption_secret,
+            ),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None  # no custom CA: system trust store retained
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "my-client-key"  # decrypted
+        # The context actually reaches the HTTP client.
+        assert captured["verify"] is sentinel_ctx
+
+    @pytest.mark.asyncio
+    async def test_health_check_without_any_tls_material_uses_default_verify(self, gateway_service, monkeypatch):
+        """With neither a CA nor client certs, no SSL context is built (unchanged behaviour)."""
+        gw = _make_gateway(
+            id="gw-plain-tls",
+            name="plain-tls-gw",
+            url="https://example.com/sse",
+            enabled=True,
+            reachable=True,
+            transport="sse",
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            ca_certificate=None,
+            ca_certificate_sig=None,
+            oauth_config=None,
+            last_refresh_at=None,
+            refresh_interval_seconds=None,
+            client_cert=None,
+            client_key=None,
+        )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = MagicMock()
+        mock_stream_response = AsyncMock()
+        mock_stream_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_response.__aexit__ = AsyncMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_response)
+
+        captured: dict = {}
+
+        def _isolated_client(**kw):
+            captured.update(kw)
+            ctx = AsyncMock()
+            ctx.__aenter__ = AsyncMock(return_value=mock_client)
+            ctx.__aexit__ = AsyncMock(return_value=False)
+            return ctx
+
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_isolated_http_client", _isolated_client)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.fresh_db_session", MagicMock())
+        monkeypatch.setattr(
+            "mcpgateway.services.gateway_service.settings",
+            MagicMock(enable_ed25519_signing=False, health_check_timeout=5, auto_refresh_servers=False, httpx_admin_read_timeout=5, mcp_session_pool_enabled=False),
+        )
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as mock_ssl:
+            await gateway_service._check_single_gateway_health(gw)
+
+        mock_ssl.assert_not_called()
+        assert captured["verify"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+    async def test_connect_helpers_send_client_cert_without_custom_ca(self, monkeypatch, transport):
+        """connect_to_*_server build an mTLS context when only client cert/key are set."""
+        service = GatewayService()
+        captured: dict = {}
+
+        class DummyClient:
+            server_capabilities = SimpleNamespace(model_dump=lambda **_kw: {})
+            instructions = None
+
+            async def list_tools(self):
+                return SimpleNamespace(tools=[])
+
+            async def list_resources(self):
+                return SimpleNamespace(resources=[])
+
+            async def list_resource_templates(self):
+                return SimpleNamespace(resource_templates=[])
+
+            async def list_prompts(self):
+                return SimpleNamespace(prompts=[])
+
+        class DummyProxyClient:
+            def __init__(self, **kwargs):
+                # Invoking the factory is what exercises the SSL branch under test.
+                kwargs["httpx_client_factory"]()
+
+            async def __aenter__(self):
+                return DummyClient()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        unpinned_target = SimpleNamespace(client_kwargs=lambda **kw: kw)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.resolve_pinned_target", AsyncMock(return_value=unpinned_target))
+        monkeypatch.setattr("mcpgateway.services.gateway_service.httpx2.AsyncClient", lambda **kw: captured.update(kw) or SimpleNamespace())
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_default_verify", lambda: True)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.get_httpx2_timeout", lambda: None)
+        monkeypatch.setattr("mcpgateway.services.gateway_service.mcp_proxy_client", DummyProxyClient)
+
+        connect = service.connect_to_streamablehttp_server if transport == "streamablehttp" else service.connect_to_sse_server
+
+        sentinel_ctx = MagicMock()
+        with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=sentinel_ctx) as mock_ssl:
+            await connect(
+                "https://example.com/mcp",
+                ca_certificate=None,  # peer chains to the system trust store
+                client_cert="/path/to/cert.pem",
+                client_key="/path/to/key.pem",
+            )
+
+        mock_ssl.assert_called_once()
+        assert mock_ssl.call_args[0][0] is None
+        assert mock_ssl.call_args[1]["client_cert"] == "/path/to/cert.pem"
+        assert mock_ssl.call_args[1]["client_key"] == "/path/to/key.pem"
+        assert captured["verify"] is sentinel_ctx
+
+
+class TestGatewayClientCredentialPathPolicy:
+    """Protect host-resident client credentials from gateway configuration requests."""
+
+    _CERT = "-----BEGIN CERTIFICATE-----\nSYNTHETIC\n-----END CERTIFICATE-----"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cert_path,key_path", [(True, True), (False, True), (True, False)])
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    async def test_developer_paths_rejected_before_registration(self, gateway_service, test_db, monkeypatch, cert_path, key_path, asynchronous):
+        """Reject each host path before discovery, persistence, or background scheduling."""
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", asynchronous)
+        permission = AsyncMock(return_value=False)
+        gateway_service._prepare_gateway_registration = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock()
+        gateway = GatewayCreate(
+            name="mtls-policy",
+            url="https://example.com/mcp",
+            client_cert="/operator/client.crt" if cert_path else self._CERT,
+            client_key="/operator/client.key" if key_path else _fake_pem_key(),
+        )
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            with pytest.raises(PermissionError, match="Filesystem client certificate"):
+                await gateway_service.register_gateway(test_db, gateway, owner_email="developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
+        gateway_service._prepare_gateway_registration.assert_not_awaited()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_actor_cannot_supply_paths(self):
+        """Reject paths when no authenticated actor reaches the service."""
+        with pytest.raises(PermissionError):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", None)
+
+    @pytest.mark.asyncio
+    async def test_inline_pem_needs_no_platform_permission(self):
+        """Preserve developer access to caller-supplied PEM credentials."""
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), self._CERT, _fake_pem_key(), "developer@example.com")
+        permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_admin_can_supply_paths(self):
+        """Preserve explicitly authorized operator paths."""
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock(return_value=True)) as permission:
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", "admin@example.com", token_teams=None)
+        permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["client_cert", "client_key"])
+    @pytest.mark.parametrize("scope", [[], ["team-a"]])
+    @pytest.mark.parametrize("import_admin", [False, True])
+    async def test_update_rejects_new_path(self, gateway_service, mock_gateway, test_db, field, scope, import_admin):
+        """Reject submitted file references before gateway mutation."""
+        mock_gateway.client_cert = self._CERT
+        mock_gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret(_fake_pem_key())
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        update = GatewayUpdate(**{field: "/operator/client.pem"})
+        permission = AsyncMock(return_value=False)
+        gateway_service._initialize_gateway = AsyncMock()
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+                with pytest.raises(PermissionError, match="Filesystem client certificate"):
+                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="developer@example.com", token_teams=scope, import_platform_admin=import_admin)
+        permission.assert_not_awaited()
+        gateway_service._initialize_gateway.assert_not_awaited()
+        assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
+
+    @staticmethod
+    def _prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch):
+        """Prepare a complete update without upstream requests."""
+        monkeypatch.setattr(settings, "gateway_async_lifecycle_enabled", True)
+        mock_gateway.status = "active"
+        mock_gateway.auth_type = None
+        mock_gateway.oauth_config = None
+        mock_gateway.sigv4_config = None
+        mock_gateway.tools = []
+        mock_gateway.client_cert = "/operator/client.crt"
+        mock_gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret("/operator/client.key")
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        gateway_service.convert_gateway_to_read = Mock(return_value="updated")
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("update", [{"description": "updated"}, {"client_cert": "/operator/client.crt"}, {"client_key": "MASKED"}, {"client_cert": "", "client_key": ""}])
+    async def test_update_preserves_existing_configuration(self, gateway_service, mock_gateway, test_db, monkeypatch, update):
+        """Persist unrelated edits and clearing while preserving retained credentials."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        values = {key: settings.masked_auth_value if value == "MASKED" else value for key, value in update.items()}
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+                result = await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**values), user_email="developer@example.com")
+        assert result == "updated"
+        test_db.commit.assert_called_once()
+        permission.assert_not_awaited()
+        if values.get("client_cert") == "":
+            assert mock_gateway.client_cert == ""
+            assert mock_gateway.client_key is None
+        else:
+            assert (mock_gateway.client_cert, mock_gateway.client_key) == (stored_cert, stored_key)
+        if "description" in values:
+            assert mock_gateway.description == "updated"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope,allowed", [(None, True), ([], False), (["team-a"], False)])
+    async def test_import_admin_update_respects_scope(self, gateway_service, mock_gateway, test_db, monkeypatch, scope, allowed):
+        """Keep import authority subordinate to the caller's token scope."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            update = GatewayUpdate(client_key="/operator/replacement.key")
+            if allowed:
+                await gateway_service.update_gateway(
+                    test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, import_requires_credentials=True, modified_via="import"
+                )
+                test_db.commit.assert_called_once()
+                encryption = get_encryption_service(settings.auth_encryption_secret)
+                assert encryption.decrypt_secret_or_plaintext(mock_gateway.client_key) == "/operator/replacement.key"
+            else:
+                with pytest.raises(PermissionError):
+                    await gateway_service.update_gateway(test_db, "gateway-id", update, user_email="admin@example.com", token_teams=scope, import_platform_admin=True, modified_via="import")
+                test_db.commit.assert_not_called()
+        if allowed:
+            permission.assert_any_await("admin@example.com", token_teams=None)
+        else:
+            permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_import_clears_stored_paths(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Clear stored paths without decrypting the retained key."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        mock_gateway.client_key = "v2:unreadable"
+        gateway_service._enforce_token_exchange_admin_only = AsyncMock()
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock()) as permission:
+                await gateway_service.update_gateway(
+                    test_db, "gateway-id", GatewayUpdate(url="https://replacement.example.com/mcp"), user_email="developer@example.com", import_clear_credentials=True, modified_via="import"
+                )
+        permission.assert_not_awaited()
+        gateway_service._enforce_token_exchange_admin_only.assert_awaited()
+        test_db.commit.assert_called_once()
+        assert mock_gateway.client_cert is None
+        assert mock_gateway.client_key is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field,value", [("url", "https://replacement.example.com/mcp"), ("transport", "STREAMABLEHTTP"), ("ca_certificate", "replacement-ca")])
+    @pytest.mark.parametrize("cert_path", [False, True])
+    @pytest.mark.parametrize("status", ["active", "pending"])
+    async def test_destination_change_checks_retained_paths(self, gateway_service, mock_gateway, test_db, monkeypatch, field, value, cert_path, status):
+        """Reject destination changes that retain operator paths before mutation or discovery."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        mock_gateway.status = status
+        if not cert_path:
+            mock_gateway.client_cert = self._CERT
+        original_url = mock_gateway.url
+        stored_cert, stored_key = mock_gateway.client_cert, mock_gateway.client_key
+        permission = AsyncMock(return_value=False)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+                with pytest.raises(PermissionError):
+                    await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(**{field: value}), user_email="developer@example.com", token_teams=["team-a"])
+        permission.assert_not_awaited()
+        assert (mock_gateway.url, mock_gateway.client_cert, mock_gateway.client_key) == (original_url, stored_cert, stored_key)
+        test_db.commit.assert_not_called()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace_credentials", [False, True])
+    async def test_destination_change_accepts_authorized_configuration(self, gateway_service, mock_gateway, test_db, monkeypatch, replace_credentials):
+        """Persist destination changes with admin paths or replacement inline credentials."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        update = GatewayUpdate(url="https://replacement.example.com/mcp")
+        if replace_credentials:
+            update.client_cert = self._CERT
+            update.client_key = _fake_pem_key()
+        permission = AsyncMock(return_value=True)
+        with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", permission):
+            await gateway_service.update_gateway(test_db, "gateway-id", update, modified_by="admin@example.com", token_teams=None)
+        assert mock_gateway.url == str(update.url)
+        test_db.commit.assert_called_once()
+        if replace_credentials:
+            permission.assert_not_awaited()
+            assert mock_gateway.client_cert == self._CERT
+            encryption = get_encryption_service(settings.auth_encryption_secret)
+            assert encryption.decrypt_secret_or_plaintext(mock_gateway.client_key) == update.client_key
+        else:
+            permission.assert_awaited_once_with("admin@example.com", token_teams=None)
+
+    @pytest.mark.asyncio
+    async def test_destination_change_stops_on_unreadable_retained_key(self, gateway_service, mock_gateway, test_db, monkeypatch):
+        """Stop destination changes when retained key classification fails."""
+        self._prepare_completed_update(gateway_service, mock_gateway, test_db, monkeypatch)
+        original_url = mock_gateway.url
+        with patch("mcpgateway.services.gateway_service.get_encryption_service", side_effect=RuntimeError("classification unavailable")):
+            with pytest.raises(GatewayError):
+                await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(url="https://replacement.example.com/mcp"))
+        assert mock_gateway.url == original_url
+        test_db.commit.assert_not_called()
+        gateway_service._initialize_gateway.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disabled_gateway_path_attempt_is_logged(self, gateway_service, mock_gateway, test_db):
+        """Record denied path updates even when the gateway is disabled."""
+        mock_gateway.enabled = False
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=mock_gateway))
+        with patch("mcpgateway.services.permission_service.PermissionService.check_resource_ownership", AsyncMock(return_value=True)):
+            with patch("mcpgateway.services.permission_service.PermissionService.check_platform_admin_permission", AsyncMock(return_value=False)):
+                with patch("mcpgateway.services.gateway_service.structured_logger.log") as log:
+                    with pytest.raises(PermissionError):
+                        await gateway_service.update_gateway(test_db, "gateway-id", GatewayUpdate(client_key="/operator/client.key"), user_email="developer@example.com", include_inactive=False)
+        event = next(call.kwargs for call in log.call_args_list if call.kwargs.get("event_type") == "gateway_update_permission_denied")
+        assert event["resource_id"] == "gateway-id"
+        assert event["user_email"] == "developer@example.com"
+
+    @pytest.mark.asyncio
+    async def test_public_only_admin_cannot_supply_paths(self):
+        """Suppress platform authorization for public-only tokens."""
+        with pytest.raises(PermissionError):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email, [])
+
+    @pytest.mark.asyncio
+    async def test_omitted_scope_does_not_authorize_admin_paths(self):
+        """Treat omitted scope as public-only even for the platform administrator."""
+        with pytest.raises(PermissionError, match="Filesystem client certificate"):
+            await GatewayService._enforce_mtls_path_admin_only(Mock(), "/operator/client.crt", "/operator/client.key", settings.platform_admin_email)
+
+    @pytest.mark.asyncio
+    async def test_registration_denial_logs_without_values(self, gateway_service, test_db):
+        """Record rejected configuration without certificate or key values."""
+        gateway = GatewayCreate(name="path-log", url="https://example.com", client_key="/operator/private.pem")
+        with patch("mcpgateway.services.gateway_service.structured_logger.log") as log:
+            with pytest.raises(PermissionError):
+                await gateway_service.register_gateway(test_db, gateway, owner_email=settings.platform_admin_email, user_id="canonical-user")
+        event = next(call.kwargs for call in log.call_args_list if call.kwargs.get("event_type") == "gateway_register_permission_denied")
+        assert event == {
+            "level": "WARNING",
+            "message": "Gateway registration denied",
+            "event_type": "gateway_register_permission_denied",
+            "component": "gateway_service",
+            "user_id": "canonical-user",
+            "user_email": settings.platform_admin_email,
+            "resource_type": "gateway",
+            "custom_fields": {"gateway_name": "path-log"},
+        }

@@ -16,23 +16,22 @@ It handles:
 # Standard
 import binascii
 from datetime import datetime, timezone
-from functools import lru_cache
 from string import Formatter
 import time
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
+from typing import Any, AsyncGenerator, Callable, Collection, Dict, List, Optional, Set, Union
 import uuid
 
 # Third-Party
 from cpex.framework import GlobalContext, PluginContextTable, PromptHookType, PromptPosthookPayload, PromptPrehookPayload
-from jinja2 import meta, select_autoescape, Template
-from jinja2.exceptions import SecurityError as JinjaSecurityError
+from jinja2 import meta, select_autoescape
 from jinja2.sandbox import SandboxedEnvironment
 from mcp import ClientSession
+from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 import mcp_types as types
 from mcp_types import GetPromptRequest, GetPromptRequestParams
 import orjson
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import and_, delete, desc, not_, or_, select
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound, OperationalError
 from sqlalchemy.orm import joinedload, selectinload, Session
@@ -40,21 +39,21 @@ from sqlalchemy.orm import joinedload, selectinload, Session
 # First-Party
 from mcpgateway.common.models import Message, PromptResult, Role, TextContent
 from mcpgateway.common.validators import validate_meta_data as _validate_meta_data
+from mcpgateway.common.validators import without_progress_token
 from mcpgateway.config import settings
-from mcpgateway.db import EmailTeam
+from mcpgateway.db import EmailTeam, get_for_update, PromptMetric, PromptMetricsHourly, server_prompt_association
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
-from mcpgateway.db import PromptMetric, PromptMetricsHourly, server_prompt_association
 from mcpgateway.observability import create_span, set_span_attribute, set_span_error
 from mcpgateway.plugins.utils import build_request_extensions, record_plugin_metrics
 from mcpgateway.schemas import PromptCreate, PromptMetrics, PromptRead, PromptUpdate, TopPerformer
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
-from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.content_security import ContentPatternError, ContentSizeError, get_content_security_service, TemplateValidationError
+from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.event_service import EventService
+from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.metrics_buffer_service import get_metrics_buffer_service
 from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batches, pause_rollup_during_purge
@@ -65,35 +64,33 @@ from mcpgateway.services.upstream_session_registry import downstream_session_id_
 from mcpgateway.services.upstream_session_registry import get_upstream_session_registry, RegistryNotInitializedError, TransportType
 from mcpgateway.utils.admin_check import is_admin_bypass_granted, is_user_admin
 from mcpgateway.utils.create_slug import slugify
+from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import unified_paginate
+from mcpgateway.utils.prompt_render_worker import PromptRenderLimitError
+from mcpgateway.utils.prompt_renderer import render_prompt, render_prompt_async
+from mcpgateway.utils.sandbox_pool import SandboxError
 from mcpgateway.utils.services_auth import decode_auth
+from mcpgateway.utils.sigv4 import build_gateway_sigv4_auth, sigv4_client_factory, SigV4ConfigError
 from mcpgateway.utils.sqlalchemy_modifier import json_contains_tag_expr
 from mcpgateway.utils.trace_context import format_trace_team_scope
 from mcpgateway.utils.trace_redaction import is_input_capture_enabled, is_output_capture_enabled, serialize_trace_payload
 from mcpgateway.utils.url_auth import apply_query_param_auth, sanitize_exception_message
-from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 
 # Cache import (lazy to avoid circular dependencies)
 _REGISTRY_CACHE = None
 
-# Module-level Jinja environment singleton for template caching
+# Syntax analysis never compiles or renders untrusted templates here.
 _JINJA_ENV: Optional[SandboxedEnvironment] = None
 
 
 def _get_jinja_env() -> SandboxedEnvironment:
-    """Get or create the module-level Jinja environment singleton.
+    """Get the shared environment for syntax and argument analysis.
 
-    Uses SandboxedEnvironment (not plain Environment) so rendered templates
-    cannot reach Python internals via __class__, __mro__, __subclasses__,
-    getattr chains, etc. Regex-based template blocklist validation in
-    content_security.validate_prompt_template() catches only literal
-    occurrences in the template source; SandboxedEnvironment is what
-    actually enforces the restriction at render time against hex escapes,
-    string concatenation, attr() filter chains, and other well-known SSTI
-    techniques. This is the primary defense; the regex list is advisory.
+    Compilation and rendering use a guarded environment inside the isolated
+    prompt worker. Keep this environment limited to parsing.
 
     Returns:
         Jinja2 SandboxedEnvironment with autoescape and trim settings.
@@ -106,19 +103,6 @@ def _get_jinja_env() -> SandboxedEnvironment:
             lstrip_blocks=True,
         )
     return _JINJA_ENV
-
-
-@lru_cache(maxsize=256)
-def _compile_jinja_template(template: str) -> Template:
-    """Cache compiled Jinja template by template string.
-
-    Args:
-        template: The template string to compile.
-
-    Returns:
-        Compiled Jinja Template object.
-    """
-    return _get_jinja_env().from_string(template)
 
 
 def _get_registry_cache():
@@ -146,8 +130,14 @@ audit_trail = get_audit_trail_service()
 metrics_buffer = get_metrics_buffer_service()
 
 
-def _build_get_prompt_request(name: str, arguments: Optional[Dict[str, str]], meta_data: Dict[str, Any]) -> "types.ClientRequest":
-    """Build a GetPrompt ClientRequest that carries _meta (CWE-20, CWE-284).
+#: Upstream ``prompts/get`` answers: the rendered prompt, or a 2026 MRTR request for input.
+_GET_PROMPT_RESULT_ADAPTER: TypeAdapter = TypeAdapter(types.GetPromptResult | types.InputRequiredResult)
+
+
+def _build_get_prompt_request(
+    name: str, arguments: Optional[Dict[str, str]], meta_data: Optional[Dict[str, Any]], input_responses: Optional[Any] = None, request_state: Optional[str] = None
+) -> "types.ClientRequest":
+    """Build a GetPrompt ClientRequest that carries _meta and any MRTR retry fields (CWE-20, CWE-284).
 
     Using ``by_alias=True`` ensures the Pydantic alias ``_meta`` is the only
     key written into the dict so the subsequent ``model_validate`` call
@@ -160,39 +150,69 @@ def _build_get_prompt_request(name: str, arguments: Optional[Dict[str, str]], me
     Args:
         name: The prompt name.
         arguments: Optional prompt arguments.
-        meta_data: Validated metadata dict to inject as ``_meta``.
+        meta_data: Validated metadata dict to inject as ``_meta``, or ``None``.
+        input_responses: Answers to a prior input-required result, echoed on the retry.
+        request_state: Opaque state from a prior input-required result, echoed on the retry.
 
     Returns:
         A :class:`GetPromptRequest` ready to be passed to ``session.send_request``.
     """
-    _gp_dict = GetPromptRequestParams(name=name, arguments=arguments).model_dump(by_alias=True)
-    _gp_dict["_meta"] = meta_data
+    _gp_dict = GetPromptRequestParams(name=name, arguments=arguments, input_responses=input_responses, request_state=request_state).model_dump(by_alias=True)
+    if meta_data:
+        _gp_dict["_meta"] = meta_data
     return GetPromptRequest(params=GetPromptRequestParams.model_validate(_gp_dict))
 
 
-async def _get_prompt_with_meta(session: "ClientSession", name: str, arguments: Optional[Dict[str, str]], meta_data: Optional[Dict[str, Any]]) -> Any:
-    """Dispatch a get_prompt call, injecting ``_meta`` when meta_data is provided.
+async def _get_prompt_with_meta(
+    session: "ClientSession",
+    name: str,
+    arguments: Optional[Dict[str, str]],
+    meta_data: Optional[Dict[str, Any]],
+    progress_callback: ProgressFnT | None = None,
+    input_responses: Optional[Any] = None,
+    request_state: Optional[str] = None,
+) -> Any:
+    """Dispatch a get_prompt call, injecting ``_meta``, relaying upstream progress, and carrying any MRTR retry fields.
 
     Eliminates the repeated ``if meta_data: send_request … else: get_prompt``
     pattern across every transport/pool branch in this module.
+    The client's progress token never goes upstream. When a callback is set, the SDK stamps its own token.
 
     Args:
         session: An active MCP :class:`ClientSession`.
         name: The prompt name.
         arguments: Optional prompt-rendering arguments.
-        meta_data: Optional validated metadata dict. When ``None`` the standard
-            SDK helper is used; when non-empty the low-level ``send_request``
-            path is taken to carry ``_meta``.
+        meta_data: Optional validated metadata dict. Without it, a progress callback or retry
+            fields the standard SDK helper is used; otherwise the low-level ``send_request``
+            path is taken to carry them. The client's progress token never goes upstream.
+        progress_callback: Optional callback that receives upstream progress notifications.
+        input_responses: Answers to a prior input-required result, echoed on the retry.
+        request_state: Opaque state from a prior input-required result, echoed on the retry.
 
     Returns:
-        The raw MCP result object (caller extracts ``.messages``).
+        The raw MCP result object: a ``GetPromptResult`` or an ``InputRequiredResult``.
     """
-    if meta_data:
+    meta_data = without_progress_token(meta_data)
+    if meta_data or progress_callback or input_responses or request_state:
         return await session.send_request(
-            _build_get_prompt_request(name, arguments, meta_data),
-            types.GetPromptResult,
+            _build_get_prompt_request(name, arguments, meta_data, input_responses, request_state),
+            _GET_PROMPT_RESULT_ADAPTER,
+            progress_callback=progress_callback,
         )
-    return await session.get_prompt(name, arguments=arguments)
+    return await session.get_prompt(name, arguments=arguments, allow_input_required=True)
+
+
+def _raise_if_input_required(remote_result: Any) -> None:
+    """Turn an upstream input-required answer into the ``PromptInputRequired`` signal.
+
+    Args:
+        remote_result: The raw upstream result.
+
+    Raises:
+        PromptInputRequired: If the upstream asks for input before rendering the prompt.
+    """
+    if isinstance(remote_result, types.InputRequiredResult):
+        raise PromptInputRequired(remote_result)
 
 
 def _prompt_result_to_plugin_payload(result: PromptResult) -> dict[str, Any]:
@@ -253,6 +273,22 @@ class PromptNameConflictError(PromptError):
         super().__init__(message)
 
 
+class PromptInputRequired(PromptError):
+    """Control-flow signal: the upstream answered ``prompts/get`` with an input-required result (2026 MRTR).
+
+    The caller decides whether to relay the result to a modern client or refuse it for a legacy one.
+    """
+
+    def __init__(self, result: "types.InputRequiredResult") -> None:
+        """Keep the upstream result for the caller.
+
+        Args:
+            result: The ``InputRequiredResult`` the upstream returned.
+        """
+        super().__init__("Input required by the upstream prompt")
+        self.result = result
+
+
 class PromptValidationError(PromptError):
     """Raised when prompt validation fails."""
 
@@ -292,11 +328,15 @@ def _sanitize_error_data(value: Any, auth_query_params: Optional[Dict[str, str]]
     return value
 
 
-def _upstream_root_cause(exc: BaseException) -> BaseException:
-    """Return the first MCPError inside a task-group wrapped failure, or its first leaf when there is none.
+def _upstream_root_cause(exc: BaseException, signal: type[BaseException] | None = None) -> BaseException:
+    """Return the exception that explains a task-group wrapped failure.
+
+    A ``signal`` instance wins first (a control-flow result such as input-required raised
+    inside the SDK client block), then the first MCPError, then the first leaf.
 
     Args:
         exc: The exception caught around an upstream call.
+        signal: Optional control-flow exception type to surface ahead of errors.
 
     Returns:
         BaseException: The exception that explains the failure.
@@ -309,6 +349,10 @@ def _upstream_root_cause(exc: BaseException) -> BaseException:
             pending.extend(current.exceptions)
         else:
             leaves.append(current)
+    if signal is not None:
+        found = next((leaf for leaf in leaves if isinstance(leaf, signal)), None)
+        if found is not None:
+            return found
     return next((leaf for leaf in leaves if isinstance(leaf, MCPError)), leaves[0] if leaves else exc)
 
 
@@ -386,6 +430,81 @@ def _validate_prompt_team_assignment(db: Session, user_email: Optional[str], tar
         raise PublicValidationError("User membership in team not sufficient for this update.")
 
 
+async def prompt_visible_to(
+    db: Session,
+    prompt: DbPrompt,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    resolve_team_ids: Callable[[], Collection[str]] | None = None,
+) -> bool:
+    """Check if user has access to a prompt based on visibility rules.
+
+    Implements the same access control logic as list_prompts() for consistency.
+
+    Args:
+        db: Database session for team membership lookup if needed.
+        prompt: Prompt ORM object with visibility, team_id, owner_email.
+        user_email: Email of the requesting user (None = unauthenticated).
+        token_teams: List of team IDs from token.
+            - None = unrestricted admin access
+            - [] = public-only token
+            - [...] = team-scoped token
+
+        resolve_team_ids: Optional caller-local lookup that does not commit the write transaction.
+
+    Returns:
+        True if access is allowed, False otherwise.
+    """
+    visibility = getattr(prompt, "visibility", "public")
+    prompt_team_id = getattr(prompt, "team_id", None)
+    prompt_owner_email = getattr(prompt, "owner_email", None)
+
+    # Public prompts are accessible by everyone
+    if visibility == "public":
+        return True
+
+    # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
+    # Anonymous bypass sees public + team only; a DB-resolved admin session
+    # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
+    if token_teams is None and user_email is None:
+        return visibility != "private"
+    if token_teams is None and user_email and is_user_admin(db, user_email):
+        return visibility != "private" or prompt_owner_email == user_email
+
+    # No user context (but not admin) = deny access to non-public prompts
+    if not user_email:
+        return False
+
+    # Public-only tokens (empty teams array) can ONLY access public prompts
+    is_public_only_token = token_teams is not None and len(token_teams) == 0
+    if is_public_only_token:
+        return False  # Already checked public above
+
+    # Owner can access their own private prompts
+    if visibility == "private" and prompt_owner_email and prompt_owner_email == user_email:
+        return True
+
+    # Team prompts: check team membership (matches list_prompts behavior)
+    if prompt_team_id:
+        # Use token_teams if provided, otherwise look up from DB
+        team_ids: Collection[str]
+        if token_teams is not None:
+            team_ids = token_teams
+        elif resolve_team_ids is not None:
+            team_ids = resolve_team_ids()
+        else:
+            team_service = TeamManagementService(db)
+            user_teams = await team_service.get_user_teams(user_email)
+            team_ids = [team.id for team in user_teams]
+
+        # Team/public visibility allows access if user is in the team
+        if visibility in ["team", "public"] and prompt_team_id in team_ids:
+            return True
+
+    return False
+
+
 class PromptService(BaseService):
     """Service for managing prompt templates.
 
@@ -437,18 +556,30 @@ class PromptService(BaseService):
         """
         return bool(getattr(prompt, "gateway_id", None)) and not bool(getattr(prompt, "template", ""))
 
-    async def _fetch_gateway_prompt_result(self, prompt: DbPrompt, arguments: Optional[Dict[str, str]], meta_data: Optional[Dict[str, Any]] = None) -> PromptResult:
+    async def _fetch_gateway_prompt_result(
+        self,
+        prompt: DbPrompt,
+        arguments: Optional[Dict[str, str]],
+        meta_data: Optional[Dict[str, Any]] = None,
+        progress_callback: ProgressFnT | None = None,
+        input_responses: Optional[Any] = None,
+        request_state: Optional[str] = None,
+    ) -> PromptResult:
         """Fetch a rendered prompt from the upstream MCP gateway.
 
         Args:
             prompt: Gateway-backed prompt record from the catalog.
             arguments: Optional prompt-rendering arguments.
             meta_data: Optional metadata dict forwarded as ``_meta`` in the upstream MCP request.
+            progress_callback: Optional callback that receives upstream progress notifications.
+            input_responses: Answers to a prior input-required result, echoed on the retry.
+            request_state: Opaque state from a prior input-required result, echoed on the retry.
 
         Returns:
             Prompt result normalized into ContextForge models.
 
         Raises:
+            PromptInputRequired: If the upstream asks for input before it can render the prompt.
             PromptError: If the gateway prompt cannot be fetched.
         """
         gateway = getattr(prompt, "gateway", None)
@@ -458,6 +589,11 @@ class PromptService(BaseService):
         gateway_url = str(gateway.url)
         headers = build_gateway_auth_headers(gateway)
         auth_query_params_decrypted: Optional[Dict[str, str]] = None
+        try:
+            signing_auth = build_gateway_sigv4_auth(getattr(gateway, "auth_type", None), getattr(gateway, "sigv4_config", None))
+        except SigV4ConfigError as exc:
+            raise PromptError(f"Stored SigV4 credentials could not be loaded for prompt gateway '{gateway.id}'") from exc
+        sigv4_factory = sigv4_client_factory(signing_auth)
 
         if getattr(gateway, "auth_type", None) == "query_param" and getattr(gateway, "auth_query_params", None):
             auth_query_params_decrypted = {}
@@ -495,8 +631,10 @@ class PromptService(BaseService):
                         url=gateway_url,
                         headers=headers,
                         transport_type=registry_transport_type,
+                        httpx_client_factory=sigv4_factory,
                     ) as upstream:
-                        remote_result = await _get_prompt_with_meta(upstream.session, remote_name, prompt_arguments, meta_data)
+                        remote_result = await _get_prompt_with_meta(upstream.session, remote_name, prompt_arguments, meta_data, progress_callback, input_responses, request_state)
+                        _raise_if_input_required(remote_result)
                         return PromptResult(
                             messages=[
                                 Message.model_validate(message.model_dump(by_alias=True, exclude_none=True) if hasattr(message, "model_dump") else message)
@@ -510,17 +648,20 @@ class PromptService(BaseService):
                     url=gateway_url,
                     headers=headers,
                     timeout=settings.health_check_timeout,
+                    httpx_client_factory=sigv4_factory,
                     transport="sse",
                 ) as client:
-                    remote_result = await _get_prompt_with_meta(client.session, remote_name, prompt_arguments, meta_data)
+                    remote_result = await _get_prompt_with_meta(client.session, remote_name, prompt_arguments, meta_data, progress_callback, input_responses, request_state)
             else:
                 async with mcp_proxy_client(
                     url=gateway_url,
                     headers=headers,
                     timeout=settings.health_check_timeout,
+                    httpx_client_factory=sigv4_factory,
                 ) as client:
-                    remote_result = await _get_prompt_with_meta(client.session, remote_name, prompt_arguments, meta_data)
+                    remote_result = await _get_prompt_with_meta(client.session, remote_name, prompt_arguments, meta_data, progress_callback, input_responses, request_state)
 
+            _raise_if_input_required(remote_result)
             return PromptResult(
                 messages=[
                     Message.model_validate(message.model_dump(by_alias=True, exclude_none=True) if hasattr(message, "model_dump") else message)
@@ -528,8 +669,10 @@ class PromptService(BaseService):
                 ],
                 description=getattr(remote_result, "description", None) or prompt.description,
             )
+        except PromptInputRequired:
+            raise
         except Exception as exc:
-            # The SDK's task group wraps the failure; an upstream JSON-RPC error inside it wins over any other leaf.
+            # The SDK's task group wraps the failure; the input-required signal, then an upstream JSON-RPC error, wins over any other leaf.
             root_cause = _upstream_root_cause(exc)
             # Either message may echo the gateway URL, so auth parameters are stripped from it.
             sanitized_error = sanitize_exception_message(str(root_cause), auth_query_params_decrypted)
@@ -946,14 +1089,15 @@ class PromptService(BaseService):
             db.add(db_prompt)
             db.commit()
             db.refresh(db_prompt)
-            notify_dataplane()
+            after_import_commit_sync(notify_dataplane)
             # Notify subscribers
-            await self._notify_prompt_added(db_prompt)
+            await after_import_commit(self._notify_prompt_added, db_prompt)
 
             logger.info("Registered prompt: %s", prompt.name)
 
             # Structured logging: Audit trail for prompt creation
-            audit_trail.log_action(
+            after_import_commit_sync(
+                audit_trail.log_action,
                 user_id=created_by or "system",
                 action="create_prompt",
                 resource_type="prompt",
@@ -996,17 +1140,17 @@ class PromptService(BaseService):
 
             # Invalidate cache after successful creation
             cache = _get_registry_cache()
-            await cache.invalidate_prompts()
+            await after_import_commit(cache.invalidate_prompts)
             # Also invalidate tags cache since prompt tags may have changed
             # First-Party
             from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-            await admin_stats_cache.invalidate_tags()
+            await after_import_commit(admin_stats_cache.invalidate_tags)
             # First-Party
             from mcpgateway.cache.metrics_cache import metrics_cache  # pylint: disable=import-outside-toplevel
 
-            metrics_cache.invalidate_prefix("top_prompts:")
-            metrics_cache.invalidate("prompts")
+            after_import_commit_sync(metrics_cache.invalidate_prefix, "top_prompts:")
+            after_import_commit_sync(metrics_cache.invalidate, "prompts")
 
             return PromptRead.model_validate(prompt_dict)
 
@@ -1174,6 +1318,7 @@ class PromptService(BaseService):
 
         # Process in chunks to avoid memory issues and SQLite parameter limits
         chunk_size = 500
+        catalog_changed = False
 
         for chunk_start in range(0, len(prompts), chunk_size):
             chunk = prompts[chunk_start : chunk_start + chunk_size]
@@ -1291,8 +1436,6 @@ class PromptService(BaseService):
                                 existing_prompt.title = getattr(prompt, "title", None)
                                 existing_prompt.description = prompt.description
                                 existing_prompt.template = prompt.template
-                                # Clear template cache to reduce memory growth
-                                _compile_jinja_template.cache_clear()
                                 existing_prompt.argument_schema = argument_schema
                                 existing_prompt.tags = prompt.tags or []
                                 if getattr(prompt, "custom_name", None) is not None:
@@ -1392,9 +1535,16 @@ class PromptService(BaseService):
                 if prompts_to_add:
                     db.add_all(prompts_to_add)
 
+                audit_counts: dict[str | None, dict[str, int]] = {}
+                for operation, db_prompts in (("created", prompts_to_add), ("updated", prompts_to_update)):
+                    for db_prompt in db_prompts:
+                        counts = audit_counts.setdefault(db_prompt.team_id, {"created": 0, "updated": 0})
+                        counts[operation] += 1
+
                 # Commit the chunk
                 db.commit()
                 notify_dataplane()
+                catalog_changed = catalog_changed or bool(prompts_to_add or prompts_to_update)
 
                 # Refresh prompts for notifications and audit trail
                 for db_prompt in prompts_to_add:
@@ -1402,21 +1552,20 @@ class PromptService(BaseService):
                     # Notify subscribers
                     await self._notify_prompt_added(db_prompt)
 
-                # Log bulk audit trail entry
-                if prompts_to_add or prompts_to_update:
+                for audit_team_id, counts in audit_counts.items():
                     audit_trail.log_action(
                         user_id=created_by or "system",
-                        action="bulk_create_prompts" if prompts_to_add else "bulk_update_prompts",
+                        action="bulk_create_prompts" if counts["created"] else "bulk_update_prompts",
                         resource_type="prompt",
                         resource_id=import_batch_id or "bulk_operation",
-                        resource_name=f"Bulk operation: {len(prompts_to_add)} created, {len(prompts_to_update)} updated",
+                        resource_name=f"Bulk operation: {counts['created']} created, {counts['updated']} updated",
                         user_email=owner_email,
-                        team_id=team_id,
+                        team_id=audit_team_id,
                         client_ip=created_from_ip,
                         user_agent=created_user_agent,
                         new_values={
-                            "prompts_created": len(prompts_to_add),
-                            "prompts_updated": len(prompts_to_update),
+                            "prompts_created": counts["created"],
+                            "prompts_updated": counts["updated"],
                             "visibility": visibility,
                         },
                         context={
@@ -1431,6 +1580,8 @@ class PromptService(BaseService):
 
             except TemplateValidationError:
                 # Template validation errors should fail fast - re-raise immediately
+                if catalog_changed:
+                    await _get_registry_cache().invalidate_prompts()
                 raise
             except Exception as e:
                 db.rollback()
@@ -1438,6 +1589,9 @@ class PromptService(BaseService):
                 stats["failed"] += len(chunk)
                 stats["errors"].append(f"Chunk processing failed: {str(e)}")
                 continue
+
+        if catalog_changed:
+            await _get_registry_cache().invalidate_prompts()
 
         # Final structured logging
         structured_logger.log(
@@ -1876,66 +2030,8 @@ class PromptService(BaseService):
         user_email: Optional[str],
         token_teams: Optional[List[str]],
     ) -> bool:
-        """Check if user has access to a prompt based on visibility rules.
-
-        Implements the same access control logic as list_prompts() for consistency.
-
-        Args:
-            db: Database session for team membership lookup if needed.
-            prompt: Prompt ORM object with visibility, team_id, owner_email.
-            user_email: Email of the requesting user (None = unauthenticated).
-            token_teams: List of team IDs from token.
-                - None = unrestricted admin access
-                - [] = public-only token
-                - [...] = team-scoped token
-
-        Returns:
-            True if access is allowed, False otherwise.
-        """
-        visibility = getattr(prompt, "visibility", "public")
-        prompt_team_id = getattr(prompt, "team_id", None)
-        prompt_owner_email = getattr(prompt, "owner_email", None)
-
-        # Public prompts are accessible by everyone
-        if visibility == "public":
-            return True
-
-        # Admin bypass (PR #4341 invariant): never reveal another user's private rows.
-        # Anonymous bypass sees public + team only; a DB-resolved admin session
-        # additionally sees their own private rows. Matches a2a_service._visible_agent_ids.
-        if token_teams is None and user_email is None:
-            return visibility != "private"
-        if token_teams is None and user_email and is_user_admin(db, user_email):
-            return visibility != "private" or prompt_owner_email == user_email
-
-        # No user context (but not admin) = deny access to non-public prompts
-        if not user_email:
-            return False
-
-        # Public-only tokens (empty teams array) can ONLY access public prompts
-        is_public_only_token = token_teams is not None and len(token_teams) == 0
-        if is_public_only_token:
-            return False  # Already checked public above
-
-        # Owner can access their own private prompts
-        if visibility == "private" and prompt_owner_email and prompt_owner_email == user_email:
-            return True
-
-        # Team prompts: check team membership (matches list_prompts behavior)
-        if prompt_team_id:
-            # Use token_teams if provided, otherwise look up from DB
-            if token_teams is not None:
-                team_ids = token_teams
-            else:
-                team_service = TeamManagementService(db)
-                user_teams = await team_service.get_user_teams(user_email)
-                team_ids = [team.id for team in user_teams]
-
-            # Team/public visibility allows access if user is in the team
-            if visibility in ["team", "public"] and prompt_team_id in team_ids:
-                return True
-
-        return False
+        """Apply the shared prompt read-side visibility rule."""
+        return await prompt_visible_to(db, prompt, user_email, token_teams)
 
     def _find_prompt_by_name_or_id(
         self,
@@ -1986,6 +2082,9 @@ class PromptService(BaseService):
         plugin_context_table: Optional[PluginContextTable] = None,
         plugin_global_context: Optional[GlobalContext] = None,
         _meta_data: Optional[Dict[str, Any]] = None,
+        progress_callback: ProgressFnT | None = None,
+        input_responses: Optional[Any] = None,
+        request_state: Optional[str] = None,
     ) -> PromptResult:
         """Retrieve and render a prompt by name or ID.
 
@@ -2009,6 +2108,9 @@ class PromptService(BaseService):
             plugin_context_table: Optional plugin context table from previous hooks for cross-hook state sharing.
             plugin_global_context: Optional global context from middleware for consistency across hooks.
             _meta_data: Optional metadata forwarded as _meta to the upstream MCP gateway during prompt retrieval.
+            progress_callback: Optional callback that receives upstream progress notifications, forwarded to the gateway fetch.
+            input_responses: Answers to a prior input-required result, echoed to the upstream on the retry.
+            request_state: Opaque state from a prior input-required result, echoed to the upstream on the retry.
 
         Returns:
             Prompt result with rendered messages
@@ -2036,6 +2138,7 @@ class PromptService(BaseService):
         success = False
         error_message = None
         prompt = None
+        prompt_metadata: Dict[str, Any] = {}
         server_scoped = False
 
         # Create database span for observability dashboard
@@ -2151,6 +2254,8 @@ class PromptService(BaseService):
 
                     raise PromptNotFoundError(f"Prompt not found: {search_key}")
 
+                prompt_metadata = {"id": prompt.id, "name": prompt.name, "team_id": prompt.team_id, "version": getattr(prompt, "version", None)}
+
                 # Access control already applied via scoped query - no additional check needed
 
                 # ═══════════════════════════════════════════════════════════════════════════
@@ -2171,7 +2276,9 @@ class PromptService(BaseService):
                 if self._should_fetch_gateway_prompt(prompt):
                     # Release the read transaction before any remote network I/O.
                     db.commit()
-                    result = await self._fetch_gateway_prompt_result(prompt, arguments, meta_data=_meta_data)
+                    result = await self._fetch_gateway_prompt_result(
+                        prompt, arguments, meta_data=_meta_data, progress_callback=progress_callback, input_responses=input_responses, request_state=request_state
+                    )
                 elif arguments is None:
                     # No arguments at all means "show the template", as the REST view does.
                     result = PromptResult(
@@ -2189,9 +2296,14 @@ class PromptService(BaseService):
                         raise PromptValidationError(f"Missing required arguments: {', '.join(missing)}")
                     try:
                         prompt.validate_arguments(arguments)
-                        rendered = self._render_template(prompt.template, arguments)
+                        template, description = prompt.template, prompt.description
+                        db.commit()
+                        rendered = await render_prompt_async(template, arguments)
                         messages = self._parse_messages(rendered)
-                        result = PromptResult(messages=messages, description=prompt.description)
+                        result = PromptResult(messages=messages, description=description)
+                    except SandboxError as e:
+                        set_span_error(span, e)
+                        raise
                     except Exception as e:
                         set_span_error(span, e)
                         raise PromptError(f"Failed to process prompt: {unexpected_error_detail(e)}")
@@ -2199,7 +2311,7 @@ class PromptService(BaseService):
                 if has_post_fetch:
                     post_result, _ = await plugin_manager.invoke_hook(
                         PromptHookType.PROMPT_POST_FETCH,
-                        payload=PromptPosthookPayload(prompt_id=prompt.name, result=_prompt_result_to_plugin_payload(result)),
+                        payload=PromptPosthookPayload(prompt_id=prompt_metadata["name"], result=_prompt_result_to_plugin_payload(result)),
                         global_context=global_context,
                         local_contexts=context_table,
                         violations_as_exceptions=True,
@@ -2215,9 +2327,9 @@ class PromptService(BaseService):
                     user_id=user or "anonymous",
                     action="view_prompt",
                     resource_type="prompt",
-                    resource_id=str(prompt.id),
-                    resource_name=prompt.name,
-                    team_id=prompt.team_id,
+                    resource_id=str(prompt_metadata["id"]),
+                    resource_name=prompt_metadata["name"],
+                    team_id=prompt_metadata["team_id"],
                     context={
                         "tenant_id": tenant_id,
                         "server_id": server_id,
@@ -2232,12 +2344,12 @@ class PromptService(BaseService):
                     event_type="prompt_viewed",
                     component="prompt_service",
                     user_id=user,
-                    team_id=prompt.team_id,
+                    team_id=prompt_metadata["team_id"],
                     resource_type="prompt",
-                    resource_id=str(prompt.id),
+                    resource_id=str(prompt_metadata["id"]),
                     request_id=request_id,
                     custom_fields={
-                        "prompt_name": prompt.name,
+                        "prompt_name": prompt_metadata["name"],
                         "arguments_provided": arguments_supplied,
                         "tenant_id": tenant_id,
                         "server_id": server_id,
@@ -2248,18 +2360,22 @@ class PromptService(BaseService):
                 if span:
                     set_span_attribute(span, "success", True)
                     set_span_attribute(span, "duration.ms", (time.monotonic() - start_time) * 1000)
-                    set_span_attribute(span, "langfuse.observation.prompt.name", prompt.name)
-                    if getattr(prompt, "version", None) is not None:
-                        set_span_attribute(span, "langfuse.observation.prompt.version", int(prompt.version))
+                    set_span_attribute(span, "langfuse.observation.prompt.name", prompt_metadata["name"])
+                    if prompt_metadata.get("version") is not None:
+                        set_span_attribute(span, "langfuse.observation.prompt.version", int(prompt_metadata["version"]))
                     if result and hasattr(result, "messages"):
                         set_span_attribute(span, "messages.count", len(result.messages))
                         if is_output_capture_enabled("prompt.render"):
                             set_span_attribute(span, "langfuse.observation.output", serialize_trace_payload(result))
 
                 success = True
-                logger.info("Retrieved prompt: %s successfully", prompt.id)
+                logger.info("Retrieved prompt: %s successfully", prompt_metadata["id"])
                 return result
 
+            except PromptInputRequired:
+                # An upstream question is one round of a successful call, not a failure.
+                success = True
+                raise
             except Exception as e:
                 success = False
                 error_message = str(e)
@@ -2269,7 +2385,7 @@ class PromptService(BaseService):
                 if prompt:
                     try:
                         metrics_buffer.record_prompt_metric(
-                            prompt_id=prompt.id,
+                            prompt_id=prompt_metadata["id"],
                             start_time=start_time,
                             success=success,
                             error_message=error_message,
@@ -2315,6 +2431,7 @@ class PromptService(BaseService):
         modified_via: Optional[str] = None,
         modified_user_agent: Optional[str] = None,
         user_email: Optional[str] = None,
+        import_platform_admin: bool = False,
     ) -> PromptRead:
         """
         Update a prompt template.
@@ -2328,6 +2445,7 @@ class PromptService(BaseService):
             modified_via: Source of modification (ui/api/import)
             modified_user_agent: User agent string from the modification request
             user_email: Email of user performing update (for ownership check)
+            import_platform_admin: Verified unrestricted administrator for this import update.
 
         Returns:
             The updated PromptRead object
@@ -2378,7 +2496,7 @@ class PromptService(BaseService):
                 raise PromptNotFoundError(f"Prompt not found: {prompt_id}")
 
             # Check ownership if user_email provided
-            if user_email:
+            if user_email and not import_platform_admin:
                 # First-Party
                 from mcpgateway.services.permission_service import PermissionService  # pylint: disable=import-outside-toplevel
 
@@ -2459,8 +2577,6 @@ class PromptService(BaseService):
                 # No need for duplicate _validate_template call
 
                 prompt.template = prompt_update.template
-                # Clear template cache to reduce memory growth
-                _compile_jinja_template.cache_clear()
             if prompt_update.arguments is not None:
                 required_args = self._get_required_arguments(prompt.template)
                 argument_schema = {
@@ -2507,12 +2623,13 @@ class PromptService(BaseService):
 
             db.commit()
             db.refresh(prompt)
-            notify_dataplane()
+            after_import_commit_sync(notify_dataplane)
 
-            await self._notify_prompt_updated(prompt)
+            await after_import_commit(self._notify_prompt_updated, prompt)
 
             # Structured logging: Audit trail for prompt update
-            audit_trail.log_action(
+            after_import_commit_sync(
+                audit_trail.log_action,
                 user_id=user_email or modified_by or "system",
                 action="update_prompt",
                 resource_type="prompt",
@@ -2543,12 +2660,12 @@ class PromptService(BaseService):
 
             # Invalidate cache after successful update
             cache = _get_registry_cache()
-            await cache.invalidate_prompts()
+            await after_import_commit(cache.invalidate_prompts)
             # Also invalidate tags cache since prompt tags may have changed
             # First-Party
             from mcpgateway.cache.admin_stats_cache import admin_stats_cache  # pylint: disable=import-outside-toplevel
 
-            await admin_stats_cache.invalidate_tags()
+            await after_import_commit(admin_stats_cache.invalidate_tags)
 
             return self.convert_prompt_to_read(prompt)
 
@@ -3088,7 +3205,7 @@ class PromptService(BaseService):
         return variables.union(format_vars)
 
     def _render_template(self, template: str, arguments: Dict[str, str]) -> str:
-        """Render template with arguments using cached compiled templates.
+        """Render a template inside the allocation-limited prompt worker.
 
         Args:
             template: Template to render
@@ -3098,31 +3215,19 @@ class PromptService(BaseService):
             Rendered template text
 
         Raises:
-            PromptError: If rendering fails
+            PromptError: If template input or guarded output violates a limit.
+            SandboxBusy: If bounded queue capacity or waiting time is exhausted.
+            SandboxTimeout: If compilation or rendering exceeds its deadline.
+            SandboxUnavailable: If the required worker boundary is unavailable.
+            SandboxError: If a rendering worker fails.
 
-        Examples:
-            >>> from mcpgateway.services.prompt_service import PromptService
-            >>> service = PromptService()
-            >>> result = service._render_template("Hello {{ name }}", {"name": "World"})
-            >>> result
-            'Hello World'
-            >>> service._render_template("No variables", {})
-            'No variables'
+        The worker count bounds active renders. Queue size and timeout bound waiting.
+        Rendering requires Linux unless the explicit development fallback is enabled.
         """
         try:
-            jinja_template = _compile_jinja_template(template)
-            return jinja_template.render(**arguments)
-        except JinjaSecurityError as sec_err:
-            # SandboxedEnvironment caught an unsafe attribute / call access
-            # (e.g. {{ x.__class__.__subclasses__() }}). Do NOT fall through
-            # to str.format: its attribute-access syntax ({x.__class__}) would
-            # re-open the same hole we just blocked.
-            raise PromptError(f"Failed to render template: sandbox rejected unsafe operation ({sec_err})")
-        except Exception:
-            try:
-                return template.format(**arguments)
-            except Exception as e:
-                raise PromptError(f"Failed to render template: {unexpected_error_detail(e)}")
+            return render_prompt(template, arguments)
+        except PromptRenderLimitError as exc:
+            raise PromptError(f"Failed to render template: {exc}") from exc
 
     def _parse_messages(self, text: str) -> List[Message]:
         """Parse rendered text into messages.
