@@ -15,7 +15,7 @@ import pytest
 
 def _load_example_module() -> Any:
     repo_root = Path(__file__).resolve()
-    while not (repo_root / "pyproject.toml").exists() and repo_root.parent != repo_root:
+    while not (repo_root / ".git").exists() and repo_root.parent != repo_root:
         repo_root = repo_root.parent
     mod_path = repo_root.joinpath("examples", "streamable_http_readonly_discovery.py")
     spec = importlib.util.spec_from_file_location("mcp_readonly_discovery_example", mod_path)
