@@ -20,16 +20,18 @@ from starlette.responses import Response
 from mcpgateway.middleware.protocol_version import DEFAULT_PROTOCOL_VERSION, MCPProtocolVersionMiddleware, SUPPORTED_PROTOCOL_VERSIONS
 
 
-def _make_request(path: str, headers: Iterable[Tuple[bytes, bytes]] | None = None) -> Request:
+def _make_request(path: str, headers: Iterable[Tuple[bytes, bytes]] | None = None, body: bytes = b"") -> Request:
     scope: Dict[str, object] = {
         "type": "http",
-        "method": "GET",
+        "method": "POST" if body else "GET",
         "path": path,
         "headers": list(headers or []),
     }
+    chunks = [body[i : i + 7] for i in range(0, len(body), 7)] or [b""]
 
     async def receive():
-        return {"type": "http.request"}
+        chunk = chunks.pop(0) if chunks else b""
+        return {"type": "http.request", "body": chunk, "more_body": bool(chunks)}
 
     return Request(scope, receive)
 
@@ -104,6 +106,81 @@ async def test_unsupported_protocol_version_rejected(monkeypatch, mode, requeste
     assert payload["id"] is None
     assert payload["error"]["code"] == -32022
     assert payload["error"]["data"] == {"supported": expected_supported, "requested": requested}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected_id"),
+    [
+        (b'{"jsonrpc": "2.0", "id": 301, "method": "server/discover"}', 301),
+        (b'{"jsonrpc": "2.0", "id": "req-1", "method": "server/discover"}', "req-1"),
+        (b'{"jsonrpc": "2.0", "id": 1.5, "method": "server/discover"}', None),
+        (b'{"jsonrpc": "2.0", "method": "notifications/initialized"}', None),
+        (b'{"jsonrpc": "2.0", "id": null, "method": "server/discover"}', None),
+        (b'{"jsonrpc": "2.0", "id": true, "method": "server/discover"}', None),
+        (b'{"jsonrpc": "2.0", "id": {"nested": 1}, "method": "server/discover"}', None),
+        (b'[{"jsonrpc": "2.0", "id": 301, "method": "server/discover"}]', None),
+        (b"not json", None),
+        (b"", None),
+    ],
+)
+async def test_unsupported_protocol_version_echoes_readable_request_id(monkeypatch, body, expected_id):
+    """The -32022 error carries the request id when the body has a readable one."""
+    monkeypatch.setattr("mcpgateway.config.settings.mcp_inbound_protocol_mode", "auto")
+    middleware = MCPProtocolVersionMiddleware(app=None)
+    request = _make_request("/rpc", headers=[(b"mcp-protocol-version", b"1999-01-01")], body=body)
+
+    async def call_next(req):
+        return Response("ok")
+
+    response = await middleware.dispatch(request, call_next)
+
+    assert response.status_code == 400
+    payload = orjson.loads(response.body)
+    assert payload["id"] == expected_id
+    assert payload["error"]["code"] == -32022
+
+
+@pytest.mark.asyncio
+async def test_unsupported_protocol_version_oversized_body_falls_back_to_null_id(monkeypatch):
+    """A body past the read limit does not stall or break the rejection."""
+    monkeypatch.setattr("mcpgateway.config.settings.mcp_inbound_protocol_mode", "auto")
+    middleware = MCPProtocolVersionMiddleware(app=None)
+    body = b'{"jsonrpc": "2.0", "id": 301, "method": "server/discover", "params": {"pad": "' + b"x" * 70000 + b'"}}'
+    request = _make_request("/rpc", headers=[(b"mcp-protocol-version", b"1999-01-01")], body=body)
+
+    async def call_next(req):
+        return Response("ok")
+
+    response = await middleware.dispatch(request, call_next)
+
+    assert response.status_code == 400
+    assert orjson.loads(response.body)["id"] is None
+
+
+@pytest.mark.asyncio
+async def test_unsupported_protocol_version_disconnect_falls_back_to_null_id(monkeypatch):
+    """A disconnect partway through the body still gets the 400 rejection."""
+    monkeypatch.setattr("mcpgateway.config.settings.mcp_inbound_protocol_mode", "auto")
+    middleware = MCPProtocolVersionMiddleware(app=None)
+    scope: Dict[str, object] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/rpc",
+        "headers": [(b"mcp-protocol-version", b"1999-01-01")],
+    }
+    messages = [{"type": "http.request", "body": b'{"id": 301', "more_body": True}, {"type": "http.disconnect"}]
+
+    async def receive():
+        return messages.pop(0)
+
+    async def call_next(req):
+        return Response("ok")
+
+    response = await middleware.dispatch(Request(scope, receive), call_next)
+
+    assert response.status_code == 400
+    assert orjson.loads(response.body)["id"] is None
 
 
 @pytest.mark.asyncio

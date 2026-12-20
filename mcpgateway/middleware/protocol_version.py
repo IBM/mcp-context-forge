@@ -15,7 +15,9 @@ from fastapi import Request, Response
 from mcp_types import UNSUPPORTED_PROTOCOL_VERSION, UnsupportedProtocolVersionErrorData
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION, LATEST_PROTOCOL_VERSION
 from mcp_types.version import SUPPORTED_PROTOCOL_VERSIONS as MCP_SUPPORTED_PROTOCOL_VERSIONS
+import orjson
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 
 # First-Party
 from mcpgateway.utils.orjson_response import ORJSONResponse
@@ -27,6 +29,47 @@ logger = logging.getLogger(__name__)
 SUPPORTED_PROTOCOL_VERSIONS = list(MCP_SUPPORTED_PROTOCOL_VERSIONS)
 # Default to the latest protocol for this implementation.
 DEFAULT_PROTOCOL_VERSION = LATEST_PROTOCOL_VERSION
+# The rejection path reads the body only to echo the JSON-RPC id. Cap the
+# number of bytes read so a large body is not buffered in full.
+_MAX_ID_BODY_BYTES = 64 * 1024
+
+
+async def _readable_request_id(request: Request) -> str | int | None:
+    """Read the JSON-RPC id from a bounded request body.
+
+    Args:
+        request: The incoming HTTP request.
+
+    Returns:
+        The string or integer id, or None when the body has no readable id.
+    """
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_ID_BODY_BYTES:
+                return None
+        except ValueError:
+            return None
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > _MAX_ID_BODY_BYTES:
+                return None
+    except (ClientDisconnect, RuntimeError):
+        return None
+    try:
+        payload = orjson.loads(bytes(body))
+    except orjson.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    request_id = payload.get("id")
+    if isinstance(request_id, bool):
+        return None
+    if isinstance(request_id, (str, int)):
+        return request_id
+    return None
 
 
 class MCPProtocolVersionMiddleware(BaseHTTPMiddleware):
@@ -141,7 +184,7 @@ class MCPProtocolVersionMiddleware(BaseHTTPMiddleware):
                 status_code=400,
                 content={
                     "jsonrpc": "2.0",
-                    "id": None,
+                    "id": await _readable_request_id(request),
                     "error": {
                         "code": UNSUPPORTED_PROTOCOL_VERSION,
                         "message": "Unsupported protocol version",
