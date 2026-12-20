@@ -11,14 +11,17 @@ security events, audit trails, and performance metrics.
 
 # Standard
 from datetime import datetime, timedelta, timezone
+import hmac
+import json
 import logging
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, delete, desc, or_, select
+from sqlalchemy import and_, delete, desc, false, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql import func as sa_func
 
 # First-Party
@@ -325,6 +328,8 @@ class ActivityListResponse(BaseModel):
     """Response envelope for GET /api/logs/activity."""
 
     items: List[ActivityItem]
+    has_more: bool = False
+    visibility_scope: str
 
 
 _ACTION_VERBS = {
@@ -513,7 +518,7 @@ def _as_utc(ts: datetime) -> datetime:
         >>> _as_utc(datetime(2025, 1, 1)).tzinfo == timezone.utc
         True
     """
-    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
 def _audit_to_activity(row: AuditTrail) -> ActivityItem:
@@ -1018,6 +1023,34 @@ async def get_audit_trails(
         raise HTTPException(status_code=500, detail="Audit trails query failed")
 
 
+def _activity_before_condition(
+    model: type[AuditTrail] | type[SecurityEvent],
+    source: str,
+    row_id: ColumnElement[str],
+    before: datetime,
+    before_id: str,
+) -> ColumnElement[bool]:
+    """Select rows older than the cursor in feed order.
+
+    Args:
+        model: Activity source model.
+        source: Activity ID prefix for the model.
+        row_id: ID expression with the same collation as the query order.
+        before: Cursor timestamp in UTC.
+        before_id: Source-qualified cursor ID.
+
+    Returns:
+        SQL condition for rows after the cursor in descending order.
+    """
+    cursor_source, _, cursor_row_id = before_id.partition(":")
+    older = model.timestamp < before
+    if source < cursor_source:
+        return model.timestamp <= before
+    if source == cursor_source:
+        return or_(older, and_(model.timestamp == before, row_id < cursor_row_id))
+    return older
+
+
 @router.get("/activity", response_model=ActivityListResponse)
 @require_permission("audit:read")
 async def get_activity_feed(
@@ -1026,6 +1059,8 @@ async def get_activity_feed(
     since: Optional[datetime] = Query(None),
     user=Depends(get_current_user_with_permissions),
     db: Session = Depends(get_db),
+    before: Annotated[datetime | None, Query(description="ISO 8601 timestamp of the last item on the previous page. Requires before_id.")] = None,
+    before_id: Annotated[str | None, Query(pattern=r"^(audit|security):[^\s\x00-\x1f\x7f]{1,36}$", max_length=45, description="Source-qualified ID of that item. Requires before.")] = None,
 ) -> ActivityListResponse:
     """Get the recent activity feed as a union of audit trails and security events.
 
@@ -1039,6 +1074,8 @@ async def get_activity_feed(
         since: Only return items strictly newer than this timestamp.
         user: Current authenticated user.
         db: Database session.
+        before: Only return items older than the cursor in feed order.
+        before_id: Source-qualified ID for timestamp ties at the cursor.
 
     Returns:
         ActivityListResponse: Newest-first merged feed entries.
@@ -1046,13 +1083,26 @@ async def get_activity_feed(
     Raises:
         HTTPException: On database or validation errors
     """
+    if (before is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="before and before_id must be supplied together")
+    if before is not None:
+        try:
+            before = _as_utc(before)
+        except OverflowError as exc:
+            raise HTTPException(status_code=422, detail="before is outside the supported UTC range") from exc
+
     try:
         user_email, token_teams = get_scoped_resource_access_context(request, user)
         is_admin_feed = token_teams is None
+        # Match Python string order for both the SQL cursor and the per-source limit.
+        collation = "C" if db.get_bind().dialect.name == "postgresql" else "BINARY"
+        audit_id = AuditTrail.id.collate(collation)
 
         conditions = []
         if since:
             conditions.append(AuditTrail.timestamp > since)
+        if before is not None and before_id is not None:
+            conditions.append(_activity_before_condition(AuditTrail, "audit", audit_id, before, before_id))
         if not is_admin_feed:
             # Filtered in SQL so restricted-row counts are not observable to non-admins.
             # The IS NULL arm is required: a bare != silently drops NULL-classified rows.
@@ -1063,9 +1113,8 @@ async def get_activity_feed(
             # rather than the usual get_scoped_resource_access_context
             # public+team+own-private shape. A NULL team_id means "the writer passed no
             # team" (e.g. tool_service bulk imports), not "public", so those rows are
-            # visible only to their actor. user_email None fails closed: SQL NULL
-            # comparison matches no row.
-            null_team_own = and_(AuditTrail.team_id.is_(None), AuditTrail.user_email == user_email)
+            # visible only to their actor. A missing email cannot match an actor.
+            null_team_own = and_(AuditTrail.team_id.is_(None), AuditTrail.user_email == user_email) if user_email else false()
             if token_teams:
                 conditions.append(or_(null_team_own, AuditTrail.team_id.in_(token_teams)))
             else:
@@ -1074,30 +1123,37 @@ async def get_activity_feed(
         stmt = select(AuditTrail)
         if conditions:
             stmt = stmt.where(and_(*conditions))
-        audit_rows = db.execute(stmt.order_by(desc(AuditTrail.timestamp), desc(AuditTrail.id)).limit(limit)).scalars().all()
+        audit_rows = db.execute(stmt.order_by(desc(AuditTrail.timestamp), audit_id.desc()).limit(limit + 1)).scalars().all()
 
         security_rows = []
         # check_any_team mirrors what the decorator's team resolver picks for this route
         # (no team kwarg on a read endpoint -> any-team aggregation).
-        if await check_permission_inline(user, Permissions.SECURITY_READ, check_any_team=True, db=db, request=request):
+        can_read_security = await check_permission_inline(user, Permissions.SECURITY_READ, check_any_team=True, db=db, request=request)
+        if can_read_security:
             if is_admin_feed or user_email:
+                security_id = SecurityEvent.id.collate(collation)
                 sec_conditions = []
                 if since:
                     sec_conditions.append(SecurityEvent.timestamp > since)
+                if before is not None and before_id is not None:
+                    sec_conditions.append(_activity_before_condition(SecurityEvent, "security", security_id, before, before_id))
                 if not is_admin_feed:
                     # SecurityEvent has no team_id, so non-admins see only their own events.
                     sec_conditions.append(SecurityEvent.user_email == user_email)
                 sstmt = select(SecurityEvent)
                 if sec_conditions:
                     sstmt = sstmt.where(and_(*sec_conditions))
-                security_rows = db.execute(sstmt.order_by(desc(SecurityEvent.timestamp), desc(SecurityEvent.id)).limit(limit)).scalars().all()
+                security_rows = db.execute(sstmt.order_by(desc(SecurityEvent.timestamp), security_id.desc()).limit(limit + 1)).scalars().all()
 
-        # Each source over-fetches at most `limit`, so the merged top-`limit` is exact;
-        # the id tiebreak (also in each source's ORDER BY) keeps timestamp ties deterministic.
+        # A visible item beyond the page limit indicates that another page exists.
         items = [_audit_to_activity(row) for row in audit_rows] + [_security_to_activity(row) for row in security_rows]
         items.sort(key=lambda i: (i.timestamp, i.id), reverse=True)
 
-        return ActivityListResponse(items=items[:limit])
+        # Keep actor and team identifiers private while binding pages to their visibility.
+        visibility = json.dumps([user_email, None if is_admin_feed else sorted(set(token_teams or [])), bool(can_read_security and (is_admin_feed or user_email))])
+        secret = settings.jwt_secret_key.get_secret_value().encode()
+        visibility_scope = hmac.digest(secret, b"activity-feed:v1:" + visibility.encode(), "sha256").hex()
+        return ActivityListResponse(items=items[:limit], has_more=len(items) > limit, visibility_scope=visibility_scope)
 
     except HTTPException:
         raise
