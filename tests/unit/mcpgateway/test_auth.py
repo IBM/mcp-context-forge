@@ -5368,12 +5368,15 @@ class TestVerifyOauthAccessToken:
         assert await self._verify(token, public_key) is not None
 
     @pytest.mark.asyncio
-    async def test_nonce_with_client_id_claim_accepted(self):
-        """An RFC 9068 ``client_id`` claim marks an access token, so ``nonce`` does not reject it."""
+    async def test_not_opted_in_nonce_with_client_id_claim_rejected(self):
+        """Deny path: a ``client_id`` claim does not exempt ``nonce``.
+
+        An IdP claim mapping (for example an Authentik scope mapping) can add ``client_id`` to an ID token.
+        """
         private_key, public_key = self._generate_rsa_keypair()
         token = self._sign_token(self._client_id_token_claims(nonce="abc-123", client_id="my-client"), private_key)
 
-        assert await self._verify(token, public_key) is not None
+        assert await self._verify(token, public_key) is None
 
     @pytest.mark.asyncio
     async def test_not_opted_in_nonce_with_azp_and_client_id_audience_rejected(self):
@@ -5414,6 +5417,14 @@ class TestVerifyOauthAccessToken:
         token = self._sign_token(self._client_id_token_claims(**extra), private_key)
 
         assert await self._verify(token, public_key, access_token_marker=("azp", "my-client")) is None
+
+    @pytest.mark.asyncio
+    async def test_opted_in_marker_value_is_client_id_not_per_token_value(self):
+        """Deny path: the marker claim value must equal the client id, so a per-token claim such as ``uid`` never matches."""
+        private_key, public_key = self._generate_rsa_keypair()
+        token = self._sign_token(self._client_id_token_claims(nonce="abc-123", azp="my-client", uid="random-per-token"), private_key)
+
+        assert await self._verify(token, public_key, access_token_marker=("uid", "my-client")) is None
 
     @pytest.mark.asyncio
     async def test_list_audience_any_match_accepted(self):

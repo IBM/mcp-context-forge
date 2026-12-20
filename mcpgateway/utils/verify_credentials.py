@@ -1981,31 +1981,32 @@ async def _discover_oidc_metadata(issuer: str, ca_certificate: Optional[str] = N
     return None
 
 
-def _has_rfc9068_marker(header: dict[str, Any], claims: dict[str, Any]) -> bool:
-    """Tell if a JWT carries an RFC 9068 access-token marker.
+def _has_rfc9068_typ(header: dict[str, Any]) -> bool:
+    """Tell if a JWT has the RFC 9068 ``typ: at+jwt`` access-token header.
 
-    RFC 9068 access tokens have the ``typ: at+jwt`` header and a ``client_id``
-    claim. OIDC ID tokens have neither.
+    The ``client_id`` claim of RFC 9068 is not a marker here. Some IdPs (for
+    example Authentik scope mappings) let an operator add any claim to an ID
+    token, so a ``client_id`` claim does not prove an access token. IdP claim
+    mappings do not set the JOSE header.
 
     Args:
         header: Unverified JOSE header of the token.
-        claims: Unverified claims of the token.
 
     Returns:
-        True if the header ``typ`` is ``at+jwt`` or a ``client_id`` claim is present.
+        True if the header ``typ`` is ``at+jwt``.
 
     Examples:
-        >>> _has_rfc9068_marker({"typ": "at+jwt"}, {})
+        >>> _has_rfc9068_typ({"typ": "at+jwt"})
         True
-        >>> _has_rfc9068_marker({"typ": "application/at+JWT"}, {})
+        >>> _has_rfc9068_typ({"typ": "application/at+JWT"})
         True
-        >>> _has_rfc9068_marker({"typ": "JWT"}, {"client_id": "app"})
-        True
-        >>> _has_rfc9068_marker({"typ": "JWT"}, {"azp": "app"})
+        >>> _has_rfc9068_typ({"typ": "JWT"})
+        False
+        >>> _has_rfc9068_typ({})
         False
     """
     typ = str(header.get("typ") or "").lower().removeprefix("application/")
-    return typ == "at+jwt" or "client_id" in claims
+    return typ == "at+jwt"
 
 
 def _id_token_rejection_reason(header: dict[str, Any], claims: dict[str, Any], access_token_marker: Optional[tuple[str, str]]) -> Optional[str]:
@@ -2014,12 +2015,15 @@ def _id_token_rejection_reason(header: dict[str, Any], claims: dict[str, Any], a
     The rules, in order:
 
     1. ``at_hash`` is defined only for ID tokens (OIDC Core §2). Its presence always rejects.
+       Some IdPs omit ``at_hash`` from the ID tokens they give to clients, so this rule
+       does not catch every ID token.
     2. With ``access_token_marker`` set, the token must carry that claim with that value.
+       The value is always the provider ``client_id``, so the claim must hold the client id.
        The claim is required for acceptance, not only an exemption: an ID token without
        ``nonce`` has no other marker to trip. Use this for IdPs whose access tokens have
-       no RFC 9068 marker and share ``aud`` with their ID tokens (for example Authentik,
+       no ``typ: at+jwt`` header and share ``aud`` with their ID tokens (for example Authentik,
        which adds ``azp`` only to access tokens).
-    3. Without ``access_token_marker``, ``nonce`` rejects unless an RFC 9068 marker is present.
+    3. Without ``access_token_marker``, ``nonce`` rejects unless the header is ``typ: at+jwt``.
        Some IdPs copy ``nonce`` into access tokens, so it is not proof of an ID token alone.
 
     Args:
@@ -2037,6 +2041,8 @@ def _id_token_rejection_reason(header: dict[str, Any], claims: dict[str, Any], a
         'nonce'
         >>> _id_token_rejection_reason({"typ": "at+jwt"}, {"nonce": "n"}, None) is None
         True
+        >>> _id_token_rejection_reason({}, {"nonce": "n", "client_id": "app"}, None)
+        'nonce'
         >>> _id_token_rejection_reason({}, {"nonce": "n", "azp": "app"}, ("azp", "app")) is None
         True
         >>> _id_token_rejection_reason({}, {}, ("azp", "app"))
@@ -2051,7 +2057,7 @@ def _id_token_rejection_reason(header: dict[str, Any], claims: dict[str, Any], a
         if not marker_value or claims.get(marker_claim) != marker_value:
             return f"{marker_claim} missing or mismatched"
         return None
-    if "nonce" in claims and not _has_rfc9068_marker(header, claims):
+    if "nonce" in claims and not _has_rfc9068_typ(header):
         return "nonce"
     return None
 

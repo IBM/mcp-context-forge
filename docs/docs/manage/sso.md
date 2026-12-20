@@ -1093,9 +1093,15 @@ When `trusted_for_api_auth=true`, `api_audience` **must** also be set — the re
 
 ### `access_token_marker_claim` (IdPs whose access and ID tokens share `aud`)
 
-ID tokens are rejected before signature verification. By default the gateway rejects a token that has `at_hash`, or that has `nonce` without an RFC 9068 access-token marker (`typ: at+jwt` header or a `client_id` claim).
+ID tokens are rejected before signature verification. By default the gateway rejects a token that has `at_hash`, or that has `nonce` without the RFC 9068 `typ: at+jwt` header.
 
-Some IdPs copy the login `nonce` into access tokens, give access tokens neither RFC 9068 marker, and set `aud` to the client ID on both token kinds. Authentik does all three. For such an IdP, set `access_token_marker_claim` to a claim that only its access tokens carry. The gateway then accepts a token only if that claim equals the provider's `client_id`, whether or not the token has a `nonce`. `at_hash` still always rejects. `aud` is not allowed as the marker claim.
+A `client_id` claim does not exempt a token from the `nonce` check. Some IdPs let an operator add any claim to an ID token (for example an Authentik scope mapping), so a claim alone does not prove an access token.
+
+Some IdPs copy the login `nonce` into access tokens, give access tokens no `typ: at+jwt` header, and set `aud` to the client ID on both token kinds. Authentik does all three. For such an IdP, set `access_token_marker_claim` to a claim that only its access tokens carry. The gateway then accepts a token only if that claim equals the provider's `client_id`, whether or not the token has a `nonce`. `aud` is not allowed as the marker claim.
+
+The marker claim must hold the client ID. The gateway compares its value to the provider's `client_id`, so a claim with a per-token value never matches. For Authentik, `azp` is the only such claim. Do not use `uid`: Authentik sets it to a random value on each access token, so every token is rejected.
+
+A token with `at_hash` is always rejected, but do not rely on this check alone. Many IdPs omit `at_hash` from the ID tokens that clients receive. Authentik, for example, never puts `at_hash` on the ID token returned to the client. For such an IdP, `access_token_marker_claim` is the only check that separates ID tokens from access tokens.
 
 ```bash
 curl -X PUT https://gateway.example.com/auth/sso/admin/providers/authentik \
