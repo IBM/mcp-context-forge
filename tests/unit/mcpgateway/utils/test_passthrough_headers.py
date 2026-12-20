@@ -77,6 +77,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_conflict_basic_auth(self, mock_settings, caplog):
         """Test that Authorization header is blocked when gateway uses basic auth."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -106,6 +107,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_authorization_conflict_bearer_auth(self, mock_settings, caplog):
         """Test that Authorization header is blocked when gateway uses bearer auth."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -160,6 +162,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_case_insensitive_header_matching(self, mock_settings):
         """Test that header matching works with lowercase request headers."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -287,6 +290,7 @@ class TestPassthroughHeaders:
         should be passed through even if ENABLE_HEADER_PASSTHROUGH is False.
         This behavior is handled before the main allowlist processing.
         """
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         # Feature disabled globally
         mock_settings.enable_header_passthrough = False
@@ -351,6 +355,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_multiple_auth_type_conflicts(self, mock_settings, caplog):
         """Test various auth type conflict scenarios."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
 
@@ -441,6 +446,7 @@ class TestPassthroughHeaders:
     @patch("mcpgateway.utils.passthrough_headers.settings")
     def test_logging_levels(self, mock_settings, caplog):
         """Test that appropriate log levels are used for different scenarios."""
+        mock_settings.auth_header_name = "X-Gateway-Auth"
         mock_settings.max_header_value_length = 4096
         mock_settings.enable_header_passthrough = True
         mock_settings.enable_overwrite_base_headers = False

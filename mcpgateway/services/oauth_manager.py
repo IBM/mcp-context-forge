@@ -18,6 +18,7 @@ import hashlib
 import logging
 import re
 import secrets
+import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
@@ -42,7 +43,7 @@ from mcpgateway.common.oauth import (
 from mcpgateway.common.validators import SecurityValidator, validate_core_url
 from mcpgateway.config import get_settings
 from mcpgateway.services.cimd_service import CimdKeyError, CimdService, load_cimd_private_key
-from mcpgateway.services.dcr_service import DcrError, DcrIssuerMismatchError, DcrService
+from mcpgateway.services.dcr_service import DcrError, DcrIssuerMismatchError, DcrService, validate_issuer_scoped_endpoint
 from mcpgateway.services.encryption_service import decrypt_oauth_config_for_runtime, get_encryption_service
 from mcpgateway.services.http_client_service import get_http_client, get_isolated_http_client
 from mcpgateway.services.security_logger import get_security_logger, SecuritySeverity
@@ -72,6 +73,18 @@ _state_lock = asyncio.Lock()
 
 # State TTL in seconds (5 minutes)
 STATE_TTL_SECONDS = 300
+
+# Cap OIDC discovery documents at 1 MiB (same default as validation_max_content_length).
+_MAX_OIDC_DISCOVERY_BODY_BYTES = 1048576
+# Successful discovery lookups, keyed by the validated openIdConnectUrl.
+# Value is (monotonic deadline, resolved token_endpoint).
+_oidc_token_endpoint_cache: Dict[str, Tuple[float, str]] = {}
+
+
+def clear_oidc_token_endpoint_cache() -> None:
+    """Drop cached OIDC token endpoints. Used by unit tests."""
+    _oidc_token_endpoint_cache.clear()
+
 
 # Redis client for distributed state storage (uses shared factory)
 _redis_client: Optional[Any] = None
@@ -362,6 +375,27 @@ class OAuthManager:
 
         return runtime_credentials
 
+    def _oauth_http_client(self, ca_certificate: Optional[str] = None, client_cert: Optional[str] = None, client_key: Optional[str] = None) -> Any:
+        """Return the HTTP client used for a pinned OAuth token or discovery request.
+
+        When CA or mTLS material is supplied, the client uses a custom SSL context
+        so private-CA and mTLS IdPs work the same way for discovery GETs and token
+        posts. Otherwise it uses an isolated client with redirects disabled, so the
+        request does not share the pooled connections used by other destinations.
+
+        Args:
+            ca_certificate: Optional PEM-encoded CA certificate.
+            client_cert: Optional client certificate for mTLS.
+            client_key: Optional client private key for mTLS.
+
+        Returns:
+            An async context manager that yields an HTTP client.
+        """
+        if ca_certificate or client_cert or client_key:
+            ssl_context = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
+            return httpx.AsyncClient(verify=ssl_context)
+        return get_isolated_http_client(follow_redirects=False)
+
     async def _post_token_request(
         self, url: str, data: Any, ca_certificate: Optional[str] = None, client_cert: Optional[str] = None, client_key: Optional[str] = None, headers: Optional[Dict[str, str]] = None
     ) -> httpx.Response:
@@ -405,26 +439,22 @@ class OAuthManager:
         # explicitly, not assumed, so both branches below pass follow_redirects=False.
         try:
             pinned_target = await resolve_pinned_target(url, "OAuth token URL")
-            pinned_url = pinned_target.pin(url)
             pinned_headers = pinned_target.apply_headers(headers or {})
         except ValueError as exc:
             raise OAuthError(f"Token endpoint blocked by URL policy: {exc}") from exc
 
-        extensions = pinned_target.extensions
         body: Dict[str, Any] = {"data": data}
         if isinstance(data, (list, tuple)):
             # httpx reads a list as a byte stream and fails on an async client. Encode repeated keys (RFC 8707 resource) as the form body.
             body = {"content": urlencode(data)}
             pinned_headers = {**pinned_headers, "Content-Type": "application/x-www-form-urlencoded"}
-        if ca_certificate or client_cert or client_key:
-            ssl_context = get_cached_ssl_context(ca_certificate, client_cert=client_cert, client_key=client_key)
-            async with httpx.AsyncClient(verify=ssl_context) as client:
-                return await client.post(pinned_url, headers=pinned_headers, timeout=self.request_timeout, follow_redirects=False, extensions=extensions, **body)
         # An isolated client keeps this pinned request out of the shared pool. httpcore keys pooled
         # connections by origin and ignores sni_hostname, so a pinned IP shared with another hostname
         # would reuse a connection whose certificate was verified for that other name.
-        async with get_isolated_http_client(follow_redirects=False) as client:
-            return await client.post(pinned_url, headers=pinned_headers, timeout=self.request_timeout, extensions=extensions, **body)
+        # Use connect_async so every validated address is tried (#7409), and the
+        # same TLS client as discovery GETs (_oauth_http_client).
+        async with self._oauth_http_client(ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key) as client:
+            return await pinned_target.connect_async(client, "POST", url, headers=pinned_headers, timeout=self.request_timeout, follow_redirects=False, **body)
 
     # Keys whose values must never be echoed in error messages or logs.
     _SENSITIVE_TOKEN_KEYS = frozenset({"access_token", "refresh_token", "id_token", "client_secret", "password", "subject_token", "actor_token", "client_assertion"})
@@ -800,6 +830,42 @@ class OAuthManager:
             token_data["client_secret"] = client_secret
         logger.debug("Using POST body for token endpoint authentication")
 
+    async def _read_capped_json_object(self, response: httpx.Response, *, what: str, limit: int = _MAX_OIDC_DISCOVERY_BODY_BYTES) -> Dict[str, Any]:
+        """Read a JSON object from an HTTP response, refusing bodies larger than ``limit``.
+
+        Args:
+            response: The HTTP response to read.
+            what: Description used in error messages.
+            limit: Maximum body size in bytes.
+
+        Returns:
+            The decoded JSON object.
+
+        Raises:
+            OAuthError: If the body is larger than ``limit``, is not valid JSON, or is not an object.
+            httpx.HTTPError: If reading the body fails.
+        """
+        declared = response.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > limit:
+                    raise OAuthError(f"{what} exceeds the {limit} byte size limit")
+            except ValueError:
+                pass
+
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > limit:
+                raise OAuthError(f"{what} exceeds the {limit} byte size limit")
+        try:
+            metadata = orjson.loads(bytes(body))
+        except orjson.JSONDecodeError as exc:
+            raise OAuthError(f"{what} is not valid JSON") from exc
+        if not isinstance(metadata, dict):
+            raise OAuthError(f"{what} is not a JSON object")
+        return metadata
+
     async def _client_credentials_flow(
         self,
         credentials: Dict[str, Any],
@@ -821,6 +887,140 @@ class OAuthManager:
         token_response = await self.get_client_credentials_token_response(credentials, ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key)
         return token_response["access_token"]
 
+    async def _resolve_client_credentials_token_url(
+        self,
+        runtime_credentials: Dict[str, Any],
+        ca_certificate: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        allow_oidc_discovery: bool = False,
+    ) -> str:
+        """Return the token URL, resolving it from OIDC discovery when opted in.
+
+        A2A Agent Cards may advertise an openIdConnectUrl instead of a token URL.
+        The stored oauth_config then carries that URL under discovery.openIdConnectUrl,
+        and the token endpoint is read from the discovery document at request time.
+
+        This is endpoint discovery, not full OIDC provider validation. It does
+        not validate the metadata issuer or use it to widen the configured URL's origin.
+        Discovered token endpoints must use the same scheme, host, and port as
+        the discovery URL. Cross-origin providers (for example, Google discovery
+        on accounts.google.com with tokens on oauth2.googleapis.com) are not
+        supported by this fallback. Configure token_url explicitly for them.
+
+        Discovery runs only when ``allow_oidc_discovery`` is true. Other
+        client-credentials callers keep the historical "token_url is required"
+        behavior. Transport errors are retried with the same ``max_retries``
+        and exponential backoff as the token POST. HTTP status failures are
+        not retried. A successful lookup is cached by discovery URL for
+        ``dcr_metadata_cache_ttl`` seconds. The discovery body is capped at
+        1 MiB.
+
+        Args:
+            runtime_credentials: Decrypted OAuth configuration.
+            ca_certificate: Optional custom CA certificate for SSL verification (PEM format).
+            client_cert: Optional client certificate for mTLS (PEM format or file path).
+            client_key: Optional client private key for mTLS (PEM format or file path).
+            allow_oidc_discovery: When true, fetch ``token_endpoint`` from
+                ``discovery.openIdConnectUrl`` if ``token_url`` is absent. Off by default.
+
+        Returns:
+            The token endpoint URL to use for the client-credentials grant.
+
+        Raises:
+            OAuthError: If no token_url is present and discovery is disabled or cannot supply one.
+        """
+        token_url = runtime_credentials.get("token_url")
+        if isinstance(token_url, str) and token_url:
+            return token_url
+
+        if not allow_oidc_discovery:
+            raise OAuthError("OAuth configuration missing valid token_url")
+
+        discovery = runtime_credentials.get("discovery")
+        oidc_url = discovery.get("openIdConnectUrl") if isinstance(discovery, dict) else None
+        if not isinstance(oidc_url, str) or not oidc_url.strip():
+            raise OAuthError("OAuth configuration missing valid token_url")
+
+        try:
+            oidc_url = validate_core_url(oidc_url, "OAuth config discovery.openIdConnectUrl")
+        except ValueError as exc:
+            raise OAuthError(f"OAuth discovery URL is invalid: {exc}") from exc
+
+        cached = _oidc_token_endpoint_cache.get(oidc_url)
+        if cached is not None:
+            expires_at, cached_endpoint = cached
+            if expires_at > time.monotonic():
+                logger.debug("Using cached OIDC token endpoint for discovery URL %s", sanitize_for_log(oidc_url))
+                return cached_endpoint
+            _oidc_token_endpoint_cache.pop(oidc_url, None)
+
+        attempts = max(self.max_retries, 1)
+        token_endpoint: Optional[str] = None
+        for attempt in range(attempts):
+            try:
+                pinned_target = await resolve_pinned_target(oidc_url, "OAuth discovery URL")
+                pinned_headers = pinned_target.apply_headers({})
+            except ValueError as exc:
+                raise OAuthError(f"OAuth discovery URL blocked by URL policy: {exc}") from exc
+
+            try:
+                async with self._oauth_http_client(ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key) as client:
+                    # connect_async tries every validated address (#7409); pin() would dial only the first.
+                    response = await pinned_target.connect_async(
+                        client,
+                        "GET",
+                        oidc_url,
+                        headers=pinned_headers,
+                        timeout=self.request_timeout,
+                        follow_redirects=False,
+                    )
+            except httpx.HTTPError as exc:
+                logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))
+                if attempt == attempts - 1:
+                    raise OAuthError(f"Failed to fetch OAuth discovery document: {unexpected_error_detail(exc)}") from exc
+                await asyncio.sleep(2**attempt)
+                continue
+
+            if 300 <= response.status_code < 400:
+                raise OAuthError(f"OAuth discovery redirect refused (status: {response.status_code})")
+            if response.status_code != 200:
+                raise OAuthError(f"OAuth discovery document request failed (status: {response.status_code})")
+            try:
+                metadata = await self._read_capped_json_object(response, what="OAuth discovery document")
+            except httpx.HTTPError as exc:
+                logger.warning("OAuth discovery request attempt %s failed: %s", attempt + 1, unexpected_error_detail(exc))
+                if attempt == attempts - 1:
+                    raise OAuthError(f"Failed to fetch OAuth discovery document: {unexpected_error_detail(exc)}") from exc
+                await asyncio.sleep(2**attempt)
+                continue
+
+            token_endpoint = metadata.get("token_endpoint")
+            if not isinstance(token_endpoint, str) or not token_endpoint:
+                raise OAuthError("OAuth discovery document did not contain token_endpoint")
+
+            # Scope the discovered token endpoint to the configured discovery URL origin so a
+            # hostile document cannot send the client secret to another host.
+            try:
+                await validate_issuer_scoped_endpoint(token_endpoint, oidc_url, "token_endpoint")
+                token_endpoint = validate_core_url(token_endpoint, "OAuth config token_url")
+            except (DcrError, ValueError) as exc:
+                raise OAuthError(f"Discovered token_endpoint was rejected: {exc}") from exc
+            break
+
+        # The loop always raises or breaks with a validated token_endpoint; the
+        # for-else path was unreachable because attempts >= 1 and the last
+        # iteration raises or breaks.
+        ttl = get_settings().dcr_metadata_cache_ttl
+        if ttl > 0:
+            _oidc_token_endpoint_cache[oidc_url] = (time.monotonic() + ttl, token_endpoint)
+        logger.debug(
+            "Resolved OAuth token endpoint host %s from discovery URL %s",
+            sanitize_for_log(urlparse(token_endpoint).netloc),
+            sanitize_for_log(oidc_url),
+        )
+        return token_endpoint
+
     async def get_client_credentials_token_response(
         self,
         credentials: Dict[str, Any],
@@ -828,28 +1028,40 @@ class OAuthManager:
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
         send_resource: bool = False,
+        allow_oidc_discovery: bool = False,
     ) -> Dict[str, Any]:
         """Run the client-credentials grant and return the parsed token response, including ``expires_in``.
 
         Callers that cache the token use this instead of ``get_access_token()`` to learn its lifetime.
+        If token_url is absent, discovery.openIdConnectUrl can supply a same-origin
+        endpoint when ``allow_oidc_discovery`` is true. The flag is off by default
+        so existing callers keep a typed ``token_url`` requirement.
 
         Args:
-            credentials: OAuth configuration with client_id, client_secret, token_url
+            credentials: OAuth configuration with client_id, client_secret, and token_url or discovery.openIdConnectUrl
             ca_certificate: Optional custom CA certificate for SSL verification (PEM format)
             client_cert: Optional client certificate for mTLS (PEM format or file path)
             client_key: Optional client private key for mTLS (PEM format or file path)
             send_resource: Send the RFC 8707 ``resource`` from ``credentials`` on the token request. Off by default so existing callers keep their request shape.
+            allow_oidc_discovery: Allow resolving a missing token_url from ``discovery.openIdConnectUrl``. Pass true only from A2A token resolution.
 
         Returns:
             Parsed token endpoint response containing at least ``access_token``.
 
         Raises:
-            OAuthError: If token acquisition fails after all retries
+            OAuthError: If token_url and discovery are absent, discovery is disabled, discovery fails validation, or token acquisition fails after all retries
         """
-        runtime_credentials = await self._prepare_runtime_credentials(credentials, "client_credentials")
-        token_url = runtime_credentials["token_url"]
-        if not isinstance(token_url, str):
-            raise OAuthError("OAuth configuration missing valid token_url")
+        # Decryption failure can return the caller's original dict. Keep the resolved
+        # URL local, including for private_key_jwt assertion audiences and retries.
+        runtime_credentials = dict(await self._prepare_runtime_credentials(credentials, "client_credentials"))
+        token_url = await self._resolve_client_credentials_token_url(
+            runtime_credentials,
+            ca_certificate=ca_certificate,
+            client_cert=client_cert,
+            client_key=client_key,
+            allow_oidc_discovery=allow_oidc_discovery,
+        )
+        runtime_credentials["token_url"] = token_url
         scopes = runtime_credentials.get("scopes", [])
 
         # Prepare token request data and apply the configured client

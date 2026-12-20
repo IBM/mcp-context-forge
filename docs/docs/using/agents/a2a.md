@@ -40,8 +40,16 @@ Clients branch on `detail.error`. The check runs after authentication, so unauth
 Any authenticated user can discover the flag with `GET /auth/email/me`, which returns `features`:
 
 ```json
-{"email": "user@example.com", "features": {"a2a": false}}
+{
+  "email": "user@example.com",
+  "features": {
+    "a2a": false,
+    "query_param_auth": false
+  }
+}
 ```
+
+`features.query_param_auth` reports whether the deployment allows query parameter authentication (`INSECURE_ALLOW_QUERYPARAM_AUTH`); an allowed-host list can still reject a specific URL.
 
 The admin state, edit, and delete form routes still redirect to the A2A tab, which is hidden when A2A is off.
 
@@ -146,6 +154,20 @@ curl -X POST "http://localhost:4444/servers" \
     "description": "Virtual server with AI agents",
     "associated_a2a_agents": ["agent-id-from-step-2"]
   }'
+```
+
+Server reads return IDs of attached agents that are enabled and within the caller's scope.
+An explicit `associated_a2a_agents` update replaces the caller-visible associations, including disabled ones.
+Associations outside the caller's scope stay attached. Omit the field or send `null` to preserve all associations.
+Omit it during unrelated edits because a read can omit disabled agents.
+
+To clear all caller-visible associations, send an empty list:
+
+```bash
+curl -X PUT "http://localhost:4444/servers/$SERVER_ID" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"associated_a2a_agents": []}'
 ```
 
 ### 5. Use Agent via MCP Protocol
@@ -300,7 +322,7 @@ Common error codes:
 - `SubscribeToTask` - Subscribe to task updates
 - `GetExtendedAgentCard` - Get agent capabilities
 
-**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
+**Agent card shape:** Agents with a stored protocol version of 1.x return the A2A 1.0 card, with `supportedInterfaces`, `securitySchemes`, and `securityRequirements`. The 1.0 card omits `url`, `protocolVersion`, `supportsAuthenticatedExtendedCard`, and `stateTransitionHistory`. Agents with a 0.x version keep the legacy card. A caller that sends `A2A-Version: 0.3` also gets the legacy card. The card describes the upstream agent, so `supportedInterfaces` and OAuth flows carry the registered upstream URLs. The card never contains credential values. When a card is imported, an authorization-code-only `securitySchemes` entry is not mapped to `oauth_config` (a warning is recorded). An OIDC (`openIdConnectSecurityScheme`) card is mapped to `client_credentials` with `discovery.openIdConnectUrl`. See [ADR-048](../../architecture/adr/048-a2a-v1-protocol-migration.md).
 
 **Features:**
 - ✅ Full RBAC and token scoping
@@ -470,6 +492,7 @@ Notes on the suggested mapping:
 - OAuth `scopes` hold only the scopes the requirement names. A requirement with no scopes requests none.
 - The suggestion never contains credential values, team, visibility or tags.
 - `tokenUrl` and `authorizationUrl` come from the remote card. A warning appears when either points to a host other than the agent host, or does not use `https`. Verify the URL before entering a client secret.
+- An authorization-code-only card is not mapped to `oauth_config`; the suggestion leaves OAuth unset and adds a warning. An OIDC (`openIdConnectSecurityScheme`) card maps to `grant_type: client_credentials` with `discovery.openIdConnectUrl`.
 - A requirement that only a skill declares cannot be mapped, because ContextForge stores one authentication configuration per agent. A warning names up to three such skills. Configure their authentication manually.
 
 The fetch applies the SSRF settings (`SSRF_ALLOW_LOCALHOST`, `SSRF_ALLOW_PRIVATE_NETWORKS`, `SSRF_BLOCKED_NETWORKS`, `SSRF_ALLOWED_NETWORKS`), does not follow redirects,
@@ -495,7 +518,41 @@ Stored cards share one version counter per agent. A public card and an extended 
 2. The `source_url` of the stored card, with its `ETag` in `If-None-Match`.
 3. The URLs derived from the agent `endpoint_url`.
 
-The gateway sends the agent credential only to a URL with the scheme, host, and port of `endpoint_url`, and applies the outbound URL policy on every call. The response `status` is `unchanged` (no new version, `checked_at` set), `updated` (next version stored), or `created` (first version). `changed_keys` lists the changed top-level keys. A failed fetch stores nothing. The route never writes the agent row. One agent allows one call per `A2A_CARD_REFRESH_MIN_INTERVAL` seconds per worker (default 30). An early call returns 429 with `Retry-After`. When the agent credential unlocks an extended card, the refresh stores it as the next version with `kind` `extended`, only when it changed. The response describes the public card only.
+The gateway sends the agent credential only to a URL with the scheme, host, and port of `endpoint_url`, and applies the outbound URL policy on every call. The response `status` is:
+
+- `unchanged`: no new version. `checked_at` is set and any pending version is dropped.
+- `pending`: the card changed. The gateway stores it as a pending version, `pendingVersion`. The current card and the agent endpoint, auth and card fields stay as they are until a caller applies the pending version.
+- `created`: the first card, applied at once.
+
+`changedKeys` lists dotted paths, for example `capabilities.streaming` and `capabilities.extensions`, so a client can tell a behaviour change from a display change. `drifted` shows the agent flag after the check. A failed fetch stores nothing. The route never changes the agent endpoint, auth or card fields. It clears `unverified` and `drifted` as described below. One agent allows one call per `A2A_CARD_REFRESH_MIN_INTERVAL` seconds per worker (default 30). An early call returns 429 with `Retry-After`. When the agent credential unlocks an extended card, the refresh stores it as the next version with `kind` `extended`, only when it changed. The response describes the public card only.
+
+### Confirm or reject a changed card
+
+A newer pending version replaces an older one. All routes need `a2a.update` and agent ownership.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /a2a/{agent_id}/stored-card/pending` | The pending card beside the current card, with `changedKeys`. Returns 404 when none is pending. |
+| `POST /a2a/{agent_id}/card/apply` with `{"version": N}` | Make the pending card current and update the agent fields the gateway calls the agent with: `endpoint_url`, `protocol_version`, `capabilities` and `skills`. |
+| `POST /a2a/{agent_id}/card/reject` with `{"version": N}` | Keep the current card. The agent keeps working and `drifted` becomes `true`. |
+
+`version` must match the pending version. A newer pending version returns 409. A failed database write returns 500. Apply never changes the agent name, auth type or credentials. `warnings` lists the security schemes of the pending card that the gateway cannot map, a non-JSONRPC interface, and skills that do not fit. Apply does not compare the schemes with the current card. For a UAID agent, apply runs the same endpoint allowlist check as an agent update. Apply also updates the linked tool. When the agent has credentials, apply refuses an endpoint on another origin with 400. Update the endpoint directly in that case.
+
+`drifted` on the agent read is `true` after a reject. It returns to `false` when a caller applies a version, or when a re-fetch finds that the remote card matches the current card again. A re-fetch that finds the rejected card again creates no new pending version. It drops any other pending version and sets `drifted` to `true`.
+
+`GET /a2a/{agent_id}/stored-card?version=N` reads an earlier applied version. `GET /a2a/{agent_id}/stored-card/versions` lists the applied versions. Pending versions only appear on the pending route. Rejected and superseded versions have no read route.
+
+### Scheduled re-sync
+
+Set `A2A_CARD_SYNC_ENABLED=true` to re-fetch the card of every enabled agent with a stored card every `A2A_CARD_SYNC_INTERVAL` seconds (default 3600, range 60 to 604800). Only the primary worker runs the re-sync. The per-agent minimum interval of the on-demand route applies. A changed card becomes a pending version and is never applied.
+
+### Card history
+
+Every distinct card the agent serves is stored as a version. Applied versions stay. `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10) sets how many versions each agent keeps. Each agent keeps its newest superseded versions, its newest rejected versions and its newest extended cards, up to that number each, and deletes older ones. Applied and pending public versions are never deleted. The extended card is outside the pending flow: the gateway stores a changed extended card at once and never applies it to the agent. A value outside the range stops the gateway at startup.
+
+### Unverified agents
+
+An agent saved with a `basic`, `bearer` or `authheaders` credential has `unverified` set to `true`. A card re-fetch clears it only when the agent accepts the credential on the extended card request. A public card endpoint ignores credentials, so a fetch that only reads the public card does not clear it, and neither does a rejected request. An agent whose card declares no extended card stays `unverified`. Changing the credential sets it again.
 
 **Visibility of stored cards.** The route does not check how the card was fetched. A card fetched with registration credentials is readable by every caller who has `a2a.read` and can see the agent. For a `team` or `public` agent, that includes every team member or every user. Do not register a card behind credentials with a `team` or `public` agent if its content is confidential. Use `private` visibility instead.
 
@@ -549,7 +606,7 @@ For agents that expect standard JSONRPC format:
 |-----------|-------------|---------|
 | `api_key` | API key in Authorization header | `Authorization: Bearer your-key` |
 | `bearer` | Bearer token authentication | `Authorization: Bearer your-token` |
-| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
+| `oauth` | OAuth 2.0 `client_credentials` grant | The gateway requests and caches one agent-level token. The token endpoint may be a typed `token_url` or a same-origin `token_endpoint` discovered from `discovery.openIdConnectUrl`; see [OAuth resource configuration](../../manage/oauth-resource-configuration.md#a2a-agents) |
 | `none` | No authentication required | - |
 
 When `auth_type` is `api_key`, the configured API key is sent as the outbound `Authorization` header. If a base or passthrough request header also contains `Authorization`, the configured A2A agent API key takes precedence for the outbound agent call.
@@ -603,9 +660,13 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 | POST, GET | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs` | `a2a.update`, `a2a.read` |
 | GET, DELETE | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs/{config_id}` | `a2a.read`, `a2a.update` |
 
-- Tasks have no owner of their own. Access follows the agent: the agent owner, a team owner for team agents, or a platform admin. Other callers receive `404`.
+- Each task records the caller whose call created it. The agent owner, a team owner for team agents, and a platform admin read every task on the agent. Any other caller who can see the agent reads, cancels, and sends follow-up messages to only the tasks they created, and the list route returns only those tasks. A caller who cannot see the agent, or who asks for another caller's task, receives `404`. A task stored before ContextForge recorded the creator has no creator, so only the agent owner, a team owner, and a platform admin read or update it.
+- The push notification config routes stay limited to the agent owner, a team owner for team agents, and a platform admin. Config rows store no creator, so a caller who only created the task receives `404` on them.
+- When an agent reply names a task that another caller created, or a task with no creator, and the caller does not manage the agent, the call fails and the stored task does not change. The status code is `400` on `POST /a2a/{agent_name}/invoke`, `POST /a2a/invoke` and the follow-up message route, `400` with JSON-RPC error `-32603` on `POST /a2a/{agent_name}/jsonrpc`, and `502` with error type `agent_error` on `POST /v1/a2a/{agent_id}/test`. The remote agent has already run when the gateway refuses, and the call counts as a failure in the agent metrics.
+- Task isolation applies to the `/v1/a2a/{agent_id}/tasks` routes. A caller with `a2a.invoke` who can see the agent can also send raw JSON-RPC `tasks/get`, `tasks/cancel` or `message/send` calls with any `taskId` through `/a2a/invoke` or `/a2a/{agent_name}/invoke`. The remote agent decides whose task it is, and the remote task can change. ContextForge creates a task row only for a send with no task ID. A read, a cancel, or a send that names a task never creates a row, and ContextForge never stores another caller's changes to a row it holds.
 - The list route returns task summaries without `history` and `artifacts`. Use the single-task route for those fields.
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
+- The list response includes `stateCounts`: the number of the agent's tasks in each state across all pages. A caller who does not manage the agent gets the counts of only the tasks they created. The counts ignore `pageSize`, `pageToken` and the `state` filter. Keys are the stored state values, so a task saved as `TASK_STATE_INPUT_REQUIRED` appears under that key. A state without tasks has no key. The gateway reads the counts in a separate query from the page, so the counts can differ from the page if a task changes between the two reads.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
 - The cancel route changes the task state in the gateway only. It does not signal the remote agent. A task in a terminal state is returned unchanged.
 - Creating a push notification config returns `201`. Posting the same `webhook_url` again updates the config and returns `200`. Responses never include `auth_token`.
@@ -613,7 +674,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 
 ### Follow-up Messages
 
-`POST /v1/a2a/{agent_id}/tasks/{task_id}/messages` sends a follow-up message to an existing task, for example the answer to an `input-required` or `auth-required` task. The caller must own the agent, as on the cancel route.
+`POST /v1/a2a/{agent_id}/tasks/{task_id}/messages` sends a follow-up message to an existing task, for example the answer to an `input-required` or `auth-required` task. The caller must manage the agent or have created the task, as on the cancel route.
 
 ```json
 {"text": "Yes, proceed."}
@@ -630,11 +691,27 @@ Send either `text` (one text part) or `message` (an A2A message object in the 0.
 |--------|-------|
 | 200 | The agent response, unchanged. The stored task takes the state from the response. |
 | 400 | `taskId` or `contextId` differs from the stored task, `role` is not the user role, or the agent call fails |
-| 404 | The agent or task does not exist, or the caller does not own the agent |
+| 404 | The agent or task does not exist, the caller cannot see the agent, or the caller neither manages the agent nor created the task |
 | 409 | The task is in a terminal state |
 | 422 | The body is invalid, has unsupported `message` fields, or exceeds the size limits |
 
 ## Lifecycle Management
+
+### Reachability
+
+An agent record reports `reachable` and `lastSeen` (`last_seen` in the database). The gateway sets them from the calls it makes. It does not probe agents on a schedule.
+
+| Value | Meaning |
+|-------|---------|
+| `reachable: null`, `lastSeen: null` | The gateway made no observation. The Admin UI shows "Not checked". |
+| `reachable: true` | The agent answered the last observed call. Any HTTP response counts, including a non-200 and a JSON-RPC error. |
+| `reachable: false` | The last observed call failed to connect or timed out. |
+
+- An invocation through the A2A API or an MCP tool call records an observation. Agent Card fetches, refreshes, and extended-card calls do not.
+- A request that the outbound URL policy blocks, one that fails before the gateway sends it, and one that fails after the agent began to answer record nothing.
+- An older observation never replaces a newer one.
+- The MCP tool call path skips the write when the stored state already matches and is under 30 seconds old. It waits at most 250 ms for the row lock, so a tool call never stalls on an agent record that an edit holds.
+- Deactivating an agent clears both fields. Activating it does not set them, so the agent reports no observation until the next call.
 
 ### Agent-Tool State Cascade
 

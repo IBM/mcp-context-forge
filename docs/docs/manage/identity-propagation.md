@@ -100,7 +100,7 @@ Default mode. Sends identity via both HTTP headers and MCP `_meta` for maximum c
 
 ## Per-Gateway Configuration
 
-Each gateway registration can override the global identity propagation settings via the `identity_propagation` JSON field:
+A stored gateway `identity_propagation` JSON field can override the global identity propagation settings. Example gateway configuration follows.
 
 ```json
 {
@@ -116,7 +116,7 @@ Each gateway registration can override the global identity propagation settings 
 }
 ```
 
-Per-gateway settings take precedence over global defaults. If a gateway sets `"enabled": false`, identity will not be propagated to that upstream regardless of the global setting.
+Per-gateway settings take precedence when the call can use the gateway credentials. An explicit `"enabled": false` also disables identity propagation for linked REST calls when the gateway withholds its credentials. For a withheld REST call without this opt-out, the global identity settings apply.
 
 ## Claim Signing
 
@@ -130,7 +130,7 @@ The JWS payload holds every identity claim (`id`, `email`, `full_name`, `groups`
 | Claim | Value |
 |-------|-------|
 | `iss` | `mcpgateway-identity-propagation` |
-| `aud` | Target gateway id (for REST tools without a gateway: the tool id) |
+| `aud` | Target gateway id (for a REST tool without a gateway, or whose owner may not use the gateway: the tool id) |
 | `iat` / `exp` | Issue time and expiry, 60 seconds apart |
 | `jti` | Unique token id per request |
 
@@ -162,6 +162,8 @@ claims = jwt.decode(
 )
 if claims["is_admin"]: ...
 ```
+
+If the gateway explicitly disables propagation, a withheld REST call sends neither identity headers nor a claim signature. A withheld REST call without this opt-out uses the global settings. If the global settings enable signing, the signature uses the tool ID as the audience. See [REST tools bound to a gateway](../architecture/oauth-design.md#rest-tools-bound-to-a-gateway).
 
 To reject replays inside the 60-second window, cache seen `jti` values until their `exp`.
 

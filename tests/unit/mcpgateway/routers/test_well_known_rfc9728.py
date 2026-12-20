@@ -21,8 +21,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 # First-Party
+from mcpgateway import db
 from mcpgateway.db import get_db
 from mcpgateway.services.server_service import ServerError, ServerNotFoundError
+from mcpgateway.transports import streamablehttp_transport
 
 
 @pytest.fixture
@@ -291,6 +293,60 @@ class TestDeprecatedServerScopedEndpoint:
         assert "/.well-known/oauth-protected-resource/servers/550e8400-e29b-41d4-a716-446655440000/mcp" in location
 
         app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.parametrize(
+    "peer,forwarded,origin",
+    [
+        ("192.0.2.10", False, "http://gateway.example:8080"),
+        ("192.0.2.10", True, "http://gateway.example:8080"),
+        ("127.0.0.1", True, "https://public.example:8443"),
+    ],
+)
+@pytest.mark.parametrize("app_root_path", ["/gateway", ""], ids=["configured-root", "empty-mounted-root"])
+def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded, origin, app_root_path):
+    """Apply the direct-peer policy to all three discovery outputs."""
+    monkeypatch.setattr(app, "root_path", "/gateway")
+    monkeypatch.setattr(streamablehttp_transport.settings, "app_root_path", "/gateway")
+    monkeypatch.setattr(streamablehttp_transport, "SessionLocal", db.SessionLocal)
+    with db.SessionLocal.begin() as session:
+        server = db.Server(
+            name=f"discovery-{peer}-{forwarded}-{bool(app_root_path)}",
+            visibility="public",
+            oauth_enabled=True,
+            oauth_config_approved=True,
+            oauth_config_generation="approved-generation",
+            oauth_config={"authorization_servers": ["https://auth.example"]},
+        )
+        session.add(server)
+        session.flush()
+        server_path = f"/servers/{server.id}"
+
+    resource_path = f"{server_path}/mcp"
+    metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
+    headers = {"X-Forwarded-Host": "public.example:8443", "X-Forwarded-Proto": "https"} if forwarded else {}
+
+    async def mounted_app(scope, receive, send):
+        """Supply the app root path from the enclosing ASGI mount."""
+        await app({**scope, "app_root_path": app_root_path}, receive, send)
+
+    client = TestClient(mounted_app, base_url="http://gateway.example:8080", root_path="/gateway", client=(peer, 1234))
+
+    metadata = client.get(f"/gateway{metadata_path}", headers=headers)
+    assert metadata.status_code == 200
+    assert metadata.json()["resource"] == f"{origin}{app_root_path}{resource_path}"
+
+    redirect = client.get(f"/gateway{server_path}/.well-known/oauth-protected-resource", headers=headers, follow_redirects=False)
+    assert redirect.status_code == 301
+    assert redirect.headers["location"] == f"{origin}{app_root_path}{metadata_path}"
+
+    challenge = client.post(
+        f"/gateway{resource_path}",
+        headers={**headers, "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert challenge.status_code == 401
+    assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}{app_root_path}{metadata_path}"'
 
 
 class TestServiceLayerRFC9728Compliance:

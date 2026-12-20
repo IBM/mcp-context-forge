@@ -539,6 +539,34 @@ RFC 8693 §2.2.1 requires the AS to return a `token_type` field. `OAuthManager.t
 
     Only the **exchanged token** returned by the Authorization Server is ever sent to the downstream MCP server as the `Bearer` credential. The gateway's own JWT is used solely as the subject of the exchange request to the trusted IdP and is discarded afterward.
 
+### REST Tools Bound to a Gateway
+
+A REST tool with a `gateway_id` sends requests to its own URL. An eligible REST tool can use the gateway's token-exchange retry, inherit its SigV4 signature, or send identity claims for the gateway.
+
+The service checks gateway bind access for every integration type on creation and on changes to URL, auth, or integration type. Only the gateway owner, an owner of the team of a team-visibility gateway, or a platform administrator with access can bind the tool. A private gateway remains restricted to its owner. Public create schemas reject manual MCP creation and require trusted context for A2A creation. An unauthorized update to a discovered MCP tool returns HTTP 403 when it changes any of these fields. Bulk create reports the denial in `errors`. Bulk update also logs the denial.
+
+The credential check at invocation applies only to REST tools. If the owner cannot use the gateway, the REST tool gets no token-exchange retry or inherited SigV4 signature. An explicit gateway `identity_propagation.enabled: false` disables identity propagation for that call. Without this opt-out, the global identity settings apply and signed claims use the tool ID as the audience. The worker logs `Gateway credential withheld from REST tool` and limits repeats with a bounded cache. After eviction it can log the same pair again. Discovered MCP tools call the gateway URL with the gateway's credentials.
+
+Each worker caches a denial for up to five seconds per tool and gateway. A cached denial can remain in effect after a role or team membership grant until the entry expires. The worker evaluates allow decisions live.
+
+See the [gateway ownership transfer rules](../manage/catalog.md#transferring-gateway-ownership) for how transfer handles these tools.
+
+#### Startup credential check
+
+At startup, the primary worker logs the full affected count and up to 20 tool IDs. It adds `... and N more` when more IDs exist. Use this query to list candidate tools:
+
+```sql
+SELECT t.id, t.name, t.owner_email, g.owner_email AS gateway_owner, g.team_id, g.visibility
+FROM tools AS t
+JOIN gateways AS g ON g.id = t.gateway_id
+WHERE t.integration_type = 'REST'
+  AND (t.owner_email IS NULL OR g.owner_email IS NULL OR t.owner_email <> g.owner_email)
+ORDER BY t.id;
+```
+
+For each candidate, check whether token exchange, inherited SigV4, or identity propagation applies. Then check whether the tool owner can use the gateway under the bind rules. The warning lists candidates only when a credential is at stake and the owner fails that check.
+
+
 ### Caching
 
 Exchanged tokens are cached (`TokenExchangeCache`, Redis-backed with an in-memory fallback) under an identity derived from the gateway, authenticated user, `target_audience`, and a SHA-256 digest of the exact subject JWT. The JWT itself is not part of the cache key. Repeated use of the same JWT can reuse its cached exchange; a different JWT receives a separate Authorization Server decision, even when it belongs to the same user. This binds cache entries to the credential that was exchanged.

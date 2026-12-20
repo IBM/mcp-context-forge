@@ -197,6 +197,18 @@ def test_scoped_preview_and_live_resolve_same_duplicate_named_tool(isolated_prev
         assert "qualified tool name" in ambiguous.json()["detail"].lower()
         assert [len(source["calls"]) for source in sources] == [0, 0]
 
+        # The product-terminology spelling selects the same server as server_id (#6544).
+        aliased = client.post("/v1/tools/preview/echo", json={"virtual_server_id": server_id, "arguments": {"message": "hello"}})
+        assert aliased.status_code == 400, aliased.text
+        assert "qualified tool name" in aliased.json()["detail"].lower()
+        qualified = sources[0]["tool"]["name"]
+        scoped = client.post(f"/v1/tools/preview/{qualified}", json={"virtual_server_id": server_id, "arguments": {"message": "hello"}})
+        assert scoped.status_code == 200, scoped.text
+        assert scoped.json()["target"]["gatewayName"] == sources[0]["name"]
+        conflicting = client.post(f"/v1/tools/preview/{qualified}", json={"server_id": server_id, "virtual_server_id": "other-server", "arguments": {"message": "hello"}})
+        assert conflicting.status_code == 422, conflicting.text
+        assert [len(source["calls"]) for source in sources] == [0, 0]
+
         for index, source in enumerate(sources):
             before = [len(peer["calls"]) for peer in sources]
             arguments = {"message": f"hello-{index}"}

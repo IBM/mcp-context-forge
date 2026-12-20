@@ -25,6 +25,8 @@ from mcpgateway.observability import (
     OpenTelemetryRequestMiddleware,
     create_span,
     extract_baggage_span_attribute_policy,
+    FASTAPI_TELEMETRY_CONFIG,
+    gateway_owns_request_span,
     inject_trace_context_headers,
     init_telemetry,
     otel_context_active,
@@ -1038,7 +1040,7 @@ class TestLegacyInstanaContextCompat:
             fake_legacy_instana().start_span("x", context=self._inbound_context(), bogus=True)
 
     def test_noop_for_modern_instana(self, monkeypatch):
-        """Instana >= 3.12 (``context`` already supported) is left untouched."""
+        """Instana >= 3.20 (converts foreign parents itself) is left untouched."""
         # Standard
         import sys
         import types
@@ -1054,8 +1056,11 @@ class TestLegacyInstanaContextCompat:
         tracer_mod.InstanaTracer = InstanaTracer
         span_context_mod = types.ModuleType("instana.span_context")
         span_context_mod.SpanContext = object
+        version_mod = types.ModuleType("instana.version")
+        version_mod.VERSION = "3.20.0"
         monkeypatch.setitem(sys.modules, "instana.tracer", tracer_mod)
         monkeypatch.setitem(sys.modules, "instana.span_context", span_context_mod)
+        monkeypatch.setitem(sys.modules, "instana.version", version_mod)
         original = (InstanaTracer.__dict__["start_span"], InstanaTracer.__dict__["start_as_current_span"])
 
         assert observability.ensure_legacy_instana_context_compat() is False
@@ -1125,9 +1130,367 @@ class TestLegacyInstanaContextCompat:
         assert InstanaTracer.start_span is print
 
 
+@pytest.fixture
+def fake_instana_pre_3_20(monkeypatch):
+    """Install an ``instana`` stand-in that mirrors Instana 3.12 to 3.19.
+
+    ``start_span`` accepts ``context=`` but raises ``TypeError`` when the parent span
+    context is not an Instana ``SpanContext``, as ``instana/tracer.py`` does in those releases.
+    """
+    pytest.importorskip("opentelemetry.trace")
+    # Standard
+    from contextlib import contextmanager
+    import sys
+    import types
+
+    # Third-Party
+    from opentelemetry import trace as otel_trace_api
+
+    class SpanContext(otel_trace_api.SpanContext):
+        """Instana span context (extra kwargs accepted and ignored)."""
+
+        def __new__(cls, trace_id, span_id, is_remote, trace_flags=None, trace_state=None, **_kwargs):
+            return super().__new__(cls, trace_id, span_id, is_remote, trace_flags, trace_state)
+
+    class FakeSpan(otel_trace_api.NonRecordingSpan):
+        def __init__(self, ctx, parent_id):
+            super().__init__(ctx)
+            self.parent_id = parent_id
+
+    counter = {"id": 0x2000}
+
+    class InstanaTracer:
+        """Tracer whose ``start_span`` rejects non-Instana parents."""
+
+        def _create_span(self, context):
+            span = otel_trace_api.get_current_span(context)
+            parent = None if span is otel_trace_api.INVALID_SPAN else span.get_span_context()
+            if parent and not isinstance(parent, SpanContext):
+                raise TypeError("parent_context must be an Instana SpanContext or None.")
+            counter["id"] += 1
+            if parent is not None and parent.is_valid:
+                return FakeSpan(SpanContext(parent.trace_id, counter["id"], False), parent.span_id)
+            return FakeSpan(SpanContext(counter["id"], counter["id"], False), None)
+
+        def start_span(self, name, context=None, kind=None, attributes=None, links=None, start_time=None, record_exception=True, set_status_on_exception=True):
+            return self._create_span(context)
+
+        @contextmanager
+        def start_as_current_span(self, name, context=None, kind=None, attributes=None, links=None, start_time=None, record_exception=True, set_status_on_exception=True, end_on_exit=True):
+            span = self._create_span(context)
+            with otel_trace_api.use_span(span, end_on_exit=end_on_exit) as current:
+                yield current
+
+    tracer_mod = types.ModuleType("instana.tracer")
+    tracer_mod.InstanaTracer = InstanaTracer
+    span_context_mod = types.ModuleType("instana.span_context")
+    span_context_mod.SpanContext = SpanContext
+    ids_mod = types.ModuleType("instana.util.ids")
+    ids_mod.hex_id = lambda value: format(int(value), "016x") if int(value) < (1 << 64) else format(int(value), "032x")
+    ids_mod.hex_id_limited = lambda value: format(int(value), "032x")[-16:]
+    version_mod = types.ModuleType("instana.version")
+    version_mod.VERSION = "3.15.0"
+    monkeypatch.setitem(sys.modules, "instana.tracer", tracer_mod)
+    monkeypatch.setitem(sys.modules, "instana.span_context", span_context_mod)
+    monkeypatch.setitem(sys.modules, "instana.util.ids", ids_mod)
+    monkeypatch.setitem(sys.modules, "instana.version", version_mod)
+    return InstanaTracer
+
+
+class TestInstanaForeignParentCompat:
+    """Adapter for Instana 3.12 to 3.19, which reject a plain OpenTelemetry parent span context."""
+
+    TRACE_ID_LOW = 0x0AF7651916CD43DD8448EB211C80319C & ((1 << 64) - 1)
+    PARENT_SPAN_ID = 0xB7AD6B7169203331
+
+    @staticmethod
+    def _inbound_context():
+        # Third-Party
+        from opentelemetry.propagate import extract
+
+        return extract({"traceparent": INBOUND_TRACEPARENT})
+
+    def test_unadapted_tracer_rejects_traceparent(self, fake_instana_pre_3_20):
+        """The fake reproduces the production failure before the adapter runs."""
+        with pytest.raises(TypeError, match="parent_context must be an Instana SpanContext or None"):
+            fake_instana_pre_3_20().start_span("GET /health", context=self._inbound_context())
+
+    def test_cached_instance_start_span_accepts_traceparent(self, fake_instana_pre_3_20):
+        """Instances created before adaptation accept a traceparent parent and keep the parent span ID."""
+        cached = fake_instana_pre_3_20()
+        assert observability.ensure_legacy_instana_context_compat() is True
+        span = cached.start_span("GET /health", context=self._inbound_context())
+        assert span.parent_id == self.PARENT_SPAN_ID
+        assert span.get_span_context().trace_id == self.TRACE_ID_LOW
+
+    def test_start_as_current_span_accepts_traceparent_and_restores(self, fake_instana_pre_3_20):
+        """``start_as_current_span`` parents correctly, including its children, and restores the outer context."""
+        # Third-Party
+        from opentelemetry import context as otel_context_api
+        from opentelemetry import trace as otel_trace_api
+
+        observability.ensure_legacy_instana_context_compat()
+        tracer = fake_instana_pre_3_20()
+        before = otel_context_api.get_current()
+        with tracer.start_as_current_span("mcp", context=self._inbound_context()) as span:
+            assert span.parent_id == self.PARENT_SPAN_ID
+            assert otel_trace_api.get_current_span() is span
+            child = tracer.start_span("child")
+            assert child.parent_id == span.get_span_context().span_id
+        assert otel_context_api.get_current() is before
+
+    def test_context_restored_when_body_raises(self, fake_instana_pre_3_20):
+        """Application failures inside the span propagate and the context is restored."""
+        # Third-Party
+        from opentelemetry import context as otel_context_api
+
+        observability.ensure_legacy_instana_context_compat()
+        before = otel_context_api.get_current()
+        with pytest.raises(RuntimeError, match="app"):
+            with fake_instana_pre_3_20().start_as_current_span("x", context=self._inbound_context()):
+                raise RuntimeError("app")
+        assert otel_context_api.get_current() is before
+
+    def test_ambient_foreign_parent_with_context_none(self, fake_instana_pre_3_20):
+        """A plain OpenTelemetry span in the ambient context no longer breaks ``context=None`` calls."""
+        # Third-Party
+        from opentelemetry import trace as otel_trace_api
+
+        observability.ensure_legacy_instana_context_compat()
+        foreign = otel_trace_api.get_current_span(self._inbound_context()).get_span_context()
+        with otel_trace_api.use_span(otel_trace_api.NonRecordingSpan(foreign)):
+            span = fake_instana_pre_3_20().start_span("inner")
+        assert span.parent_id == self.PARENT_SPAN_ID
+
+    def test_positional_context_is_normalized(self, fake_instana_pre_3_20):
+        """A positionally passed ``context`` is converted as well."""
+        observability.ensure_legacy_instana_context_compat()
+        span = fake_instana_pre_3_20().start_span("x", self._inbound_context())
+        assert span.parent_id == self.PARENT_SPAN_ID
+
+    def test_baggage_survives_conversion(self, fake_instana_pre_3_20):
+        """Other context values, such as baggage, stay in the rebuilt context."""
+        # Third-Party
+        from opentelemetry import baggage as otel_baggage
+
+        captured = {}
+        original = fake_instana_pre_3_20.start_span
+
+        def spy(self, name, context=None, **kwargs):
+            captured["baggage"] = otel_baggage.get_baggage("tenant", context)
+            return original(self, name, context=context, **kwargs)
+
+        fake_instana_pre_3_20.start_span = spy
+        observability.ensure_legacy_instana_context_compat()
+        context = otel_baggage.set_baggage("tenant", "t1", self._inbound_context())
+        fake_instana_pre_3_20().start_span("x", context=context)
+        assert captured["baggage"] == "t1"
+
+    def test_context_not_injected_without_foreign_parent(self, fake_instana_pre_3_20):
+        """A call without ``context`` and without an ambient parent adds no ``context`` keyword."""
+        captured = {}
+        original = fake_instana_pre_3_20.start_span
+
+        def spy(self, name, **kwargs):
+            captured["kwargs"] = kwargs
+            return original(self, name, **kwargs)
+
+        fake_instana_pre_3_20.start_span = spy
+        observability.ensure_legacy_instana_context_compat()
+        fake_instana_pre_3_20().start_span("x")
+        assert "context" not in captured["kwargs"]
+
+    def test_context_without_parent_passes_through_unchanged(self, fake_instana_pre_3_20):
+        """Empty and ``None`` contexts are not rebuilt."""
+        # Third-Party
+        from opentelemetry.context import Context
+
+        empty = Context()
+        assert observability._normalize_instana_parent_context(empty, observability.sys.modules["instana.span_context"].SpanContext) is empty
+        assert observability._normalize_instana_parent_context(None, observability.sys.modules["instana.span_context"].SpanContext) is None
+        observability.ensure_legacy_instana_context_compat()
+        assert fake_instana_pre_3_20().start_span("root", context=empty).parent_id is None
+
+    def test_instana_native_parent_passes_through_unchanged(self, fake_instana_pre_3_20):
+        """A context that already holds an Instana parent is not rebuilt."""
+        # Third-Party
+        from opentelemetry import trace as otel_trace_api
+
+        span_context_cls = observability.sys.modules["instana.span_context"].SpanContext
+        native = otel_trace_api.set_span_in_context(otel_trace_api.NonRecordingSpan(span_context_cls(1, 2, False)))
+        assert observability._normalize_instana_parent_context(native, span_context_cls) is native
+
+    def test_idempotent(self, fake_instana_pre_3_20):
+        """Repeated initialization wraps each method exactly once."""
+        assert observability.ensure_legacy_instana_context_compat() is True
+        first = (fake_instana_pre_3_20.start_span, fake_instana_pre_3_20.start_as_current_span)
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert (fake_instana_pre_3_20.start_span, fake_instana_pre_3_20.start_as_current_span) == first
+        for method in first:
+            assert not getattr(method.__wrapped__, observability._INSTANA_PARENT_NORMALIZER_MARKER, False)
+            assert getattr(method, observability._INSTANA_PARENT_NORMALIZER_MARKER, False)
+
+    def test_unrelated_type_error_propagates(self, fake_instana_pre_3_20):
+        """Unrelated TypeErrors from the tracer are not swallowed or retried."""
+        observability.ensure_legacy_instana_context_compat()
+        with pytest.raises(TypeError, match="bogus"):
+            fake_instana_pre_3_20().start_span("x", context=self._inbound_context(), bogus=True)
+
+    @pytest.mark.parametrize("version_text", ["3.12.0", "3.19.9"])
+    def test_wrapped_at_range_boundaries(self, fake_instana_pre_3_20, monkeypatch, version_text):
+        """The first and last affected Instana releases are wrapped."""
+        # Standard
+        import sys
+
+        monkeypatch.setattr(sys.modules["instana.version"], "VERSION", version_text)
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert fake_instana_pre_3_20().start_span("x", context=self._inbound_context()).parent_id == self.PARENT_SPAN_ID
+
+    def test_missing_version_module_is_wrapped(self, fake_instana_pre_3_20, monkeypatch):
+        """Without ``instana.version`` in ``sys.modules`` the version is unknown and the tracer is wrapped."""
+        # Standard
+        import sys
+
+        monkeypatch.delitem(sys.modules, "instana.version")
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert fake_instana_pre_3_20().start_span("x", context=self._inbound_context()).parent_id == self.PARENT_SPAN_ID
+
+    def test_invalid_parent_span_context_yields_root_span(self, fake_instana_pre_3_20):
+        """A parent span with an invalid span context produces a root span."""
+        # Third-Party
+        from opentelemetry import trace as otel_trace_api
+
+        observability.ensure_legacy_instana_context_compat()
+        invalid = otel_trace_api.set_span_in_context(otel_trace_api.NonRecordingSpan(otel_trace_api.INVALID_SPAN_CONTEXT))
+        span = fake_instana_pre_3_20().start_span("x", context=invalid)
+        assert span.parent_id is None
+
+    @pytest.mark.parametrize("version_text", ["3.20.0", "3.21.4", "4.0.0"])
+    def test_noop_for_instana_3_20_and_later(self, fake_instana_pre_3_20, monkeypatch, version_text):
+        """Instana 3.20 and later convert the parent themselves, so the tracer stays unpatched."""
+        # Standard
+        import sys
+
+        monkeypatch.setattr(sys.modules["instana.version"], "VERSION", version_text)
+        original = (fake_instana_pre_3_20.__dict__["start_span"], fake_instana_pre_3_20.__dict__["start_as_current_span"])
+        assert observability.ensure_legacy_instana_context_compat() is False
+        assert (fake_instana_pre_3_20.__dict__["start_span"], fake_instana_pre_3_20.__dict__["start_as_current_span"]) == original
+
+    @pytest.mark.parametrize("version_text", ["", "unknown", "3"])
+    def test_unknown_version_is_wrapped(self, fake_instana_pre_3_20, monkeypatch, version_text):
+        """An unreadable Instana version is wrapped, because converting a valid parent twice is harmless."""
+        # Standard
+        import sys
+
+        monkeypatch.setattr(sys.modules["instana.version"], "VERSION", version_text)
+        assert observability.ensure_legacy_instana_context_compat() is True
+        assert fake_instana_pre_3_20().start_span("x", context=self._inbound_context()).parent_id == self.PARENT_SPAN_ID
+
+
 def test_upstream_request_context_is_a_noop_without_otel_baggage(monkeypatch):
     """Without OTEL baggage support the context manager yields without touching the context."""
     monkeypatch.setattr(observability, "otel_baggage", None)
     with upstream_request_context():
         reached = True
     assert reached
+
+
+@pytest.mark.parametrize(
+    ("scope", "tracing_enabled", "expected"),
+    [
+        pytest.param({"type": "http", "path": "/rpc"}, True, True, id="traced-path"),
+        pytest.param({"type": "http", "path": "/servers/abc123/mcp"}, True, True, id="server-alias"),
+        pytest.param({"type": "http", "path": "/tools/abc"}, True, False, id="rest-route"),
+        pytest.param({"type": "websocket", "path": "/rpc"}, True, False, id="websocket"),
+        pytest.param({"type": "http", "path": "/rpc"}, False, False, id="gateway-tracing-off"),
+        pytest.param({"type": "http"}, True, False, id="missing-path"),
+    ],
+)
+def test_gateway_owns_request_span(monkeypatch, scope, tracing_enabled, expected):
+    """FastAPI skips its server span only when OpenTelemetryRequestMiddleware creates one."""
+    monkeypatch.setattr(observability, "_TRACER", MagicMock() if tracing_enabled else None)
+
+    assert gateway_owns_request_span(scope) is expected
+
+
+_GATEWAY_SCOPE = "gateway-under-test"
+
+
+def _record_server_spans(monkeypatch, telemetry, method, path):
+    """Send 1 request through a bare FastAPI app with the gateway middleware and return its server spans and status."""
+    otel_trace = pytest.importorskip("opentelemetry.trace")
+    trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")
+    export_sdk = pytest.importorskip("opentelemetry.sdk.trace.export")
+    memory_export_sdk = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    # Third-Party
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Mount, Route
+
+    exporter = memory_export_sdk.InMemorySpanExporter()
+    provider = trace_sdk.TracerProvider()
+    provider.add_span_processor(export_sdk.SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(observability, "_TRACER", provider.get_tracer(_GATEWAY_SCOPE))
+
+    app = FastAPI(telemetry={**telemetry, "tracer_provider": provider})
+
+    @app.post("/rpc")
+    async def rpc():
+        return {"ok": True}
+
+    @app.post("/servers/{server_id}/mcp")
+    async def server_mcp(server_id: str):
+        return {"id": server_id}
+
+    @app.post("/a2a/invoke")
+    async def a2a_invoke():
+        raise HTTPException(status_code=500, detail="upstream failed")
+
+    @app.get("/health")
+    async def health():
+        return {"ok": True}
+
+    @app.get("/tools/{tool_id}")
+    async def get_tool(tool_id: str):
+        return {"id": tool_id}
+
+    async def mcp_endpoint(_request):
+        return PlainTextResponse("ok")
+
+    app.router.routes.append(Mount("/mcp", app=Starlette(routes=[Route("/{path:path}", mcp_endpoint, methods=["POST"])])))
+    app.add_middleware(OpenTelemetryRequestMiddleware)
+
+    response = TestClient(app).request(method, path)
+    provider.force_flush()
+    server_spans = [span for span in exporter.get_finished_spans() if span.kind == otel_trace.SpanKind.SERVER]
+    return response.status_code, server_spans
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status", "expected_server_spans"),
+    [
+        pytest.param("POST", "/rpc", 200, [(_GATEWAY_SCOPE, "POST /rpc", "OK")], id="traced-path"),
+        pytest.param("POST", "/servers/abc123/mcp", 200, [(_GATEWAY_SCOPE, "POST /servers/abc123/mcp", "OK")], id="server-alias"),
+        pytest.param("POST", "/mcp/", 200, [(_GATEWAY_SCOPE, "POST /mcp/", "OK")], id="mounted-mcp-app"),
+        pytest.param("POST", "/a2a/invoke", 500, [(_GATEWAY_SCOPE, "POST /a2a/invoke", "ERROR")], id="traced-path-server-error"),
+        pytest.param("GET", "/health", 200, [("fastapi", "GET /health", "UNSET")], id="untraced-health"),
+        pytest.param("GET", "/tools/abc", 200, [("fastapi", "GET /tools/{tool_id}", "UNSET")], id="untraced-rest-route"),
+    ],
+)
+def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch, method, path, expected_status, expected_server_spans):
+    """With FASTAPI_TELEMETRY_CONFIG, each request has 1 server span: from the gateway on traced paths, from FastAPI elsewhere."""
+    status_code, server_spans = _record_server_spans(monkeypatch, FASTAPI_TELEMETRY_CONFIG, method, path)
+
+    assert status_code == expected_status
+    assert [(span.instrumentation_scope.name, span.name, span.status.status_code.name) for span in server_spans] == expected_server_spans
+
+
+def test_fastapi_default_telemetry_duplicates_the_gateway_server_span(monkeypatch):
+    """Control case: FastAPI defaults add a second server span on gateway-traced paths."""
+    _status_code, server_spans = _record_server_spans(monkeypatch, {}, "POST", "/rpc")
+
+    scopes = sorted(span.instrumentation_scope.name for span in server_spans)
+    assert scopes == sorted(["fastapi", _GATEWAY_SCOPE]), f"FastAPI default tracing changed. FASTAPI_TELEMETRY_CONFIG may no longer be needed. Server span scopes: {scopes}"

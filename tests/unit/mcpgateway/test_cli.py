@@ -24,7 +24,7 @@ from typing import Any, Dict, List
 import pytest
 
 # First-Party
-from mcpgateway import cli
+from mcpgateway import __main__ as module_entrypoint, cli
 
 # ---------------------------------------------------------------------------
 # helpers / fixtures
@@ -67,7 +67,7 @@ def test_ephemeral_port_overrides_invalid_defaults(monkeypatch, tmp_path, option
     captured = _capture_uvicorn_main(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["mcpgateway", *options])
     cli.main()
-    assert captured["argv"] == ["mcpgateway", cli.DEFAULT_APP, *options, "--host", cli.DEFAULT_HOST]
+    assert captured["argv"] == ["mcpgateway", cli.DEFAULT_APP, *options, "--host", cli.DEFAULT_HOST, "--no-proxy-headers"]
 
 
 def test_invalid_required_listener_default_exits_cleanly(monkeypatch, capsys):
@@ -113,7 +113,7 @@ def test_explicit_host_overrides_unused_empty_configuration(monkeypatch, tmp_pat
     captured = _capture_uvicorn_main(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["mcpgateway", *options])
     cli.main()
-    assert captured["argv"] == ["mcpgateway", cli.DEFAULT_APP, *options, "--port", str(cli.DEFAULT_PORT)]
+    assert captured["argv"] == ["mcpgateway", cli.DEFAULT_APP, *options, "--port", str(cli.DEFAULT_PORT), "--no-proxy-headers"]
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +182,41 @@ def test_insert_defaults_skips_for_uds() -> None:
 
     assert "--host" not in out
     assert "--port" not in out
+
+
+@pytest.mark.parametrize("proxy_flag", ["--proxy-headers", "--no-proxy-headers"])
+def test_proxy_flags_for_gateway_and_custom_apps(proxy_flag: str) -> None:
+    """Keep proxy normalization in the gateway and preserve custom app flags."""
+    gateway_args = cli._insert_defaults([cli.DEFAULT_APP, proxy_flag])
+    assert gateway_args.count("--no-proxy-headers") == 1
+    assert "--proxy-headers" not in gateway_args
+
+    custom_args = cli._insert_defaults(["myapp:app", proxy_flag])
+    assert custom_args[1] == proxy_flag
+
+
+@pytest.mark.parametrize("app,proxy_flag", [(cli.DEFAULT_APP, "--no-proxy-headers"), ("myapp:app", "--proxy-headers")])
+def test_main_reports_gateway_proxy_flag_override(app, proxy_flag, monkeypatch, capsys) -> None:
+    """Report the gateway override and preserve a custom application's proxy flag."""
+    captured = _capture_uvicorn_main(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["mcpgateway", app, "--proxy-headers"])
+
+    cli.main()
+
+    assert proxy_flag in captured["argv"]
+    assert ("The application applies FORWARDED_ALLOW_IPS." in capsys.readouterr().err) is (app == cli.DEFAULT_APP)
+
+
+def test_module_entrypoint_disables_uvicorn_proxy_headers(monkeypatch) -> None:
+    """Keep proxy normalization in the gateway for the module entry point."""
+    calls = []
+    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    module_entrypoint.main()
+
+    app, kwargs = calls[0]
+    assert app == cli.DEFAULT_APP
+    assert kwargs["proxy_headers"] is False
 
 
 # ---------------------------------------------------------------------------

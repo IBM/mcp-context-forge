@@ -28,13 +28,6 @@ DOCS_DIR          = docs
 HANDSDOWN_PARAMS  = -o $(DOCS_DIR)/ -n $(PROJECT_NAME) --name "ContextForge" --cleanup
 
 TEST_DOCS_DIR ?= $(DOCS_DIR)/docs/test
-MCP_2025_TEST_DIR ?= tests/compliance/mcp_2025_11_25
-MCP_2025_ARTIFACTS_DIR ?= artifacts/mcp-2025-11-25
-MCP_2025_MARKER ?= mcp20251125
-MCP_2025_PYTEST_ARGS ?=
-MCP_2025_BASE_URL ?=
-MCP_2025_RPC_PATH ?= /mcp/
-MCP_2025_BEARER_TOKEN ?=
 
 # Virtual-environment variables
 VENV_DIR ?= $(CURDIR)/.venv
@@ -474,13 +467,13 @@ dev:
 	@trap 'echo "🛑 Stopping background processes..."; jobs -p | xargs $(XARGS_FLAGS) kill 2>/dev/null || true' EXIT; \
 	$(MAKE) js-build watch-css & \
 	WATCH_CSS_PID=$$!; \
-	TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/' || { kill $$WATCH_CSS_PID 2>/dev/null || true; exit 1; }
+	TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/' || { kill $$WATCH_CSS_PID 2>/dev/null || true; exit 1; }
 
 .PHONY: dev-echo
 dev-echo: js-build               ## Run dev server with SQL query logging enabled
 	@echo "🔍 Starting dev server with SQL query logging (N+1 detection)"
 	@echo "   Docs: docs/docs/development/db-performance.md"
-	@SQLALCHEMY_ECHO=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
+	@SQLALCHEMY_ECHO=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 dev-remote: DEBUG_IP = 127.0.0.1
 dev-remote: DEBUG_WAIT = --wait-for-client
@@ -488,7 +481,7 @@ dev-remote: js-build             ## Run dev server with remote debugging (debugp
 	@TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/python -m debugpy \
 		--listen $(DEBUG_IP):5678 \
 		$(DEBUG_WAIT) \
-		$(VENV_DIR)/bin/uvicorn mcpgateway.main:app \
+		$(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers \
 		--host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 stop:                            ## Stop all mcpgateway server processes
@@ -851,7 +844,7 @@ clean:
 # help: test-bats            - Run all bats shell tests — alias for bats (tests/**/*.bats; requires bats-core)
 # help: test-mcp-rbac        - [DEPRECATED] Alias for test-e2e (accepts same K=<filter>)
 # help: test-mcp-plugin-parity - MCP plugin parity E2E for the current stack
-# help: test-live-gateway    - Run ALL live-gateway tests (mcp + sso + protocol_compliance)
+# help: test-live-gateway    - Run ALL live-gateway tests (mcp + sso)
 # help: test-plugin-integration - Self-contained plugin E2E tests (boots gateway; PLUGIN=<name> ENFORCEMENT=static|binding|both)
 # help: test-plugin-secrets-detection  - Plugin E2E: SecretsDetection
 # help: test-plugin-encoded-exfil      - Plugin E2E: EncodedExfil
@@ -876,11 +869,6 @@ clean:
 # help: doctest-check        - Check doctest coverage percentage (fail if < 100%)
 # help: test-db-perf         - Run database performance and N+1 query detection tests
 # help: test-db-perf-verbose - Run database performance tests with full SQL query output
-# help: 2025-11-25        - Run full MCP 2025-11-25 compliance suite (manual)
-# help: 2025-11-25-core   - Run MCP core compliance subset
-# help: 2025-11-25-tasks  - Run MCP tasks compliance subset
-# help: 2025-11-25-auth   - Run MCP authorization compliance subset
-# help: 2025-11-25-report - Run MCP suite and emit JUnit XML + Markdown reports
 # help: dev-query-log        - Run dev server with query logging to file (N+1 detection)
 # help: query-log-tail       - Tail the database query log file
 # help: query-log-analyze    - Analyze query log for N+1 patterns and slow queries
@@ -888,11 +876,10 @@ clean:
 
 .PHONY: smoketest test-e2e test-mcp-cli test-mcp-protocol-e2e test-mcp-rbac test-mcp-plugin-parity \
 	test-mcp-session-isolation-load test-e2e-sso test-oauth-status-live \
-	test-private-key-jwt-live test-sigv4-live \
+	test-private-key-jwt-live test-sigv4-live test-dns-pinning-live \
 	test-live-gateway test test-verbose test-profile coverage test-docs pytest-examples \
 	test-curl htmlcov doctest doctest-verbose doctest-coverage doctest-check test-db-perf \
-	test-db-perf-verbose 2025-11-25 2025-11-25-core 2025-11-25-tasks 2025-11-25-auth \
-	2025-11-25-report dev-query-log query-log-tail query-log-analyze query-log-clear \
+	test-db-perf-verbose dev-query-log query-log-tail query-log-analyze query-log-clear \
 	load-test load-test-ui load-test-light load-test-heavy load-test-sustained load-test-stress \
 	load-test-report load-test-compose load-test-timeserver load-test-fasttime load-test-1000 \
 	load-test-summary load-test-baseline load-test-baseline-ui load-test-baseline-stress \
@@ -995,6 +982,15 @@ test-sigv4-live: uv  ## Black-box test for AWS SigV4 (auth_type=sigv4) gateways 
 	@LIVE_GATEWAY_REQUIRED=1 $(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_sigv4_gateway_e2e.py -v -s --tb=short \
 		|| { echo "❌ SigV4 live tests failed!"; exit 1; }
 	@echo "✅ SigV4 live tests passed!"
+
+# help: test-dns-pinning-live  - Black-box regression for outbound DNS pinning (no Docker stack required; spins up an isolated gateway)
+test-dns-pinning-live: uv  ## Black-box regression for outbound DNS pinning — spins up an isolated gateway subprocess with SSRF on
+	@echo "🧪 Running DNS pinning live tests (self-contained; no Docker required)..."
+	@echo "   The tests boot their own ephemeral gateway subprocess with SSRF_PROTECTION_ENABLED=true."
+	@echo "   The tests verify that 169.254.169.254 (metadata) is refused and that a hostname rebound to a blocked address is refused for prompt and resource reads."
+	@$(UV_BIN) run rstest -n 0 tests/live_gateway/mcp/test_dns_pinning_live.py -v -s --tb=short \
+		|| { echo "❌ DNS pinning live tests failed!"; exit 1; }
+	@echo "✅ DNS pinning live tests passed!"
 
 test-e2e-sso: uv  ## E2E tests requiring a live Keycloak SSO identity provider
 	@echo "🔐 Running SSO-dependent E2E tests against $${MCP_CLI_BASE_URL:-http://localhost:8080}..."
@@ -1178,62 +1174,13 @@ test-db-perf-verbose: uv  ## Run database performance tests with full SQL query 
 	 SQLALCHEMY_ECHO=true \
 	 $(UV_BIN) run rstest tests/performance/test_db_query_patterns.py -v -s --tb=short
 
-# Shared env-var prefix for the 2025-11-25 compliance series.
-# Defined as a make variable so each target stays compact while keeping
-# the env identical across subset runs (-core / -tasks / -auth / -report).
-MCP_2025_TEST_ENV := \
-	DATABASE_URL='sqlite:///:memory:' \
-	TEST_DATABASE_URL='sqlite:///:memory:' \
-	ARGON2ID_TIME_COST=1 \
-	ARGON2ID_MEMORY_COST=1024 \
-	MCP_COMPLIANCE_BASE_URL='$(MCP_2025_BASE_URL)' \
-	MCP_COMPLIANCE_RPC_PATH='$(MCP_2025_RPC_PATH)' \
-	MCP_COMPLIANCE_BEARER_TOKEN='$(MCP_2025_BEARER_TOKEN)'
-
-2025-11-25: uv  ## Run full MCP 2025-11-25 compliance suite
-	@echo "🧪 Running MCP 2025-11-25 compliance suite..."
-	@test -d "$(MCP_2025_TEST_DIR)" || { echo "❌ Compliance suite path not found: $(MCP_2025_TEST_DIR)"; echo "   Update MCP_2025_TEST_DIR or add the suite first."; exit 1; }
-	@$(MCP_2025_TEST_ENV) \
-	 $(UV_BIN) run rstest $(MCP_2025_TEST_DIR) -v --maxfail=0 -m "$(MCP_2025_MARKER)" $(MCP_2025_PYTEST_ARGS)
-
-2025-11-25-core: uv  ## Run MCP core compliance subset
-	@echo "🧪 Running MCP 2025-11-25 core compliance subset..."
-	@test -d "$(MCP_2025_TEST_DIR)" || { echo "❌ Compliance suite path not found: $(MCP_2025_TEST_DIR)"; echo "   Update MCP_2025_TEST_DIR or add the suite first."; exit 1; }
-	@$(MCP_2025_TEST_ENV) \
-	 $(UV_BIN) run rstest $(MCP_2025_TEST_DIR) -v --maxfail=0 -m "$(MCP_2025_MARKER) and mcp_core" $(MCP_2025_PYTEST_ARGS)
-
-2025-11-25-tasks: uv  ## Run MCP tasks compliance subset
-	@echo "🧪 Running MCP 2025-11-25 tasks compliance subset..."
-	@test -d "$(MCP_2025_TEST_DIR)" || { echo "❌ Compliance suite path not found: $(MCP_2025_TEST_DIR)"; echo "   Update MCP_2025_TEST_DIR or add the suite first."; exit 1; }
-	@$(MCP_2025_TEST_ENV) \
-	 $(UV_BIN) run rstest $(MCP_2025_TEST_DIR) -v --maxfail=0 -m "$(MCP_2025_MARKER) and mcp_tasks" $(MCP_2025_PYTEST_ARGS)
-
-2025-11-25-auth: uv  ## Run MCP authorization compliance subset
-	@echo "🧪 Running MCP 2025-11-25 authorization compliance subset..."
-	@test -d "$(MCP_2025_TEST_DIR)" || { echo "❌ Compliance suite path not found: $(MCP_2025_TEST_DIR)"; echo "   Update MCP_2025_TEST_DIR or add the suite first."; exit 1; }
-	@$(MCP_2025_TEST_ENV) \
-	 $(UV_BIN) run rstest $(MCP_2025_TEST_DIR) -v --maxfail=0 -m "$(MCP_2025_MARKER) and mcp_auth" $(MCP_2025_PYTEST_ARGS)
-
-2025-11-25-report: uv  ## Run MCP suite and emit JUnit XML + Markdown reports
-	@echo "🧪 Running MCP 2025-11-25 suite with report artifacts..."
-	@test -d "$(MCP_2025_TEST_DIR)" || { echo "❌ Compliance suite path not found: $(MCP_2025_TEST_DIR)"; echo "   Update MCP_2025_TEST_DIR or add the suite first."; exit 1; }
-	@mkdir -p "$(MCP_2025_ARTIFACTS_DIR)"
-	@$(MCP_2025_TEST_ENV) \
-	 $(UV_BIN) run rstest $(MCP_2025_TEST_DIR) -v --maxfail=0 -m "$(MCP_2025_MARKER)" \
-		--junitxml=$(MCP_2025_ARTIFACTS_DIR)/junit.xml \
-		--md-report --md-report-output=$(MCP_2025_ARTIFACTS_DIR)/report.md \
-		$(MCP_2025_PYTEST_ARGS)
-	@echo "✅ Compliance artifacts:"
-	@echo "   - $(MCP_2025_ARTIFACTS_DIR)/junit.xml"
-	@echo "   - $(MCP_2025_ARTIFACTS_DIR)/report.md"
-
 dev-query-log:                   ## Run dev server with query logging to file
 	@echo "📊 Starting dev server with database query logging"
 	@echo "   Logs: logs/db-queries.log (text), logs/db-queries.jsonl (JSON)"
 	@echo "   Use 'make query-log-tail' in another terminal to watch queries"
 	@echo "   Docs: docs/docs/development/db-performance.md"
 	@mkdir -p logs
-	@DB_QUERY_LOG_ENABLED=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
+	@DB_QUERY_LOG_ENABLED=true TEMPLATES_AUTO_RELOAD=true $(VENV_DIR)/bin/uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload --reload-exclude='public/'
 
 query-log-tail:                  ## Tail the database query log file
 	@echo "📊 Tailing logs/db-queries.log (Ctrl+C to stop)"
@@ -5395,7 +5342,7 @@ container-dev: container-check-image container-validate
 		-p 8000:8000 \
 		--memory=$(CONTAINER_MEMORY) --cpus=$(CONTAINER_CPUS) \
 		-it --rm $(call get_image_name) \
-		uvicorn mcpgateway.main:app --host 0.0.0.0 --port 8000 --reload
+		uvicorn mcpgateway.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload
 
 # Debug mode with verbose logging
 .PHONY: container-debug

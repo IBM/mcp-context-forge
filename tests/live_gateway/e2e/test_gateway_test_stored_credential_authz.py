@@ -18,7 +18,7 @@ recording upstream and verify that:
 from __future__ import annotations
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -44,6 +44,7 @@ pytestmark = pytest.mark.e2e
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _RecordedRequest = tuple[str, str, dict[str, str]]
+_UpstreamResponse = tuple[int, bytes] | Callable[[httpx.Headers], tuple[int, bytes]]
 _GatewayFixture = tuple[httpx.Client, str, str, str]
 _STORED_AUTH = "Bearer live-stored"  # pragma: allowlist secret
 
@@ -78,12 +79,13 @@ class _DualStackThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def _make_recording_handler() -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
+def _make_recording_handler(responses: dict[str, _UpstreamResponse] | None = None) -> tuple[type[BaseHTTPRequestHandler], list[_RecordedRequest]]:
     """Return a handler class that records every POST and a list holding the records."""
     recorded: list[_RecordedRequest] = []
+    response_by_path = responses or {}
 
     class _Handler(BaseHTTPRequestHandler):
-        """Answer any POST with a valid server/discover result."""
+        """Answer each POST with its configured response or a discovery result."""
 
         def do_POST(self):  # noqa: N802
             """Record the request and return a discover result."""
@@ -91,11 +93,13 @@ def _make_recording_handler() -> tuple[type[BaseHTTPRequestHandler], list[_Recor
             if content_length:
                 self.rfile.read(content_length)
             recorded.append((self.command, self.path, dict(self.headers)))
-            self.send_response(200)
+            response = response_by_path.get(self.path, (200, _DISCOVER_SUCCESS_BODY))
+            status, body = response(httpx.Headers(self.headers.items())) if callable(response) else response
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(_DISCOVER_SUCCESS_BODY)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(_DISCOVER_SUCCESS_BODY)
+            self.wfile.write(body)
 
         def log_message(self, format, *args):  # noqa: A002
             """Suppress per-request log lines."""
@@ -204,9 +208,9 @@ def isolated_gateway(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator
 
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
-def _isolated_upstream() -> Iterator[tuple[str, list[_RecordedRequest]]]:
+def _isolated_upstream(responses: dict[str, _UpstreamResponse] | None = None) -> Iterator[tuple[str, list[_RecordedRequest]]]:
     """Start a recording upstream and yield its base URL and request list."""
-    handler_cls, recorded = _make_recording_handler()
+    handler_cls, recorded = _make_recording_handler(responses)
     upstream = _DualStackThreadingHTTPServer(("::", 0), handler_cls)
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
@@ -318,3 +322,72 @@ def test_platform_viewer_bare_handshake_still_works(registered_gateway) -> None:
     resp = viewer.post("/v1/mcp-servers/test-handshake", json={"base_url": upstream_url})
 
     assert resp.status_code == 200, resp.text[:500]
+
+
+def test_developer_cannot_select_host_client_credentials(isolated_gateway: _GatewayFixture) -> None:
+    """Check gateway configuration responses through real authentication and team roles."""
+
+    admin, _admin_token, base_url, signing_key = isolated_gateway
+    email, developer = _create_viewer(admin, signing_key)
+    team = None
+    try:
+        team = _request_json(admin, "POST", "/teams/", json={"name": "mtls-policy", "visibility": "private"})
+        _request_json(admin, "POST", f"/teams/{team['id']}/members", json={"email": email, "role": "owner"})
+        roles = _request_json(admin, "GET", "/rbac/roles")
+        role = next(role for role in roles if role["name"] == "developer" and role["scope"] == "team")
+        _request_json(admin, "POST", f"/rbac/users/{email}/roles", json={"role_id": role["id"], "scope": "team", "scope_id": team["id"]})
+        with _isolated_upstream() as (upstream_url, recorded):
+            with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as anonymous:
+                session = _request_json(anonymous, "POST", "/auth/email/login", json={"email": email, "password": "E2eCandidate!42"})  # pragma: allowlist secret
+                developer.headers.update(make_auth_headers(session["access_token"]))
+                body = {"name": "mtls-config", "url": upstream_url, "transport": "STREAMABLEHTTP", "visibility": "team", "team_id": team["id"]}
+                certificate = "-----BEGIN CERTIFICATE-----\nSYNTHETIC\n-----END CERTIFICATE-----"
+                tag = "PRIVATE KEY"
+                key = f"-----BEGIN {tag}-----\nSYNTHETIC\n-----END {tag}-----"
+                for client_cert, client_key in [("/operator/client.crt", "/operator/client.key"), (certificate, "/operator/client.key"), ("/operator/client.crt", key)]:
+                    response = developer.post("/gateways", json={**body, "client_cert": client_cert, "client_key": client_key})
+                    assert response.status_code == 403, response.text
+                    assert "platform administrator" in response.text
+                assert recorded == []
+                response = anonymous.post("/gateways", json={**body, "client_cert": "/operator/client.crt", "client_key": "/operator/client.key"})
+                assert response.status_code == 401, response.text
+                narrowed_admin = make_test_jwt("admin@example.com", is_admin=True, teams=[], secret=signing_key, algorithm="HS256", include_email_claim=True)
+                response = anonymous.post("/gateways", headers=make_auth_headers(narrowed_admin), json={**body, "visibility": "public", "team_id": None, "client_key": "/operator/client.key"})
+                assert response.status_code == 403, response.text
+
+            created = _request_json(developer, "POST", "/gateways", json=body, expected=(200, 202))
+            gateway_id = created["id"]
+            try:
+                before = _request_json(developer, "GET", f"/gateways/{gateway_id}")
+                response = developer.put(f"/gateways/{gateway_id}", json={"client_cert": certificate, "client_key": "/operator/client.key", "description": "submitted-change"})
+                assert response.status_code == 403, response.text
+                assert "platform administrator" in response.text
+                stored = _request_json(developer, "GET", f"/gateways/{gateway_id}")
+                for field in ("description", "client_cert", "clientCert"):
+                    assert stored.get(field) == before.get(field)
+            finally:
+                admin.delete(f"/gateways/{gateway_id}")
+
+            created = _request_json(
+                admin,
+                "POST",
+                "/gateways",
+                json={**body, "name": "retained-config", "url": upstream_url + "/retained", "client_cert": "/operator/client.crt", "client_key": "/operator/client.key"},
+                expected=(200, 202),
+            )
+            gateway_id = created["id"]
+            try:
+                before = _request_json(admin, "GET", f"/gateways/{gateway_id}")
+                for update in ({"url": upstream_url + "/replacement"}, {"ca_certificate": certificate}):
+                    response = developer.put(f"/gateways/{gateway_id}", json=update)
+                    assert response.status_code == 403, response.text
+                    assert "platform administrator" in response.text
+                stored = _request_json(admin, "GET", f"/gateways/{gateway_id}")
+                assert stored["url"] == before["url"]
+            finally:
+                admin.delete(f"/gateways/{gateway_id}")
+    finally:
+        developer.close()
+        if team is not None:
+            admin.delete(f"/teams/{team['id']}")
+        admin.delete(f"/auth/email/admin/users/{email}")

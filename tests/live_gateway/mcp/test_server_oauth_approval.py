@@ -171,6 +171,39 @@ def _mcp(client, server_id, token, method, params, before_dispatch=None):
     return client.post(path, headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
 
 
+def test_live_oauth_discovery_uses_gateway_origin(oauth_gateway):
+    """Use the gateway origin for OAuth discovery over direct HTTP."""
+    client, _, base_url, _, issuer, _ = oauth_gateway
+    created = client.post(
+        "/servers",
+        json={"server": {"name": "discovery-server", "oauth_enabled": True, "oauth_config": {"authorization_servers": [issuer["issuer"]]}}, "visibility": "public"},
+    )
+    assert created.status_code == 201, created.text
+    server = created.json()
+    assert server["oauthConfigApproved"] is True
+    server_path = f"/servers/{server['id']}"
+    resource_path = f"{server_path}/mcp"
+    metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
+    metadata_url = f"{base_url}{metadata_path}"
+
+    with httpx.Client(base_url=base_url, trust_env=False) as anonymous:
+        metadata = anonymous.get(metadata_path)
+        assert metadata.status_code == 200, metadata.text
+        assert metadata.json()["resource"] == f"{base_url}{resource_path}"
+
+        redirect = anonymous.get(f"{server_path}/.well-known/oauth-protected-resource")
+        assert redirect.status_code == 301, redirect.text
+        assert redirect.headers["location"] == metadata_url
+
+        response = anonymous.post(
+            resource_path,
+            headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "discovery-test", "version": "1"}}},
+        )
+        assert response.status_code == 401, response.text
+        assert f'resource_metadata="{metadata_url}"' in response.headers["www-authenticate"]
+
+
 def test_live_server_oauth_authorization_and_reapproval(oauth_gateway):
     """Reject attacker issuers and require approval before using an administrator's stored upstream token."""
     client, _admin_token, base_url, signing_key, issuer, db_file = oauth_gateway

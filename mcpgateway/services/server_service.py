@@ -13,37 +13,34 @@ It also publishes event notifications for server changes.
 # Standard
 import asyncio
 import binascii
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Sequence, Union
+from functools import cache as memoize_once
+from typing import Any, AsyncGenerator, cast, Dict, List, NamedTuple, Optional, Sequence, Union
 from uuid import uuid4
 
 # Third-Party
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import and_, delete, desc
+from sqlalchemy import and_, delete, desc, or_, select, union, update
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import or_, select, union, update
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import joinedload, selectinload, Session, with_loader_criteria
+from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import Base
+from mcpgateway.db import Base, get_for_update, server_a2a_association, server_prompt_association, server_resource_association, server_tool_association, ServerMetric, ServerMetricsHourly, SessionLocal
 from mcpgateway.db import EmailTeam as DbEmailTeam
 from mcpgateway.db import EmailTeamMember as DbEmailTeamMember
 from mcpgateway.db import Gateway as DbGateway
-from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
-from mcpgateway.db import server_a2a_association, server_prompt_association, server_resource_association, server_tool_association
 from mcpgateway.db import ServerInterface as DbServerInterface
-from mcpgateway.db import ServerMetric, ServerMetricsHourly, SessionLocal
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import interface_identity, ServerCreate, ServerInterfaceInput, ServerMetrics, ServerRead, ServerUpdate, TopPerformer
-from mcpgateway.services.a2a_service import agent_visible_to
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
 from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
@@ -54,7 +51,7 @@ from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batche
 from mcpgateway.services.performance_tracker import get_performance_tracker
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
-from mcpgateway.utils.admin_check import is_admin_bypass_granted
+from mcpgateway.utils.admin_check import a2a_tool_references_agent, agent_visible_to, is_admin_bypass_granted
 from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.metrics_common import build_top_performers
 from mcpgateway.utils.pagination import unified_paginate
@@ -188,6 +185,10 @@ class ServerError(Exception):
     """Base class for server-related errors."""
 
 
+class ServerAssociationVisibilityError(ServerError):
+    """Raised when a requested association cannot be attached."""
+
+
 class ServerNotFoundError(ServerError):
     """Raised when a requested server is not found."""
 
@@ -259,17 +260,20 @@ def _sync_agent_tools(server: DbServer, dropped_agents: Optional[List[DbA2AAgent
             unless an agent that stays on the server uses the same tool.
     """
     current = {tool.id for tool in server.tools}
+    still_used = set()
     for agent in server.a2a_agents:
         tool = agent.tool
-        if tool is not None and tool.id not in current:
+        if tool is None or not a2a_tool_references_agent(tool, agent.id):
+            continue
+        still_used.add(tool.id)
+        if tool.id not in current:
             server.tools.append(tool)
             current.add(tool.id)
             logger.info("A2A agent %s tool %s attached to server %s", agent.name, tool.id, server.name)
-    still_used = {agent.tool.id for agent in server.a2a_agents if agent.tool is not None}
     still_attached = {agent.id for agent in server.a2a_agents}
     for agent in dropped_agents or []:
         tool = agent.tool
-        if agent.id not in still_attached and tool is not None and tool.id not in still_used and tool.id in current:
+        if agent.id not in still_attached and tool is not None and tool.id not in still_used and tool.id in current and a2a_tool_references_agent(tool, agent.id):
             server.tools.remove(tool)
             current.discard(tool.id)
             logger.info("A2A agent %s tool %s detached from server %s", agent.name, tool.id, server.name)
@@ -300,6 +304,175 @@ def _require_visible_a2a_agents(db: Session, agent_ids: Optional[Sequence[str]],
     unavailable = requested - visible
     if unavailable:
         raise ServerError(f"A2A Agents with ids {sorted(unavailable)} do not exist.")
+
+
+def _requested_association_ids(raw_ids: Optional[Sequence[str]], attached: Sequence[Any] = ()) -> set[str]:
+    """Return association IDs the caller must be allowed to attach.
+
+    Args:
+        raw_ids: IDs already normalized by the request schema.
+        attached: Items already on the server. Their IDs need no new check.
+
+    Returns:
+        Requested IDs that are not already attached.
+    """
+    already_attached = {item.id for item in attached}
+    return {id_ for id_ in raw_ids or () if id_} - already_attached
+
+
+async def _tool_visible_to(db: Session, tool: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a tool, using the shared tool visibility rule.
+
+    Args:
+        db: Database session.
+        tool: Tool ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the tool.
+    """
+    # First-Party
+    from mcpgateway.services.tool_service import tool_visible_to  # pylint: disable=import-outside-toplevel
+
+    payload = {
+        "visibility": tool.visibility,
+        "team_id": getattr(tool, "team_id", None),
+        "owner_email": getattr(tool, "owner_email", None),
+    }
+    return await tool_visible_to(db, payload, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _resource_visible_to(db: Session, resource: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a resource, using the shared resource visibility rule.
+
+    Args:
+        db: Database session.
+        resource: Resource ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the resource.
+    """
+    # First-Party
+    from mcpgateway.services.resource_service import resource_visible_to  # pylint: disable=import-outside-toplevel
+
+    return await resource_visible_to(db, resource, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _prompt_visible_to(db: Session, prompt: Any, user_email: Optional[str], token_teams: Optional[List[str]], resolve_team_ids: Callable[[], Collection[str]]) -> bool:
+    """Return whether the caller can see a prompt, using the shared prompt visibility rule.
+
+    Args:
+        db: Database session.
+        prompt: Prompt ORM object or stand-in with visibility, team_id and owner_email.
+        user_email: Email of the caller, for owner matching.
+        resolve_team_ids: Caller-local membership lookup.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+
+    Returns:
+        True if the caller can see the prompt.
+    """
+    # First-Party
+    from mcpgateway.services.prompt_service import prompt_visible_to  # pylint: disable=import-outside-toplevel
+
+    return await prompt_visible_to(db, prompt, user_email, token_teams, resolve_team_ids=resolve_team_ids)
+
+
+async def _require_visible_items(
+    db: Session,
+    raw_ids: Optional[Sequence[str]],
+    *,
+    model: type[DbTool] | type[DbResource] | type[DbPrompt],
+    label: str,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    attached: Sequence[Any] = (),
+    is_visible: Callable[[Session, Any, Optional[str], Optional[List[str]], Callable[[], Collection[str]]], Awaitable[bool]],
+    resolve_team_ids: Callable[[], Collection[str]],
+) -> None:
+    """Reject association IDs that the caller cannot see.
+
+    A missing item and an invisible item raise the same error, so the error does not reveal
+    whether an ID exists. Items already attached to the server stay allowed.
+
+    Args:
+        db: Database session.
+        raw_ids: IDs the request attaches to the server.
+        model: ORM model for the association type.
+        label: Human-readable type name used in the error.
+        user_email: Email of the caller, for owner matching.
+        token_teams: Teams of the caller token. ``None`` uses caller identity, ``[]`` is public-only.
+        attached: Items already attached to the server. They need no new check.
+        is_visible: Async callable that applies the type's read-side visibility rule.
+        resolve_team_ids: Caller-local membership lookup.
+
+    Raises:
+        ServerAssociationVisibilityError: If any requested item is missing or not visible to the caller.
+    """
+    requested = _requested_association_ids(raw_ids, attached)
+    if not requested:
+        return
+    if not user_email and token_teams is None:
+        raise ServerAssociationVisibilityError(f"{label}s with ids {sorted(requested)} do not exist.")
+    items = cast(Sequence[DbTool | DbResource | DbPrompt], db.execute(select(model).where(model.id.in_(requested))).scalars().all())
+    visible = {item.id for item in items if getattr(item, "visibility", None) in ("public", "team", "private") and await is_visible(db, item, user_email, token_teams, resolve_team_ids)}
+    unavailable = requested - visible
+    if unavailable:
+        raise ServerAssociationVisibilityError(f"{label}s with ids {sorted(unavailable)} do not exist.")
+
+
+_SERVER_ITEM_VISIBILITY = {
+    DbTool: _tool_visible_to,
+    DbResource: _resource_visible_to,
+    DbPrompt: _prompt_visible_to,
+}
+
+
+async def _require_visible_server_entities(
+    db: Session,
+    request: ServerCreate | ServerUpdate,
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    *,
+    current: DbServer | None = None,
+) -> None:
+    """Check new tool, resource and prompt attachments using the read-side visibility rules."""
+
+    @memoize_once
+    def resolve_team_ids() -> Collection[str]:
+        """Return the caller's active team IDs once per association check.
+
+        Only resolved on demand for unscoped non-admin callers. Do not reuse
+        the dashboard helper here: it may commit the surrounding server write.
+        """
+        return frozenset(
+            db.scalars(
+                select(DbEmailTeamMember.team_id)
+                .join(DbEmailTeam, DbEmailTeam.id == DbEmailTeamMember.team_id)
+                .where(DbEmailTeamMember.user_email == user_email, DbEmailTeamMember.is_active.is_(True), DbEmailTeam.is_active.is_(True))
+            ).all()
+        )
+
+    for association in SERVER_ASSOCIATION_TYPES:
+        # A2A retains its dedicated validation and update behavior.
+        if association.model not in _SERVER_ITEM_VISIBILITY:
+            continue
+        model = cast(type[DbTool] | type[DbResource] | type[DbPrompt], association.model)
+        await _require_visible_items(
+            db,
+            getattr(request, association.input_field, None),
+            model=model,
+            label=association.label,
+            user_email=user_email,
+            token_teams=token_teams,
+            attached=getattr(current, association.rel_attr) if current is not None else (),
+            is_visible=_SERVER_ITEM_VISIBILITY[model],
+            resolve_team_ids=resolve_team_ids,
+        )
 
 
 def _associate_server_entities(db: Session, db_server: DbServer, server_in: ServerCreate) -> None:
@@ -494,7 +667,9 @@ class ServerService(BaseService):
 
         return top_performers
 
-    def convert_server_to_read(self, server: DbServer, include_metrics: bool = False) -> ServerRead:
+    def convert_server_to_read(
+        self, server: DbServer, include_metrics: bool = False, *, db: Optional[Session] = None, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None
+    ) -> ServerRead:
         """
         Converts a DbServer instance into a ServerRead model, optionally including aggregated metrics.
 
@@ -502,6 +677,9 @@ class ServerService(BaseService):
             server (DbServer): The ORM instance of the server.
             include_metrics (bool): Whether to include metrics in the result. Defaults to False.
                 Set to False for list operations to avoid N+1 query issues.
+            db: Database session for visibility checks.
+            user_email: Caller identity.
+            token_teams: Caller team scope.
 
         Returns:
             ServerRead: The Pydantic model representing the server, optionally including aggregated metrics.
@@ -587,12 +765,12 @@ class ServerService(BaseService):
         else:
             server_dict["metrics"] = None
         # Add associated IDs from relationships
-        # Filter out deactivated entities for consistent API responses
-        server_dict["associated_tools"] = [tool.name for tool in server.tools if getattr(tool, "enabled", True)] if server.tools else []
-        server_dict["associated_tool_ids"] = [str(tool.id) for tool in server.tools if getattr(tool, "enabled", True)] if server.tools else []
-        server_dict["associated_resources"] = [res.id for res in server.resources if getattr(res, "enabled", True)] if server.resources else []
-        server_dict["associated_prompts"] = [prompt.id for prompt in server.prompts if getattr(prompt, "enabled", True)] if server.prompts else []
-        server_dict["associated_a2a_agents"] = [agent.id for agent in server.a2a_agents if getattr(agent, "enabled", True)] if server.a2a_agents else []
+        # Tool, resource, and prompt associations include disabled components for editing.
+        server_dict["associated_tools"] = [tool.name for tool in server.tools] if server.tools else []
+        server_dict["associated_tool_ids"] = [str(tool.id) for tool in server.tools] if server.tools else []
+        server_dict["associated_resources"] = [res.id for res in server.resources] if server.resources else []
+        server_dict["associated_prompts"] = [prompt.id for prompt in server.prompts] if server.prompts else []
+        server_dict["associated_a2a_agents"] = [agent.id for agent in server.a2a_agents if agent.enabled and agent_visible_to(db, agent, user_email, token_teams)] if db is not None else []
         server_dict["interfaces"] = list(getattr(server, "interfaces", None) or [])
 
         # Team name is loaded via server.team property from email_team relationship
@@ -673,7 +851,8 @@ class ServerService(BaseService):
         1. Checks if a server with the same name already exists.
         2. Creates a new server record.
         3. For each ID provided in associated_tools, associated_resources, and associated_prompts,
-            verifies that the corresponding item exists. If an item does not exist, an error is raised.
+            verifies that the corresponding item exists and is visible to the caller. A missing or
+            invisible ID raises the same not-found error.
         4. Associates the verified items to the new server.
         5. Commits the transaction, refreshes the ORM instance, and forces the loading of relationship data.
         6. Constructs a response dictionary that includes lists of associated item IDs.
@@ -691,7 +870,7 @@ class ServerService(BaseService):
             owner_email (Optional[str]): Email of the user who owns this server.
             visibility (str): Server visibility level (private, team, public).
             oauth_authorized: Whether the route authorizes explicit OAuth configuration.
-            token_teams: Teams of the caller token. Limits which A2A agents the caller can attach.
+            token_teams: Teams of the caller token. Limits which tools, resources, prompts and A2A agents the caller can attach.
 
         Returns:
             ServerRead: The newly created server, with associated item IDs.
@@ -699,7 +878,8 @@ class ServerService(BaseService):
         Raises:
             IntegrityError: If a database integrity error occurs.
             ServerNameConflictError: If a server name conflict occurs (public or team visibility).
-            ServerError: If any associated tool, resource, or prompt does not exist, or if any other registration error occurs.
+            ServerAssociationVisibilityError: If any associated tool, resource, or prompt is missing or not visible to the caller.
+            ServerError: If any other registration error occurs.
 
         Examples:
             >>> from mcpgateway.services.server_service import ServerService
@@ -774,7 +954,8 @@ class ServerService(BaseService):
             logger.info("Adding server to DB session: %s", db_server.name)
             db.add(db_server)
 
-            _require_visible_a2a_agents(db, server_in.associated_a2a_agents, owner_email, token_teams)
+            await _require_visible_server_entities(db, server_in, owner_email, token_teams)
+            _require_visible_a2a_agents(db, server_in.associated_a2a_agents, owner_email or created_by, token_teams)
             _associate_server_entities(db, db_server, server_in)
             _apply_server_interfaces(db_server, getattr(server_in, "interfaces", None))
 
@@ -847,7 +1028,7 @@ class ServerService(BaseService):
             )
 
             # Team name is loaded via db_server.team property from email_team relationship
-            return self.convert_server_to_read(db_server)
+            return self.convert_server_to_read(db_server, db=db, user_email=owner_email or created_by, token_teams=token_teams)
         except IntegrityError as ie:
             db.rollback()
             logger.error("IntegrityErrors in group: %s", ie)
@@ -880,6 +1061,9 @@ class ServerService(BaseService):
                 user_email=created_by,
             )
             raise se
+        except ServerAssociationVisibilityError as ex:
+            db.rollback()
+            raise ServerAssociationVisibilityError(f"Failed to register server: {ex}") from ex
         except Exception as ex:
             db.rollback()
 
@@ -962,21 +1146,27 @@ class ServerService(BaseService):
             if cached is not None:
                 # Reconstruct ServerRead objects from cached dicts
                 cached_servers = [ServerRead.model_validate(s).masked() for s in cached["servers"]]
+                server_ids = [server.id for server in cached_servers]
+                current_agents: dict[str, list[str]] = {}
+                if server_ids:
+                    # Recheck public agent associations against the database on each cache hit.
+                    rows = db.execute(
+                        select(DbServer.id, DbA2AAgent.id).join(DbServer.a2a_agents).where(DbServer.id.in_(server_ids), DbA2AAgent.enabled.is_(True), DbA2AAgent.visibility == "public")
+                    ).all()
+                    for server_id, agent_id in rows:
+                        current_agents.setdefault(server_id, []).append(agent_id)
+                for server in cached_servers:
+                    server.associated_a2a_agents = current_agents.get(server.id, [])
                 return (cached_servers, cached.get("next_cursor"))
 
         # Build base query with ordering and eager load relationships to avoid N+1
-        # Filter out deactivated tools, resources, prompts, and agents at query level
         query = (
             select(DbServer)
             .options(
                 selectinload(DbServer.tools),
-                with_loader_criteria(DbTool, DbTool.enabled.is_(True)),
                 selectinload(DbServer.resources),
-                with_loader_criteria(DbResource, DbResource.enabled.is_(True)),
                 selectinload(DbServer.prompts),
-                with_loader_criteria(DbPrompt, DbPrompt.enabled.is_(True)),
                 selectinload(DbServer.a2a_agents),
-                with_loader_criteria(DbA2AAgent, DbA2AAgent.enabled.is_(True)),
                 selectinload(DbServer.interfaces),
                 joinedload(DbServer.email_team),
             )
@@ -1028,7 +1218,7 @@ class ServerService(BaseService):
         result = []
         for s in servers_db:
             try:
-                result.append(self.convert_server_to_read(s, include_metrics=include_metrics))
+                result.append(self.convert_server_to_read(s, include_metrics=include_metrics, db=db, user_email=user_email, token_teams=token_teams))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert server %s (%s): %s", getattr(s, "id", "unknown"), getattr(s, "name", "unknown"), e)
                 # Continue with remaining servers instead of failing completely
@@ -1084,16 +1274,11 @@ class ServerService(BaseService):
         team_ids = [team.id for team in user_teams]
 
         # Eager load relationships to avoid N+1 queries
-        # Filter out deactivated tools, resources, prompts, and agents at query level
         query = select(DbServer).options(
             selectinload(DbServer.tools),
-            with_loader_criteria(DbTool, DbTool.enabled.is_(True)),
             selectinload(DbServer.resources),
-            with_loader_criteria(DbResource, DbResource.enabled.is_(True)),
             selectinload(DbServer.prompts),
-            with_loader_criteria(DbPrompt, DbPrompt.enabled.is_(True)),
             selectinload(DbServer.a2a_agents),
-            with_loader_criteria(DbA2AAgent, DbA2AAgent.enabled.is_(True)),
             selectinload(DbServer.interfaces),
             joinedload(DbServer.email_team),
         )
@@ -1146,7 +1331,7 @@ class ServerService(BaseService):
         result = []
         for s in servers:
             try:
-                result.append(self.convert_server_to_read(s, include_metrics=False))
+                result.append(self.convert_server_to_read(s, include_metrics=False, db=db, user_email=user_email, token_teams=team_ids))
             except (ValidationError, ValueError, KeyError, TypeError, binascii.Error) as e:
                 logger.exception("Failed to convert server %s (%s): %s", getattr(s, "id", "unknown"), getattr(s, "name", "unknown"), e)
                 # Continue with remaining servers instead of failing completely
@@ -1310,13 +1495,9 @@ class ServerService(BaseService):
             select(DbServer)
             .options(
                 selectinload(DbServer.tools),
-                with_loader_criteria(DbTool, DbTool.enabled.is_(True)),
                 selectinload(DbServer.resources),
-                with_loader_criteria(DbResource, DbResource.enabled.is_(True)),
                 selectinload(DbServer.prompts),
-                with_loader_criteria(DbPrompt, DbPrompt.enabled.is_(True)),
                 selectinload(DbServer.a2a_agents),
-                with_loader_criteria(DbA2AAgent, DbA2AAgent.enabled.is_(True)),
                 selectinload(DbServer.interfaces),
                 joinedload(DbServer.email_team),
             )
@@ -1355,7 +1536,7 @@ class ServerService(BaseService):
         }
         logger.debug("Server Data: %s", server_data)
         # Team name is loaded via server.team property from email_team relationship
-        server_read = self.convert_server_to_read(server)
+        server_read = self.convert_server_to_read(server, db=db, user_email=user_email, token_teams=token_teams)
 
         self._structured_logger.log(
             level="INFO",
@@ -1414,7 +1595,7 @@ class ServerService(BaseService):
             modified_via: Source of modification (api, ui, etc.).
             modified_user_agent: User agent of the client making the modification.
             oauth_authorized: Whether the route authorizes explicit OAuth configuration.
-            token_teams: Teams of the caller token. Limits which A2A agents the caller can attach.
+            token_teams: Teams of the caller token. Limits which tools, resources, prompts and A2A agents the caller can attach.
             import_platform_admin: Verified unrestricted administrator for this import update.
 
         Returns:
@@ -1424,6 +1605,7 @@ class ServerService(BaseService):
             ServerNotFoundError: If the server is not found.
             PermissionError: If user doesn't own the server.
             ServerNameConflictError: If a new name conflicts with an existing server.
+            ServerAssociationVisibilityError: If a newly attached tool, resource, or prompt is missing or not visible to the caller.
             ServerError: For other update errors.
             IntegrityError: If a database integrity error occurs.
             ValueError: If visibility or team constraints are violated.
@@ -1539,7 +1721,12 @@ class ServerService(BaseService):
             if server_update.team_id is not None:
                 server.team_id = server_update.team_id
 
-            _require_visible_a2a_agents(db, getattr(server_update, "associated_a2a_agents", None), user_email, token_teams, attached=server.a2a_agents)
+            await _require_visible_server_entities(db, server_update, user_email, token_teams, current=server)
+            associated_agent_ids = getattr(server_update, "associated_a2a_agents", None)
+            _require_visible_a2a_agents(db, associated_agent_ids, user_email, token_teams, attached=server.a2a_agents)
+            if associated_agent_ids is not None:
+                hidden_ids = [agent.id for agent in server.a2a_agents if not agent_visible_to(db, agent, user_email, token_teams)]
+                server_update = server_update.model_copy(update={"associated_a2a_agents": list(dict.fromkeys(associated_agent_ids + hidden_ids))})
             _update_server_associations(db, server, server_update)
             _apply_server_interfaces(server, server_update.interfaces)
 
@@ -1681,7 +1868,7 @@ class ServerService(BaseService):
                 "associated_prompts": [prompt.id for prompt in server.prompts],
             }
             logger.debug("Server Data: %s", server_data)
-            return self.convert_server_to_read(server)
+            return self.convert_server_to_read(server, db=db, user_email=user_email, token_teams=token_teams)
         except IntegrityError as ie:
             db.rollback()
             logger.error("IntegrityErrors in group: %s", ie)
@@ -1714,6 +1901,9 @@ class ServerService(BaseService):
                 user_email=user_email,
             )
             raise snce
+        except ServerAssociationVisibilityError as ex:
+            db.rollback()
+            raise ServerAssociationVisibilityError(f"Failed to update server: {ex}") from ex
         except Exception as e:
             db.rollback()
 
@@ -1777,7 +1967,7 @@ class ServerService(BaseService):
         await _get_tool_lookup_cache().invalidate_server(server_id)
         return {"oauth_config_approved": True, "version": expected_version + 1}
 
-    async def set_server_state(self, db: Session, server_id: str, activate: bool, user_email: Optional[str] = None) -> ServerRead:
+    async def set_server_state(self, db: Session, server_id: str, activate: bool, user_email: Optional[str] = None, token_teams: Optional[List[str]] = None) -> ServerRead:
         """Set the activation status of a server.
 
         Args:
@@ -1785,6 +1975,7 @@ class ServerService(BaseService):
             server_id: The unique identifier of the server.
             activate: True to activate, False to deactivate.
             user_email: Optional[str] The email of the user to check if the user has permission to modify.
+            token_teams: Caller team scope.
 
         Returns:
             The updated ServerRead object.
@@ -1902,7 +2093,7 @@ class ServerService(BaseService):
                 "associated_prompts": [prompt.id for prompt in server.prompts],
             }
             logger.info("Server Data: %s", server_data)
-            return self.convert_server_to_read(server)
+            return self.convert_server_to_read(server, db=db, user_email=user_email, token_teams=token_teams)
         except PermissionError as e:
             # Structured logging: Log permission error
             self._structured_logger.log(

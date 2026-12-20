@@ -85,7 +85,7 @@ mcpContextForge:
 
   image:
     repository: ghcr.io/ibm/mcp-context-forge
-    tag: "v1.1.2"                # PRODUCTION: pin a specific immutable tag (e.g. "v1.0.0")
+    tag: "v1.1.3"                # PRODUCTION: pin a specific immutable tag (e.g. "v1.0.0")
     pullPolicy: Always          # Always pull to ensure latest security patches
 
   # Service that fronts the gateway
@@ -257,7 +257,8 @@ mcpContextForge:
     APP_NAME: ContextForge            # public-facing name of the gateway
     HOST: 0.0.0.0                    # address the server binds to
     PORT: "4444"                     # internal container port
-    FORWARDED_ALLOW_IPS: "127.0.0.1,::1"  # proxies allowed to set X-Forwarded-For/Proto; set to your ingress/proxy CIDR to keep client IPs
+    # Allowlist direct ingress peers only if they replace client-supplied origin headers.
+    FORWARDED_ALLOW_IPS: "127.0.0.1,::1"  # proxies allowed to set X-Forwarded-For/Proto/Host
     APP_ROOT_PATH: ""                # e.g. "/gateway" when deploying under sub-path
     CLIENT_MODE: "false"             # gateway-as-client mode (true/false)
 
@@ -573,10 +574,17 @@ mcpContextForge:
     TOOL_CONCURRENT_LIMIT: "10"      # concurrent tool executions
     GATEWAY_TOOL_NAME_SEPARATOR: "-" # separator for gateway tool routing
 
-    # ─ Prompt cache ─
-    PROMPT_CACHE_SIZE: "100"         # number of prompt templates to cache
-    MAX_PROMPT_SIZE: "102400"        # max template size in bytes
-    PROMPT_RENDER_TIMEOUT: "10"      # seconds to render a template
+    # ─ Prompt render sandbox (Linux) ─
+    PROMPT_CACHE_SIZE: "100"         # compiled templates per rendering process
+    MAX_PROMPT_SIZE: "102400"        # rendered output UTF-8 bytes; CONTENT_MAX_PROMPT_SIZE limits source
+    PROMPT_RENDER_TIMEOUT: "10"      # compile/render seconds, excluding queueing and startup
+    PROMPT_RENDER_WORKERS: "1"       # isolated processes per gateway worker (1-8)
+    PROMPT_RENDER_MEMORY_MB: "128"   # additional worker address space in MiB (16-1024)
+    PROMPT_RENDER_MAX_INTERMEDIATE_BYTES: "1048576" # guarded intermediate bytes (512-16777216)
+    PROMPT_RENDER_MAX_ARGUMENT_BYTES: "262144" # aggregate argument bytes (512-16777216)
+    PROMPT_RENDER_QUEUE_SIZE: "16"   # waiting renders per gateway worker (0-128)
+    PROMPT_RENDER_QUEUE_TIMEOUT: "1" # queue wait seconds (0-60)
+    PROMPT_RENDER_ALLOW_INPROCESS_DEV: "false" # opt-in only with ENVIRONMENT=development
 
     # ─ Health checks ─
     HEALTH_CHECK_INTERVAL: "60"      # seconds between peer health checks
@@ -661,7 +669,7 @@ mcpContextForge:
     # OTEL_EMIT_LANGFUSE_ATTRIBUTES: ""     # empty = auto-enable only for Langfuse OTLP endpoints
     # OTEL_CAPTURE_IDENTITY_ATTRIBUTES: ""  # empty = follow Langfuse attribute policy
     # OTEL_COPY_RESOURCE_ATTRS_TO_SPANS: "false"
-    # OTEL_REDACT_FIELDS: "password,secret,token,api_key,authorization,credential,auth_value,access_token,refresh_token,auth_token,client_secret,cookie,set-cookie,private_key,session_token,secret_access_key,x-amz-security-token,x-amz-signature,x-amz-credential"
+    # OTEL_REDACT_FIELDS: "password,secret,token,api_key,authorization,credential,auth_value,access_token,refresh_token,auth_token,client_secret,cookie,set-cookie,private_key,session_id,sessionid,secret_access_key,session_token,x-amz-security-token,x-amz-signature,x-amz-credential"
     # OTEL_MAX_TRACE_PAYLOAD_SIZE: "32768"
     # OTEL_CAPTURE_INPUT_SPANS: ""          # comma-separated allowlist, e.g. tool.invoke,prompt.render
     # OTEL_CAPTURE_OUTPUT_SPANS: ""         # comma-separated allowlist, leave empty to disable output capture
@@ -676,7 +684,7 @@ mcpContextForge:
     # OBSERVABILITY_TRACE_RETENTION_DAYS: "7"
     # OBSERVABILITY_MAX_TRACES: "100000"
     # OBSERVABILITY_SAMPLE_RATE: "1.0"
-    # OBSERVABILITY_INCLUDE_PATHS: '["^/rpc/?$", "^/sse$", "^/message$", "^/mcp(?:/|$)", "^/servers/[^/]+/mcp/?$", "^/servers/[^/]+/sse$", "^/servers/[^/]+/message$", "^/a2a(?:/|$)"]'
+    # OBSERVABILITY_INCLUDE_PATHS: '["^/rpc/?$", "^/sse$", "^/message$", "^/mcp(?:/|$)", "^/servers/[^/]+/mcp/?$", "^/servers/[^/]+/sse$", "^/servers/[^/]+/message$", "^/a2a/invoke/?$", "^/a2a/[^/]+/invoke/?$", "^/a2a/[^/]+/jsonrpc/?$", "^/v1/a2a/invoke/?$", "^/v1/a2a/[^/]+/invoke/?$", "^/v1/a2a/[^/]+/jsonrpc/?$"]'
     # OBSERVABILITY_EXCLUDE_PATHS: '["/health", "/healthz", "/ready", "/metrics", "/static/.*"]'
     # OBSERVABILITY_METRICS_ENABLED: "true"
     # OBSERVABILITY_EVENTS_ENABLED: "true"
@@ -1073,7 +1081,7 @@ migration:
   # Use same image as mcpgateway
   image:
     repository: ghcr.io/ibm/mcp-context-forge
-    tag: "v1.1.2"                            # Should match mcpContextForge.image.tag
+    tag: "v1.1.3"                            # Should match mcpContextForge.image.tag
     pullPolicy: Always                      # Always pull to ensure latest security patches
 
   # Resource limits for the migration job

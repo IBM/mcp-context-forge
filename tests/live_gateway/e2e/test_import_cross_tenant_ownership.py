@@ -78,9 +78,9 @@ def _grant(admin: httpx.Client, email: str, permissions: list[str], *, scope: st
     _api(admin, "POST", f"/rbac/users/{email}/roles", json={"role_id": role["id"], "scope": scope, "scope_id": scope_id})
 
 
-def _client_for(base_url: str, signing_key: str, email: str, team_id: str) -> httpx.Client:
+def _client_for(base_url: str, signing_key: str, email: str, team_id: str, *, session: bool = False) -> httpx.Client:
     """Return a client authenticated as ``email`` and narrowed to ``team_id``."""
-    token = make_test_jwt(email, teams=[team_id], secret=signing_key, algorithm="HS256", include_email_claim=True)
+    token = make_test_jwt(email, teams=[team_id], token_use="session" if session else None, secret=signing_key, algorithm="HS256", include_email_claim=True)
     return httpx.Client(base_url=base_url, headers=make_auth_headers(token), timeout=30, trust_env=False)
 
 
@@ -161,7 +161,7 @@ def test_team_scoped_admin_import_role_is_denied(isolated_gateway: _GatewayFixtu
     """A team-scoped ``admin.import`` grant does not satisfy the global import route."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.attacker, ["admin.import"], scope="team", scope_id=tenants.attacker_team)
-    with _client_for(tenants.base_url, tenants.key, tenants.attacker, tenants.attacker_team) as attacker:
+    with _client_for(tenants.base_url, tenants.key, tenants.attacker, tenants.attacker_team, session=True) as attacker:
         tenants.import_as(attacker, expected=(403,))
     assert tenants.stored() == (_VICTIM_URL, tenants.victim, tenants.victim_team)
 
@@ -171,7 +171,7 @@ def test_global_admin_import_role_cannot_overwrite_other_tenants_tool(isolated_g
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.attacker, ["admin.import"], scope="global")
     victim_team_name = _api(tenants.admin, "GET", f"/teams/{tenants.victim_team}")["name"]
-    with _client_for(tenants.base_url, tenants.key, tenants.attacker, tenants.attacker_team) as attacker:
+    with _client_for(tenants.base_url, tenants.key, tenants.attacker, tenants.attacker_team, session=True) as attacker:
         result = tenants.import_as(attacker, expected=(200,))
         _api(attacker, "POST", "/v1/import", expected=(403,), json={**_import_payload(_ATTACKER_URL), "team_name": victim_team_name})
     assert result["progress"]["updated"] == 0
@@ -183,13 +183,49 @@ def test_owner_and_platform_admin_can_still_update_through_import(isolated_gatew
     """The fix blocks non-owners only: the owner and a platform admin keep update access."""
     tenants = _Tenants(isolated_gateway)
     _grant(tenants.admin, tenants.victim, ["admin.import"], scope="global")
-    with _client_for(tenants.base_url, tenants.key, tenants.victim, tenants.victim_team) as victim:
+    with _client_for(tenants.base_url, tenants.key, tenants.victim, tenants.victim_team, session=True) as victim:
         assert tenants.import_as(victim, expected=(200,))["progress"]["updated"] == 1
     assert tenants.stored() == (_ATTACKER_URL, tenants.victim, tenants.victim_team)
 
     _api(tenants.admin, "PUT", f"/v1/tools/{tenants.tool_id}", json={"name": "shared-weather-lookup", "url": _VICTIM_URL})
     assert tenants.import_as(tenants.admin, expected=(200,))["progress"]["updated"] == 1
     assert tenants.stored() == (_ATTACKER_URL, tenants.victim, tenants.victim_team)
+
+
+def test_import_update_preserves_sigv4_on_same_origin(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+    """Keep existing SigV4 settings when an import updates the same origin."""
+    admin, _, _, _ = isolated_gateway
+    secret = "synthetic-secret-for-import-test"
+    session_token = "synthetic-session-for-import-test"
+    name = f"sigv4-import-{uuid.uuid4().hex[:8]}"
+    config = {"access_key_id": "SYNTHETICACCESSID123", "secret_access_key": secret, "session_token": session_token, "region": "us-east-1", "service": "execute-api"}
+    registration = _api(
+        admin,
+        "POST",
+        "/v1/tools",
+        json={"tool": {"name": name, "url": _VICTIM_URL, "integration_type": "REST", "request_type": "GET", "auth_type": "sigv4", "sigv4_config": config}},
+    )
+    path = f"/v1/tools/{registration['id']}"
+    before = _api(admin, "GET", path)
+    assert before["auth"]["authType"] == "sigv4"
+    masked_config = before["sigv4Config"]
+    assert masked_config["region"] == config["region"]
+    assert masked_config["service"] == config["service"]
+    assert masked_config["secret_access_key"] == "*****"
+    assert masked_config["session_token"] == "*****"
+
+    payload = _import_payload(_VICTIM_URL)
+    payload["import_data"]["entities"]["tools"] = [{"name": name, "url": _VICTIM_URL, "integration_type": "REST", "request_type": "GET", "description": "Updated by import"}]
+    result = _api(admin, "POST", "/v1/import", json=payload)
+    after = _api(admin, "GET", path)
+    assert after["auth"]["authType"] == "sigv4"
+    assert after["sigv4Config"] == masked_config
+    assert after["description"] == "Updated by import"
+    assert result["progress"] == {"total": 1, "processed": 1, "created": 0, "updated": 1, "skipped": 0, "failed": 0}
+    assert result["credentials_required"] == []
+    for response in (registration, before, result, after):
+        assert secret not in str(response)
+        assert session_token not in str(response)
 
 
 def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
@@ -203,20 +239,22 @@ def test_repeat_import_prefers_owned_server_to_teammates_server(isolated_gateway
     payload["import_data"]["entities"] = {"servers": [{"name": "shared-server", "description": "original", "visibility": None}]}
     for actor in (teammate, owner):
         _grant(admin, actor, ["admin.import"], scope="global")
-        with _client_for(base_url, signing_key, actor, team_id) as client:
+        with _client_for(base_url, signing_key, actor, team_id, session=True) as client:
             result = _api(client, "POST", "/v1/import", json={**payload, "team_name": team_name})
             assert result["progress"]["created"] == 1
 
     payload["import_data"]["entities"]["servers"][0]["description"] = "owner update"
-    with _client_for(base_url, signing_key, owner, team_id) as client:
+    with _client_for(base_url, signing_key, owner, team_id, session=True) as client:
         result = _api(client, "POST", "/v1/import", json=payload)
         assert result["progress"]["updated"] == 1
         assert result["progress"]["failed"] == 0
 
     servers = _api(admin, "GET", "/v1/servers", params={"limit": 0})
-    descriptions = {server["ownerEmail"]: server["description"] for server in servers if server["name"] == "shared-server"}
+    shared_servers = [server for server in servers if server["name"] == "shared-server"]
+    assert len(shared_servers) == 2
+    descriptions = {server["ownerEmail"]: server["description"] for server in shared_servers}
     assert descriptions == {owner: "owner update", teammate: "original"}
-    assert {server["visibility"] for server in servers if server["name"] == "shared-server"} == {"team"}
+    assert {server["visibility"] for server in shared_servers} == {"team"}
 
 
 @pytest.mark.parametrize("isolated_gateway", [{"ROOT_ALLOWED_SCHEMES": '["https"]'}], indirect=True)
@@ -245,7 +283,7 @@ def test_import_checks_raw_roots_before_applying_selection(isolated_gateway: _Ga
 
 
 def test_narrowed_platform_admin_cannot_cross_team_or_read_platform_status(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
-    """Keep platform import authority tied to the active request scope."""
+    """Deny access to import endpoints for a team-scoped legacy admin token."""
     tenants = _Tenants(isolated_gateway)
     result = tenants.import_as(tenants.admin, expected=(200,))
     assert result["progress"]["updated"] == 1
@@ -254,12 +292,10 @@ def test_narrowed_platform_admin_cannot_cross_team_or_read_platform_status(isola
 
     token = make_test_jwt("admin@example.com", is_admin=True, teams=[tenants.attacker_team], secret=tenants.key, algorithm="HS256", include_email_claim=True)
     with httpx.Client(base_url=tenants.base_url, headers=make_auth_headers(token), timeout=30, trust_env=False) as narrowed:
-        denied = _api(narrowed, "POST", "/v1/import", json=_import_payload(_VICTIM_URL))
-        assert denied["progress"]["failed"] == 1
-        _api(narrowed, "GET", status_path, expected=(404,))
-        statuses = _api(narrowed, "GET", "/v1/import/status")
-        assert import_id not in [entry["import_id"] for entry in statuses]
-        _api(narrowed, "POST", "/v1/import/cleanup?max_age_hours=0")
+        _api(narrowed, "POST", "/v1/import", expected=(403,), json=_import_payload(_VICTIM_URL))
+        _api(narrowed, "GET", status_path, expected=(403,))
+        _api(narrowed, "GET", "/v1/import/status", expected=(403,))
+        _api(narrowed, "POST", "/v1/import/cleanup", expected=(403,), params={"max_age_hours": 0})
 
     assert tenants.stored() == (_ATTACKER_URL, tenants.victim, tenants.victim_team)
     assert _api(tenants.admin, "GET", status_path)["import_id"] == import_id

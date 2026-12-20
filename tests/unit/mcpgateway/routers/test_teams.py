@@ -664,6 +664,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
 
     @pytest.mark.asyncio
@@ -781,6 +782,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
             # Verify skip_limits=True was passed
             mock_service.create_team_with_members.assert_called_once()
@@ -815,6 +817,7 @@ class TestTeamsRouter:
             mock_perm_service.check_platform_admin_permission.assert_called_once_with(
                 mock_sso_platform_admin_context["email"],
                 token_teams=mock_sso_platform_admin_context.get("token_teams"),
+                token_use=mock_sso_platform_admin_context.get("token_use"),
             )
             # Verify skip_limits=True was passed
             mock_service.update_team.assert_called_once()
@@ -1094,7 +1097,10 @@ class TestTeamsRouter:
         """Test getting a specific team successfully."""
         team_id = mock_team.id
 
-        with patch("mcpgateway.routers.teams.TeamManagementService") as MockService:
+        with (
+            patch("mcpgateway.routers.teams.TeamManagementService") as MockService,
+            patch("mcpgateway.routers.teams.PermissionService.check_platform_admin_permission", new=AsyncMock(return_value=False)) as platform_check,
+        ):
             mock_service = AsyncMock(spec=TeamManagementService)
             mock_service.get_team_by_id = AsyncMock(return_value=mock_team)
             mock_service.get_user_role_in_team = AsyncMock(return_value="member")
@@ -1102,12 +1108,13 @@ class TestTeamsRouter:
 
             from mcpgateway.routers.teams import get_team
 
-            result = await get_team(team_id, current_user=mock_user_context, db=mock_db, http_request=make_test_scope_request())
+            result = await get_team(team_id, current_user=dict(mock_user_context, token_use="session"), db=mock_db, http_request=make_test_scope_request())
 
             assert result.id == mock_team.id
             assert result.name == mock_team.name
             mock_service.get_team_by_id.assert_called_once_with(team_id)
             mock_service.get_user_role_in_team.assert_called_once_with(mock_user_context["email"], team_id)
+            platform_check.assert_awaited_once_with(mock_user_context["email"], token_teams=mock_user_context["token_teams"], token_use="session")
 
     @pytest.mark.asyncio
     async def test_get_team_not_found(self, mock_user_context, mock_db):
@@ -1212,7 +1219,10 @@ class TestTeamsRouter:
         """Test deleting a team successfully."""
         team_id = str(uuid4())
 
-        with patch("mcpgateway.routers.teams.TeamManagementService") as MockService:
+        with (
+            patch("mcpgateway.routers.teams.TeamManagementService") as MockService,
+            patch("mcpgateway.routers.teams.PermissionService.check_platform_admin_permission", new=AsyncMock(return_value=False)) as platform_check,
+        ):
             mock_service = AsyncMock(spec=TeamManagementService)
             mock_service.get_user_role_in_team = AsyncMock(return_value="owner")
             mock_service.delete_team = AsyncMock(return_value=True)
@@ -1220,10 +1230,11 @@ class TestTeamsRouter:
 
             from mcpgateway.routers.teams import delete_team
 
-            result = await delete_team(team_id, current_user=mock_user_context, db=mock_db, http_request=make_test_scope_request())
+            result = await delete_team(team_id, current_user=dict(mock_user_context, token_use="api"), db=mock_db, http_request=make_test_scope_request())
 
             assert result.message == "Team deleted successfully"
             mock_service.delete_team.assert_called_once_with(team_id, mock_user_context["email"])
+            platform_check.assert_awaited_once_with(mock_user_context["email"], token_teams=mock_user_context["token_teams"], token_use="api")
 
     @pytest.mark.asyncio
     async def test_delete_team_insufficient_permissions(self, mock_user_context, mock_db):
