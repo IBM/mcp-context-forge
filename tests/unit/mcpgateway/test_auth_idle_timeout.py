@@ -224,6 +224,25 @@ class TestIdleTimeoutRedisHit:
         assert kwargs["jti"] == jti
         assert kwargs["reason"] == "idle_timeout"
 
+    def test_idle_exceeded_marks_token_revoked_in_auth_cache(self, client, monkeypatch):
+        """An idle-revoked token must be marked revoked in the auth cache for every later request."""
+        # First-Party
+        from mcpgateway.cache.auth_cache import AuthCache
+
+        cache = AuthCache(enabled=True)
+        monkeypatch.setattr("mcpgateway.cache.auth_cache.auth_cache", cache)
+        token, jti = _build_token(last_activity=None)
+        mock_blocklist = _make_blocklist_mock(last_activity_returns=datetime.now(timezone.utc) - timedelta(minutes=120))
+
+        with (
+            _patched_settings(token_idle_timeout=60),
+            patch("mcpgateway.services.token_blocklist_service.get_token_blocklist_service", return_value=mock_blocklist),
+        ):
+            response = client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
+
+        assert response.status_code == 401
+        assert jti in cache._revoked_jtis  # pylint: disable=protected-access
+
 
 class TestIdleTimeoutJwtFallback:
     """Redis returns ``None`` → fallback to ``last_activity``/``iat`` JWT claim."""

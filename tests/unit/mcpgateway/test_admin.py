@@ -22259,6 +22259,30 @@ class TestAuthLogin:
         assert result.status_code == 303
 
     @pytest.mark.asyncio
+    async def test_admin_logout_evicts_cached_auth_context(self, monkeypatch):
+        """The logged-out admin cookie token must not authenticate from a cached "not revoked" context."""
+        # First-Party
+        from mcpgateway.cache.auth_cache import AuthCache, CachedAuthContext
+
+        cache = AuthCache(enabled=True)
+        monkeypatch.setattr("mcpgateway.cache.auth_cache.auth_cache", cache)
+        await cache.set_auth_context("admin@test.com", "admin-jti", CachedAuthContext(user={"email": "admin@test.com"}, is_token_revoked=False))
+        blocklist = MagicMock()
+        blocklist.revoke_token.return_value = True
+        monkeypatch.setattr("mcpgateway.services.token_blocklist_service.get_token_blocklist_service", lambda: blocklist)
+        monkeypatch.setattr("mcpgateway.admin.verify_jwt_token_cached", AsyncMock(return_value={"jti": "admin-jti", "sub": "admin@test.com"}))
+
+        request = MagicMock(spec=Request)
+        request.scope = {"root_path": ""}
+        request.method = "POST"
+        request.cookies = {"jwt_token": "cookie-token"}
+        result = await admin_logout_post(request)
+
+        assert result.status_code == 303
+        blocklist.revoke_token.assert_called_once()
+        assert (await cache.get_auth_context("admin@test.com", "admin-jti")).is_token_revoked is True
+
+    @pytest.mark.asyncio
     async def test_admin_logout_get_front_channel(self):
         request = MagicMock(spec=Request)
         request.scope = {"root_path": ""}

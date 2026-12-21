@@ -368,6 +368,27 @@ class TokenBlocklistService:
             return {"total_revoked": 0, "by_reason": {}}
 
 
+async def evict_revoked_token_from_auth_cache(jti: str) -> None:
+    """Mark a revoked JWT as revoked in the auth cache.
+
+    ``TokenBlocklistService.revoke_token()`` writes only the database and its own
+    Redis key. ``get_current_user`` reads the auth cache first, so a cached
+    "not revoked" context keeps authenticating the token until its TTL expires.
+    Call this after every successful ``revoke_token()``.
+
+    Args:
+        jti: JWT ID of the revoked token.
+
+    Examples:
+        >>> import asyncio
+        >>> asyncio.run(evict_revoked_token_from_auth_cache("jti-doctest"))
+    """
+    # First-Party
+    from mcpgateway.cache.auth_cache import auth_cache  # pylint: disable=import-outside-toplevel
+
+    await auth_cache.invalidate_revocation(jti)
+
+
 # Singleton instance for convenience
 _blocklist_service: Optional[TokenBlocklistService] = None
 
