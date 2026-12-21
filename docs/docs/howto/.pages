@@ -3,3 +3,4 @@ nav:
   - rbac-tool-authorization.md
   - ibm-cloud-code-engine.md
   - code-engine-plugin-configmap.md
+  - federate-zero-auth-mcp-a2a.md
