@@ -1585,14 +1585,24 @@ class TestA2AAgentService:
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
     @patch("mcpgateway.services.http_client_service.get_http_client")
     @patch("mcpgateway.services.a2a_service.get_for_update")
-    async def test_invoke_agent_http_error(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent):
-        """Test agent invocation with HTTP error."""
-        # Mock HTTP client with error response (shared client pattern)
+    @pytest.mark.parametrize(
+        ("upstream_failure", "expected_message"),
+        [
+            ("http_500_with_traceback", r"^Agent returned HTTP 500$"),
+            ("unexpected_exception", r"^Failed to invoke A2A agent: An unexpected error occurred"),
+        ],
+    )
+    async def test_invoke_agent_http_error(self, mock_get_for_update, mock_get_client, mock_fresh_db, mock_metrics_buffer_fn, service, mock_db, sample_db_agent, upstream_failure, expected_message):
+        """An upstream failure reaches the caller without file paths, SQL, or internal addresses."""
+        internal_detail = 'File "/srv/agent/app/db.py", line 88: SELECT * FROM internal_users (10.20.30.40:5432)'
         mock_client = AsyncMock()
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
-        mock_client.post.return_value = mock_response
+        if upstream_failure == "http_500_with_traceback":
+            mock_response = MagicMock()
+            mock_response.status_code = 500
+            mock_response.text = f"Traceback (most recent call last):\n  {internal_detail}"
+            mock_client.post.return_value = mock_response
+        else:
+            mock_client.post.side_effect = RuntimeError(internal_detail)
         mock_get_client.return_value = mock_client
 
         # Mock database operations - agent lookup by name returns ID
@@ -1626,8 +1636,10 @@ class TestA2AAgentService:
         mock_metrics_buffer_fn.return_value = mock_metrics_buffer
 
         # Execute and verify exception
-        with pytest.raises(A2AAgentError, match="HTTP 500"):
+        with pytest.raises(A2AAgentError, match=expected_message) as caught:
             await service.invoke_agent(mock_db, sample_db_agent.name, {"test": "data"})
+        for leaked in ("Traceback", "/srv/agent", "db.py", "SELECT", "internal_users", "10.20.30.40", "5432"):
+            assert leaked not in str(caught.value)
 
         # Verify metrics were still recorded via buffer service
         mock_metrics_buffer.record_a2a_agent_metric_with_duration.assert_called_once()
