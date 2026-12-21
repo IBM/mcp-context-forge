@@ -108,6 +108,7 @@ from mcpgateway.services.metrics_query_service import get_top_performers_combine
 from mcpgateway.services.oauth_manager import OAuthManager
 from mcpgateway.services.observability_service import current_trace_id, ObservabilityService
 from mcpgateway.services.performance_tracker import get_performance_tracker
+from mcpgateway.services.prompt_service import _sanitize_error_data, _upstream_root_cause
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
 from mcpgateway.services.token_backends.vault_backend import VaultAuthError, VaultConnectionError
@@ -1155,10 +1156,12 @@ def apply_mapping_into_target(data_obj: dict, mapping_obj: dict | None, target_o
 
 
 # Result ``_meta`` key under which the gateway reports the JSON-RPC error code of the
-# failure its upstream call raised: the code the upstream answered with, or the one the
-# SDK client made up for a transport fault (the result text says which). The failure
-# itself is still an ``isError`` result (one shape for every tool failure, in both eras).
+# failure its upstream call raised, or the one the SDK client made up for a transport fault.
 TOOL_ERROR_CODE = "io.contextforge/errorCode"
+# Internal marker on the isError result carrying a protocol error from the upstream.
+# The result still passes through post-invoke plugins, then invoke_tool raises
+# ToolUpstreamError so the MCP transport relays the original JSON-RPC error.
+TOOL_UPSTREAM_ERROR = "io.contextforge/upstreamError"
 
 
 class ToolError(Exception):
@@ -1314,6 +1317,27 @@ class ToolInvocationError(ToolError):
         >>> isinstance(err, ToolError)
         True
     """
+
+
+class ToolUpstreamError(ToolError):
+    """Raised when the upstream server answered a tool call with a JSON-RPC error.
+
+    Attributes:
+        code: The upstream JSON-RPC error code.
+        data: The upstream error data, already sanitized.
+    """
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        """Keep the upstream's code and data so a JSON-RPC caller can relay them.
+
+        Args:
+            code: The upstream's JSON-RPC error code.
+            message: The upstream's message, already sanitized.
+            data: The upstream's error data, already sanitized.
+        """
+        super().__init__(message)
+        self.code = code
+        self.data = data
 
 
 class ToolTimeoutError(ToolInvocationError):
@@ -4741,6 +4765,7 @@ class ToolService(BaseService):
         sanitized_message: str,
         structured_content: Optional[Dict[str, Any]] = None,
         error_code: Optional[int] = None,
+        upstream_error: Optional[ToolUpstreamError] = None,
     ) -> "types.CallToolResult":
         """Build a CallToolResult with isError=True.
 
@@ -4749,19 +4774,59 @@ class ToolService(BaseService):
             structured_content: Optional dict attached to the result (e.g. ``{"status_code": 429}``
                 for retry-plugin status matching).
             error_code: JSON-RPC error code of the failure the upstream call raised, if it was a
-                JSON-RPC error. Reported under ``TOOL_ERROR_CODE`` in the result's ``_meta``; the
-                text next to it says whether the upstream sent it or the SDK client made it up.
+                JSON-RPC error. Reported under ``TOOL_ERROR_CODE`` in the result's ``_meta``.
+            upstream_error: Upstream JSON-RPC error to carry through post-invoke plugins and
+                relay as a JSON-RPC error once processing finishes.
 
         Returns:
             A ``CallToolResult`` that conforms to the MCP protocol error shape.
 
         """
+        meta: Optional[Dict[str, Any]] = None
+        if upstream_error is not None:
+            meta = {
+                TOOL_ERROR_CODE: {"code": upstream_error.code},
+                TOOL_UPSTREAM_ERROR: {"code": upstream_error.code, "data": upstream_error.data},
+            }
+        elif error_code is not None:
+            meta = {TOOL_ERROR_CODE: {"code": error_code}}
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"MCP server error: {sanitized_message}")],
             isError=True,
             structuredContent=structured_content,
-            _meta={TOOL_ERROR_CODE: {"code": error_code}} if error_code is not None else None,
+            _meta=meta,
         )
+
+    @staticmethod
+    def _upstream_error_from_tool_result(result: ToolResult) -> Optional[ToolUpstreamError]:
+        """Return the upstream JSON-RPC error carried by an error result, if any.
+
+        Args:
+            result: The tool result after post-invoke plugin processing.
+
+        Returns:
+            Optional[ToolUpstreamError]: The error to relay, or None when this is not an
+            upstream JSON-RPC error.
+        """
+        meta = result.meta if isinstance(result.meta, dict) else {}
+        marker = meta.get(TOOL_UPSTREAM_ERROR)
+        if not isinstance(marker, dict):
+            return None
+        code = marker.get("code")
+        if not isinstance(code, int) or isinstance(code, bool):
+            return None
+        message = ""
+        for block in result.content or []:
+            text = getattr(block, "text", None)
+            if isinstance(text, str) and text:
+                message = text
+                break
+        prefix = "MCP server error: "
+        if message.startswith(prefix):
+            message = message[len(prefix) :]
+        if not message:
+            message = "Upstream JSON-RPC error"
+        return ToolUpstreamError(code, message, marker.get("data"))
 
     async def invoke_tool_direct(
         self,
@@ -4994,15 +5059,17 @@ class ToolService(BaseService):
         except Exception as e:
             logger.exception("Direct proxy tool invocation failed for %s: %s", name, e)
             # The SDK's task group wraps the failure; report the root cause, as the catalog path does.
-            root_cause: BaseException = e
-            if isinstance(e, BaseExceptionGroup):
-                while isinstance(root_cause, BaseExceptionGroup) and root_cause.exceptions:
-                    root_cause = root_cause.exceptions[0]
+            root_cause = _upstream_root_cause(e)
             # Sanitize before returning — exception text may contain auth tokens embedded in
             # gateway URLs (CWE-209).  Matches the SSE/StreamableHTTP error paths.
             sanitized = sanitize_exception_message(str(root_cause), _gw_auth_query_params)
-            error_code = root_cause.code if isinstance(root_cause, MCPError) else None
-            return self._make_mcp_tool_error(sanitized, error_code=error_code)
+            if isinstance(root_cause, MCPError):
+                raise ToolUpstreamError(
+                    root_cause.error.code,
+                    sanitized,
+                    _sanitize_error_data(root_cause.error.data, _gw_auth_query_params),
+                ) from e
+            return self._make_mcp_tool_error(sanitized)
 
     # Conservative TTL when the AS omits expires_in (RFC 8693 makes it optional, L1).
     # pylint: disable=duplicate-code
@@ -7276,10 +7343,7 @@ class ToolService(BaseService):
                         except BaseException as e:
                             # Extract root cause from ExceptionGroup (Python 3.11+)
                             # MCP SDK uses TaskGroup which wraps exceptions in ExceptionGroup
-                            root_cause = e
-                            if isinstance(e, BaseExceptionGroup):
-                                while isinstance(root_cause, BaseExceptionGroup) and root_cause.exceptions:
-                                    root_cause = root_cause.exceptions[0]
+                            root_cause = _upstream_root_cause(e, ToolInputRequired)
                             if isinstance(root_cause, ToolInputRequired):
                                 # 2026 MRTR control flow arrived wrapped in a task-group ExceptionGroup.
                                 raise root_cause
@@ -7301,9 +7365,14 @@ class ToolService(BaseService):
                             exc_structured: Optional[Dict[str, Any]] = None
                             if isinstance(root_cause, httpx.HTTPStatusError):
                                 exc_structured = {"status_code": root_cause.response.status_code}
-                            # A JSON-RPC error keeps the same isError shape; its code is reported in _meta.
-                            error_code = root_cause.code if isinstance(root_cause, MCPError) else None
-                            return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured, error_code=error_code)
+                            if isinstance(root_cause, MCPError):
+                                upstream_error = ToolUpstreamError(
+                                    root_cause.error.code,
+                                    sanitized_error,
+                                    _sanitize_error_data(root_cause.error.data, gateway_auth_query_params_decrypted),
+                                )
+                                return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured, upstream_error=upstream_error)
+                            return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured)
 
                     async def connect_to_streamablehttp_server(server_url: str, headers: dict = headers):
                         """Connect to an MCP server running with Streamable HTTP transport.
@@ -7402,10 +7471,7 @@ class ToolService(BaseService):
                         except BaseException as e:
                             # Extract root cause from ExceptionGroup (Python 3.11+)
                             # MCP SDK uses TaskGroup which wraps exceptions in ExceptionGroup
-                            root_cause = e
-                            if isinstance(e, BaseExceptionGroup):
-                                while isinstance(root_cause, BaseExceptionGroup) and root_cause.exceptions:
-                                    root_cause = root_cause.exceptions[0]
+                            root_cause = _upstream_root_cause(e, ToolInputRequired)
                             if isinstance(root_cause, ToolInputRequired):
                                 # 2026 MRTR control flow arrived wrapped in a task-group ExceptionGroup.
                                 raise root_cause
@@ -7427,9 +7493,14 @@ class ToolService(BaseService):
                             exc_structured: Optional[Dict[str, Any]] = None
                             if isinstance(root_cause, httpx.HTTPStatusError):
                                 exc_structured = {"status_code": root_cause.response.status_code}
-                            # A JSON-RPC error keeps the same isError shape; its code is reported in _meta.
-                            error_code = root_cause.code if isinstance(root_cause, MCPError) else None
-                            return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured, error_code=error_code)
+                            if isinstance(root_cause, MCPError):
+                                upstream_error = ToolUpstreamError(
+                                    root_cause.error.code,
+                                    sanitized_error,
+                                    _sanitize_error_data(root_cause.error.data, gateway_auth_query_params_decrypted),
+                                )
+                                return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured, upstream_error=upstream_error)
+                            return self._make_mcp_tool_error(sanitized_error, structured_content=exc_structured)
 
                     # REMOVED: Redundant gateway query - gateway already eager-loaded via joinedload
                     # tool_gateway = db.execute(select(DbGateway).where(DbGateway.id == tool_gateway_id)...)
@@ -7791,6 +7862,15 @@ class ToolService(BaseService):
                             request_state=request_state,
                         )
 
+                # An upstream JSON-RPC error is relayed as a protocol error, not an isError result.
+                if tool_result is not None and tool_result.is_error:
+                    upstream_error = self._upstream_error_from_tool_result(tool_result)
+                    if upstream_error is not None:
+                        success = False
+                        upstream_failed = True
+                        error_message = str(upstream_error)
+                        raise upstream_error
+
                 # Emit CPEX control-execution telemetry for this invocation (best-effort).
                 # Placed here on the normal-return path so both pre and post records are
                 # accumulated before emitting.  Exception paths below also call this helper
@@ -7798,6 +7878,9 @@ class ToolService(BaseService):
                 # Identity mapping rationale: see _emit_ctl_telemetry() docstring above.
                 _emit_ctl_telemetry()
                 return tool_result
+            except ToolUpstreamError:
+                _emit_ctl_telemetry()
+                raise
             except PluginViolationError:
                 # Deliberate policy denial — emit partial telemetry so the summary span captures
                 # result.allowed=False and any pre-denial execution records.

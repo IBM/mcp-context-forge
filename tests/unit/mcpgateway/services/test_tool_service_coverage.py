@@ -51,6 +51,7 @@ from mcpgateway.services.tool_service import (
     ToolNotFoundError,
     ToolService,
     ToolTimeoutError,
+    ToolUpstreamError,
     ToolValidationError,
 )
 
@@ -11503,7 +11504,7 @@ class TestXMcpHeaderMirroring:
 
 
 class TestUpstreamErrorRelay:
-    """A JSON-RPC error answered by the upstream stays today's isError result; its code is preserved in _meta."""
+    """A JSON-RPC error answered by the upstream is raised for the transport to relay as a JSON-RPC error."""
 
     @staticmethod
     async def _invoke(tool_service, failure, plugin_manager=None):
@@ -11534,15 +11535,28 @@ class TestUpstreamErrorRelay:
         [
             pytest.param(MCPError(code=-32602, message="Unknown tool: routed"), id="bare"),
             pytest.param(ExceptionGroup("task group", [MCPError(code=-32602, message="Unknown tool: routed")]), id="task-group-wrapped"),
+            pytest.param(ExceptionGroup("task group", [RuntimeError("transport closed"), MCPError(code=-32602, message="Unknown tool: routed")]), id="not-the-first-leaf"),
         ],
     )
-    async def test_upstream_json_rpc_error_keeps_text_and_preserves_code_in_meta(self, tool_service, failure):
-        """-32602 from upstream: today's isError result, with the code under the gateway's _meta key."""
-        result = await self._invoke(tool_service, failure)
+    async def test_upstream_json_rpc_error_is_raised_for_relay(self, tool_service, failure):
+        """-32602 from upstream raises ToolUpstreamError with the upstream code and message."""
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, failure)
 
-        assert result.is_error is True
-        assert result.content[0].text == "MCP server error: Unknown tool: routed"
-        assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "Unknown tool: routed"
+        assert exc_info.value.data is None
+
+    @pytest.mark.asyncio
+    async def test_upstream_json_rpc_error_data_reaches_the_error(self, tool_service):
+        """The upstream error data is preserved for the relayed JSON-RPC error."""
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32021, message="Missing capability", data=data))
+
+        assert exc_info.value.code == -32021
+        assert str(exc_info.value) == "Missing capability"
+        assert exc_info.value.data == data
 
     @pytest.mark.asyncio
     async def test_other_upstream_failures_keep_todays_result_without_meta(self, tool_service):
@@ -11555,7 +11569,7 @@ class TestUpstreamErrorRelay:
 
     @pytest.mark.asyncio
     async def test_post_invoke_plugin_rewrites_the_text_and_the_code_survives(self, tool_service):
-        """A post-invoke plugin (e.g. a PII filter) rewrites the result text; the preserved code stays in _meta."""
+        """A post-invoke plugin (e.g. a PII filter) rewrites the result text; the error is still relayed with its code."""
         plugin_manager = MagicMock()
         plugin_manager.has_hooks_for = MagicMock(return_value=True)
         plugin_manager.invoke_hook = AsyncMock(
@@ -11573,11 +11587,12 @@ class TestUpstreamErrorRelay:
             ]
         )
 
-        result = await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
 
-        assert result.is_error is True
-        assert result.content[0].text == "Unknown tool: [REDACTED]"
-        assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "Unknown tool: [REDACTED]"
+        assert plugin_manager.invoke_hook.await_count == 2
 
 
 # ---------------------------------------------------------------------------

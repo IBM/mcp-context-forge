@@ -112,7 +112,7 @@ from mcpgateway.services.resource_service import (
     upstream_read_cache_var,
 )
 from mcpgateway.services.resource_subscription_relay import get_resource_subscription_relay, scoped_listen_bus
-from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
+from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService, ToolUpstreamError
 from mcpgateway.transports.context import UserContext
 from mcpgateway.transports.redis_event_store import RedisEventStore
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers, GATEWAY_ID_HEADER
@@ -2397,6 +2397,8 @@ async def call_tool(
                         )
                     finally:
                         await _drain_progress(direct_relay)
+        except ToolUpstreamError as e:
+            raise MCPError(code=_relayed_upstream_code(e.code), message=str(e), data=e.data) from e
         except Exception as e:
             logger.error("Direct proxy mode failed for gateway %s: %s", gateway_id_from_header, e)
             return types.CallToolResult(content=[types.TextContent(type="text", text="Direct proxy tool invocation failed")], is_error=True)
@@ -2454,7 +2456,17 @@ async def call_tool(
             if forwarded_response is not None:
                 # Request was handled by another worker - convert response to expected format
                 if "error" in forwarded_response:
-                    raise Exception(forwarded_response["error"].get("message", "Forwarded request failed"))  # pylint: disable=broad-exception-raised
+                    forwarded_error = forwarded_response["error"]
+                    if isinstance(forwarded_error, dict):
+                        forwarded_code = forwarded_error.get("code")
+                        if isinstance(forwarded_code, int) and not isinstance(forwarded_code, bool):
+                            raise MCPError(
+                                code=_relayed_upstream_code(forwarded_code),
+                                message=str(forwarded_error.get("message", "Forwarded request failed")),
+                                data=forwarded_error.get("data"),
+                            )
+                        raise Exception(forwarded_error.get("message", "Forwarded request failed"))  # pylint: disable=broad-exception-raised
+                    raise Exception("Forwarded request failed")  # pylint: disable=broad-exception-raised
                 result_data = forwarded_response.get("result", {})
 
                 def _rehydrate_content_items(items: Any) -> list[types.TextContent | types.ImageContent | types.AudioContent | types.ResourceLink | types.EmbeddedResource]:
@@ -2693,6 +2705,9 @@ async def call_tool(
         # 2026 MRTR: return the upstream question to the modern client, which
         # answers and retries the call with input_responses + request_state.
         return _relay_input_required(e.result, client_capabilities, f"tool '{name}'")
+    except ToolUpstreamError as e:
+        logger.info("Upstream answered tool '%s' with JSON-RPC error %s", name, e.code)
+        raise MCPError(code=_relayed_upstream_code(e.code), message=str(e), data=e.data) from e
     except ToolNotFoundError:
         logger.info("Unknown tool requested: %s", name)
         return types.CallToolResult(content=[types.TextContent(type="text", text=f"Unknown tool: {name}")], is_error=True)
