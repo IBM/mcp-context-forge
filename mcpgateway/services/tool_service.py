@@ -1158,10 +1158,16 @@ def apply_mapping_into_target(data_obj: dict, mapping_obj: dict | None, target_o
 # Result ``_meta`` key under which the gateway reports the JSON-RPC error code of the
 # failure its upstream call raised, or the one the SDK client made up for a transport fault.
 TOOL_ERROR_CODE = "io.contextforge/errorCode"
-# Internal marker on the isError result carrying a protocol error from the upstream.
-# The result still passes through post-invoke plugins, then invoke_tool raises
-# ToolUpstreamError so the MCP transport relays the original JSON-RPC error.
+# Gateway-internal key for the JSON-RPC error of a failed upstream call. Kept
+# as a private attribute (see CallToolResult._upstream_error), never in _meta,
+# so upstream _meta cannot forge a relay and plugins cannot wipe it by
+# rewriting _meta. The result still passes through post-invoke plugins, then
+# invoke_tool raises ToolUpstreamError so the transport relays the error.
 TOOL_UPSTREAM_ERROR = "io.contextforge/upstreamError"
+# Gateway-internal _meta keys that upstream output must never supply. Only
+# the upstream-error relay marker is reserved; TOOL_ERROR_CODE is preserved
+# on ingest because callers already rely on it (see _make_mcp_tool_error).
+_RESERVED_UPSTREAM_META_KEYS = frozenset({TOOL_UPSTREAM_ERROR})
 
 
 class ToolError(Exception):
@@ -2494,8 +2500,10 @@ class ToolService(BaseService):
         Returns:
             A canonical ``ToolResult`` instance.
         """
-        # Fast path — already canonical.
+        # Fast path — already canonical. Still strip reserved gateway keys a
+        # previous ingest may have left in _meta so they cannot be relayed.
         if isinstance(payload, ToolResult):
+            payload.meta = self._without_reserved_meta(payload.meta)
             return payload
 
         # MCP SDK CallToolResult (or any Pydantic model exposing
@@ -2509,7 +2517,16 @@ class ToolService(BaseService):
                 if "structured_content" not in payload.model_fields_set:
                     # an absent structuredContent stays absent; only a value the upstream set (null included) is one
                     dump.pop("structuredContent", None)
-                return ToolResult.model_validate(dump)
+                if isinstance(dump.get("_meta"), dict):
+                    dump["_meta"] = self._without_reserved_meta(dump["_meta"])
+                coerced = ToolResult.model_validate(dump)
+                # A gateway-built SDK result carries its relay decision as a
+                # private attribute; model_validate drops it, so re-attach it
+                # here (never from _meta, which upstream can echo).
+                attached = self._get_upstream_error(payload)
+                if attached is not None:
+                    self._attach_upstream_error(coerced, attached)
+                return coerced
             except ValidationError:
                 # User-visible reshape: an MCP-looking Pydantic upstream
                 # result is about to be downgraded to an opaque text blob.
@@ -2527,6 +2544,11 @@ class ToolService(BaseService):
         # MCP envelope and its sibling business fields silently dropped
         # (Codex P2 regression).
         if isinstance(payload, dict) and _looks_like_mcp_envelope(payload):
+            payload = dict(payload)
+            if isinstance(payload.get("_meta"), dict):
+                payload["_meta"] = self._without_reserved_meta(payload["_meta"])
+            if isinstance(payload.get("meta"), dict):
+                payload["meta"] = self._without_reserved_meta(payload["meta"])
             try:
                 return ToolResult.model_validate(payload)
             except ValidationError:
@@ -4761,10 +4783,51 @@ class ToolService(BaseService):
             raise ToolError(f"Failed to set tool state: {unexpected_error_detail(e)}")
 
     @staticmethod
+    def _without_reserved_meta(meta: Any) -> Any:
+        """Drop gateway-reserved upstream keys from result ``_meta``.
+
+        The relay decision lives in a private attribute, never in ``_meta``;
+        an upstream that echoes the reserved upstream-error key must not
+        leave a forged relay marker in the result the client sees. Other
+        gateway keys already carried in ``_meta`` (e.g. ``TOOL_ERROR_CODE``)
+        are preserved on ingest.
+        """
+        if not isinstance(meta, dict):
+            return meta
+        cleaned = {key: value for key, value in meta.items() if key not in _RESERVED_UPSTREAM_META_KEYS}
+        return cleaned if len(cleaned) != len(meta) else meta
+
+    @staticmethod
+    def _attach_upstream_error(result: Any, upstream_error: Optional[ToolUpstreamError]) -> Any:
+        """Attach the gateway-internal relay error to ``result`` as a private attribute."""
+        if upstream_error is None:
+            return result
+        try:
+            result._upstream_error = upstream_error  # noqa: SLF001 - gateway-internal private attribute
+        except Exception:  # pylint: disable=broad-except
+            setattr(result, "_upstream_error", upstream_error)
+        private = getattr(result, "__pydantic_private__", None)
+        if isinstance(private, dict):
+            private["_upstream_error"] = upstream_error
+        return result
+
+    @staticmethod
+    def _get_upstream_error(result: Any) -> Optional[ToolUpstreamError]:
+        """Return the gateway-attached upstream error on ``result``, if any."""
+        upstream_error = getattr(result, "_upstream_error", None)
+        if isinstance(upstream_error, ToolUpstreamError):
+            return upstream_error
+        private = getattr(result, "__pydantic_private__", None)
+        if isinstance(private, dict):
+            upstream_error = private.get("_upstream_error")
+            if isinstance(upstream_error, ToolUpstreamError):
+                return upstream_error
+        return None
+
+    @staticmethod
     def _make_mcp_tool_error(
         sanitized_message: str,
         structured_content: Optional[Dict[str, Any]] = None,
-        error_code: Optional[int] = None,
         upstream_error: Optional[ToolUpstreamError] = None,
     ) -> "types.CallToolResult":
         """Build a CallToolResult with isError=True.
@@ -4773,10 +4836,11 @@ class ToolService(BaseService):
             sanitized_message: Pre-sanitized error text to include in the result.
             structured_content: Optional dict attached to the result (e.g. ``{"status_code": 429}``
                 for retry-plugin status matching).
-            error_code: JSON-RPC error code of the failure the upstream call raised, if it was a
-                JSON-RPC error. Reported under ``TOOL_ERROR_CODE`` in the result's ``_meta``.
             upstream_error: Upstream JSON-RPC error to carry through post-invoke plugins and
-                relay as a JSON-RPC error once processing finishes.
+                relay as a JSON-RPC error once processing finishes. Reported under
+                ``TOOL_ERROR_CODE`` in the result's ``_meta``; the relay itself is carried
+                as a private attribute so plugins and upstream ``_meta`` cannot forge or
+                wipe it.
 
         Returns:
             A ``CallToolResult`` that conforms to the MCP protocol error shape.
@@ -4784,22 +4848,21 @@ class ToolService(BaseService):
         """
         meta: Optional[Dict[str, Any]] = None
         if upstream_error is not None:
-            meta = {
-                TOOL_ERROR_CODE: {"code": upstream_error.code},
-                TOOL_UPSTREAM_ERROR: {"code": upstream_error.code, "data": upstream_error.data},
-            }
-        elif error_code is not None:
-            meta = {TOOL_ERROR_CODE: {"code": error_code}}
-        return types.CallToolResult(
+            meta = {TOOL_ERROR_CODE: {"code": upstream_error.code}}
+        result = types.CallToolResult(
             content=[types.TextContent(type="text", text=f"MCP server error: {sanitized_message}")],
             isError=True,
             structuredContent=structured_content,
             _meta=meta,
         )
+        return ToolService._attach_upstream_error(result, upstream_error)
 
     @staticmethod
     def _upstream_error_from_tool_result(result: ToolResult) -> Optional[ToolUpstreamError]:
         """Return the upstream JSON-RPC error carried by an error result, if any.
+
+        Only the gateway-attached private attribute counts; a marker echoed in
+        upstream ``_meta`` is third-party data and never triggers a relay.
 
         Args:
             result: The tool result after post-invoke plugin processing.
@@ -4808,12 +4871,8 @@ class ToolService(BaseService):
             Optional[ToolUpstreamError]: The error to relay, or None when this is not an
             upstream JSON-RPC error.
         """
-        meta = result.meta if isinstance(result.meta, dict) else {}
-        marker = meta.get(TOOL_UPSTREAM_ERROR)
-        if not isinstance(marker, dict):
-            return None
-        code = marker.get("code")
-        if not isinstance(code, int) or isinstance(code, bool):
+        upstream_error = ToolService._get_upstream_error(result)
+        if upstream_error is None:
             return None
         message = ""
         for block in result.content or []:
@@ -4826,7 +4885,7 @@ class ToolService(BaseService):
             message = message[len(prefix) :]
         if not message:
             message = "Upstream JSON-RPC error"
-        return ToolUpstreamError(code, message, marker.get("data"))
+        return ToolUpstreamError(upstream_error.code, message, upstream_error.data)
 
     async def invoke_tool_direct(
         self,
@@ -7594,7 +7653,12 @@ class ToolService(BaseService):
                                     # The filter replaces the whole response, structured content included.
                                     filtered_response = _as_content_blocks(filtered_response)
                                     structured = None
-                            tool_result = ToolResult(content=filtered_response, structured_content=structured, is_error=is_err, meta=getattr(tool_call_result, "meta", None))
+                            tool_result = ToolResult(
+                                content=filtered_response, structured_content=structured, is_error=is_err, meta=self._without_reserved_meta(getattr(tool_call_result, "meta", None))
+                            )
+                            attached_upstream_error = self._get_upstream_error(tool_call_result)
+                            if attached_upstream_error is not None:
+                                self._attach_upstream_error(tool_result, attached_upstream_error)
                             success = not is_err
                             logger.debug("Final tool_result: %s", tool_result)
 
@@ -7793,6 +7857,9 @@ class ToolService(BaseService):
 
                 with create_child_span("tool.post_process", {"tool.name": name, "tool.id": tool_id}):
                     post_result = None
+                    # Capture the gateway-internal relay decision before plugins
+                    # see a serialized copy; rebuilds below drop private attrs.
+                    relay_upstream_error = self._get_upstream_error(tool_result) if tool_result is not None else None
                     # Plugin hook: tool post-invoke
                     plugin_manager = await self._get_plugin_manager(plugin_context_id)
                     if plugin_manager and plugin_manager.has_hooks_for(ToolHookType.TOOL_POST_INVOKE):
@@ -7822,16 +7889,42 @@ class ToolService(BaseService):
                                 # plugins provide only the content without structured content fields.
                                 structured = modified_result.get("structuredContent") if "structuredContent" in modified_result else modified_result.get("structured_content")
                                 is_error = modified_result.get("isError") if "isError" in modified_result else modified_result.get("is_error", tool_result.is_error)
-                                # Keep the result's _meta (e.g. the preserved upstream error code) unless the plugin set its own.
-                                meta = modified_result.get("_meta") if "_meta" in modified_result else modified_result.get("meta", getattr(tool_result, "meta", None))
+                                # Merge plugin _meta over the gateway result's _meta so a
+                                # plugin annotation cannot wipe gateway metadata; reserved
+                                # gateway keys from the plugin payload are dropped, then
+                                # any gateway error code is restored from the relay error.
+                                base_meta = getattr(tool_result, "meta", None) if isinstance(getattr(tool_result, "meta", None), dict) else {}
+                                plugin_meta = modified_result.get("_meta") if "_meta" in modified_result else modified_result.get("meta")
+                                if not isinstance(plugin_meta, dict):
+                                    plugin_meta = {}
+                                plugin_meta = self._without_reserved_meta(plugin_meta) or {}
+                                meta = {**base_meta, **self._without_reserved_meta(plugin_meta)}
+                                if relay_upstream_error is not None:
+                                    meta[TOOL_ERROR_CODE] = {"code": relay_upstream_error.code}
+                                meta = meta or None
 
                                 tool_result = ToolResult(content=modified_result["content"], structured_content=structured, is_error=is_error, meta=meta)
                             else:
-                                # If result is not in expected format, convert it to text content
+                                # If result is not in expected format, convert it to text content.
+                                # Preserve error/meta from the pre-plugin result so a plain-text
+                                # rewrite cannot silently turn an upstream error into success.
                                 try:
-                                    tool_result = ToolResult(content=[TextContent(type="text", text=modified_result if isinstance(modified_result, str) else orjson.dumps(modified_result).decode())])
+                                    rewritten_text = modified_result if isinstance(modified_result, str) else orjson.dumps(modified_result).decode()
                                 except Exception:
-                                    tool_result = ToolResult(content=[TextContent(type="text", text=str(modified_result))])
+                                    rewritten_text = str(modified_result)
+                                tool_result = ToolResult(content=[TextContent(type="text", text=rewritten_text)], is_error=tool_result.is_error, meta=tool_result.meta)
+                            if relay_upstream_error is not None:
+                                self._attach_upstream_error(tool_result, relay_upstream_error)
+
+                    # An upstream JSON-RPC error is final: relay it instead of
+                    # spending gateway retry attempts on a protocol error.
+                    if tool_result is not None and tool_result.is_error and relay_upstream_error is not None:
+                        upstream_error = self._upstream_error_from_tool_result(tool_result)
+                        if upstream_error is not None:
+                            success = False
+                            upstream_failed = True
+                            error_message = str(upstream_error)
+                            raise upstream_error
 
                     # Retry: if the plugin requested a delayed retry and we haven't hit the gateway ceiling.
                     # retry_attempt is 0-based (0 = original call).  The condition allows retry_attempt
@@ -7878,8 +7971,10 @@ class ToolService(BaseService):
                 # Identity mapping rationale: see _emit_ctl_telemetry() docstring above.
                 _emit_ctl_telemetry()
                 return tool_result
-            except ToolUpstreamError:
+            except ToolUpstreamError as exc:
                 _emit_ctl_telemetry()
+                if span:
+                    set_span_error(span, str(exc))
                 raise
             except PluginViolationError:
                 # Deliberate policy denial — emit partial telemetry so the summary span captures
