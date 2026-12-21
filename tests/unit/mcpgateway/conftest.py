@@ -174,3 +174,24 @@ def configure_gateway_test_allowlist(monkeypatch):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', port or 443))]
 
     monkeypatch.setattr("mcpgateway.common.validators.socket.getaddrinfo", mock_getaddrinfo)
+
+
+@pytest.fixture
+def isolated_auth_cache(monkeypatch):
+    """Replace the process-wide auth cache with an enabled, in-memory instance.
+
+    Session revocation paths mark JTIs revoked in ``mcpgateway.cache.auth_cache.auth_cache``.
+    Without isolation, a JTI revoked in one test stays revoked for every later test.
+
+    Args:
+        monkeypatch: pytest monkeypatch fixture.
+
+    Returns:
+        AuthCache: The per-test cache instance.
+    """
+    # First-Party
+    from mcpgateway.cache.auth_cache import AuthCache  # pylint: disable=import-outside-toplevel
+
+    cache = AuthCache(enabled=True)
+    monkeypatch.setattr("mcpgateway.cache.auth_cache.auth_cache", cache)
+    return cache

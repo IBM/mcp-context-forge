@@ -33,7 +33,7 @@ from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.csrf_service import generate_csrf_token, set_csrf_cookie
 from mcpgateway.services.email_auth_service import EmailAuthService
 from mcpgateway.services.logging_service import LoggingService
-from mcpgateway.services.token_blocklist_service import evict_revoked_token_from_auth_cache, get_token_blocklist_service
+from mcpgateway.services.token_blocklist_service import get_token_blocklist_service, revoke_session_token
 from mcpgateway.utils.security_cookies import set_auth_cookie
 from mcpgateway.utils.verify_credentials import (
     get_auth_header_value,
@@ -324,11 +324,10 @@ async def logout(request: Request, current_user: EmailUser = Depends(get_current
 
             # Revoke token using blocklist service
             blocklist_service = get_token_blocklist_service(db=db)
-            success = blocklist_service.revoke_token(jti=jti, revoked_by=user.email, reason="logout", token_expiry=token_expiry, last_activity=last_activity_dt)
+            success = await revoke_session_token(blocklist_service, jti, revoked_by=user.email, reason="logout", token_expiry=token_expiry, last_activity=last_activity_dt)
 
             if not success:
                 raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to revoke token")
-            await evict_revoked_token_from_auth_cache(jti)
 
             logger.info("User %s logged out successfully", SecurityValidator.sanitize_log_message(user.email), extra={"security_event": "logout", "user_email": user.email, "jti": jti})
 
@@ -589,9 +588,9 @@ async def refresh_session(request: Request, current_user: EmailUser = Depends(ge
     # Fail closed when revocation cannot be persisted.
     old_exp_ts = payload.get("exp")
     blocklist_service = get_token_blocklist_service()
-    rotated = await asyncio.to_thread(
-        blocklist_service.revoke_token,
-        jti=old_jti,
+    rotated = await revoke_session_token(
+        blocklist_service,
+        old_jti,
         revoked_by=current_user.email,
         reason="token_refresh",
         token_expiry=datetime.fromtimestamp(old_exp_ts, tz=timezone.utc) if old_exp_ts else None,
@@ -604,7 +603,6 @@ async def refresh_session(request: Request, current_user: EmailUser = Depends(ge
             extra={"security_event": "session_rotation_failed", "security_severity": "medium", "user_email": current_user.email, "jti": old_jti},
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session token already rotated or revocation failed. Please log in again.")
-    await evict_revoked_token_from_auth_cache(old_jti)
 
     new_jti = str(uuid.uuid4())
     # Preserve the old token's scope narrowing; teams are resolved server-side from the DB

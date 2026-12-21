@@ -5599,7 +5599,7 @@ async def _admin_logout(request: Request) -> Response:
         if isinstance(token, str) and token:
             try:
                 # First-Party
-                from mcpgateway.services.token_blocklist_service import evict_revoked_token_from_auth_cache, get_token_blocklist_service  # pylint: disable=import-outside-toplevel
+                from mcpgateway.services.token_blocklist_service import get_token_blocklist_service, revoke_session_token  # pylint: disable=import-outside-toplevel
 
                 payload = await verify_jwt_token_cached(token, request)
                 jti = payload.get("jti")
@@ -5620,8 +5620,7 @@ async def _admin_logout(request: Request) -> Response:
                     if last_activity_ts:
                         last_activity = datetime.fromtimestamp(last_activity_ts, tz=timezone.utc)
 
-                    if blocklist_service.revoke_token(jti=jti, revoked_by=user_id, reason="admin_logout", token_expiry=token_expiry, last_activity=last_activity):
-                        await evict_revoked_token_from_auth_cache(jti)
+                    await revoke_session_token(blocklist_service, jti, revoked_by=user_id, reason="admin_logout", token_expiry=token_expiry, last_activity=last_activity)
                     LOGGER.info(f"Token revoked during admin logout: jti={jti}", extra={"security_event": "admin_logout_token_revoked", "security_severity": "low", "jti": jti, "user_id": user_id})
             except Exception as revoke_error:
                 # Log but don't fail logout if token revocation fails

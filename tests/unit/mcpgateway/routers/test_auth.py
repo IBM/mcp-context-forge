@@ -20,13 +20,8 @@ import pytest
 from mcpgateway.cache.auth_cache import AuthCache, CachedAuthContext
 from mcpgateway.routers.auth import get_csrf_token, get_db, login, LoginRequest
 
-
-@pytest.fixture
-def isolated_auth_cache(monkeypatch):
-    """Replace the process-wide auth cache with an enabled, in-memory instance."""
-    cache = AuthCache(enabled=True)
-    monkeypatch.setattr("mcpgateway.cache.auth_cache.auth_cache", cache)
-    return cache
+# Revocation paths write the process-wide auth cache; isolate it per test.
+pytestmark = pytest.mark.usefixtures("isolated_auth_cache")
 
 
 async def _cache_live_session(cache: AuthCache, email: str, jti: str) -> None:
@@ -468,6 +463,7 @@ class TestLogout:
         # First-Party
         from mcpgateway.routers.auth import logout
 
+        await _cache_live_session(isolated_auth_cache, mock_current_user.email, "test-jti-123")
         blocklist = MagicMock()
         blocklist.revoke_token.return_value = False
 
@@ -479,7 +475,28 @@ class TestLogout:
             await logout(mock_request, mock_current_user, mock_db)
 
         assert exc_info.value.status_code == 500
-        assert "test-jti-123" not in isolated_auth_cache._revoked_jtis  # pylint: disable=protected-access
+        assert (await isolated_auth_cache.get_auth_context(mock_current_user.email, "test-jti-123")).is_token_revoked is False
+
+    @pytest.mark.asyncio
+    async def test_logout_returns_500_when_cache_eviction_raises(self, mock_request, mock_db, mock_current_user, isolated_auth_cache):
+        """A cache failure after a persisted revoke returns 500, so the client retries the logout."""
+        # First-Party
+        from mcpgateway.routers.auth import logout
+
+        blocklist = MagicMock()
+        blocklist.revoke_token.return_value = True
+
+        with (
+            patch("mcpgateway.routers.auth.get_token_blocklist_service", return_value=blocklist),
+            patch("jwt.decode", return_value={"jti": "test-jti-123", "exp": 1234567890, "iat": 1234567800}),
+            patch.object(isolated_auth_cache, "invalidate_revocation", AsyncMock(side_effect=RuntimeError("cache down"))),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await logout(mock_request, mock_current_user, mock_db)
+
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.detail == "Logout service error"
+        blocklist.revoke_token.assert_called_once()
 
 
 class TestSessionRefreshAndValidate:
@@ -781,6 +798,40 @@ class TestSessionRefreshAndValidate:
         assert "rotated" in exc_info.value.detail
 
     @pytest.mark.asyncio
+    async def test_refresh_keeps_cache_when_rotation_not_persisted(self, mock_user, isolated_auth_cache):
+        """A refresh that loses the rotation leaves the cached context of the presented token unchanged."""
+        # First-Party
+        from mcpgateway.routers.auth import refresh_session
+
+        token, payload = self._make_token()
+        await _cache_live_session(isolated_auth_cache, mock_user.email, "old-jti")
+        patches = self._patch_stack(payload)
+        blocklist = MagicMock()
+        blocklist.revoke_token.return_value = False
+        with patches["verify"], patch("mcpgateway.routers.auth.get_token_blocklist_service", return_value=blocklist), pytest.raises(HTTPException) as exc_info:
+            await refresh_session(self._make_request(token), mock_user)
+
+        assert exc_info.value.status_code == 401
+        assert (await isolated_auth_cache.get_auth_context(mock_user.email, "old-jti")).is_token_revoked is False
+
+    @pytest.mark.asyncio
+    async def test_refresh_fails_closed_when_cache_eviction_raises(self, mock_user, isolated_auth_cache):
+        """A cache failure after the rotation is persisted mints no successor token."""
+        # First-Party
+        from mcpgateway.routers.auth import refresh_session
+
+        token, payload = self._make_token()
+        patches = self._patch_stack(payload)
+        with ExitStack() as stack:
+            mocks = {name: stack.enter_context(p) for name, p in patches.items()}
+            stack.enter_context(patch.object(isolated_auth_cache, "invalidate_revocation", AsyncMock(side_effect=RuntimeError("cache down"))))
+            with pytest.raises(RuntimeError, match="cache down"):
+                await refresh_session(self._make_request(token), mock_user)
+
+        mocks["blocklist"].return_value.revoke_token.assert_called_once()
+        mocks["create_token"].assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_refresh_refuses_token_without_jti(self, mock_user):
         """A session token without a jti cannot be rotated: 401."""
         # First-Party
@@ -1016,7 +1067,6 @@ class TestGetSessionUser:
         assert exc_info.value.status_code == 401
 
 
-@pytest.mark.usefixtures("isolated_auth_cache")
 class TestCookieOnlySessionSmoke:
     """Cookie-only requests reach the session endpoints through the full route path."""
 
