@@ -349,7 +349,22 @@ def _normalize_role(role: Any, protocol_version: Optional[str]) -> Any:
 
 
 def _normalize_part(part: Any, protocol_version: Optional[str]) -> Any:
-    """Normalize an A2A message part between v1 and legacy protocol forms."""
+    """Normalize an A2A message part between v1 and legacy protocol forms.
+
+    Text and data parts keep their fields. A file part converts field by field:
+    ``file.bytes`` and ``raw``, ``file.uri`` and ``url``, ``file.mimeType`` and ``mediaType``, and
+    ``file.name`` and ``filename``. The 0.3 form adds ``kind: "file"``, and the part ``metadata`` moves
+    between the part and the converted part. A part that mixes content kinds stays as it is: a file
+    with both ``bytes`` and ``uri``, a part with both ``raw`` and ``url``, or a part with ``text`` or
+    ``data`` next to a file field. A ``file`` object with no known keys also stays as it is.
+
+    Args:
+        part: A2A message or artifact part.
+        protocol_version: Protocol version of the target agent.
+
+    Returns:
+        The part in the form of the target version.
+    """
     if not isinstance(part, Mapping):
         return part
 
@@ -359,7 +374,7 @@ def _normalize_part(part: Any, protocol_version: Optional[str]) -> Any:
         # V1 uses protobuf oneof — field presence is the discriminator.
         # No explicit "kind" or "type" field in the wire format.
         file_payload = source.get("file")
-        if isinstance(file_payload, Mapping):
+        if isinstance(file_payload, Mapping) and not ("bytes" in file_payload and "uri" in file_payload) and "text" not in source and "data" not in source:
             v1_file = {}
             if "bytes" in file_payload:
                 v1_file["raw"] = file_payload["bytes"]
@@ -369,13 +384,13 @@ def _normalize_part(part: Any, protocol_version: Optional[str]) -> Any:
                 v1_file["mediaType"] = file_payload["mimeType"]
             if "name" in file_payload:
                 v1_file["filename"] = file_payload["name"]
-            if "metadata" in source:
-                v1_file["metadata"] = source["metadata"]
             if v1_file:
+                if "metadata" in source:
+                    v1_file["metadata"] = source["metadata"]
                 return v1_file
         return source
 
-    if "raw" in source or "url" in source:
+    if ("raw" in source) != ("url" in source) and "text" not in source and "data" not in source:
         legacy_file = {}
         if "raw" in source:
             legacy_file["bytes"] = source["raw"]
