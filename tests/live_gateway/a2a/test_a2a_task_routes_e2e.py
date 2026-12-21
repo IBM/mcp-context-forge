@@ -62,7 +62,7 @@ def _test_password():
 
 
 class _StubAgent(BaseHTTPRequestHandler):
-    """Answer every JSON-RPC POST with a completed task that echoes the follow-up's task ID."""
+    """Answer every JSON-RPC POST with a completed task that echoes the follow-up's task ID and text."""
 
     received = []
 
@@ -71,7 +71,14 @@ class _StubAgent(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         _StubAgent.received.append(body)
         message = body.get("params", {}).get("message", {})
-        result = {"id": message.get("taskId") or f"created-{len(_StubAgent.received)}", "contextId": message.get("contextId"), "status": {"state": "completed"}}
+        text = next((part["text"] for part in message.get("parts", []) if "text" in part), "")
+        result = {
+            "id": message.get("taskId") or f"created-{len(_StubAgent.received)}",
+            "contextId": message.get("contextId"),
+            "status": {"state": "completed", "message": {"role": "agent", "parts": [{"text": f"Received {text}"}, {"text": "Agent note: kept"}]}},
+            "artifacts": [{"artifactId": "a1", "parts": [{"text": text}]}],
+            "history": [{"role": "agent", "parts": [{"text": f"Stored {text}"}]}],
+        }
         payload = json.dumps({"jsonrpc": "2.0", "id": body.get("id"), "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -204,6 +211,9 @@ def task_gateway(tmp_path_factory, stub_agent):
                         ("stub-row-1", "ask-2", "input-required"),
                         ("stub-row-2", "ask-3", "input-required"),
                         ("stub-row-3", "done-1", "completed"),
+                        ("stub-row-4", "auth-1", "auth-required"),
+                        ("stub-row-5", "ask-4", "input-required"),
+                        ("stub-row-6", "auth-2", "auth-required"),
                     ):
                         conn.execute(
                             "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, 'ctx-1', NULL, ?, ?)",
@@ -386,6 +396,79 @@ def test_owner_continues_an_input_required_task(task_gateway):
     assert event["previous_state"] == "input-required" and event["state"] == "completed"
     assert event["parts"] == [{"kind": "text", "length": 22}]
     assert "hunter2" not in json.dumps(event)
+
+
+def _saved_task(db_path, task_id):
+    """Return the saved columns of a task row: state, message, payload, error, and context ID."""
+    with sqlite3.connect(db_path) as conn:
+        return conn.execute("SELECT state, latest_message, payload, last_error, context_id FROM a2a_tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+
+def _withheld_events(db_path, task_id):
+    """Return the stored task_content_withheld payloads for a task."""
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT payload FROM a2a_task_events WHERE task_id = ? AND event_type = 'task_content_withheld' ORDER BY sequence", (task_id,)).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+def test_auth_required_answer_is_not_saved(task_gateway):
+    """The agent repeats the answer in its reply. The caller sees it, and the gateway saves only the new state and the context ID."""
+    admin = task_gateway[0]
+    stub_agent_id = task_gateway.stub_agent_id
+    answer = "FAKE-TOKEN-not-a-real-secret-0000"  # pragma: allowlist secret
+    response = admin.post(_messages_url(stub_agent_id, "auth-1"), json={"text": answer})
+    assert response.status_code == 200, response.text
+    assert answer in response.text, "the caller receives the full reply"
+
+    assert _saved_task(task_gateway.db_path, "auth-1") == ("completed", None, None, None, "ctx-1")
+    assert answer not in admin.get(f"/v1/a2a/{stub_agent_id}/tasks/auth-1").text
+    assert answer not in admin.get(f"/v1/a2a/{stub_agent_id}/tasks").text
+    [event] = _withheld_events(task_gateway.db_path, "auth-1")
+    assert event["parts"] == [{"kind": "text"}]
+    assert answer not in json.dumps(event)
+
+
+def test_answer_sent_through_invoke_is_protected_like_a_continuation(task_gateway):
+    """POST /a2a/{name}/invoke with a taskId gets the same protection, with no flag from the caller."""
+    admin = task_gateway[0]
+    answer = "FAKE-TOKEN-not-a-real-secret-0002"  # pragma: allowlist secret
+    body = {"parameters": {"message": {"role": "user", "messageId": "m-1", "taskId": "auth-2", "parts": [{"text": answer}]}}, "interaction_type": "query"}
+    response = admin.post("/a2a/task-stub/invoke", json=body)
+    assert response.status_code == 200, response.text
+    assert answer in response.text, "the caller receives the full reply"
+
+    state, latest_message, payload, last_error, _ = _saved_task(task_gateway.db_path, "auth-2")
+    assert state == "completed" and (latest_message, payload, last_error) == (None, None, None)
+    [event] = _withheld_events(task_gateway.db_path, "auth-2")
+    assert event["message_id"] == "m-1"
+
+
+def test_turn_after_authentication_on_the_same_task_is_saved(task_gateway):
+    """Only the turn that answers an auth-required task is withheld. A later turn on the task saves its content."""
+    admin = task_gateway[0]
+    stamp = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(task_gateway.db_path) as conn:
+        conn.execute(
+            "INSERT INTO a2a_tasks (id, a2a_agent_id, task_id, state, context_id, created_at, updated_at) VALUES ('row-after-auth', ?, 'after-auth', 'input-required', 'ctx-3', ?, ?)",
+            (task_gateway.stub_agent_id, stamp, stamp),
+        )
+    assert admin.post(_messages_url(task_gateway.stub_agent_id, "after-auth"), json={"text": "Draft the summary"}).status_code == 200
+
+    state, latest_message, payload, _, _ = _saved_task(task_gateway.db_path, "after-auth")
+    assert state == "completed"
+    assert "Received Draft the summary" in latest_message and "Stored Draft the summary" in payload
+    assert _withheld_events(task_gateway.db_path, "after-auth") == []
+
+
+def test_input_required_reply_keeps_an_echoed_multi_word_prompt(task_gateway):
+    """The agent echo is the only record of what the user sent, so a reply to an input-required task saves it in full."""
+    admin = task_gateway[0]
+    prompt = "Summarize the Q3 revenue report"
+    assert admin.post(_messages_url(task_gateway.stub_agent_id, "ask-4"), json={"text": prompt}).status_code == 200
+
+    _, latest_message, payload, _, _ = _saved_task(task_gateway.db_path, "ask-4")
+    assert f"Received {prompt}" in latest_message and "Agent note: kept" in latest_message
+    assert f"Stored {prompt}" in payload and prompt in payload
 
 
 def test_terminal_task_returns_409(task_gateway):

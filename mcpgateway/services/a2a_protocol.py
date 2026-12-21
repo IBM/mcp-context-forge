@@ -86,6 +86,75 @@ def is_terminal_task_state(state: Any) -> bool:
     return normalized.replace("cancelled", "canceled") in _TERMINAL_TASK_STATES
 
 
+def is_auth_required_state(state: Any) -> bool:
+    """Return True for the ``auth-required`` task state in the 0.3 or 1.0 spelling.
+
+    Examples:
+        >>> [is_auth_required_state(s) for s in ("auth-required", "TASK_STATE_AUTH_REQUIRED", "input-required", None)]
+        [True, True, False, False]
+    """
+    normalized = str(state or "").strip().lower().removeprefix("task_state_").replace("_", "-")
+    return normalized == "auth-required"
+
+
+def request_message(parameters: Any) -> Optional[Dict[str, Any]]:
+    """Return the message a caller sent in invoke parameters, in any shape the gateway accepts.
+
+    Args:
+        parameters: Invoke parameters: ``{"message"}``, a JSON-RPC request with ``params.message``,
+            or the ``query`` or ``text`` shorthand.
+
+    Returns:
+        The message object, a message built from the shorthand text, or ``None``.
+
+    Examples:
+        >>> request_message({"message": {"parts": [{"text": "a"}]}})
+        {'parts': [{'text': 'a'}]}
+        >>> request_message({"jsonrpc": "2.0", "params": {"message": {"parts": [{"text": "b"}]}}})
+        {'parts': [{'text': 'b'}]}
+        >>> request_message({"query": "c"})
+        {'parts': [{'text': 'c'}]}
+        >>> request_message({"other": 1}) is None
+        True
+    """
+    if not isinstance(parameters, dict):
+        return None
+    params = parameters.get("params")
+    for holder in (parameters, params if isinstance(params, dict) else {}):
+        if isinstance(holder.get("message"), dict):
+            return holder["message"]
+    for key in ("query", "text"):
+        if isinstance(parameters.get(key), str):
+            return {"parts": [{"text": parameters[key]}]}
+    return None
+
+
+def request_task_id(parameters: Any) -> Optional[str]:
+    """Return the task a request refers to, from the message or from the request itself.
+
+    Args:
+        parameters: Invoke parameters, as for :func:`request_message`.
+
+    Returns:
+        The task ID, or ``None``.
+
+    Examples:
+        >>> request_task_id({"message": {"taskId": "t1"}}), request_task_id({"params": {"taskId": "t2"}}), request_task_id({"taskId": "t3"})
+        ('t1', 't2', 't3')
+        >>> request_task_id({"message": {}}) is None
+        True
+    """
+    if not isinstance(parameters, dict):
+        return None
+    params = parameters.get("params")
+    message = request_message(parameters) or {}
+    for holder in (message, parameters, params if isinstance(params, dict) else {}):
+        task_id = holder.get("taskId")
+        if isinstance(task_id, str) and task_id:
+            return task_id
+    return None
+
+
 def jsonrpc_error_message(response: Any) -> Optional[str]:
     """Describe a JSON-RPC error carried in an A2A response.
 

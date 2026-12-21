@@ -14,6 +14,8 @@ import pytest
 
 # First-Party
 from mcpgateway.services.a2a_protocol import (
+    request_message,
+    request_task_id,
     _build_default_message,
     _normalize_message,
     _normalize_part,
@@ -22,6 +24,7 @@ from mcpgateway.services.a2a_protocol import (
     _normalize_task_state,
     _normalize_task_status,
     build_a2a_jsonrpc_request,
+    is_auth_required_state,
     is_jsonrpc_a2a_agent,
     is_v1_a2a_protocol,
     jsonrpc_error_message,
@@ -1203,3 +1206,24 @@ class TestTaskStateSeverity:
     def test_maps_state(self, state, severity):
         """Each task state maps to its severity."""
         assert task_state_severity(state) == severity
+
+
+class TestAnswerHelpers:
+    """Helpers that keep a user's answer out of saved task data."""
+
+    @pytest.mark.parametrize("state", ["auth-required", "auth_required", "TASK_STATE_AUTH_REQUIRED", " Auth-Required "])
+    def test_auth_required_spellings(self, state):
+        assert is_auth_required_state(state) is True
+
+    @pytest.mark.parametrize("state", ["input-required", "TASK_STATE_INPUT_REQUIRED", "working", "", None])
+    def test_other_states_are_not_auth_required(self, state):
+        assert is_auth_required_state(state) is False
+
+    def test_request_message_and_task_id_read_every_accepted_shape(self):
+        assert request_message({"message": {"a": 1}}) == {"a": 1}
+        assert request_message({"params": {"message": {"b": 2}}}) == {"b": 2}
+        assert request_message({"text": "t"}) == {"parts": [{"text": "t"}]}
+        assert request_message("odd") is None and request_message({"params": "odd"}) is None
+        assert request_task_id({"message": {"taskId": "m"}, "taskId": "p"}) == "m"
+        assert request_task_id({"params": {"taskId": "q"}}) == "q"
+        assert request_task_id({"taskId": ""}) is None and request_task_id(None) is None
