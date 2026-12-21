@@ -1467,6 +1467,15 @@ class TestA2AAgentService:
         assert seen.upsert_task.call_args.kwargs["credential_turn"] is False
         seen.record_event.assert_not_called()
 
+    @pytest.mark.parametrize("state, expected", [("auth-required", True), ("working", False)])
+    def test_task_state_lookup_releases_the_read_transaction(self, service, state, expected):
+        """The lookup runs after the connection release, so it commits to avoid holding a pool connection during the agent call."""
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = MagicMock(state=state)
+
+        assert service._is_credential_turn(db, "a1", {"message": {"taskId": "t1"}}) is expected
+        db.commit.assert_called_once()
+
     async def test_another_owners_auth_required_task_gets_a_state_only_save(self, service, mock_db, sample_db_agent):
         """The lookup has no owner scope. A match only adds protection, and the caller receives only its own reply."""
         reply = _task_reply_echoing("ok")

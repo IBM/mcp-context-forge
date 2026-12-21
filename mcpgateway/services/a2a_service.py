@@ -5232,7 +5232,9 @@ class A2AAgentService(BaseService):
         if not task_id:
             return False
         task = db.query(A2ATask).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).first()
-        return task is not None and is_auth_required_state(task.state)
+        credential_turn = task is not None and is_auth_required_state(task.state)
+        db.commit()  # Release the read transaction before the agent call
+        return credential_turn
 
     @staticmethod
     def _summarize_message_parts(message: Dict[str, Any], *, with_length: bool = True) -> List[Dict[str, Any]]:
