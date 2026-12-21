@@ -304,6 +304,9 @@ from mcpgateway.utils.error_formatter import ErrorFormatter, PublicValidationErr
 # Local
 from tests.helpers.auth import make_test_jwt, make_test_scope_request
 
+# Revocation paths write the process-wide auth cache; isolate it per test.
+pytestmark = pytest.mark.usefixtures("isolated_auth_cache")
+
 
 class FakeForm(dict):
     """Enhanced fake form with better list handling."""
@@ -22257,6 +22260,49 @@ class TestAuthLogin:
         result = await admin_logout_post(request)
         assert isinstance(result, RedirectResponse)
         assert result.status_code == 303
+
+    @staticmethod
+    async def _admin_logout_with_cookie(monkeypatch, cache, *, method, revoked):
+        """Seed a live cached context for admin-jti, then log out the admin cookie session."""
+        # First-Party
+        from mcpgateway.cache.auth_cache import CachedAuthContext
+
+        await cache.set_auth_context("admin@test.com", "admin-jti", CachedAuthContext(user={"email": "admin@test.com"}, is_token_revoked=False))
+        blocklist = MagicMock()
+        blocklist.revoke_token.return_value = revoked
+        monkeypatch.setattr("mcpgateway.services.token_blocklist_service.get_token_blocklist_service", lambda: blocklist)
+        monkeypatch.setattr("mcpgateway.admin.verify_jwt_token_cached", AsyncMock(return_value={"jti": "admin-jti", "sub": "admin@test.com"}))
+
+        request = MagicMock(spec=Request)
+        request.scope = {"root_path": ""}
+        request.method = method
+        request.cookies = {"jwt_token": "cookie-token"}
+        result = await (admin_logout_post if method == "POST" else admin_logout_get)(request)
+        blocklist.revoke_token.assert_called_once()
+        return result
+
+    @pytest.mark.asyncio
+    async def test_admin_logout_evicts_cached_auth_context(self, monkeypatch, isolated_auth_cache):
+        """The logged-out admin cookie token must not authenticate from a cached "not revoked" context."""
+        result = await self._admin_logout_with_cookie(monkeypatch, isolated_auth_cache, method="POST", revoked=True)
+
+        assert result.status_code == 303
+        assert (await isolated_auth_cache.get_auth_context("admin@test.com", "admin-jti")).is_token_revoked is True
+
+    @pytest.mark.asyncio
+    async def test_admin_logout_get_evicts_cached_auth_context(self, monkeypatch, isolated_auth_cache):
+        """GET /admin/logout revokes the cookie token in the auth cache, as POST does."""
+        await self._admin_logout_with_cookie(monkeypatch, isolated_auth_cache, method="GET", revoked=True)
+
+        assert (await isolated_auth_cache.get_auth_context("admin@test.com", "admin-jti")).is_token_revoked is True
+
+    @pytest.mark.asyncio
+    async def test_admin_logout_keeps_cache_when_revocation_fails(self, monkeypatch, isolated_auth_cache):
+        """A revocation that does not persist leaves the cached context unchanged."""
+        result = await self._admin_logout_with_cookie(monkeypatch, isolated_auth_cache, method="POST", revoked=False)
+
+        assert result.status_code == 303
+        assert (await isolated_auth_cache.get_auth_context("admin@test.com", "admin-jti")).is_token_revoked is False
 
     @pytest.mark.asyncio
     async def test_admin_logout_get_front_channel(self):

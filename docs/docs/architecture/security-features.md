@@ -88,6 +88,7 @@ For production deployments, always include JTI in issued tokens to enable proper
 - **Fine-grained scopes.** Tokens can be confined to a server, a permission list, IP CIDRs, and time-of-day or usage quotas via `TokenScope`.
 - **Usage analytics.** Every request records method, endpoint, IP, user-agent, latency, and block reason in `TokenUsageLog`, supporting anomaly detection.
 - **Immediate revocation (normal path).** `TokenRevocation` entries are enforced before gateway execution; when the revocation store is unavailable, auth paths currently fail open to preserve availability.
+- **Session revocation and the auth cache.** Logout, admin logout, session refresh, and idle timeout revoke the session token through `revoke_session_token()`, which also marks the JTI revoked in the auth cache. With `CACHE_TYPE=redis`, the revocation reaches every worker immediately. With the in-memory cache and more than one worker, other workers can accept the token from a cached context for up to `AUTH_CACHE_REVOCATION_TTL` seconds.
 
 ### OAuth & SSO Federation
 

@@ -14,7 +14,7 @@ Tests verify that:
 # Standard
 import builtins
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
 import pytest
@@ -566,11 +566,22 @@ class TestAuthCacheInvalidation:
         jti = "revoked-jti"
         auth_cache._context_cache[f"user@example.com:{jti}"] = CacheEntry(value=CachedAuthContext(user={"email": "user@example.com"}), expiry=time.time() + 10)
 
+        async def _cached_ctx_keys(match):  # pylint: disable=unused-argument
+            yield "redis-ctx-key"
+
+        mock_redis.scan_iter = MagicMock(side_effect=_cached_ctx_keys)
+        mock_redis.sadd = AsyncMock()
+        mock_redis.publish = AsyncMock()
+
         with patch.object(auth_cache, "_get_redis_client", return_value=mock_redis):
             await auth_cache.invalidate_revocation(jti)
 
         assert jti in auth_cache._revoked_jtis
         assert not any(k.endswith(f":{jti}") for k in auth_cache._context_cache)
+        # Other workers learn about the revocation through the Redis marker and the invalidation channel
+        mock_redis.setex.assert_awaited_once_with(auth_cache._get_redis_key("revoke", jti), 86400, "1")
+        mock_redis.delete.assert_awaited_once_with("redis-ctx-key")
+        mock_redis.publish.assert_awaited_once_with("mcpgw:auth:invalidate", f"revoke:{jti}")
 
     def test_invalidate_all_clears_l1(self, auth_cache):
         auth_cache._user_cache["u"] = CacheEntry(value={"email": "u"}, expiry=time.time() + 10)

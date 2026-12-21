@@ -2072,7 +2072,7 @@ async def get_current_user(
                 # the periodic revocation check above already handles tokens that should be denied outright.
                 if settings.token_idle_timeout > 0 and payload.get("token_use") != "api":
                     # First-Party
-                    from mcpgateway.services.token_blocklist_service import get_token_blocklist_service  # pylint: disable=import-outside-toplevel
+                    from mcpgateway.services.token_blocklist_service import get_token_blocklist_service, revoke_session_token  # pylint: disable=import-outside-toplevel
 
                     blocklist_service = get_token_blocklist_service()
 
@@ -2098,7 +2098,7 @@ async def get_current_user(
                                 exp_ts = payload.get("exp")
                                 token_expiry = datetime.fromtimestamp(exp_ts, tz=timezone.utc) if exp_ts else None
 
-                                blocklist_service.revoke_token(jti=jti, revoked_by=email, reason="idle_timeout", token_expiry=token_expiry, last_activity=last_activity)
+                                await revoke_session_token(blocklist_service, jti, revoked_by=email, reason="idle_timeout", token_expiry=token_expiry, last_activity=last_activity)
                             except Exception as revoke_error:
                                 logger.warning(f"Failed to revoke idle token: {revoke_error}")
 
