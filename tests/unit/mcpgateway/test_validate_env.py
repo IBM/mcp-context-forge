@@ -212,3 +212,25 @@ def test_get_security_warnings_flags_short_auth_encryption_secret() -> None:
     assert any("AUTH_ENCRYPTION_SECRET" in w and "at least" in w for w in warnings), (
         f"Expected AUTH_ENCRYPTION_SECRET length warning, got: {warnings}"
     )
+
+
+def test_check_env_makefile_targets_validate_dotenv_with_uv() -> None:
+    """check-env targets run through uv and validate .env, not .env.example."""
+    makefile = (Path(__file__).parents[3] / "Makefile").read_text(encoding="utf-8")
+    recipes = {}
+    current = None
+    for line in makefile.splitlines():
+        if line in ("check-env:", "check-env-dev:"):
+            current = line[:-1]
+            recipes[current] = []
+        elif current and line.startswith("\t"):
+            recipes[current].append(line.strip())
+        elif current and line and not line.startswith("#"):
+            current = None
+    assert set(recipes) == {"check-env", "check-env-dev"}
+    for recipe in recipes.values():
+        commands = [line for line in recipe if "validate_env" in line]
+        assert len(commands) == 1
+        assert commands[0].startswith("@$(UV_BIN) run python")
+        assert ".env.example" not in commands[0]
+    assert recipes["check-env"][-1].endswith("validate_env .env")

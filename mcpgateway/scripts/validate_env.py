@@ -237,7 +237,7 @@ def main(env_file: Optional[str] = None, exit_on_warnings: bool = True) -> int:
         settings = Settings(_env_file=env_file)
     except SecurityConfigurationError as e:
         print(f"❌ Security configuration error: {e}", file=sys.stderr)
-        print("   Run 'python3 -m mcpgateway.scripts.init_secrets --patch .env' to generate strong secrets.", file=sys.stderr)
+        print("   Run 'python3 -m mcpgateway.scripts.init_secrets --patch-env .env' to generate strong secrets.", file=sys.stderr)
         return 1
     except ValidationError as e:
         print("❌ Invalid configuration:", e, file=sys.stderr)
