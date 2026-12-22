@@ -1753,6 +1753,18 @@ class TestPromptService:
         assert "name" in required
         assert "code" in required
 
+    def test_get_required_arguments_jinja_statement_and_render(self, prompt_service):
+        template = "Hi {% if who %}{{ who }}{% endif %}"
+        assert prompt_service._get_required_arguments(template) == {"who"}
+        assert prompt_service._render_template(template, {"who": "bob"}) == "Hi bob"
+        assert prompt_service._render_template(template, {}) == "Hi "
+        assert prompt_service._render_template(template, {"who": ""}) == "Hi "
+
+    def test_get_required_arguments_format_placeholders_and_jinja_comment(self, prompt_service):
+        assert prompt_service._get_required_arguments("Hello, {name}!") == {"name"}
+        assert prompt_service._get_required_arguments("Hello, {{ name }} and {other}!") == {"name", "other"}
+        assert prompt_service._get_required_arguments("Hi {# ignore {comment} #}{{ name }}") == {"name"}
+
     def test_render_template_fallback_and_error(self, prompt_service):
         # Simulate a worker template that fails during rendering.
         with patch("mcpgateway.utils.prompt_render_worker.GuardedEnvironment.from_string") as mock_compile:

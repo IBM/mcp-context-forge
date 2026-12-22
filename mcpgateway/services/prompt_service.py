@@ -3200,8 +3200,12 @@ class PromptService(BaseService):
         """
         ast = self._jinja_env.parse(template)
         variables = meta.find_undeclared_variables(ast)
+        # Only inspect literal data tokens with string.Formatter so Jinja
+        # statements ({% ... %}) and comments ({# ... #}) are not parsed as
+        # brace-format placeholders (e.g. "% if who %", "% endif %").
+        data_only = "".join(token_value for _, token_type, token_value in self._jinja_env.lex(template) if token_type == "data")
         formatter = Formatter()
-        format_vars = {field_name for _, field_name, _, _ in formatter.parse(template) if field_name is not None}
+        format_vars = {field_name for _, field_name, _, _ in formatter.parse(data_only) if field_name is not None}
         return variables.union(format_vars)
 
     def _render_template(self, template: str, arguments: Dict[str, str]) -> str:
