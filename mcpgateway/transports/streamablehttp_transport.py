@@ -2270,6 +2270,7 @@ async def call_tool(
     types.CallToolResult,
     List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]],
     Tuple[List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]], Dict[str, Any]],
+    Tuple[List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]], Optional[Dict[str, Any]], Dict[str, Any]],
 ]:
     """
     Handles tool invocation via the MCP Server.
@@ -2497,6 +2498,7 @@ async def call_tool(
                     structured = result_data.get("structured_content")
                 structured = _structured_for_caller(unstructured, structured)
                 is_error = bool(result_data.get("isError") or result_data.get("is_error"))
+                forwarded_meta = result_data.get("_meta")
                 if is_error:
                     # Preserve the upstream error payload verbatim (#4202). Wrap
                     # in CallToolResult so the MCP SDK's server-side
@@ -2505,7 +2507,6 @@ async def call_tool(
                     # and doesn't clobber the message with "Output validation
                     # error: outputSchema defined but no structured output
                     # returned".
-                    forwarded_meta = result_data.get("_meta")
                     return types.CallToolResult(
                         content=unstructured,
                         structured_content=structured,
@@ -2514,9 +2515,15 @@ async def call_tool(
                     )
                 # Success path: return the list/tuple shape so the MCP SDK's
                 # server-side validator runs and enforces the tool's
-                # outputSchema against the structured payload.
+                # outputSchema against the structured payload. Keep upstream
+                # result ``_meta`` as a trailing tuple element: the tuple shape
+                # otherwise drops it, so MCP Apps and clients lose result
+                # metadata (for example short-lived review tickets).
+                success_meta = forwarded_meta if isinstance(forwarded_meta, dict) and forwarded_meta else None
                 if structured is not None:
-                    return (unstructured, structured)
+                    return (unstructured, structured, success_meta) if success_meta is not None else (unstructured, structured)
+                if success_meta is not None:
+                    return (unstructured, None, success_meta)
                 return unstructured
         except RuntimeError:
             # Pool not initialized - execute locally
@@ -2685,9 +2692,16 @@ async def call_tool(
 
             # Success path: return the list/tuple shape so the MCP SDK's
             # server-side validator runs and enforces the tool's
-            # outputSchema against the structured payload.
+            # outputSchema against the structured payload. Keep upstream
+            # result ``_meta`` as a trailing tuple element: the tuple shape
+            # otherwise drops it, so MCP Apps and clients lose result
+            # metadata (for example short-lived review tickets).
+            result_meta = _convert_meta(getattr(result, "meta", None))
+            success_meta = result_meta if isinstance(result_meta, dict) and result_meta else None
             if structured is not None:
-                return (unstructured, structured)
+                return (unstructured, structured, success_meta) if success_meta is not None else (unstructured, structured)
+            if success_meta is not None:
+                return (unstructured, None, success_meta)
             return unstructured
     except ToolInputRequired as e:
         # 2026 MRTR: return the upstream question to the modern client, which
@@ -4148,7 +4162,7 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
     """v2 (ctx, params) -> v1 call_tool(name, arguments) -> CallToolResult.
 
     v1 call_tool may return ``CallToolResult`` directly, a ``(content, structured)``
-    tuple, or a bare content list — handle each shape.
+    or ``(content, structured, meta)`` tuple, or a bare content list — handle each shape.
     """
     token = _v2_request_ctx.set(ctx)
     try:
@@ -4157,9 +4171,14 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
             return result
         if isinstance(result, types.CallToolResult):
             return result
-        if isinstance(result, tuple) and len(result) == 2:
-            content, structured = result
-            return types.CallToolResult(content=list(content), structured_content=structured)
+        if isinstance(result, tuple) and len(result) in (2, 3):
+            content, structured = result[0], result[1]
+            meta = result[2] if len(result) == 3 else None
+            return types.CallToolResult(
+                content=list(content),
+                structured_content=structured,
+                _meta=meta if isinstance(meta, dict) and meta else None,
+            )
         if isinstance(result, list):
             return types.CallToolResult(content=result)
         return types.CallToolResult(content=[result] if result is not None else [])
