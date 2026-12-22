@@ -2814,11 +2814,21 @@ class A2AAgentService(BaseService):
                 permission_service = PermissionService(db)
                 if not await permission_service.check_resource_ownership(user_email, agent):
                     raise PermissionError("Only the owner can update this agent")
+
+            # Avoid `model_dump()` here: tests use `model_construct()` to create intentionally invalid
+            # payloads, and `model_dump()` emits serializer warnings when encountering unexpected types.
+            update_data = {field: getattr(agent_data, field) for field in agent_data.model_fields_set}
+
+            # Authorize the target team before a name conflict can disclose one of its agents.
+            target_team_id = update_data.get("team_id", agent.team_id)
+            if update_data.get("visibility") == "team" or (target_team_id is not None and target_team_id != agent.team_id):
+                _validate_a2a_team_assignment(db, user_email, target_team_id)
+
             # Check for name conflict if name is being updated
             if agent_data.name and agent_data.name != agent.name:
                 new_slug = slugify(agent_data.name)
                 visibility = agent_data.visibility or agent.visibility
-                team_id = agent_data.team_id or agent.team_id
+                team_id = target_team_id or agent.team_id
                 # Check for existing server with the same slug within the same team or public scope
                 if visibility.lower() == "public":
                     # Check for existing public a2a agent with the same slug
@@ -2832,10 +2842,6 @@ class A2AAgentService(BaseService):
                         raise A2AAgentNameConflictError(name=new_slug, is_active=existing_agent.enabled, agent_id=existing_agent.id, visibility=existing_agent.visibility)
                 # Update the slug when name changes
                 agent.slug = new_slug
-            # Update fields
-            # Avoid `model_dump()` here: tests use `model_construct()` to create intentionally invalid
-            # payloads, and `model_dump()` emits serializer warnings when encountering unexpected types.
-            update_data = {field: getattr(agent_data, field) for field in agent_data.model_fields_set}
 
             # Track original auth_type and endpoint_url before updates
             original_auth_type = agent.auth_type
@@ -2898,15 +2904,6 @@ class A2AAgentService(BaseService):
                 if field == "oauth_config":
                     _require_secret_reentry_on_token_url_change(value, agent.oauth_config)
                     value = await protect_oauth_config_for_storage(value, existing_oauth_config=agent.oauth_config)
-
-                # Validate team reassignment before persisting
-                if field == "team_id" and value is not None and value != agent.team_id:
-                    _validate_a2a_team_assignment(db, user_email, value)
-
-                # Validate visibility transition to "team"
-                if field == "visibility" and value == "team":
-                    target_team_id = update_data.get("team_id", agent.team_id) if "team_id" in update_data else agent.team_id
-                    _validate_a2a_team_assignment(db, user_email, target_team_id)
 
                 if field == "owner_email":
                     continue  # ownership is set at creation; never overwritten by an update

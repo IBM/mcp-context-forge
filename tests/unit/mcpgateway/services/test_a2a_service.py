@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 from mcpgateway.cache.a2a_stats_cache import a2a_stats_cache
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
-from mcpgateway.db import A2ATask, Base
+from mcpgateway.db import A2ATask, Base, EmailTeam, EmailTeamMember
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import A2AAgentCreate, A2AAgentRead, A2AAgentUpdate
 from mcpgateway.services.a2a_service import (
@@ -3040,6 +3040,74 @@ class TestUpdateAgentAdvanced:
             update = A2AAgentUpdate(name="new-name")
             with pytest.raises(A2AAgentNameConflictError):
                 await service.update_agent(mock_db, "a1", update)
+
+    @pytest.mark.parametrize(
+        ("owns_target_team", "name_exists", "expected_error"),
+        [
+            pytest.param(False, True, A2AAgentError, id="nonmember-existing-name"),
+            pytest.param(False, False, A2AAgentError, id="nonmember-new-name"),
+            pytest.param(True, True, A2AAgentNameConflictError, id="target-owner-existing-name"),
+            pytest.param(True, False, None, id="target-owner-new-name"),
+        ],
+    )
+    async def test_team_reassignment_authorizes_before_name_conflict(self, service, mock_db, monkeypatch, owns_target_team, name_exists, expected_error):
+        """Authorize the target team before reporting a name conflict."""
+        source_team_id = uuid.UUID(int=1).hex
+        target_team_id = uuid.UUID(int=2).hex
+        owner_email = "owner@example.com"
+        agent = self._make_agent(visibility="team", team_id=source_team_id, owner_email=owner_email)
+        conflict = SimpleNamespace(enabled=True, id="other", visibility="team") if name_exists else None
+        team_query = MagicMock()
+        team_query.filter.return_value.first.return_value = SimpleNamespace(id=target_team_id)
+        membership_query = MagicMock()
+        membership_query.filter.return_value.first.return_value = SimpleNamespace(role="owner") if owns_target_team else None
+        mock_db.query.side_effect = {EmailTeam: team_query, EmailTeamMember: membership_query}.__getitem__
+
+        cache = SimpleNamespace(invalidate_agents=AsyncMock())
+        monkeypatch.setattr("mcpgateway.services.a2a_service._get_registry_cache", lambda: cache)
+        monkeypatch.setattr("mcpgateway.cache.admin_stats_cache.admin_stats_cache", SimpleNamespace(invalidate_tags=AsyncMock()))
+        service.convert_agent_to_read = MagicMock()
+
+        update = A2AAgentUpdate(name="new-name", team_id=target_team_id)
+        token_teams = [source_team_id, target_team_id] if owns_target_team else [source_team_id]
+        with patch("mcpgateway.services.a2a_service.get_for_update", side_effect=[agent, conflict]) as lookup:
+            if expected_error is None:
+                await service.update_agent(mock_db, agent.id, update, user_email=owner_email, token_teams=token_teams)
+                mock_db.commit.assert_called_once()
+                assert (agent.team_id, agent.name, agent.slug) == (target_team_id, "new-name", "new-name")
+                return
+
+            with pytest.raises(expected_error) as error:
+                await service.update_agent(mock_db, agent.id, update, user_email=owner_email, token_teams=token_teams)
+
+        assert error.type is expected_error, error.value
+        if not owns_target_team:
+            lookup.assert_called_once_with(mock_db, DbA2AAgent, agent.id)
+            assert str(error.value) == "Failed to update A2A agent: User membership in team not sufficient for this update."
+        mock_db.commit.assert_not_called()
+        assert agent.team_id == source_team_id
+
+    @pytest.mark.parametrize(
+        ("team_fields", "reason"),
+        [
+            pytest.param({}, "User membership in team not sufficient for this update.", id="omitted"),
+            pytest.param({"team_id": uuid.UUID(int=1).hex}, "User membership in team not sufficient for this update.", id="unchanged"),
+            pytest.param({"team_id": None}, "Cannot set visibility to 'team' without a team_id", id="null"),
+        ],
+    )
+    async def test_team_visibility_checks_assignment_before_rename(self, service, mock_db, team_fields, reason):
+        """Reject an invalid assignment before looking up names in the stored team."""
+        agent = self._make_agent(team_id=uuid.UUID(int=1).hex, owner_email="owner@example.com")
+        mock_db.query.return_value.filter.return_value.first.side_effect = [SimpleNamespace(id=agent.team_id), None]
+        update = A2AAgentUpdate(name="new-name", visibility="team", **team_fields)
+
+        with patch("mcpgateway.services.a2a_service.get_for_update", return_value=agent) as lookup:
+            with pytest.raises(A2AAgentError) as error:
+                await service.update_agent(mock_db, agent.id, update, user_email=agent.owner_email, token_teams=[])
+
+        assert str(error.value) == f"Failed to update A2A agent: {reason}"
+        lookup.assert_called_once_with(mock_db, DbA2AAgent, agent.id)
+        mock_db.commit.assert_not_called()
 
     async def test_rename_success_updates_slug(self, service, mock_db, monkeypatch):
         """Successful rename updates slug when no conflict exists."""
