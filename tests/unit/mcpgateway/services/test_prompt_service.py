@@ -3621,15 +3621,12 @@ class TestUpdatePromptFieldsAndExceptions:
             return existing
 
         db = MagicMock()
-        # Caller is an admin so the update is allowed; the test only verifies
-        # that the persisted owner (not the payload owner_email) is used in
-        # the WHERE clause.  Explicit is_user_admin patch avoids depending
-        # on MagicMock-is-truthy in the real admin check.
+        # Caller is the private prompt's owner; the test verifies that the
+        # persisted owner (not the payload owner_email) is used in the WHERE clause.
         with (
             patch("mcpgateway.services.prompt_service.get_for_update", side_effect=fake_get_for_update),
             patch("mcpgateway.services.prompt_service._get_registry_cache") as mock_cache_fn,
             patch("mcpgateway.cache.admin_stats_cache.admin_stats_cache") as mock_admin_cache,
-            patch("mcpgateway.utils.admin_check.is_user_admin", return_value=True),
         ):
             mock_cache = AsyncMock()
             mock_cache_fn.return_value = mock_cache
@@ -3640,7 +3637,7 @@ class TestUpdatePromptFieldsAndExceptions:
             prompt_service.convert_prompt_to_read = Mock(return_value={"id": 1})
 
             upd = PromptUpdate(name="new-name", owner_email="attacker@test.com")
-            await prompt_service.update_prompt(db, 1, upd, user_email="caller@test.com")
+            await prompt_service.update_prompt(db, 1, upd, user_email="owner@test.com")
 
         assert "owner@test.com" in captured_where["sql"]
         assert "attacker@test.com" not in captured_where["sql"]
