@@ -2881,7 +2881,7 @@ async def get_overview_partial(
 
 
 @admin_router.get("/config/passthrough-headers", response_model=GlobalConfigRead)
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 @rate_limit(requests_per_minute=30)  # Lower limit for config endpoints
 async def get_global_passthrough_headers(
     db: Session = Depends(get_db),
@@ -2913,7 +2913,7 @@ async def get_global_passthrough_headers(
 
 
 @admin_router.put("/config/passthrough-headers", response_model=GlobalConfigRead)
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 @rate_limit(requests_per_minute=20)  # Stricter limit for config updates
 async def update_global_passthrough_headers(
     request: Request,  # pylint: disable=unused-argument
@@ -2972,7 +2972,7 @@ async def update_global_passthrough_headers(
 
 
 @admin_router.post("/config/passthrough-headers/invalidate-cache")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 @rate_limit(requests_per_minute=10)  # Strict limit for cache operations
 async def invalidate_passthrough_headers_cache(
     _user=Depends(get_current_user_with_permissions),
@@ -3014,7 +3014,7 @@ async def invalidate_passthrough_headers_cache(
 
 
 @admin_router.get("/config/passthrough-headers/cache-stats")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 @rate_limit(requests_per_minute=30)
 async def get_passthrough_headers_cache_stats(
     _user=Depends(get_current_user_with_permissions),
@@ -3132,7 +3132,7 @@ def _redact_connection_url(url: Optional[str]) -> Optional[str]:
 
 
 @admin_router.get("/config/settings")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 async def get_configuration_settings(
     _db: Session = Depends(get_db),
     _user=Depends(get_current_user_with_permissions),
@@ -16621,7 +16621,7 @@ async def admin_export_logs(
 
 
 @admin_router.get("/export/configuration")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 async def admin_export_configuration(
     request: Request,  # pylint: disable=unused-argument
     types: Optional[str] = None,
@@ -16676,6 +16676,8 @@ async def admin_export_configuration(
         # Get root path for URL construction - prefer configured APP_ROOT_PATH
         root_path = settings.app_root_path
 
+        scoped_user_email, scoped_token_teams = get_scoped_resource_access_context(request, user)
+
         # Perform export
         export_data = await export_service.export_configuration(
             db=db,
@@ -16686,6 +16688,8 @@ async def admin_export_configuration(
             include_dependencies=include_dependencies,
             exported_by=username,
             root_path=root_path,
+            user_email=scoped_user_email,
+            token_teams=scoped_token_teams,
         )
 
         # Generate filename
@@ -16713,7 +16717,7 @@ async def admin_export_configuration(
 
 
 @admin_router.post("/export/selective")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 async def admin_export_selective(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)):
     """
     Export selected entities via Admin UI with entity selection.
@@ -16755,7 +16759,17 @@ async def admin_export_selective(request: Request, db: Session = Depends(get_db)
         root_path = settings.app_root_path
 
         # Perform selective export
-        export_data = await export_service.export_selective(db=db, entity_selections=entity_selections, include_dependencies=include_dependencies, exported_by=username, root_path=root_path)
+        scoped_user_email, scoped_token_teams = get_scoped_resource_access_context(request, user)
+
+        export_data = await export_service.export_selective(
+            db=db,
+            entity_selections=entity_selections,
+            include_dependencies=include_dependencies,
+            exported_by=username,
+            root_path=root_path,
+            user_email=scoped_user_email,
+            token_teams=scoped_token_teams,
+        )
 
         # Generate filename
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -16810,7 +16824,7 @@ def _admin_import_options(body: Dict[str, Any]) -> tuple[ConflictStrategy, Optio
 
 
 @admin_router.post("/import/preview")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 async def admin_import_preview(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)):
     """Preview import outcomes for the supplied configuration and options.
 
@@ -16863,7 +16877,7 @@ async def admin_import_preview(request: Request, db: Session = Depends(get_db), 
 
 
 @admin_router.post("/import/configuration")
-@require_permission("admin.system_config", allow_admin_bypass=False)
+@require_permission("admin.system_config", allow_admin_bypass=False, global_only=True)
 async def admin_import_configuration(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user_with_permissions)):
     """Import configuration or run a preview without writing.
 
