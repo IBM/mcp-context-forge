@@ -24,6 +24,9 @@ spec:
 
   template:
     metadata:
+      annotations:
+        checksum/config: {{ toYaml .Values.mcpContextForge.config | sha256sum }}
+        checksum/secret: {{ toYaml .Values.mcpContextForge.secret | sha256sum }}
       labels:
         app: {{ include "mcp-stack.fullname" . }}-mcpgateway
 
