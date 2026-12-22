@@ -47,6 +47,7 @@ from cpex.framework import (
     ToolPreInvokePayload,
 )
 from cpex.framework.constants import GATEWAY_METADATA, TOOL_METADATA
+from cpex.framework.manager import PayloadSizeError
 import httpx
 import httpx2
 import jsonschema
@@ -1339,6 +1340,51 @@ class ToolTimeoutError(ToolInvocationError):
         """
         super().__init__(message)
         self.retry_delay_ms = retry_delay_ms
+
+
+def is_typed_refusal(exc: Optional[BaseException]) -> bool:
+    """Return True for handled/typed tool refusals that belong at WARNING level.
+
+    Covers timeout budget exhaustion (``ToolTimeoutError``, ``TimeoutError``,
+    ``httpx.TimeoutException``), upstream HTTP 4xx ``HTTPStatusError`` responses,
+    and plugin payload size-ceiling rejections (``PayloadSizeError``). Everything
+    else (5xx responses, connection/transport faults, unexpected exceptions, or
+    ``None``) returns False so it continues to log at ERROR level.
+
+    Args:
+        exc: Exception raised during tool invocation, or ``None``.
+
+    Returns:
+        bool: ``True`` if the failure is a typed/handled refusal, ``False`` otherwise.
+
+    Examples:
+        >>> is_typed_refusal(None)
+        False
+        >>> is_typed_refusal(ToolTimeoutError("timed out"))
+        True
+        >>> is_typed_refusal(TimeoutError("timed out"))
+        True
+        >>> is_typed_refusal(httpx.ReadTimeout("slow"))
+        True
+        >>> is_typed_refusal(PayloadSizeError("too large"))
+        True
+        >>> is_typed_refusal(RuntimeError("boom"))
+        False
+        >>> req = httpx.Request("GET", "https://example.com")
+        >>> is_typed_refusal(httpx.HTTPStatusError("404", request=req, response=httpx.Response(404)))
+        True
+        >>> is_typed_refusal(httpx.HTTPStatusError("503", request=req, response=httpx.Response(503)))
+        False
+    """
+    if exc is None:
+        return False
+    if isinstance(exc, (ToolTimeoutError, TimeoutError, httpx.TimeoutException, PayloadSizeError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        return isinstance(status_code, int) and 400 <= status_code < 500
+    return False
 
 
 def _coerce_retry_policy_int(raw_value: Any, *, default: int, minimum: int) -> int:
@@ -6372,6 +6418,7 @@ class ToolService(BaseService):
         # or a later cancel records that failure as a cancellation.
         upstream_failed = False
         error_message = None
+        failure_exc: Optional[BaseException] = None
         tool_result: Optional[ToolResult] = None
         tool_team_scope = format_trace_team_scope(token_teams)
 
@@ -7288,7 +7335,7 @@ class ToolService(BaseService):
                             # Sanitize error message to prevent URL secrets from leaking in logs
                             sanitized_error = sanitize_exception_message(str(root_cause), gateway_auth_query_params_decrypted)
                             structured_logger.log(
-                                level="ERROR",
+                                level="WARNING" if is_typed_refusal(root_cause) else "ERROR",
                                 message=f"MCP tool call failed: {tool_name_original}",
                                 component="tool_service",
                                 correlation_id=correlation_id,
@@ -7414,7 +7461,7 @@ class ToolService(BaseService):
                             # Sanitize error message to prevent URL secrets from leaking in logs
                             sanitized_error = sanitize_exception_message(str(root_cause), gateway_auth_query_params_decrypted)
                             structured_logger.log(
-                                level="ERROR",
+                                level="WARNING" if is_typed_refusal(root_cause) else "ERROR",
                                 message=f"MCP tool call failed: {tool_name_original}",
                                 component="tool_service",
                                 correlation_id=correlation_id,
@@ -7820,6 +7867,7 @@ class ToolService(BaseService):
                 # Do NOT call post_invoke again — the retry_delay_ms signal is carried on the exception.
                 # Emit partial telemetry before retrying or re-raising so timeout records are not lost.
                 _emit_ctl_telemetry()
+                failure_exc = e
                 error_message = str(e)
                 if span:
                     set_span_error(span, error_message)
@@ -7869,6 +7917,7 @@ class ToolService(BaseService):
                 if isinstance(root_cause, ToolInputRequired):
                     # 2026 MRTR control flow arrived wrapped in a task-group ExceptionGroup.
                     raise root_cause
+                failure_exc = root_cause
                 error_message = str(root_cause)
                 # Set span error status
                 if span:
@@ -8018,8 +8067,9 @@ class ToolService(BaseService):
                         custom_fields={"tool_name": name, "integration_type": tool_integration_type, "arguments_count": len(arguments) if arguments else 0},
                     )
                 else:
-                    structured_logger.error(
-                        f"Tool '{name}' invocation failed",  # noqa: G004
+                    log_fn = structured_logger.warning if is_typed_refusal(failure_exc) else structured_logger.error
+                    log_fn(
+                        f"Tool '{name}' invocation failed",
                         error=Exception(error_message) if error_message else None,
                         user_id=app_user_email,
                         resource_type="tool",

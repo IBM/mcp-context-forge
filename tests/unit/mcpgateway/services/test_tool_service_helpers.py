@@ -146,3 +146,39 @@ def test_as_content_blocks_wraps_anything_else_as_text(value, expected):
     from mcpgateway.common.models import TextContent
 
     assert tool_service._as_content_blocks(value) == [TextContent(type="text", text=expected)]
+
+
+def test_is_typed_refusal_classifies_exceptions():
+    """Typed refusals return True; untyped faults and None return False (#6903)."""
+    # Standard
+    import asyncio
+    from types import SimpleNamespace
+
+    # Third-Party
+    from cpex.framework.manager import PayloadSizeError
+    import httpx
+
+    req = httpx.Request("GET", "https://example.com")
+
+    assert tool_service.is_typed_refusal(None) is False
+    assert tool_service.is_typed_refusal(tool_service.ToolTimeoutError("timed out")) is True
+    assert tool_service.is_typed_refusal(TimeoutError("timed out")) is True
+    assert tool_service.is_typed_refusal(asyncio.TimeoutError()) is True
+    assert tool_service.is_typed_refusal(httpx.ReadTimeout("slow")) is True
+    assert tool_service.is_typed_refusal(httpx.ConnectTimeout("connect")) is True
+    assert tool_service.is_typed_refusal(httpx.PoolTimeout("pool")) is True
+    assert tool_service.is_typed_refusal(PayloadSizeError("too large")) is True
+
+    for status in (400, 401, 403, 404, 422, 429, 499):
+        err = httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status))
+        assert tool_service.is_typed_refusal(err) is True, status
+
+    for status in (302, 399, 500, 502, 503, 504):
+        err = httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status))
+        assert tool_service.is_typed_refusal(err) is False, status
+
+    missing_response = httpx.HTTPStatusError("no resp", request=req, response=SimpleNamespace())  # type: ignore[arg-type]
+    assert tool_service.is_typed_refusal(missing_response) is False
+    assert tool_service.is_typed_refusal(RuntimeError("boom")) is False
+    assert tool_service.is_typed_refusal(ValueError("bad")) is False
+    assert tool_service.is_typed_refusal(httpx.ConnectError("refused")) is False
