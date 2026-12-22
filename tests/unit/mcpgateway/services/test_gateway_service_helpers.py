@@ -25,7 +25,7 @@ from mcpgateway.config import settings
 from mcpgateway.db import Base, Gateway as DbGateway
 from mcpgateway.schemas import GatewayRead
 from mcpgateway.services.gateway_service import GatewayConnectionError, GatewayNameConflictError, GatewayNotFoundError, GatewayService, get_list_paginated, MCPListMethod, OAuthToolValidationError
-from mcpgateway.services.gateway_service import _IMPORT_CREDENTIALS_REQUIRED
+from mcpgateway.services.gateway_service import _IMPORT_CREDENTIALS_REQUIRED, MCP_SYNC_CREATED_VIA_VALUES
 from mcpgateway.utils.services_auth import decode_auth, encode_auth
 from mcpgateway.validation.tags import validate_tags_field
 
@@ -910,6 +910,8 @@ async def test_process_pending_gateway_marks_gateway_active(monkeypatch):
         gateway_id="gw-1",
         sigv4_config=None,
     )
+    assert service._sync_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
+    assert service._reconcile_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
 
 
 def test_calculate_gateway_retry_backoff_caps_at_five_minutes():

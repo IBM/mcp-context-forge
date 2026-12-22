@@ -2245,7 +2245,7 @@ class TestGatewayService:
         mock_gateway.oauth_config = oauth_config
         mock_gateway.resources = []
         mock_gateway.prompts = []
-        mock_gateway.tools = [MagicMock(spec=DbTool, id=400 + i, name=f"te-tool-{i}", original_name=f"te-tool-{i}") for i in range(3)]
+        mock_gateway.tools = [MagicMock(spec=DbTool, id=400 + i, name=f"te-tool-{i}", original_name=f"te-tool-{i}", created_via="federation") for i in range(3)]
         test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)])
         test_db.commit = Mock()
         test_db.refresh = Mock()
@@ -3331,7 +3331,7 @@ class TestGatewayService:
         mock_gateway.oauth_config = None  # NOT authorization_code
         mock_gateway.auth_type = "bearer"
 
-        tool = MagicMock(spec=DbTool, id=200, name="tool-1", original_name="tool-1")
+        tool = MagicMock(spec=DbTool, id=200, name="tool-1", original_name="tool-1", created_via="federation")
         mock_gateway.tools = [tool]
         mock_gateway.resources = []
         mock_gateway.prompts = []
@@ -3370,7 +3370,7 @@ class TestGatewayService:
         mock_gateway.oauth_config = {"grant_type": "authorization_code"}
         mock_gateway.auth_type = "oauth"
 
-        stale_tool = MagicMock(spec=DbTool, id=200, name="stale-tool", original_name="stale-tool")
+        stale_tool = MagicMock(spec=DbTool, id=200, name="stale-tool", original_name="stale-tool", created_via="federation")
         kept_tool = MagicMock(spec=DbTool, id=201, name="kept-tool", original_name="kept-tool")
         mock_gateway.tools = [stale_tool, kept_tool]
         mock_gateway.resources = []
@@ -12584,6 +12584,61 @@ class TestStaleCatalogPruning:
 
         assert result.tools_removed == 1
         assert gateway.tools == [user_made]  # ui-created row survives the prune
+
+
+class TestGatewaySyncKeepsUserCreatedRows:
+    """Each sync path passes the prune safelist, so a user-created row survives a gateway update, activation, or lifecycle sync."""
+
+    def test_rediscovery_rows_are_prunable(self):
+        """Activation tags rows with ``rediscovery``. A later sync must prune them."""
+        assert "rediscovery" in MCP_SYNC_CREATED_VIA_VALUES
+
+    @pytest.mark.asyncio
+    async def test_update_gateway_passes_the_prune_safelist(self, gateway_service, mock_gateway, test_db):
+        """A gateway update prunes discovered rows only. A REST tool that a user bound to the gateway stays."""
+        mock_gateway.team_id = 1
+        mock_gateway.tools = []
+        mock_gateway.resources = []
+        mock_gateway.prompts = []
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(scalar=None)])
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        test_db.query = Mock(return_value=Mock(filter=Mock(return_value=Mock(first=Mock(return_value=None)))))
+        gateway_service._initialize_gateway = AsyncMock(return_value=({"tools": {"listChanged": True}}, [], [], [], [], None))
+        gateway_service._notify_gateway_updated = AsyncMock()
+        gateway_service._sync_gateway_catalog = Mock(return_value=MagicMock())
+        gateway_service._reconcile_gateway_catalog = Mock()
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.update_gateway(test_db, 1, GatewayUpdate(url=GatewayService.normalize_url("http://example.com/new-url")))
+
+        assert gateway_service._sync_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
+        assert gateway_service._reconcile_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
+
+    @pytest.mark.asyncio
+    async def test_activation_passes_the_prune_safelist(self, gateway_service, mock_gateway, test_db):
+        """Activation prunes discovered rows only."""
+        mock_gateway.enabled = False
+        mock_gateway.tools = []
+        mock_gateway.resources = []
+        mock_gateway.prompts = []
+        test_db.execute = Mock(side_effect=[_make_execute_result(scalar=mock_gateway), _make_execute_result(rowcount=1), _make_execute_result(rowcount=1), _make_execute_result(rowcount=1)])
+        test_db.commit = Mock()
+        test_db.refresh = Mock()
+        gateway_service._notify_gateway_activated = AsyncMock()
+        gateway_service._initialize_gateway = AsyncMock(return_value=({"prompts": {}}, [], [], [], [], None))
+        gateway_service._sync_gateway_catalog = Mock(return_value=MagicMock())
+        gateway_service._reconcile_gateway_catalog = Mock()
+        mock_gateway_read = MagicMock()
+        mock_gateway_read.masked.return_value = mock_gateway_read
+
+        with patch("mcpgateway.services.gateway_service.GatewayRead.model_validate", return_value=mock_gateway_read):
+            await gateway_service.set_gateway_state(test_db, 1, activate=True)
+
+        assert gateway_service._sync_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
+        assert gateway_service._reconcile_gateway_catalog.call_args.kwargs["stale_created_via_values"] == MCP_SYNC_CREATED_VIA_VALUES
 
 
 class TestGatewayImpactPreviewTeamResolution:
