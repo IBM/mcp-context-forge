@@ -70,6 +70,10 @@
   accepts origin headers only from identified ingress peers. Configure those peers to replace incoming
   origin values and send one valid protocol value. See the [Compose TLS guide](docs/docs/deployment/compose.md#external-tls-termination).
 
+### Fixed
+
+- `make compose-pull` and `make compose-restart` no longer exit non-zero with `pull access denied for mcpgateway/mcpgateway`. The helper services that only consume the locally built gateway image (`prometheus_token`, `register_fast_time`, `register_slow_time`, `register_a2a_echo`, `locust_token`, `register_benchmark`) now declare `pull_policy: never`, and both targets pass `--ignore-buildable`, so a pull only fetches images that exist on a registry. `compose-restart` therefore reaches its build step instead of aborting before the rebuild ([#7307](https://github.com/IBM/mcp-context-forge/issues/7307), [#7335](https://github.com/IBM/mcp-context-forge/pull/7335)).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
