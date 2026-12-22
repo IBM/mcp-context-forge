@@ -43,6 +43,7 @@ from mcpgateway.db import server_tool_association
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.schemas import AuthenticationValues, ToolCreate, ToolRead, ToolUpdate
 from mcpgateway.services.tool_service import (
+    _binary_rest_content,
     _build_pinned_rest_http_client,
     _decrypt_tool_header_value,
     _decrypt_tool_headers_for_runtime,
@@ -8236,6 +8237,75 @@ class TestRestToolNonJsonResponses:
             assert "Response truncated" not in caplog.text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_type, body",
+        [
+            ("image/png", b"\x89PNG\r\n\x1a\n\x00\x00binary"),
+            ("application/octet-stream", b"\xff\xd8\xff\xe0\x00\x10JFIF\xff\xdb"),
+            ("audio/mpeg", b"ID3\x03\x00\xff\xfb\x90"),
+            ("application/pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"),
+        ],
+    )
+    async def test_rest_tool_binary_response_is_returned_as_mcp_content(self, tool_service, mock_tool, mock_global_config_obj, test_db, content_type, body):
+        """A binary REST response passes through unchanged: a base64 blob with the declared type, not lossy text."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "GET"
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_value = None
+        mock_tool.output_schema = None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.headers = {"content-type": content_type}
+        mock_response.content = body
+        mock_response.text = body.decode("utf-8", "replace")
+        # Standard
+        import json
+
+        mock_response.json = Mock(side_effect=json.JSONDecodeError("Expecting value", "", 0))
+        tool_service._http_client.get = AsyncMock(return_value=mock_response)
+
+        with patch("mcpgateway.services.tool_service.metrics_buffer", Mock()):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {}, request_headers=None)
+
+        assert result.is_error is False
+        assert len(result.content) == 1
+        block = result.content[0]
+        assert block.type == "resource"
+        assert block.resource.mime_type == content_type
+        assert base64.b64decode(block.resource.blob) == body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("variant", ["output_schema", "response_filter"])
+    async def test_rest_tool_binary_response_keeps_error_when_json_is_required(self, tool_service, mock_tool, mock_global_config_obj, test_db, variant):
+        """A binary body is an error for a tool with an outputSchema or a response filter, never raw bytes."""
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "GET"
+        mock_tool.jsonpath_filter = "$.id" if variant == "response_filter" else ""
+        mock_tool.auth_value = None
+        mock_tool.output_schema = {"type": "object"} if variant == "output_schema" else None
+
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        mock_response = AsyncMock()
+        mock_response.raise_for_status = Mock()
+        mock_response.status_code = 200
+        mock_response.headers = {"content-type": "image/jpeg"}
+        mock_response.content = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+        mock_response.text = mock_response.content.decode("utf-8", "replace")
+        mock_response.json = Mock(side_effect=json.JSONDecodeError("Expecting value", "", 0))
+        tool_service._http_client.get = AsyncMock(return_value=mock_response)
+
+        with patch("mcpgateway.services.tool_service.metrics_buffer", Mock()):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {}, request_headers=None)
+
+        assert result.is_error is True
+        assert all(block.type == "text" for block in result.content)
+
+    @pytest.mark.asyncio
     async def test_rest_tool_truncation_respects_config_value(self, tool_service, mock_tool, mock_global_config_obj, test_db, caplog):
         """REST tool truncation uses the configured REST_RESPONSE_TEXT_MAX_LENGTH value.
 
@@ -13119,3 +13189,48 @@ def test_upstream_call_metadata_keeps_client_trace_context_when_carrier_is_empty
     assert result == {"traceparent": original["traceparent"], "tracestate": "vendor=client", "tenant": "t1"}
     assert _upstream_call_meta({"tenant": "t1"}, {}) == {"tenant": "t1"}
     assert _upstream_call_meta(None, {}) is None
+
+
+class TestBinaryRestContent:
+    """_binary_rest_content: when a non-JSON REST body is binary, and what it becomes."""
+
+    @staticmethod
+    def _response(body: bytes, content_type: str = ""):
+        return SimpleNamespace(content=body, headers={"content-type": content_type} if content_type else {})
+
+    def test_the_declared_type_decides_not_the_bytes(self):
+        content, _ = _binary_rest_content(self._response(b"\xff\xd8\xff\xe0abc", "application/octet-stream"), "t", False)
+        assert content[0].type == "resource"
+        assert content[0].resource.mime_type == "application/octet-stream"
+
+    def test_a_missing_type_stays_text(self):
+        assert _binary_rest_content(self._response(b"\xff\xd8\xff\xe0abc"), "t", False) is None
+
+    def test_content_type_parameters_and_case_are_ignored(self):
+        content, _ = _binary_rest_content(self._response(b"ID3\x03", "Audio/MPEG; charset=binary"), "t", False)
+        assert content[0].resource.mime_type == "audio/mpeg"
+
+    @pytest.mark.parametrize("content_type", ["text/plain", "application/json", "application/xml", "application/graphql", "application/toml", "application/vnd.example"])
+    def test_a_type_outside_the_binary_list_stays_text(self, content_type):
+        assert _binary_rest_content(self._response(b"\xff\xfe\x00broken", content_type), "t", False) is None
+
+    @pytest.mark.parametrize("content_type", ["video/mp4", "application/zip", "application/gzip"])
+    def test_a_known_binary_type_becomes_a_blob(self, content_type):
+        body = b"PK\x03\x04\x00\xff\xfe"
+        content, _ = _binary_rest_content(self._response(body, content_type), "t", False)
+        resource = content[0].resource
+        assert resource.mime_type == content_type
+        assert base64.b64decode(resource.blob) == body
+
+    def test_the_blob_uri_is_a_random_urn_that_reveals_nothing(self):
+        first, _ = _binary_rest_content(self._response(b"\x00\xff", "application/pdf"), "my_tool", False)
+        second, _ = _binary_rest_content(self._response(b"\x00\xff", "application/pdf"), "my_tool", False)
+        uri = str(first[0].resource.uri)
+        assert uri.startswith("urn:uuid:") and len(uri) == len("urn:uuid:") + 36
+        assert int(uri.removeprefix("urn:uuid:").replace("-", ""), 16) >= 0
+        assert "my_tool" not in uri
+        assert uri != str(second[0].resource.uri)
+
+    def test_an_empty_or_non_bytes_body_is_not_binary(self):
+        assert _binary_rest_content(self._response(b"", "image/png"), "t", False) is None
+        assert _binary_rest_content(SimpleNamespace(content="text", headers={}), "t", False) is None
