@@ -6,6 +6,7 @@ This script creates a simple A2A agent that supports multiple authentication met
 - Basic Auth (username/password)
 - Bearer Token
 - X-API-Key header
+- OAuth 2.0 client_credentials (the agent also serves a mock token endpoint at /oauth/token)
 
 Based on sample code from:
 - Issue #840 demo_a2a_agent.py
@@ -17,20 +18,26 @@ import ast
 import atexit
 import logging
 import operator
+import os
 import random
 import re
 import secrets
 import signal
 import socket
 import sys
+import time
+import uuid
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qs
 
 import httpx
 import jwt
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader, HTTPBasic, HTTPBasicCredentials, HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
@@ -43,8 +50,15 @@ AUTH_USERNAME = "admin"
 AUTH_PASSWORD = "password"
 AUTH_TOKEN = "secret-bearer-token"
 AUTH_API_KEY = "secret-api-key"  # pragma: allowlist secret
+OAUTH_CLIENT_ID = "demo-a2a-client"
+OAUTH_CLIENT_SECRET = "demo-a2a-client-secret"  # pragma: allowlist secret
+OAUTH_SCOPES = ["a2a.invoke"]
+OAUTH_TOKEN_TTL = 3600
+# Signing key for tokens minted by the mock issuer; random per process so tokens do not survive a restart.
+OAUTH_SIGNING_KEY = secrets.token_urlsafe(48)
 PORT = 0
 CONTEXTFORGE_URL = "http://localhost:8000"
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 JWT_SECRET = "my-test-key-but-now-longer-than-32-bytes"  # pragma: allowlist secret
 AUTO_REGISTER = False
 AGENT_NAME = ""
@@ -88,6 +102,9 @@ Examples:
   # X-API-Key
   %(prog)s --auth-type apikey --api-key my-api-key
 
+  # OAuth 2.0 client_credentials with the built-in mock token endpoint
+  %(prog)s --port 9004 --auth-type oauth --client-id my-client --client-secret my-secret
+
   # Specify port
   %(prog)s --port 9000 --auth-type basic --username admin --password secret
 
@@ -102,6 +119,7 @@ ContextForge Registration:
     --auth-type basic   -> auth_type: basic, auth_username, auth_password
     --auth-type bearer  -> auth_type: bearer, auth_token
     --auth-type apikey  -> auth_type: authheaders, auth_headers: [{"key": "X-API-Key", "value": "<key>"}]
+    --auth-type oauth   -> auth_type: oauth, oauth_config: {grant_type: client_credentials, token_url, client_id, client_secret}
         """,
     )
 
@@ -109,7 +127,7 @@ ContextForge Registration:
     auth_group = parser.add_argument_group("Authentication")
     auth_group.add_argument(
         "--auth-type",
-        choices=["none", "basic", "bearer", "apikey"],
+        choices=["none", "basic", "bearer", "apikey", "oauth"],
         default="none",
         help="Authentication type (default: none)",
     )
@@ -132,6 +150,27 @@ ContextForge Registration:
         "--api-key",
         default=None,
         help="API key for X-API-Key Auth (auto-generated if not provided)",
+    )
+    auth_group.add_argument(
+        "--client-id",
+        default=None,
+        help="OAuth client ID accepted by /oauth/token (default: demo-a2a-client)",
+    )
+    auth_group.add_argument(
+        "--client-secret",
+        default=None,
+        help="OAuth client secret accepted by /oauth/token (auto-generated if not provided)",
+    )
+    auth_group.add_argument(
+        "--scope",
+        default="a2a.invoke",
+        help="Space-separated OAuth scopes the mock issuer grants (default: a2a.invoke)",
+    )
+    auth_group.add_argument(
+        "--token-ttl",
+        type=int,
+        default=3600,
+        help="Lifetime in seconds of tokens from /oauth/token (default: 3600; use a small value to test expiry)",
     )
 
     # Server options
@@ -167,8 +206,8 @@ ContextForge Registration:
     )
     cf_group.add_argument(
         "--jwt-secret",
-        default="my-test-key-but-now-longer-than-32-bytes",
-        help="JWT secret for ContextForge auth (default: my-test-key-but-now-longer-than-32-bytes)",
+        default=None,
+        help="JWT secret for ContextForge auth (default: JWT_SECRET_KEY from the environment or .env)",
     )
 
     return parser.parse_args()
@@ -230,6 +269,34 @@ async def verify_auth(
         raise HTTPException(
             status_code=401,
             detail="Invalid X-API-Key",
+        )
+
+    if AUTH_TYPE == "oauth":
+        if bearer_credentials:
+            try:
+                claims = jwt.decode(
+                    bearer_credentials.credentials,
+                    OAUTH_SIGNING_KEY,
+                    algorithms=["HS256"],
+                    options={"verify_aud": False, "verify_iss": False},
+                )
+                logger.info(f"OAuth token accepted for client: {claims.get('client_id')}")
+                return f"oauth:{claims.get('client_id')}"
+            except jwt.ExpiredSignatureError:
+                logger.warning("OAuth auth failed - token expired")
+                raise HTTPException(
+                    status_code=401,
+                    detail="OAuth token expired",
+                    headers={"WWW-Authenticate": 'Bearer error="invalid_token", error_description="expired"'},
+                )
+            except jwt.InvalidTokenError as e:
+                logger.warning(f"OAuth auth failed - invalid token: {e}")
+        else:
+            logger.warning("OAuth auth failed - missing bearer token")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing OAuth access token",
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
         )
 
     # Unknown auth type - allow through with warning
@@ -397,6 +464,8 @@ async def lifespan(app: FastAPI):
         logger.info(f"  Token: {AUTH_TOKEN[:8]}...")
     elif AUTH_TYPE == "apikey":
         logger.info(f"  API Key: {AUTH_API_KEY[:8]}...")
+    elif AUTH_TYPE == "oauth":
+        logger.info(f"  OAuth client_id: {OAUTH_CLIENT_ID}, scopes: {' '.join(OAUTH_SCOPES)}")
     yield
     logger.info("Demo A2A Agent shutdown complete")
 
@@ -433,21 +502,109 @@ async def health():
     return {"status": "healthy", "agent": agent.name, "auth_type": AUTH_TYPE}
 
 
-@app.get("/.well-known/agent-card.json")
-async def get_agent_card(request: Request, identity: str = Depends(verify_auth)):
-    """A2A Discovery endpoint - returns agent capabilities."""
-    scheme = request.url.scheme
+async def card_auth(request: Request) -> str:
+    """Skip authentication for the card in oauth mode so clients can discover the token URL, otherwise apply the configured scheme."""
+    if AUTH_TYPE == "oauth":
+        return "anonymous"
+    return await verify_auth(
+        request,
+        await basic_auth(request),
+        await bearer_auth(request),
+        await api_key_header(request),
+    )
+
+
+def _base_url(request: Request) -> str:
+    """Build the agent's base URL from the request, validating the Host header."""
     host = request.headers.get("host", "localhost")
-    # Validate Host header to prevent injection via forged headers
     if not re.match(r"^[a-zA-Z0-9._\-:\[\]]+$", host):
         host = "localhost"
-    base_url = f"{scheme}://{host}"
+    return f"{request.url.scheme}://{host}"
+
+
+@app.post("/oauth/token")
+async def oauth_token(request: Request):
+    """Mock OAuth 2.0 token endpoint (client_credentials grant only)."""
+    if AUTH_TYPE != "oauth":
+        raise HTTPException(status_code=404, detail="OAuth is not enabled; start with --auth-type oauth")
+
+    form = {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+    client_id, client_secret = form.get("client_id"), form.get("client_secret")
+    basic = await basic_auth(request)
+    if basic:
+        client_id, client_secret = basic.username, basic.password
+
+    def error(code: str, status: int = 400):
+        logger.warning(f"OAuth token request rejected: {code}")
+        return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
+
+    if form.get("grant_type") != "client_credentials":
+        return error("unsupported_grant_type")
+    credentials_match = bool(client_id and client_secret) and (
+        secrets.compare_digest(client_id.encode(), OAUTH_CLIENT_ID.encode()) & secrets.compare_digest(client_secret.encode(), OAUTH_CLIENT_SECRET.encode())
+    )
+    if not credentials_match:
+        return error("invalid_client", 401)
+
+    requested = form.get("scope", "").split()
+    if any(scope not in OAUTH_SCOPES for scope in requested):
+        return error("invalid_scope")
+    granted = requested or OAUTH_SCOPES
+
+    now = int(time.time())
+    claims = {
+        "iss": _base_url(request),
+        "sub": client_id,
+        "client_id": client_id,
+        "scope": " ".join(granted),
+        "iat": now,
+        "exp": now + OAUTH_TOKEN_TTL,
+    }
+    if form.get("resource"):
+        claims["aud"] = form["resource"]
+    logger.info(f"Issued OAuth token for client {client_id} (scope: {claims['scope']}, resource: {form.get('resource')})")
+    return JSONResponse(
+        {"access_token": jwt.encode(claims, OAUTH_SIGNING_KEY, algorithm="HS256"), "token_type": "Bearer", "expires_in": OAUTH_TOKEN_TTL, "scope": claims["scope"]},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/.well-known/agent-card.json")
+async def get_agent_card(request: Request, identity: str = Depends(card_auth)):
+    """A2A Discovery endpoint - returns agent capabilities."""
+    if AUTH_TYPE == "oauth":
+        # A2A 1.0 card: the oauth2 clientCredentials scheme lets the web UI prefill the token URL and scopes.
+        base_url = _base_url(request)
+        return {
+            "name": "Demo A2A Agent with Auth",
+            "description": "Demo agent for testing A2A OAuth client_credentials authentication",
+            "version": "1.0.0",
+            "supportedInterfaces": [{"url": f"{base_url}/run", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+            "capabilities": {},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+            "skills": [
+                {"id": "calculator", "name": "Calculator", "description": "Evaluate math expressions (e.g., 'calc: 5*10+2')", "tags": ["math"]},
+                {"id": "weather", "name": "Weather", "description": "Get mock weather for a city (e.g., 'weather: Dallas')", "tags": ["weather"]},
+                {"id": "echo", "name": "Echo", "description": "Echo back a message (e.g., 'echo: Hello')", "tags": ["echo"]},
+            ],
+            "securitySchemes": {
+                "demoOAuth": {
+                    "oauth2SecurityScheme": {
+                        "flows": {"clientCredentials": {"tokenUrl": f"{base_url}/oauth/token", "scopes": {scope: scope for scope in OAUTH_SCOPES}}},
+                    }
+                }
+            },
+            "securityRequirements": [{"schemes": {"demoOAuth": {"list": list(OAUTH_SCOPES)}}}],
+        }
+
+    base_url = _base_url(request)
 
     return {
         "name": "Demo A2A Agent with Auth",
         "description": "Demo agent for testing A2A authentication (Issue #2002)",
         "version": "1.0.0",
-        "url": base_url,
+        "url": f"{base_url}/run",
         "auth_type": AUTH_TYPE,
         "capabilities": [
             {
@@ -531,8 +688,28 @@ async def message_send(message: AgentMessage, identity: str = Depends(verify_aut
 AGENT_ID = None
 
 
-def create_jwt_token(username: str = "admin@example.com") -> str:
+def _gateway_setting(name: str, default: str) -> str:
+    """Read a ContextForge setting from the environment, then from the repository `.env` file.
+
+    Args:
+        name: Setting name, for example `JWT_SECRET_KEY`.
+        default: Value to use when the setting is in neither place.
+
+    Returns:
+        The setting value, or `default`.
+    """
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        from dotenv import dotenv_values  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return default
+    return dotenv_values(ENV_FILE).get(name) or default
+
+
+def create_jwt_token(username: Optional[str] = None) -> str:
     """Create a JWT token for ContextForge authentication."""
+    username = username or _gateway_setting("PLATFORM_ADMIN_EMAIL", "admin@example.com")
     payload = {
         "sub": username,
         "email": username,
@@ -540,6 +717,7 @@ def create_jwt_token(username: str = "admin@example.com") -> str:
         "exp": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
         "iss": "mcpgateway",
         "aud": "mcpgateway-api",
+        "jti": str(uuid.uuid4()),
         "teams": [],
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
@@ -581,6 +759,15 @@ def register_agent(port: int) -> str | None:
     elif AUTH_TYPE == "apikey":
         agent_data["agent"]["auth_type"] = "authheaders"
         agent_data["agent"]["auth_headers"] = [{"key": "X-API-Key", "value": AUTH_API_KEY}]
+    elif AUTH_TYPE == "oauth":
+        agent_data["agent"]["auth_type"] = "oauth"
+        agent_data["agent"]["oauth_config"] = {
+            "grant_type": "client_credentials",
+            "client_id": OAUTH_CLIENT_ID,
+            "client_secret": OAUTH_CLIENT_SECRET,
+            "token_url": f"http://localhost:{port}/oauth/token",
+            "scopes": OAUTH_SCOPES,
+        }
 
     try:
         with httpx.Client(timeout=10) as client:
@@ -636,9 +823,43 @@ def find_available_port(start: int = 9000, end: int = 9100) -> int:
 # ============================================================================
 
 
+def _bind_sockets(host: str, port: int) -> list[socket.socket]:
+    """Bind the listening sockets for the agent.
+
+    The gateway connects to the first address `localhost` resolves to, which is often `::1`.
+    Binding `0.0.0.0` alone refuses that connection, so an IPv6 socket is added when it is available.
+
+    Args:
+        host: Address to bind. The IPv6 socket is added only for `0.0.0.0`.
+        port: TCP port to bind.
+
+    Returns:
+        The bound sockets, IPv4 first.
+    """
+    families = [(socket.AF_INET, host)]
+    if host == "0.0.0.0":  # nosec B104
+        families.append((socket.AF_INET6, "::"))
+    sockets = []
+    for family, address in families:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        try:
+            sock.bind((address, port))
+        except OSError:
+            sock.close()
+            if family == socket.AF_INET:
+                raise
+            continue
+        sockets.append(sock)
+    return sockets
+
+
 def main():
     """Run the demo A2A agent with authentication."""
     global AUTH_TYPE, AUTH_USERNAME, AUTH_PASSWORD, AUTH_TOKEN, AUTH_API_KEY
+    global OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_SCOPES, OAUTH_TOKEN_TTL
     global PORT, CONTEXTFORGE_URL, JWT_SECRET, AUTO_REGISTER, AGENT_NAME
 
     # Parse command line arguments
@@ -648,7 +869,7 @@ def main():
     AUTH_TYPE = args.auth_type
     PORT = args.port
     CONTEXTFORGE_URL = args.contextforge_url
-    JWT_SECRET = args.jwt_secret
+    JWT_SECRET = args.jwt_secret or _gateway_setting("JWT_SECRET_KEY", JWT_SECRET)
     AUTO_REGISTER = args.auto_register
     host = args.host
 
@@ -690,6 +911,16 @@ def main():
             generated.append("api-key")
     else:
         AUTH_API_KEY = args.api_key if args.api_key else "secret-api-key"
+
+    OAUTH_CLIENT_ID = args.client_id if args.client_id else "demo-a2a-client"
+    OAUTH_SCOPES = args.scope.split() or ["a2a.invoke"]
+    OAUTH_TOKEN_TTL = args.token_ttl
+    if AUTH_TYPE == "oauth":
+        if args.client_secret:
+            OAUTH_CLIENT_SECRET = args.client_secret
+        else:
+            OAUTH_CLIENT_SECRET = secrets.token_urlsafe(24)
+            generated.append("client-secret")
 
     # Find available port if not specified
     if PORT == 0:
@@ -733,6 +964,19 @@ def main():
         print("\nRegister with ContextForge using:")
         print("  auth_type: authheaders")
         print(f"  auth_headers: [{{'key': 'X-API-Key', 'value': '{AUTH_API_KEY}'}}]")
+    elif AUTH_TYPE == "oauth":
+        token_url = f"http://localhost:{PORT}/oauth/token"
+        print("OAuth 2.0 client_credentials Configuration (mock issuer built into this agent):")
+        print(f"  Token URL:     {token_url}")
+        print(f"  Client ID:     {OAUTH_CLIENT_ID}")
+        print(f"  Client Secret: {OAUTH_CLIENT_SECRET}", "(auto-generated)" if "client-secret" in generated else "")
+        print(f"  Scopes:        {' '.join(OAUTH_SCOPES)}")
+        print(f"  Token TTL:     {OAUTH_TOKEN_TTL}s")
+        print("\nTest with curl:")
+        print(f"  TOKEN=$(curl -s {token_url} -d grant_type=client_credentials -d client_id={OAUTH_CLIENT_ID} -d client_secret={OAUTH_CLIENT_SECRET} | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"access_token\"])')")
+        print(f'  curl -H "Authorization: Bearer $TOKEN" http://localhost:{PORT}/run -X POST -H "Content-Type: application/json" -d \'{{"query": "calc: 5*10"}}\'')
+        print("\nIn the web UI: Connect agent -> http://localhost:" + str(PORT) + " -> enter the client ID and secret above.")
+        print("The gateway needs SSRF_ALLOW_LOCALHOST=true to reach this localhost token URL.")
     else:
         print("No authentication required")
         print("\nTest with curl:")
@@ -757,12 +1001,16 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
+    # Bind the port first, so a port that is already in use fails before the agent registers
+    sockets = _bind_sockets(host, PORT)
+
     # Register with ContextForge if enabled
     if AUTO_REGISTER:
         register_agent(PORT)
 
     # Start the server
-    uvicorn.run(app, host=host, port=PORT, log_level="info")
+    config = uvicorn.Config(app, host=host, port=PORT, log_level="info")
+    uvicorn.Server(config).run(sockets=sockets)
 
 
 if __name__ == "__main__":
