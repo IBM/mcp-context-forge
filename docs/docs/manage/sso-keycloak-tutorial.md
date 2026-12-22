@@ -1306,7 +1306,7 @@ Since service account tokens have no `email` claim, ContextForge provisions a sy
 
 - [Keycloak Official Documentation](https://www.keycloak.org/documentation)
 - [Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/)
-- [Securing Applications Guide](https://www.keycloak.org/docs/latest/securing_apps/)
+- [Securing Applications Guide](https://www.keycloak.org/securing-apps/overview)
 - [Authorization Services Guide](https://www.keycloak.org/docs/latest/authorization_services/)
 
 ### Troubleshooting Resources
