@@ -2663,23 +2663,25 @@ class OAuthManager:
             User ID string
         """
         # Try to extract user ID from various common fields in token response
-        # Different OAuth providers use different field names
+        # Different OAuth providers use different field names. Only a non-empty
+        # string is usable: a present-but-null key, an empty value, or a
+        # non-string id (e.g. a numeric provider id) would otherwise reach the
+        # NOT NULL TEXT column unchanged.
+        candidates = [token_response.get("sub"), token_response.get("user_id"), token_response.get("id")]
 
-        # Check for 'sub' (subject) - JWT standard
-        if "sub" in token_response:
-            return token_response["sub"]
+        # OIDC providers put the subject in the id_token; the access token can be opaque.
+        id_token = token_response.get("id_token")
+        if isinstance(id_token, str):
+            candidates.append(self._decode_token_claims_unverified(id_token).get("sub"))
 
-        # Check for 'user_id' - common in some OAuth responses
-        if "user_id" in token_response:
-            return token_response["user_id"]
-
-        # Check for 'id' - also common
-        if "id" in token_response:
-            return token_response["id"]
+        for value in candidates:
+            if isinstance(value, str) and value:
+                return value
 
         # Fallback to client_id if no user info is available
-        if credentials.get("client_id"):
-            return credentials["client_id"]
+        client_id = credentials.get("client_id")
+        if isinstance(client_id, str) and client_id:
+            return client_id
 
         # Final fallback
         return "unknown_user"

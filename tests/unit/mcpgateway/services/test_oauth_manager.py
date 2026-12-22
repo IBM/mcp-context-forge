@@ -1793,8 +1793,29 @@ def test_extract_user_id_client_id(oauth_manager):
     assert oauth_manager._extract_user_id({}, {"client_id": "cid"}) == "cid"
 
 
+def test_extract_user_id_long_client_id(oauth_manager):
+    long_client_id = "ClickUp-" + ("x" * 285)
+    assert oauth_manager._extract_user_id({}, {"client_id": long_client_id}) == long_client_id
+
+
 def test_extract_user_id_fallback(oauth_manager):
     assert oauth_manager._extract_user_id({}, {}) == "unknown_user"
+
+
+def test_extract_user_id_skips_null_sub(oauth_manager):
+    """A present-but-null sub must fall through instead of returning None."""
+    assert oauth_manager._extract_user_id({"sub": None, "user_id": "uid"}, {}) == "uid"
+
+
+def test_extract_user_id_skips_empty_and_non_string_values(oauth_manager):
+    """Empty strings and non-string ids fall back to client_id."""
+    assert oauth_manager._extract_user_id({"sub": "", "id": 12345}, {"client_id": "cid"}) == "cid"
+
+
+def test_extract_user_id_reads_sub_from_id_token(oauth_manager):
+    """OIDC providers put the subject in id_token; the access token can be opaque."""
+    id_token = jwt.encode({"sub": "oidc-subject"}, "test-secret", algorithm="HS256")
+    assert oauth_manager._extract_user_id({"access_token": "opaque", "id_token": id_token}, {"client_id": "cid"}) == "oidc-subject"
 
 
 # ---------- get_access_token_for_user ----------
