@@ -1407,6 +1407,7 @@ class TestRawJsonRpc:
         with httpx.Client(timeout=10.0) as http:
             resp = http.post(f"{BASE_URL}/mcp/", headers=headers, json=body)
         assert resp.status_code == 400, f"expected 400, got {resp.status_code}: {resp.text}"
+        assert resp.json()["id"] == "ping-2099", resp.text
         error = resp.json()["error"]
         assert error["code"] == -32022, error
         assert error["data"]["requested"] == "2099-01-01", error
