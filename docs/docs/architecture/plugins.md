@@ -218,6 +218,7 @@ Available hook values for the `hooks` field:
 | `"tool_post_invoke"` | Process tool results after execution | After tool completion |
 | `"resource_pre_fetch"` | Process resource requests before fetching | Before resource retrieval |
 | `"resource_post_fetch"` | Process resource content after loading | After resource content loading |
+| `"catalog_list_post"` | Filter or change MCP list results | After list result building |
 
 **HTTP Authentication & Middleware Hooks:**
 
