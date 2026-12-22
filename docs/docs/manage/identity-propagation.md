@@ -102,8 +102,15 @@ full_name = unquote(request.headers["X-Forwarded-User-Full-Name"])  # "José Nú
 groups = [unquote(g) for g in request.headers.get("X-Forwarded-User-Groups", "").split(",") if g]
 ```
 
-The HMAC claims signature is computed over the **decoded** `user_id` and `email`, so
-decode the headers before verifying it (see [Claim Signing](#claim-signing)).
+The `...-Claims-Signature` header is an HS256 JWS whose payload holds the unencoded
+claim values as JSON; verify it directly with `jwt.decode` as shown under
+[Claim Signing](#claim-signing). Percent-decoding applies only to the plaintext
+`X-Forwarded-User-*` headers.
+
+Because ASCII values are sent unchanged, the receiver cannot tell an encoded value from
+a literal one: an ASCII `full_name` that itself contains `%20` arrives as-is, so an
+upstream that calls `unquote()` on every header changes it. Document the encoded format
+in your integration, or authorize from the signed token instead of the plaintext headers.
 
 Values propagated through `_meta` (the `meta` and `both` modes) are unaffected: JSON
 carries non-ASCII text natively.
