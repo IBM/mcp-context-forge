@@ -26,6 +26,7 @@ import logging
 import multiprocessing
 import os
 import threading
+import time
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,93 @@ def _warmup() -> bool:
         Always True.
     """
     return True
+
+
+# How often a worker checks that the process that built its pool is still alive.
+_PARENT_POLL_SECONDS = 0.5
+
+
+def _close_inherited_listeners() -> None:
+    """Close listening sockets this worker inherited from its parent.
+
+    A sandbox worker never accepts connections, so an inherited listen socket
+    serves nothing here. Closing it at start-up removes the window between a
+    parent death and the watchdog exit, during which the kernel can still
+    route new connections to the orphan's socket. Best effort: a platform or
+    permission failure leaves the watchdog as the only guard.
+
+    Linux only. The scan matches this process's socket file descriptors
+    against the listening entries in /proc/net/tcp and /proc/net/tcp6.
+    """
+    try:
+        listening = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(table, encoding="ascii") as handle:
+                    for line in handle.readlines()[1:]:
+                        fields = line.split()
+                        if len(fields) > 9 and fields[3] == "0A":  # TCP_LISTEN
+                            listening.add(fields[9])
+            except OSError:
+                continue
+        if not listening:
+            return
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target[8:-1] in listening:
+                try:
+                    os.close(int(name))
+                except OSError:
+                    continue
+    except Exception:  # pylint: disable=broad-except
+        logger.warning("Could not close inherited listening sockets in sandbox worker", exc_info=True)
+
+
+def _die_with_parent(parent_pid: int) -> None:
+    """Make this worker exit when the process that built its pool dies.
+
+    A worker forked from a gateway worker inherits that worker's listen socket.
+    When the gateway worker dies without running cleanup, for example under a
+    gunicorn WORKER TIMEOUT abort, an orphaned pool worker keeps the socket open
+    and new connections to it hang. A watchdog thread closes that path: the
+    parent death reparents this worker, the watchdog sees the new parent PID,
+    and the worker exits, so no orphan can hold the socket.
+
+    PR_SET_PDEATHSIG cannot do this job here. The kernel binds that signal to
+    the thread that forked the worker, and ProcessPoolExecutor forks workers
+    from whichever thread submits first, including short-lived caller threads
+    during a rebuild. The signal would kill healthy workers when such a thread
+    exits. The parent PID names the process, which is the lifetime that counts.
+
+    Args:
+        parent_pid: PID of the process that built the pool.
+    """
+    if os.getppid() != parent_pid:
+        os._exit(1)
+    _close_inherited_listeners()
+
+    def watch() -> None:
+        """Exit this worker once its parent process is gone."""
+        while os.getppid() == parent_pid:
+            time.sleep(_PARENT_POLL_SECONDS)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="sandbox-parent-watchdog", daemon=True).start()
+
+
+def _worker_initializer(parent_pid: int, initializer: Optional[Callable[[], None]]) -> None:
+    """Run once inside each worker: bind its life to its parent, then initialize.
+
+    Args:
+        parent_pid: PID of the process that built the pool.
+        initializer: Caller initializer to run after the parent-death binding.
+    """
+    _die_with_parent(parent_pid)
+    if initializer is not None:
+        initializer()
 
 
 class SandboxPool:
@@ -224,7 +312,8 @@ class SandboxPool:
         pool = ProcessPoolExecutor(
             max_workers=workers,
             mp_context=multiprocessing.get_context(self._start_method),
-            initializer=self._initializer,
+            initializer=_worker_initializer,
+            initargs=(os.getpid(), self._initializer),
         )
         setattr(pool, _OWNER_PID_ATTR, os.getpid())
         setattr(pool, _GATE_ATTR, threading.Semaphore(workers))
