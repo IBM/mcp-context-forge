@@ -4017,6 +4017,26 @@ class TestRPCEndpoints:
         assert "error" in body
         assert body["error"]["code"] == -32601  # Method not found (Tool not found)
 
+    @patch("mcpgateway.main.tool_service.invoke_tool", new_callable=AsyncMock)
+    def test_rpc_tools_call_relays_upstream_json_rpc_error(self, mock_invoke, test_client, auth_headers):
+        """An upstream JSON-RPC error from tools/call is returned as a JSON-RPC error with its code, message and data."""
+        from mcpgateway.services.tool_service import ToolUpstreamError
+
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        mock_invoke.side_effect = ToolUpstreamError(-32021, "Missing capability", data)
+
+        req = {
+            "jsonrpc": "2.0",
+            "id": "test-id",
+            "method": "tools/call",
+            "params": {"name": "remote_tool", "arguments": {}},
+        }
+        response = test_client.post("/rpc/", json=req, headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["error"] == {"code": -32021, "message": "Missing capability", "data": data}
+
     @pytest.mark.parametrize("method", ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"])
     @patch("mcpgateway.main.tool_service.invoke_tool", new_callable=AsyncMock)
     def test_rpc_tasks_methods_return_method_not_found(self, mock_invoke, method, test_client, auth_headers):

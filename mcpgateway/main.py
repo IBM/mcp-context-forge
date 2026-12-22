@@ -273,7 +273,7 @@ from mcpgateway.services.resource_service import ResourceError, ResourceLockConf
 from mcpgateway.services.resource_subscription_relay import get_resource_subscription_relay
 from mcpgateway.services.server_service import ServerError, ServerLockConflictError, ServerNameConflictError, ServerNotFoundError
 from mcpgateway.services.tag_service import TagService
-from mcpgateway.services.tool_service import ToolError, ToolInvocationError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError
+from mcpgateway.services.tool_service import ToolError, ToolInvocationError, ToolLockConflictError, ToolNameConflictError, ToolNotFoundError, ToolUpstreamError
 from mcpgateway.transports.sse_transport import SSETransport
 from mcpgateway.transports.streamablehttp_transport import (
     MCPOriginHostGate,
@@ -9425,6 +9425,8 @@ async def _execute_rpc_tools_call(
                     skip_pre_invoke=skip_pre_invoke,
                     require_model_visible=True,
                 )
+            except ToolUpstreamError as exc:
+                raise JSONRPCError(exc.code, str(exc), exc.data) from exc
             except (ToolNotFoundError, ValueError):
                 logger.error("Tool not found: %s", name)
                 raise JSONRPCError(-32601, f"Tool not found: {name}", None)
@@ -9656,6 +9658,11 @@ async def _handle_app_bridge_tools_call(db: Session, request: Request, app_sessi
         if hasattr(result, "model_dump"):
             result = result.model_dump(by_alias=True, exclude_none=True)
         return {"jsonrpc": "2.0", "result": _object_only_structured_content(result), "id": req_id}
+    except ToolUpstreamError as exc:
+        error = {"code": exc.code, "message": str(exc)}
+        if exc.data is not None:
+            error["data"] = exc.data
+        return {"jsonrpc": "2.0", "error": error, "id": req_id}
     except ToolNotFoundError:
         return {"jsonrpc": "2.0", "error": {"code": -32601, "message": f"Tool not found: {name}"}, "id": req_id}
     except ToolError as exc:
@@ -10359,6 +10366,8 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
                     result = _object_only_structured_content(result)
             except (PluginError, PluginViolationError):
                 raise
+            except ToolUpstreamError as exc:
+                raise JSONRPCError(exc.code, str(exc), exc.data) from exc
             except ToolNotFoundError:
                 # Method name not registered as a tool → spec-mandated -32601
                 logger.error("Method not found: %s", method)

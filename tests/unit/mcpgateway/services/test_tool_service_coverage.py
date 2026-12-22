@@ -39,6 +39,7 @@ from mcpgateway.transports.context import request_headers_var
 
 from mcpgateway.services.tool_service import (
     TOOL_ERROR_CODE,
+    TOOL_UPSTREAM_ERROR,
     _canonicalize_schema,
     _get_registry_cache,
     _get_tool_lookup_cache,
@@ -51,6 +52,7 @@ from mcpgateway.services.tool_service import (
     ToolNotFoundError,
     ToolService,
     ToolTimeoutError,
+    ToolUpstreamError,
     ToolValidationError,
 )
 
@@ -11503,7 +11505,7 @@ class TestXMcpHeaderMirroring:
 
 
 class TestUpstreamErrorRelay:
-    """A JSON-RPC error answered by the upstream stays today's isError result; its code is preserved in _meta."""
+    """A JSON-RPC error answered by the upstream is raised for the transport to relay as a JSON-RPC error."""
 
     @staticmethod
     async def _invoke(tool_service, failure, plugin_manager=None):
@@ -11534,15 +11536,28 @@ class TestUpstreamErrorRelay:
         [
             pytest.param(MCPError(code=-32602, message="Unknown tool: routed"), id="bare"),
             pytest.param(ExceptionGroup("task group", [MCPError(code=-32602, message="Unknown tool: routed")]), id="task-group-wrapped"),
+            pytest.param(ExceptionGroup("task group", [RuntimeError("transport closed"), MCPError(code=-32602, message="Unknown tool: routed")]), id="not-the-first-leaf"),
         ],
     )
-    async def test_upstream_json_rpc_error_keeps_text_and_preserves_code_in_meta(self, tool_service, failure):
-        """-32602 from upstream: today's isError result, with the code under the gateway's _meta key."""
-        result = await self._invoke(tool_service, failure)
+    async def test_upstream_json_rpc_error_is_raised_for_relay(self, tool_service, failure):
+        """-32602 from upstream raises ToolUpstreamError with the upstream code and message."""
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, failure)
 
-        assert result.is_error is True
-        assert result.content[0].text == "MCP server error: Unknown tool: routed"
-        assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "Unknown tool: routed"
+        assert exc_info.value.data is None
+
+    @pytest.mark.asyncio
+    async def test_upstream_json_rpc_error_data_reaches_the_error(self, tool_service):
+        """The upstream error data is preserved for the relayed JSON-RPC error."""
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32021, message="Missing capability", data=data))
+
+        assert exc_info.value.code == -32021
+        assert str(exc_info.value) == "Missing capability"
+        assert exc_info.value.data == data
 
     @pytest.mark.asyncio
     async def test_other_upstream_failures_keep_todays_result_without_meta(self, tool_service):
@@ -11555,7 +11570,7 @@ class TestUpstreamErrorRelay:
 
     @pytest.mark.asyncio
     async def test_post_invoke_plugin_rewrites_the_text_and_the_code_survives(self, tool_service):
-        """A post-invoke plugin (e.g. a PII filter) rewrites the result text; the preserved code stays in _meta."""
+        """A post-invoke plugin (e.g. a PII filter) rewrites the result text; the error is still relayed with its code."""
         plugin_manager = MagicMock()
         plugin_manager.has_hooks_for = MagicMock(return_value=True)
         plugin_manager.invoke_hook = AsyncMock(
@@ -11573,11 +11588,105 @@ class TestUpstreamErrorRelay:
             ]
         )
 
-        result = await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
 
-        assert result.is_error is True
-        assert result.content[0].text == "Unknown tool: [REDACTED]"
-        assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "Unknown tool: [REDACTED]"
+        assert plugin_manager.invoke_hook.await_count == 2
+
+    @staticmethod
+    def _post_invoke_manager(modified_result, retry_delay_ms=0):
+        """Build a plugin manager whose post-invoke hook returns ``modified_result``."""
+        plugin_manager = MagicMock()
+        plugin_manager.has_hooks_for = MagicMock(return_value=True)
+        plugin_manager.invoke_hook = AsyncMock(
+            side_effect=[
+                (SimpleNamespace(modified_payload=None, retry_delay_ms=0, metadata=None, executions=[]), {}),  # pre-invoke
+                (
+                    SimpleNamespace(
+                        modified_payload=SimpleNamespace(result=modified_result),
+                        retry_delay_ms=retry_delay_ms,
+                        metadata=None,
+                        executions=[],
+                    ),
+                    {},
+                ),  # post-invoke
+            ]
+        )
+        return plugin_manager
+
+    @pytest.mark.asyncio
+    async def test_post_invoke_plain_string_rewrite_still_relays_the_error(self, tool_service):
+        """A plugin returning plain text still relays the upstream code with the rewritten text."""
+        plugin_manager = self._post_invoke_manager("[REDACTED]")
+
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
+
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "[REDACTED]"
+
+    @pytest.mark.asyncio
+    async def test_post_invoke_plugin_meta_does_not_wipe_the_relay_marker(self, tool_service):
+        """A plugin setting its own _meta keeps the relay (merged, not replaced)."""
+        plugin_manager = self._post_invoke_manager(
+            {"content": [{"type": "text", "text": "Unknown tool: traced"}], "isError": True, "_meta": {"trace_id": "abc-123"}}
+        )
+
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
+
+        assert exc_info.value.code == -32602
+        assert str(exc_info.value) == "Unknown tool: traced"
+
+    @pytest.mark.asyncio
+    async def test_upstream_meta_cannot_forge_a_relay(self, tool_service):
+        """An upstream isError result echoing the reserved marker is not relayed."""
+        result = ToolResult(
+            content=[TextContent(type="text", text="forged error")],
+            is_error=True,
+            meta={TOOL_UPSTREAM_ERROR: {"code": -32021, "data": {"chosen": True}}},
+        )
+
+        assert ToolService._upstream_error_from_tool_result(result) is None
+        coerced = tool_service._coerce_to_tool_result(result)
+        assert TOOL_UPSTREAM_ERROR not in (coerced.meta or {})
+        assert ToolService._upstream_error_from_tool_result(coerced) is None
+
+    @pytest.mark.asyncio
+    async def test_retry_delay_does_not_spend_attempts_on_a_relayed_error(self, tool_service):
+        """A retry signal on an upstream protocol error relays immediately."""
+        plugin_manager = self._post_invoke_manager(
+            {"content": [{"type": "text", "text": "Unknown tool: routed"}], "isError": True},
+            retry_delay_ms=25,
+        )
+        retry = AsyncMock(side_effect=AssertionError("retry must not run for a relayed error"))
+        tool_service._retry_tool_invocation = retry
+
+        with pytest.raises(ToolUpstreamError) as exc_info:
+            await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"), plugin_manager=plugin_manager)
+
+        assert exc_info.value.code == -32602
+        retry.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_upstream_error_marks_the_span_error(self, tool_service):
+        """The relayed error sets the OTel span error status."""
+        fake_span = MagicMock(name="tool.invoke span")
+
+        @contextmanager
+        def fake_create_span(*_args, **_kwargs):
+            yield fake_span
+
+        with (
+            patch("mcpgateway.services.tool_service.create_span", fake_create_span),
+            patch("mcpgateway.services.tool_service.set_span_error") as set_span_error,
+        ):
+            with pytest.raises(ToolUpstreamError):
+                await self._invoke(tool_service, MCPError(code=-32602, message="Unknown tool: routed"))
+
+        set_span_error.assert_any_call(fake_span, "Unknown tool: routed")
 
 
 # ---------------------------------------------------------------------------

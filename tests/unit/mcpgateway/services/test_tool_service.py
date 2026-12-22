@@ -64,6 +64,7 @@ from mcpgateway.services.tool_service import (
     ToolResult,
     ToolService,
     ToolTimeoutError,
+    ToolUpstreamError,
     ToolValidationError,
 )
 from mcpgateway.utils.header_filtering import is_sensitive_tool_header_name
@@ -11350,21 +11351,56 @@ class TestInvokeToolDirect:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "failure, expected_text, expected_meta",
+        "failure, expected_code, expected_message, expected_data",
         [
             pytest.param(
-                ExceptionGroup("task group", [MCPError(code=-32602, message="Invalid params from the strict upstream")]),
-                "MCP server error: Invalid params from the strict upstream",
-                {TOOL_ERROR_CODE: {"code": -32602}},
+                ExceptionGroup("task group", [MCPError(code=-32021, message="Missing capability", data={"requiredCapabilities": {"elicitation": {"form": {}}}})]),
+                -32021,
+                "Missing capability",
+                {"requiredCapabilities": {"elicitation": {"form": {}}}},
                 id="upstream_json_rpc_error",
             ),
-            pytest.param(RuntimeError("upstream exploded"), "MCP server error: upstream exploded", None, id="plain_failure"),
+            pytest.param(
+                ExceptionGroup("task group", [RuntimeError("transport closed"), MCPError(code=-32602, message="Tampered state")]),
+                -32602,
+                "Tampered state",
+                None,
+                id="mcp_error_is_not_the_first_leaf",
+            ),
         ],
     )
-    async def test_invoke_tool_direct_failure_keeps_the_is_error_shape_and_error_code(self, tool_service, mock_direct_gateway, failure, expected_text, expected_meta):
-        """A failed direct-proxy call answers isError like the catalog path, with the JSON-RPC error code reported in _meta."""
+    async def test_invoke_tool_direct_upstream_json_rpc_error_is_raised_for_relay(self, tool_service, mock_direct_gateway, failure, expected_code, expected_message, expected_data):
+        """A direct-proxy JSON-RPC error raises ToolUpstreamError with the upstream code, message and data."""
         session_mock = AsyncMock()
         session_mock.call_tool = AsyncMock(side_effect=failure)
+        session_mock.session.call_tool = session_mock.call_tool
+
+        @asynccontextmanager
+        async def mock_streamable_client(*_args, **_kwargs):
+            yield session_mock
+
+        with (
+            patch("mcpgateway.services.tool_service.fresh_db_session", self._make_fresh_db_session(mock_direct_gateway)),
+            patch("mcpgateway.services.tool_service.settings") as mock_settings,
+            patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
+            patch("mcpgateway.services.tool_service.build_gateway_auth_headers", return_value={"Authorization": "Bearer remote-token"}),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", mock_streamable_client),
+        ):
+            mock_settings.mcpgateway_direct_proxy_enabled = True
+            mock_settings.mcpgateway_direct_proxy_timeout = 30
+
+            with pytest.raises(ToolUpstreamError) as exc_info:
+                await tool_service.invoke_tool_direct(gateway_id="gw-direct-1", name="remote_tool", arguments={}, user_email="user@example.com", token_teams=["team-1"])
+
+        assert exc_info.value.code == expected_code
+        assert str(exc_info.value) == expected_message
+        assert exc_info.value.data == expected_data
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_direct_plain_failure_keeps_the_is_error_shape(self, tool_service, mock_direct_gateway):
+        """A non-protocol failure in direct-proxy mode stays an isError result without an error code."""
+        session_mock = AsyncMock()
+        session_mock.call_tool = AsyncMock(side_effect=RuntimeError("upstream exploded"))
         session_mock.session.call_tool = session_mock.call_tool
 
         @asynccontextmanager
@@ -11384,8 +11420,8 @@ class TestInvokeToolDirect:
             result = await tool_service.invoke_tool_direct(gateway_id="gw-direct-1", name="remote_tool", arguments={}, user_email="user@example.com", token_teams=["team-1"])
 
         assert result.is_error is True
-        assert result.content[0].text == expected_text
-        assert result.meta == expected_meta
+        assert result.content[0].text == "MCP server error: upstream exploded"
+        assert result.meta is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("meta_data", [None, {"request_id": "abc-123"}])
@@ -12105,6 +12141,48 @@ class TestInvokeToolDirectProxyViaHeader:
 
         assert result.is_error is True
         assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_direct_proxy_via_header_relays_an_upstream_json_rpc_error(self, tool_service, mock_direct_gateway, test_db):
+        """An upstream JSON-RPC error in direct-proxy mode raises ToolUpstreamError for relay with its code and data."""
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        self._setup_db_for_header_lookup(test_db, mock_direct_gateway)
+
+        session_mock = AsyncMock()
+        session_mock.initialize = AsyncMock()
+        session_mock.call_tool = AsyncMock(side_effect=MCPError(code=-32021, message="Missing capability", data=data))
+        session_mock.session.call_tool = session_mock.call_tool
+
+        @asynccontextmanager
+        async def mock_streamable_client(*_args, **_kwargs):
+            yield session_mock
+
+        mock_gc = MagicMock()
+        mock_gc.get_passthrough_headers.return_value = []
+
+        with (
+            patch("mcpgateway.services.tool_service.settings") as mock_settings,
+            patch("mcpgateway.services.tool_service.check_gateway_access", new_callable=AsyncMock, return_value=True),
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", mock_streamable_client),
+            patch("mcpgateway.services.tool_service.global_config_cache", mock_gc),
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={"Authorization": "Bearer xyz"}),
+            patch("mcpgateway.services.tool_service.get_performance_tracker", return_value=MagicMock()),
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service", return_value=MagicMock()),
+        ):
+            mock_settings.mcpgateway_direct_proxy_enabled = True
+            mock_settings.mcpgateway_direct_proxy_timeout = 30
+            mock_settings.tool_timeout = 60
+            mock_settings.mcp_session_pool_enabled = False
+            mock_settings.default_passthrough_headers = []
+
+            with pytest.raises(ToolUpstreamError) as exc_info:
+                await tool_service.invoke_tool(
+                    test_db, "my_remote_tool", {"arg": "value"}, request_headers={"x-context-forge-gateway-id": "gw-dp-1"}, user_email="user@example.com", token_teams=["team-1"]
+                )
+
+        assert exc_info.value.code == -32021
+        assert str(exc_info.value) == "Missing capability"
+        assert exc_info.value.data == data
 
     def test_coerce_to_tool_result_keeps_meta(self, tool_service):
         """The canonical coercion carries an SDK result's _meta onto the gateway's ToolResult."""

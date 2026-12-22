@@ -37,7 +37,7 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
 # Third-Party
-from pydantic import AnyHttpUrl, AnyUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, AnyUrl, BaseModel, ConfigDict, Field, PrivateAttr
 
 # First-Party
 from mcpgateway.utils.base_models import BaseModelWithConfigDict, to_camel_case
@@ -680,6 +680,11 @@ class CallToolResult(BaseModelWithConfigDict):
     is_error: Optional[bool] = Field(default=False, alias="isError")
     structured_content: Optional[Any] = Field(None, alias="structuredContent", description="Any JSON value on the 2026 wire; an object only on the 2025 wire")
     meta: Optional[Dict[str, Any]] = Field(None, alias="_meta")
+    # Gateway-internal relay decision for an upstream JSON-RPC error. Private
+    # so it never serializes into plugin payloads or result _meta (an upstream
+    # cannot forge it by sending its own _meta), and it is dropped when the
+    # gateway result is rebuilt from serialized data.
+    _upstream_error: Optional[Any] = PrivateAttr(default=None)
 
 
 # Legacy alias for backwards compatibility

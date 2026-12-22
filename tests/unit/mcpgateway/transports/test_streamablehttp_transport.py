@@ -63,7 +63,7 @@ from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 from mcpgateway.services.oauth_manager import OAuthEnforcementUnavailableError, OAuthRequiredError
 from mcpgateway.services.prompt_service import PromptNotFoundError, PromptUpstreamError, PromptValidationError
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceUpstreamError
-from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
+from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService, ToolUpstreamError
 from mcpgateway.transports import streamablehttp_transport as tr  # noqa: E402
 from mcpgateway.transports.streamablehttp_transport import (
     _MCPGATEWAY_CONTEXT_KEY,
@@ -7581,6 +7581,44 @@ async def test_call_tool_session_affinity_forwarded_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_call_tool_session_affinity_forwarded_upstream_error_preserves_code(monkeypatch):
+    """A forwarded upstream JSON-RPC error keeps its code, message and data."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, request_headers_var, user_context_var
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcpgateway_session_affinity_enabled", True)
+
+    h_token = request_headers_var.set({"mcp-session-id": "abc-123-valid-session"})
+    u_token = user_context_var.set({"email": "user@test.com", "teams": ["t1"], "is_admin": False})
+
+    data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+    mock_pool = MagicMock()
+    mock_pool.forward_request_to_owner = AsyncMock(return_value={"error": {"code": -32021, "message": "Missing capability", "data": data}})
+    mock_pool.register_session_mapping = AsyncMock()
+
+    mock_cache = AsyncMock()
+    mock_cache.get = AsyncMock(return_value=None)
+
+    mock_session_class = MagicMock()
+    mock_session_class.is_valid_mcp_session_id = MagicMock(return_value=True)
+
+    try:
+        with (
+            patch("mcpgateway.services.session_affinity.get_session_affinity", return_value=mock_pool),
+            patch("mcpgateway.services.session_affinity.SessionAffinity", mock_session_class),
+            patch("mcpgateway.cache.tool_lookup_cache.tool_lookup_cache", mock_cache),
+        ):
+            with pytest.raises(MCPError) as exc_info:
+                await call_tool("my_tool", {})
+        assert exc_info.value.error.code == -32021
+        assert exc_info.value.error.message == "Missing capability"
+        assert exc_info.value.error.data == data
+    finally:
+        request_headers_var.reset(h_token)
+        user_context_var.reset(u_token)
+
+
+@pytest.mark.asyncio
 async def test_call_tool_session_affinity_rehydrate_image(monkeypatch):
     """Test _rehydrate_content_items converts image items."""
     # First-Party
@@ -13539,6 +13577,40 @@ class TestCallToolDirectProxy:
         assert isinstance(result, mcp_types.CallToolResult)
         assert result.is_error is True
         assert result.content[0].text == "Direct proxy tool invocation failed"
+
+    @pytest.mark.asyncio
+    async def test_call_tool_direct_proxy_upstream_error_raises_mcp_error(self):
+        """A direct-proxy upstream JSON-RPC error is relayed as an MCPError instead of a generic isError result."""
+        mock_gateway = MagicMock()
+        mock_gateway.id = "gw-direct"
+        mock_gateway.gateway_mode = "direct_proxy"
+
+        mock_db = MagicMock()
+        mock_db.execute = MagicMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=mock_gateway)))
+
+        @asynccontextmanager
+        async def mock_get_db():
+            yield mock_db
+
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        mock_invoke_direct = AsyncMock(side_effect=ToolUpstreamError(-32021, "Missing capability", data))
+
+        tr.server_id_var.set("server-123")
+        tr.request_headers_var.set({"x-context-forge-gateway-id": "gw-direct"})
+        tr.user_context_var.set({"email": "user@test.com", "teams": ["team1"], "is_admin": False, "is_authenticated": True})
+
+        with patch("mcpgateway.transports.streamablehttp_transport.get_db", mock_get_db):
+            with patch("mcpgateway.transports.streamablehttp_transport.extract_gateway_id_from_headers", return_value="gw-direct"):
+                with patch("mcpgateway.transports.streamablehttp_transport._check_scoped_permission", return_value=True):
+                    with patch("mcpgateway.transports.streamablehttp_transport._check_streamable_permission", new_callable=AsyncMock, return_value=True):
+                        with patch("mcpgateway.transports.streamablehttp_transport.check_gateway_access", new_callable=AsyncMock, return_value=True):
+                            with patch.object(tr.tool_service, "invoke_tool_direct", mock_invoke_direct):
+                                with pytest.raises(MCPError) as exc_info:
+                                    await tr.call_tool("my_tool", {"arg": "value"})
+
+        assert exc_info.value.error.code == -32021
+        assert exc_info.value.error.message == "Missing capability"
+        assert exc_info.value.error.data == data
 
     @pytest.mark.asyncio
     async def test_call_tool_direct_proxy_gateway_not_direct_proxy_falls_through(self):
@@ -19923,6 +19995,27 @@ class TestProgressStreamRouting:
         monkeypatch.setattr(tool_service, "invoke_tool", invoke)
 
     @pytest.mark.asyncio
+    async def test_missing_capability_upstream_error_answers_http_400(self, monkeypatch):
+        """A relayed -32021 from the upstream answers HTTP 400 with the same JSON-RPC error."""
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        self._serve_progress_tool(monkeypatch, AsyncMock(side_effect=ToolUpstreamError(-32021, "Missing capability", data)))
+        wrapper = SessionManagerWrapper()
+        await wrapper.initialize()
+        send, messages = _make_send_collector()
+        try:
+            await wrapper.handle_streamable_http(_make_scope("/mcp", headers=_PROGRESS_HEADERS), _body_then_disconnect_on(_PROGRESS_BODY, asyncio.Event()), send)
+        finally:
+            await wrapper.shutdown()
+
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        assert start["status"] == 400
+        body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        payload = json.loads(body)
+        assert payload["error"]["code"] == -32021
+        assert payload["error"]["message"] == "Missing capability"
+        assert payload["error"]["data"] == data
+
+    @pytest.mark.asyncio
     async def test_progress_frames_through_gateway(self, monkeypatch):
         async def invoke(**kwargs):
             await kwargs["progress_callback"](1, 2, "a")
@@ -20184,6 +20277,31 @@ class TestUnknownEntityErrors:
         assert result.is_error is True
         assert result.content[0].text == "Unknown tool: routed"
         assert result.meta == {TOOL_ERROR_CODE: {"code": -32602}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "era, upstream_code, relayed",
+        [
+            pytest.param("2026-07-28", -32002, types.INVALID_PARAMS, id="modern_not_found_becomes_invalid_params"),
+            pytest.param("2026-07-28", -32021, -32021, id="modern_missing_capability_kept"),
+            pytest.param("2026-07-28", -32602, -32602, id="modern_tampered_state_kept"),
+            pytest.param("2025-03-26", -32002, -32002, id="legacy_code_unchanged"),
+        ],
+    )
+    async def test_upstream_tool_error_is_relayed_as_the_upstream_json_rpc_error(self, monkeypatch, era, upstream_code, relayed):
+        """ToolUpstreamError becomes an MCPError carrying the upstream's code, message and data."""
+        self._fake_db(monkeypatch)
+        data = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(side_effect=ToolUpstreamError(upstream_code, "upstream says no", data)))
+        token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version=era, meta=None, request=None))
+        try:
+            with pytest.raises(MCPError) as exc_info:
+                await call_tool("remote_tool", {})
+        finally:
+            tr._v2_request_ctx.reset(token)
+        assert exc_info.value.error.code == relayed
+        assert exc_info.value.error.message == "upstream says no"
+        assert exc_info.value.error.data == data
 
     @pytest.mark.asyncio
     async def test_invocation_failure_returns_iserror_result(self, monkeypatch):

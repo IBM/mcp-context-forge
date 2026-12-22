@@ -953,15 +953,20 @@ class TestToolCalls:
 
 
 class TestToolErrorTranslation:
-    """Every tool failure through the gateway is an isError result; its JSON-RPC error code rides in _meta (issue #6576)."""
+    """An upstream JSON-RPC error is relayed as a JSON-RPC error; execution failures stay isError results (issue #6576)."""
 
     @staticmethod
     async def _assert_tool_errors(call: Callable[[str], Any], tools: dict[str, str]) -> None:
         """Check the three failure shapes through ``call(tool_name)``."""
-        strict = await call(tools["strict"])
-        assert strict.is_error is True, f"strict upstream error was not an isError result: {strict}"
-        assert "Invalid params from the strict upstream" in strict.content[0].text, strict.content
-        assert (strict.meta or {}).get("io.contextforge/errorCode") == {"code": -32602}, f"error code not reported: {strict.meta}"
+        try:
+            strict = await call(tools["strict"])
+        except BaseException as exc:  # noqa: B036 - the leaf is asserted below
+            leaves = [leaf for leaf in _unwrap_exception_group(exc) if isinstance(leaf, McpError)]
+            assert leaves, f"strict upstream error did not raise a JSON-RPC error: {exc!r}"
+            assert leaves[0].error.code == -32602, leaves[0].error
+            assert "Invalid params from the strict upstream" in leaves[0].error.message, leaves[0].error
+        else:
+            raise AssertionError(f"strict upstream error was not relayed as a JSON-RPC error: {strict}")
 
         boom = await call(tools["boom"])
         assert boom.is_error is True, f"execution failure was not an isError result: {boom}"
@@ -982,7 +987,7 @@ class TestToolErrorTranslation:
 
     @pytest.mark.parametrize("era", [pytest.param("legacy"), pytest.param("modern", marks=skip_no_modern_inbound)])
     async def test_tool_failures_answer_is_error_with_the_error_code(self, jwt_token: str, tool_error_upstream: str, era: str) -> None:
-        """Legacy and modern callers see the same isError shape for an upstream JSON-RPC error, an execution failure and an unknown tool."""
+        """Legacy and modern callers see JSON-RPC -32602 for an upstream protocol error and isError for execution/unknown failures."""
         headers = {"Authorization": f"Bearer {jwt_token}"}
         name = f"toolerror{uuid.uuid4().hex[:8]}"
         gateway_id = None
@@ -1018,7 +1023,7 @@ class TestToolErrorTranslation:
                 else:
                     async with Client(streamable_http_client(scoped_url, http_client=http_client), mode="2026-07-28", cache=None) as modern_client:
                         await self._assert_tool_errors(lambda tool: modern_client.call_tool(tool, {}), tools)
-                print(f"    -> {era}: strict/boom/unknown all isError; JSON-RPC error code reported")
+                print(f"    -> {era}: strict JSON-RPC -32602; boom/unknown isError")
             finally:
                 if server_id:
                     await http.delete(f"/servers/{server_id}")
