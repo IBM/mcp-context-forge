@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from cpex.framework import PluginManager
 from cpex.framework.hooks.tools import ToolHookType
 from cpex.framework.models import PluginResult
+import httpx
 import jsonschema
 from mcp.shared.exceptions import MCPError
 import meteorjson as orjson
@@ -7063,11 +7064,14 @@ class TestInvokeToolCancellationOutcome:
         recorders.metrics_buffer.record_server_metric.assert_not_called()
 
     @staticmethod
-    def _assert_failure_recorded(structured_logger, recorders, *, error_message):
-        """Assert the ERROR log, the ``error`` spans, an OTel span left to end in ERROR and the failure tool and server metrics."""
-        structured_logger.error.assert_called_once()
-        assert "invocation failed" in structured_logger.error.call_args.args[0]
-        assert structured_logger.error.call_args.kwargs["custom_fields"]["error_message"] == error_message
+    def _assert_failure_recorded(structured_logger, recorders, *, error_message, expected_level="error"):
+        """Assert the failure log level, the ``error`` spans, an OTel span left to end in ERROR and the failure tool and server metrics."""
+        log_mock = structured_logger.warning if expected_level == "warning" else structured_logger.error
+        other_mock = structured_logger.error if expected_level == "warning" else structured_logger.warning
+        log_mock.assert_called_once()
+        other_mock.assert_not_called()
+        assert "invocation failed" in log_mock.call_args.args[0]
+        assert log_mock.call_args.kwargs["custom_fields"]["error_message"] == error_message
         assert not [c for c in structured_logger.info.call_args_list if "invocation cancelled" in c.args[0]]
         recorders.observability.end_span.assert_called_once()
         end_span_kwargs = recorders.observability.end_span.call_args.kwargs
@@ -7138,7 +7142,8 @@ class TestInvokeToolCancellationOutcome:
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
 
         mock_sleep.assert_awaited_once()
-        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=str(upstream_error))
+        expected_level = "warning" if isinstance(upstream_error, ToolTimeoutError) else "error"
+        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=str(upstream_error), expected_level=expected_level)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cancel_point", ["post_invoke_hook", "retry_sleep"])
@@ -7349,6 +7354,157 @@ class TestInvokeToolCancellationOutcome:
 
         mock_sleep.assert_awaited_once()
         self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=None)
+
+
+class TestTypedRefusalLogLevel:
+    """Verify structured-logger levels for typed refusals vs untyped tool failures (#6903)."""
+
+    @pytest.fixture
+    def rest_tool(self, mock_tool, mock_global_config_obj, test_db):
+        mock_tool.integration_type = "REST"
+        mock_tool.request_type = "POST"
+        mock_tool.auth_value = None
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+        return mock_tool
+
+    @pytest.fixture
+    def recorders(self):
+        metrics_buffer = Mock()
+        with (
+            patch("mcpgateway.services.tool_service.decode_auth", return_value={}),
+            patch("mcpgateway.services.tool_service.metrics_buffer", metrics_buffer),
+        ):
+            yield SimpleNamespace(metrics_buffer=metrics_buffer)
+
+    @pytest.fixture
+    def mcp_session(self, request, mock_tool, test_db):
+        request_type = getattr(request, "param", "StreamableHTTP")
+        # First-Party
+        from mcpgateway.services.upstream_session_registry import RegistryNotInitializedError
+
+        mock_gateway = SimpleNamespace(
+            id="42",
+            name="test_gateway",
+            slug="test-gateway",
+            url="http://fake-mcp:8080/mcp",
+            enabled=True,
+            deprecated=False,
+            reachable=True,
+            auth_type="bearer",
+            auth_value="Bearer abc123",
+            capabilities={"tools": {"listChanged": True}},
+            transport=request_type.upper(),
+            passthrough_headers=[],
+        )
+        mock_tool.integration_type = "MCP"
+        mock_tool.request_type = request_type
+        mock_tool.jsonpath_filter = ""
+        mock_tool.auth_type = None
+        mock_tool.auth_value = None
+        mock_tool.original_name = "dummy_tool"
+        mock_tool.headers = {}
+        mock_tool.gateway_slug = "test-gateway"
+        mock_tool.gateway_id = mock_gateway.id
+
+        returns = [mock_tool, mock_gateway, mock_gateway]
+
+        def execute_side_effect(*_args, **_kwargs):
+            value = returns.pop(0) if returns else None
+            result = Mock()
+            result.scalar_one_or_none.return_value = value
+            result.scalars.return_value = result
+            result.all.return_value = [] if value is None else [value]
+            return result
+
+        test_db.execute = Mock(side_effect=execute_side_effect)
+
+        session_mock = AsyncMock()
+        session_mock.session.call_tool = session_mock.call_tool
+
+        @asynccontextmanager
+        async def per_call_client(*_args, **_kwargs):
+            yield session_mock
+
+        with (
+            patch("mcpgateway.services.tool_service.mcp_proxy_client", per_call_client),
+            patch("mcpgateway.services.tool_service.get_upstream_session_registry", side_effect=RegistryNotInitializedError("not init")),
+        ):
+            yield session_mock
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc,expected_exc,expected_level",
+        [
+            (ToolTimeoutError("timed out after 30s"), ToolTimeoutError, "warning"),
+            (asyncio.TimeoutError(), ToolTimeoutError, "warning"),
+            (httpx.ReadTimeout("read timed out"), ToolTimeoutError, "warning"),
+            (httpx.HTTPStatusError("404 Not Found", request=httpx.Request("GET", "https://example.com/api"), response=httpx.Response(404)), ToolInvocationError, "warning"),
+            (httpx.HTTPStatusError("503 Service Unavailable", request=httpx.Request("GET", "https://example.com/api"), response=httpx.Response(503)), ToolInvocationError, "error"),
+            (RuntimeError("connection reset"), ToolInvocationError, "error"),
+        ],
+        ids=["tool_timeout", "asyncio_timeout", "httpx_timeout", "http_404", "http_503", "runtime_error"],
+    )
+    async def test_invoke_tool_finally_log_level_by_exception_class(self, tool_service, rest_tool, test_db, recorders, mock_logging_services, exc, expected_exc, expected_level):
+        """Outer finally logs typed refusals at WARNING and untyped faults at ERROR."""
+        tool_service._http_client.request.side_effect = exc
+        structured_logger = mock_logging_services["structured_logger"]
+
+        with patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)):
+            with pytest.raises(expected_exc):
+                await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
+
+        if expected_level == "warning":
+            structured_logger.warning.assert_called_once()
+            assert "invocation failed" in structured_logger.warning.call_args.args[0]
+            structured_logger.error.assert_not_called()
+        else:
+            structured_logger.error.assert_called_once()
+            assert "invocation failed" in structured_logger.error.call_args.args[0]
+            structured_logger.warning.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invoke_tool_payload_size_error_logs_warning(self, tool_service, rest_tool, test_db, recorders, mock_logging_services):
+        """Plugin PayloadSizeError logs at WARNING in invoke_tool finally."""
+        # Third-Party
+        from cpex.framework.manager import PayloadSizeError
+
+        structured_logger = mock_logging_services["structured_logger"]
+        plugin_manager = MagicMock()
+        plugin_manager.has_hooks_for.return_value = True
+        plugin_manager.invoke_hook = AsyncMock(side_effect=PayloadSizeError("payload exceeded limit"))
+
+        with patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=plugin_manager)):
+            with pytest.raises(ToolInvocationError):
+                await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
+
+        structured_logger.warning.assert_called_once()
+        assert "invocation failed" in structured_logger.warning.call_args.args[0]
+        structured_logger.error.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mcp_session", ["StreamableHTTP", "SSE"], indirect=True)
+    @pytest.mark.parametrize(
+        "exc,expected_level",
+        [
+            (httpx.HTTPStatusError("404", request=httpx.Request("POST", "https://example.com/mcp"), response=httpx.Response(404)), "WARNING"),
+            (ExceptionGroup("task group", [httpx.HTTPStatusError("403", request=httpx.Request("POST", "https://example.com/mcp"), response=httpx.Response(403))]), "WARNING"),
+            (httpx.HTTPStatusError("503", request=httpx.Request("POST", "https://example.com/mcp"), response=httpx.Response(503)), "ERROR"),
+            (RuntimeError("upstream crash"), "ERROR"),
+        ],
+        ids=["http_404", "exception_group_403", "http_503", "runtime_error"],
+    )
+    async def test_mcp_inner_call_failed_log_level(self, tool_service, mcp_session, test_db, recorders, mock_logging_services, exc, expected_level):
+        """Inner SSE and StreamableHTTP mcp_call_failed logs follow is_typed_refusal(root_cause)."""
+        mcp_session.call_tool.side_effect = exc
+        structured_logger = mock_logging_services["structured_logger"]
+
+        with patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=None)):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
+
+        assert result.is_error is True
+        failed_calls = [c for c in structured_logger.log.call_args_list if c.kwargs.get("metadata", {}).get("event") == "mcp_call_failed"]
+        assert len(failed_calls) == 1
+        assert failed_calls[0].kwargs["level"] == expected_level
 
 
 class TestApplyMappingIntoTarget:
