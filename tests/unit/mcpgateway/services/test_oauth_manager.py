@@ -1793,6 +1793,11 @@ def test_extract_user_id_client_id(oauth_manager):
     assert oauth_manager._extract_user_id({}, {"client_id": "cid"}) == "cid"
 
 
+def test_extract_user_id_long_client_id(oauth_manager):
+    long_client_id = "ClickUp-" + ("x" * 285)
+    assert oauth_manager._extract_user_id({}, {"client_id": long_client_id}) == long_client_id
+
+
 def test_extract_user_id_fallback(oauth_manager):
     assert oauth_manager._extract_user_id({}, {}) == "unknown_user"
 
