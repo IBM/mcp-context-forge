@@ -3,14 +3,22 @@
 ## ⚡ Quickstart
 
 ???+ example "🚀 How can I install and run ContextForge in one command?"
-    PyPI (pipx / uvx makes an isolated venv):
+    PyPI (pipx / uvx makes an isolated venv). Set the required startup secrets first — generate strong values with `python -m mcpgateway.scripts.init_secrets` (or `make init-secrets-patch-env` in a repo checkout):
 
     ```bash
-    # Using pipx - pip install pipx
-    pipx run --spec mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
-
-    # Or uvx - pip install uv (default login: admin@example.com/changeme)
+    # Using uvx - pip install uv (replace placeholders with strong generated values)
+    JWT_SECRET_KEY="<strong-secret-min-32-chars>" \
+    AUTH_ENCRYPTION_SECRET="<strong-secret-min-32-chars>" \
+    PLATFORM_ADMIN_PASSWORD="<minimum-12-character-password>" \
+    DEFAULT_USER_PASSWORD="<minimum-12-character-password>" \
     uvx --from mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
+
+    # Or using pipx - pip install pipx
+    JWT_SECRET_KEY="<strong-secret-min-32-chars>" \
+    AUTH_ENCRYPTION_SECRET="<strong-secret-min-32-chars>" \
+    PLATFORM_ADMIN_PASSWORD="<minimum-12-character-password>" \
+    DEFAULT_USER_PASSWORD="<minimum-12-character-password>" \
+    pipx run --spec mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
     ```
 
     OCI image (Docker/Podman) - shares host network so localhost works:

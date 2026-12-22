@@ -110,19 +110,26 @@ ContextForge is published on [PyPI](https://pypi.org/project/mcp-contextforge-ga
 
 **TLDR** (single command using [uv](https://docs.astral.sh/uv/)):
 
+!!! warning "Required startup secrets"
+    `JWT_SECRET_KEY` and `AUTH_ENCRYPTION_SECRET` (at least 32 characters, high entropy) are always required, and `PLATFORM_ADMIN_PASSWORD` and `DEFAULT_USER_PASSWORD` (at least 12 characters, non-default) are required when `EMAIL_AUTH_ENABLED=true` (the default). If you also enable `API_ALLOW_BASIC_AUTH=true` or `DOCS_ALLOW_BASIC_AUTH=true`, set a non-default `BASIC_AUTH_PASSWORD` as well.
+
+    Generate strong values with `python -m mcpgateway.scripts.init_secrets` (or `make init-secrets-patch-env` from a repository checkout to patch `.env` in place).
+
 ```bash
-# Quick start with environment variables
-JWT_SECRET_KEY=my-test-key-but-now-longer-than-32-bytes \
+# Quick start with environment variables (replace placeholders with strong generated values)
+JWT_SECRET_KEY="<strong-secret-min-32-chars>" \
+AUTH_ENCRYPTION_SECRET="<strong-secret-min-32-chars>" \
 MCPGATEWAY_UI_ENABLED=true \
 MCPGATEWAY_ADMIN_API_ENABLED=true \
 PLATFORM_ADMIN_EMAIL=admin@example.com \
-PLATFORM_ADMIN_PASSWORD=changeme \
+PLATFORM_ADMIN_PASSWORD="<minimum-12-character-password>" \
+DEFAULT_USER_PASSWORD="<minimum-12-character-password>" \
 PLATFORM_ADMIN_FULL_NAME="Platform Administrator" \
 uvx --from mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
 
-# Or better: use the provided .env.example
+# Or better: use the provided .env.example and populate secrets
 cp .env.example .env
-# Edit .env to customize your settings
+python -m mcpgateway.scripts.init_secrets --patch-env .env  # or: make init-secrets-patch-env
 uvx --from mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
 ```
 
