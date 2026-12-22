@@ -318,11 +318,11 @@ grpc = [
 
 # Convenience meta-extras
 all = [
-    "mcp-contextforge-gateway[redis]>=1.1.3",
+    "mcp-contextforge-gateway[redis]>=1.1.4",
 ]
 
 dev-all = [
-    "mcp-contextforge-gateway[redis,dev,plugins]>=1.1.3",
+    "mcp-contextforge-gateway[redis,dev,plugins]>=1.1.4",
 ]
 
 # --------------------------------------------------------------------
