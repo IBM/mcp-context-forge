@@ -6072,4 +6072,3 @@ Setting up GitHub repo, CI/CD with GitHub Actions, templates, `good first issue`
 ### Release links
 
 * **Source diff:** [`v0.1.0`](https://github.com/IBM/mcp-context-forge/releases/tag/v0.1.0)
-rge/releases/tag/v0.1.0)
