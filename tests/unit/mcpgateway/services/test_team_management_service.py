@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session

@@ -17,6 +17,7 @@ required-version = ">=0.6.9"
 exclude-newer = "10 days"
 
 [tool.uv.exclude-newer-package]
+meteorjson = "2026-12-14T23:59:59Z"
 cpex = "2026-12-03T23:59:59Z"
 cpex-url-reputation = "2026-12-03T23:59:59Z"
 cpex-rate-limiter = "2026-12-03T23:59:59Z"
@@ -93,7 +94,6 @@ dependencies = [
     "mcp>=2.0.0",
     "mcp-types>=2.0.0",
     "msgpack>=1.2.1",
-    "orjson>=3.11.9",
     "parse>=1.22.1",
     "prometheus-fastapi-instrumentator>=8.1.0", # 8.0.1: fix _IncludedRouter crash (issue #370)
     "prometheus_client>=0.26.0",
@@ -116,6 +116,7 @@ dependencies = [
     "typer>=0.27.1",
     "urllib3>=2.7.0", # Transitive pin (requests); dependabot/76
     "uvicorn[standard]>=0.51.0",
+    "meteorjson>=3.13.0",
 ]
 
 # ----------------------------------------------------------------
@@ -855,7 +856,7 @@ ignore_errors = true
 # --------------------------------------------------------------------
 [tool.pylint.main]
 # C extension modules that pylint cannot introspect - trust their members
-extension-pkg-allow-list = ["orjson"]
+extension-pkg-allow-list = ["meteorjson"]
 
 [tool.pylint."messages control"]
 # Rules migrated to ruff PL — see [tool.ruff.lint] select and .pylintrc for full list

@@ -330,7 +330,7 @@ async def _publish_a2a_invalidation(message_type: str, **kwargs: Any) -> None:
         if redis is None:
             return
         # Third-Party
-        import orjson  # pylint: disable=import-outside-toplevel
+        import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
         payload = orjson.dumps({"type": message_type, **kwargs}).decode()
         await redis.publish("mcpgw:a2a:invalidate", payload)

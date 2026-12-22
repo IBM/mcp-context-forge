@@ -351,7 +351,7 @@ async def test_redis_publish_uses_atomic_store_and_notify(monkeypatch):
     assert "sid-atomic" in call["channel"]
     assert call["event_id"] == event_id
     # Payload round-trips the event id for subscribers.
-    import orjson  # local so the test doesn't pull orjson at import time for non-Redis runs
+    import meteorjson as orjson  # local so the test doesn't pull orjson at import time for non-Redis runs
 
     assert orjson.loads(call["payload"]) == {"event_id": event_id}
 
@@ -734,7 +734,7 @@ async def test_redis_subscribe_subscribe_failure_aclose_also_raises(monkeypatch,
 async def test_redis_subscribe_replay_then_tail_happy_path(monkeypatch):
     """Replay yields stored events (covers _iter_events_after 615-616), then tail via Pub/Sub."""
     # Standard
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.server_event_bus import RedisServerEventBus
@@ -778,7 +778,7 @@ async def test_redis_subscribe_replay_then_tail_happy_path(monkeypatch):
 async def test_redis_subscribe_pump_discards_malformed_payloads(monkeypatch):
     """Pump discards non-JSON and non-string event_id payloads without dying."""
     # Standard
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.server_event_bus import RedisServerEventBus
@@ -829,7 +829,7 @@ async def test_redis_subscribe_pump_discards_malformed_payloads(monkeypatch):
 async def test_redis_subscribe_pump_skips_duplicate_event_ids(monkeypatch):
     """event_id in seen → skip (covers seen-set branch)."""
     # Standard
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.server_event_bus import RedisServerEventBus
@@ -869,7 +869,7 @@ async def test_redis_subscribe_pump_skips_duplicate_event_ids(monkeypatch):
 async def test_redis_subscribe_pump_queue_full_raises_overflow(monkeypatch):
     """queue_full inside pump → _force_sentinel → consumer raises ListenerBacklogOverflow."""
     # Standard
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.server_event_bus import ListenerBacklogOverflow, RedisServerEventBus
@@ -1107,7 +1107,7 @@ async def test_redis_subscribe_consumer_skips_already_seen_event(monkeypatch):
     dedup branch at line 568.
     """
     # Standard
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.server_event_bus import RedisServerEventBus

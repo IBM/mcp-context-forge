@@ -33,7 +33,7 @@ import sys
 from typing import Any, AsyncGenerator, Dict, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.services.logging_service import LoggingService

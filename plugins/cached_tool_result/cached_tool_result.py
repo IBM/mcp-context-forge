@@ -20,7 +20,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field
 
 # Third-Party

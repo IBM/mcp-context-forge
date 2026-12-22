@@ -12,7 +12,7 @@ from typing import Any
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-import orjson
+import meteorjson as orjson
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 

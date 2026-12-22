@@ -41,7 +41,7 @@ import sys
 from typing import List, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import ValidationError
 import uvicorn
 

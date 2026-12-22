@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse
 # Third-Party
 import httpx
 import jwt
-import orjson
+import meteorjson as orjson
 from requests_oauthlib import OAuth2Session
 
 # First-Party

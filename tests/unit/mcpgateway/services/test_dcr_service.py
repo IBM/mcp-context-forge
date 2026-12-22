@@ -591,7 +591,7 @@ class TestRegisterClient:
 
             # Stored grant_types should be the requested ones, not hardcoded fallback
             # Third-Party
-            import orjson
+            import meteorjson as orjson
 
             stored_grant_types = orjson.loads(result.grant_types)
             assert stored_grant_types == ["authorization_code", "refresh_token"]

@@ -15,7 +15,7 @@ from typing import Sequence, Union
 
 # Third-Party
 from alembic import op
-import orjson
+import meteorjson as orjson
 import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.

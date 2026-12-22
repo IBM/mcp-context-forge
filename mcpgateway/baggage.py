@@ -185,7 +185,7 @@ class BaggageConfig:
 
         # Parse header mappings from JSON
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         try:
             mappings_data = orjson.loads(settings.otel_baggage_header_mappings)
