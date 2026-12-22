@@ -12,7 +12,7 @@ import copy
 import collections
 import logging
 import time
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 import urllib.parse
 
 # Third-Party
@@ -288,6 +288,68 @@ def extract_schemas_from_openapi(
             output_schema = _resolve_schema(json_content["schema"], components_schemas)
 
     return input_schema, output_schema
+
+
+def _is_object_schema(schema: Any) -> bool:
+    """Tell whether a request body schema describes a JSON object.
+
+    A schema without ``type`` counts as an object when it has ``properties`` or ``additionalProperties``,
+    or when one of its ``allOf``, ``oneOf`` or ``anyOf`` branches is an object. A ``$ref`` branch counts
+    as an object, because nested references stay unresolved.
+
+    Args:
+        schema: Schema to check.
+
+    Returns:
+        True if the schema describes an object.
+
+    Examples:
+        >>> _is_object_schema({"allOf": [{"$ref": "#/components/schemas/Base"}]})
+        True
+        >>> _is_object_schema({"oneOf": [{"type": "array"}, {"type": "string"}]})
+        False
+    """
+    if not isinstance(schema, dict):
+        return False
+    if "$ref" in schema:
+        return True
+    schema_type = schema.get("type")
+    if schema_type is not None:
+        return schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type)
+    if "properties" in schema or "additionalProperties" in schema:
+        return True
+    return any(_is_object_schema(branch) for key in ("allOf", "oneOf", "anyOf") for branch in schema.get(key) or [])
+
+
+def wrap_non_object_body(input_schema: Optional[dict], method: str) -> Tuple[Optional[dict], Optional[str]]:
+    """Make a request body schema usable as an MCP input schema.
+
+    MCP tool arguments are always a JSON object. A request body schema that is not an object
+    (for example an array) moves into the ``body`` property, and ``body`` becomes the tool's
+    ``body_argument``, so the gateway sends the property value as the whole body.
+
+    Args:
+        input_schema: Request body schema from ``extract_schemas_from_openapi``, or None.
+        method: HTTP method of the operation.
+
+    Returns:
+        Tuple of (input_schema, body_argument). ``body_argument`` is None when the schema stays unchanged.
+
+    Examples:
+        >>> wrap_non_object_body({"type": "array", "items": {"type": "string"}}, "POST")
+        ({'type': 'object', 'properties': {'body': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['body']}, 'body')
+        >>> wrap_non_object_body({"type": "object", "properties": {"a": {"type": "number"}}}, "POST")
+        ({'type': 'object', 'properties': {'a': {'type': 'number'}}}, None)
+        >>> wrap_non_object_body({"allOf": [{"$ref": "#/components/schemas/Base"}]}, "POST")
+        ({'allOf': [{'$ref': '#/components/schemas/Base'}]}, None)
+        >>> wrap_non_object_body(None, "POST")
+        (None, None)
+    """
+    if input_schema is None or method.upper() == "GET":
+        return input_schema, None
+    if _is_object_schema(input_schema):
+        return input_schema, None
+    return {"type": "object", "properties": {"body": input_schema}, "required": ["body"]}, "body"
 
 
 async def fetch_and_extract_schemas(
