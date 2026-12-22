@@ -14,3 +14,5 @@ Timestamp,Commit,Requests/sec (RPS),Error rate,Total Requests,Total Failures,Ave
 "
 2026-12-08 16:19:35 +0000,7216f7393 v1.1.3 modern,313.00,0.00%,93852,0,336.11,47.34,4718.52,190.00,730.00,1100.00,2200.00,"perf_benchmark_tools_7216f7393_modern.html
 "
+2026-12-22 11:17:40 +0000,5c1072713 v1.1.4 legacy,311.45,0.00%,93389,3,338.19,26.40,4650.54,240.00,610.00,1100.00,1800.00,"perf_benchmark_tools_5c1072713_legacy.html"
+2026-12-22 11:26:49 +0000,5c1072713 v1.1.4 modern,295.93,0.00%,88738,0,358.62,44.03,5929.39,190.00,800.00,1300.00,2400.00,"perf_benchmark_tools_5c1072713_modern.html"
