@@ -21,6 +21,7 @@ from typing import Any, List, Optional, TypeVar
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 # Third-Party
+from cpex.framework import PluginError, PluginViolationError
 from mcp.shared.exceptions import MCPError
 import pytest
 from sqlalchemy import create_engine
@@ -37,6 +38,7 @@ from mcpgateway.services.prompt_service import _coerce_plugin_prompt_result, Pro
 
 # Local
 from tests.helpers.admin_mocks import install_admin_user
+from tests.unit.mcpgateway.plugins.fixtures.plugins.extension_headers import CALLER_HEADERS, pre_fetch_plugin, start_manager
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -617,6 +619,7 @@ class TestPromptService:
             progress_callback=None,
             input_responses=None,
             request_state=None,
+            extension_headers={},
         )
         test_db.commit.assert_called_once()
         assert result.description == "Convert time with detailed context"
@@ -4471,6 +4474,122 @@ class TestFetchGatewayPromptRegistryPath:
         get_prompt_mock.assert_awaited_once()
         assert get_prompt_mock.await_args.args[0] is sentinel_session
         assert result.description == "from sse fallback"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("extension_headers", "expected"),
+        [
+            (None, {"Authorization": "Bearer stored"}),
+            ({"authorization": "Bearer caller", "X-Caller": "1"}, {"authorization": "Bearer caller", "X-Caller": "1"}),
+        ],
+        ids=["no-extension-headers", "replaces-stored-header-any-case"],
+    )
+    async def test_fetch_gateway_prompt_extension_headers_replace_gateway_headers(self, extension_headers, expected):
+        """Headers from a prompt_pre_fetch plugin replace gateway headers with the same name."""
+        # First-Party
+        from mcpgateway.services.prompt_service import PromptService
+
+        service = PromptService()
+        prompt = self._build_gateway_prompt()
+        prompt.gateway.transport = "sse"
+        prompt.gateway.auth_type = "bearer"
+        prompt.gateway.auth_value = {"Authorization": "Bearer stored"}
+        remote_result = MagicMock(messages=[], description="remote")
+        captured_kwargs: dict[str, Any] = {}
+
+        class _FakeMCPProxyClient:
+            async def __aenter__(self):
+                return SimpleNamespace(session=MagicMock())
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        def fake_mcp_proxy_client(*_args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return _FakeMCPProxyClient()
+
+        with (
+            patch("mcpgateway.services.prompt_service._downstream_session_id_from_request", return_value=None),
+            patch("mcpgateway.services.prompt_service.mcp_proxy_client", side_effect=fake_mcp_proxy_client),
+            patch("mcpgateway.services.prompt_service._get_prompt_with_meta", AsyncMock(return_value=remote_result)),
+        ):
+            await service._fetch_gateway_prompt_result(prompt, None, extension_headers=extension_headers)
+
+        assert captured_kwargs["headers"] == expected
+
+
+class TestPromptPreFetchExtensionHeaders:
+    """prompt_pre_fetch plugins set upstream headers through extensions.http."""
+
+    @staticmethod
+    def _service_with_gateway_prompt(test_db, manager):
+        """Return a PromptService with one gateway prompt, the given manager, and a mocked gateway fetch."""
+        # First-Party
+        from mcpgateway.services.prompt_service import PromptService
+
+        gateway = MagicMock(id="gw-1", url="http://gateway.example.com/mcp", transport="streamable_http")
+        db_prompt = _build_db_prompt(name="gw-prompt", template="")
+        db_prompt.gateway_id = gateway.id
+        db_prompt.gateway = gateway
+        test_db.execute = Mock(return_value=_make_execute_result(scalar=db_prompt))
+        test_db.commit = Mock()
+        service = PromptService()
+        service._apply_access_control = AsyncMock(side_effect=lambda q, *args, **kwargs: q)
+        service._get_plugin_manager = AsyncMock(return_value=manager)
+        service._fetch_gateway_prompt_result = AsyncMock(return_value=PromptResult(messages=[], description="remote"))
+        return service
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hooks", "expected"),
+        [(["prompt_pre_fetch"], CALLER_HEADERS), (["prompt_post_fetch"], {})],
+        ids=["write-headers-plugin", "no-pre-fetch-hook"],
+    )
+    async def test_pre_fetch_headers_reach_gateway_fetch(self, test_db, hooks, expected):
+        """A write_headers plugin header reaches the gateway fetch; without a pre-fetch hook none does."""
+        manager = await start_manager(pre_fetch_plugin(capabilities=("write_headers",), hooks=hooks))
+        service = self._service_with_gateway_prompt(test_db, manager)
+        try:
+            await service.get_prompt(test_db, "gw-prompt", {}, user="user@test.com")
+        finally:
+            await manager.shutdown()
+        assert service._fetch_gateway_prompt_result.await_args.kwargs["extension_headers"] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "plugins",
+        [
+            pytest.param([pre_fetch_plugin()], id="plugin-without-write-headers"),
+            pytest.param(
+                [pre_fetch_plugin("writer", capabilities=("write_headers",), priority=10), pre_fetch_plugin("passthrough", priority=20, passthrough=True)],
+                id="later-plugin-removes-headers",
+            ),
+        ],
+    )
+    async def test_rejected_header_write_fails_the_get_closed(self, test_db, plugins):
+        """A rejected header write raises a generic PluginError and makes no gateway fetch."""
+        manager = await start_manager(*plugins)
+        service = self._service_with_gateway_prompt(test_db, manager)
+        try:
+            with pytest.raises(PluginError) as exc_info:
+                await service.get_prompt(test_db, "gw-prompt", {}, user="user@test.com")
+        finally:
+            await manager.shutdown()
+        assert exc_info.value.error.message == "A plugin error occurred."
+        assert exc_info.value.error.plugin_name == ""
+        service._fetch_gateway_prompt_result.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refusing_pre_fetch_raises_and_skips_gateway_fetch(self, test_db):
+        """A refusing prompt_pre_fetch plugin raises PluginViolationError before any gateway fetch."""
+        manager = await start_manager(pre_fetch_plugin(refuse=True))
+        service = self._service_with_gateway_prompt(test_db, manager)
+        try:
+            with pytest.raises(PluginViolationError):
+                await service.get_prompt(test_db, "gw-prompt", {}, user="user@test.com")
+        finally:
+            await manager.shutdown()
+        service._fetch_gateway_prompt_result.assert_not_awaited()
 
 
 class TestGetPromptWithMetaProgress:

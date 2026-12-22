@@ -35,6 +35,7 @@ Specific subsuites need additional services on top:
 | `mcp/test_oauth_dual_stack_live.py` | self-contained gateway and IPv4-only OAuth provider; requires IPv6-first dual-stack `localhost` | `pytest -o addopts="" tests/live_gateway/mcp/test_oauth_dual_stack_live.py` |
 | `mcp/test_oauth_status_live.py` | Postgres reachable at `localhost:5433` (the compose default) | `make testing-up` |
 | `mcp/test_private_key_jwt_e2e.py` | stub AS and upstream reachable via `host.docker.internal` (the compose default) | `make testing-up` |
+| `mcp/test_resource_prompt_extension_headers.py` | gateway started with `PLUGINS_ENABLED=true` and `PLUGINS_CONFIG_FILE=tests/live_gateway/fixtures/extension_headers_config.yaml`; set `MCP_EXTHEADERS_UPSTREAM_HOST=host.docker.internal` for a gateway in Docker; skips when the plugin is not loaded | `make test-resource-prompt-headers-live` |
 | `mcp/test_legacy_instana_e2e.py` | self-contained: boots its own gateway under legacy Instana AutoTrace; set `LEGACY_INSTANA_E2E=1` to fail instead of skip | `LEGACY_INSTANA_E2E=1 uv run --extra observability --with "instana==3.11.1" pytest tests/live_gateway/mcp/test_legacy_instana_e2e.py` |
 | `mcp/test_instana_traceparent_e2e.py` | self-contained: boots its own gateway under Instana 3.12 or later AutoTrace and sends `traceparent` on the `/health` and `/gateways` routes and on streamable-HTTP MCP `initialize` and `tools/call`; set `INSTANA_TRACEPARENT_E2E=1` to fail instead of skip | `INSTANA_TRACEPARENT_E2E=1 uv run --extra observability --with "instana==3.15.0" pytest tests/live_gateway/mcp/test_instana_traceparent_e2e.py` |
 | `sso/` | Keycloak (jwks tests) and/or Entra ID (entra tests) | `docker compose --profile sso up -d` for Keycloak; `AZURE_*` env vars for Entra |
@@ -55,6 +56,7 @@ make test-mcp-plugin-parity        # tests/live_gateway/mcp/test_mcp_plugin_pari
 make test-e2e-sso                  # tests/live_gateway/sso/
 make test-oauth-status-live        # tests/live_gateway/mcp/test_oauth_status_live.py
 make test-private-key-jwt-live     # tests/live_gateway/mcp/test_private_key_jwt_e2e.py
+make test-resource-prompt-headers-live  # tests/live_gateway/mcp/test_resource_prompt_extension_headers.py
 
 # Or run a specific file directly via uv
 uv run --extra plugins pytest tests/live_gateway/mcp/test_langfuse_traces.py -v
