@@ -159,17 +159,20 @@ ContextForge is published on [PyPI](https://pypi.org/project/mcp-contextforge-ga
 
 ---
 
-> ⚠️ **`JWT_SECRET_KEY` and `AUTH_ENCRYPTION_SECRET` are required in every environment — including local development.** The gateway will not start without them. Generate real secrets with `python3 -m mcpgateway.scripts.init_secrets` before first run.
+> ⚠️ **`JWT_SECRET_KEY` and `AUTH_ENCRYPTION_SECRET` are required in every environment — including local development.** With default email authentication enabled (`EMAIL_AUTH_ENABLED=true`), `PLATFORM_ADMIN_PASSWORD` and `DEFAULT_USER_PASSWORD` (minimum 12 characters, non-default) are also required. Generate strong values with `python3 -m mcpgateway.scripts.init_secrets` (or `make init-secrets-patch-env` from a repo checkout) before first run.
 
 **TLDR** — single command using [uv](https://docs.astral.sh/uv/):
 
 ```bash
 # 1️⃣  Generate secure secrets (creates .env.secrets)
+#     (or run `make init-secrets-patch-env` inside a repo checkout to update .env directly)
 python3 -m mcpgateway.scripts.init_secrets
 
 # 2️⃣  Export the generated values
 export JWT_SECRET_KEY="$(grep '^JWT_SECRET_KEY=' .env.secrets | cut -d= -f2)"
 export AUTH_ENCRYPTION_SECRET="$(grep '^AUTH_ENCRYPTION_SECRET=' .env.secrets | cut -d= -f2)"
+export PLATFORM_ADMIN_PASSWORD="$(grep '^PLATFORM_ADMIN_PASSWORD=' .env.secrets | cut -d= -f2)"
+export DEFAULT_USER_PASSWORD="$(grep '^DEFAULT_USER_PASSWORD=' .env.secrets | cut -d= -f2)"
 
 # 3️⃣  Start the gateway
 JWT_SECRET_KEY="$JWT_SECRET_KEY" \
@@ -177,6 +180,8 @@ AUTH_ENCRYPTION_SECRET="$AUTH_ENCRYPTION_SECRET" \
 MCPGATEWAY_UI_ENABLED=true \
 MCPGATEWAY_ADMIN_API_ENABLED=true \
 PLATFORM_ADMIN_EMAIL=admin@example.com \
+PLATFORM_ADMIN_PASSWORD="$PLATFORM_ADMIN_PASSWORD" \
+DEFAULT_USER_PASSWORD="$DEFAULT_USER_PASSWORD" \
 uvx --from mcp-contextforge-gateway mcpgateway --host 0.0.0.0 --port 4444
 ```
 
