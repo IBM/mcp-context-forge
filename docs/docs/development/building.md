@@ -144,7 +144,7 @@ docker compose --profile ui up -d
 
 Access the Web UI at [http://localhost:3001](http://localhost:3001).
 
-To test against a locally built image instead of the published `ghcr.io/contextforge-org/contextforge-web-ui` tag (for example, while iterating in a sibling `contextforge-web-ui` checkout), build it there and point compose at the resulting tag:
+To test against a locally built image instead of the published `ghcr.io/ibm/contextforge-web-ui` tag (for example, while iterating in a sibling `contextforge-web-ui` checkout), build it there and point compose at the resulting tag:
 
 ```bash
 # In the contextforge-web-ui checkout

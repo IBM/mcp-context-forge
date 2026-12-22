@@ -1,6 +1,6 @@
 # 🔐 Security Policy
 
-**Current Version: 1.1.3**
+**Current Version: 1.1.4**
 
 
 ### Admin UI is Development-Only

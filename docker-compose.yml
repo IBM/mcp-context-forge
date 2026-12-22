@@ -1135,7 +1135,7 @@ services:
     # service holds user sessions/auth, so an unexpected code swap matters.
     # Bump both together on release (see release-management.md #6.4); get the
     # digest with: docker buildx imagetools inspect <image>:<tag>
-    image: ${WEB_UI_IMAGE:-ghcr.io/contextforge-org/contextforge-web-ui:0.4.0@sha256:7bd4a10a4723f19a20887d2c850286985c5d2057b63b11814236f161af4ca7d4}
+    image: ${WEB_UI_IMAGE:-ghcr.io/ibm/contextforge-web-ui:0.5.0@sha256:8d293c10689465196dfb2f4a8dc23fe78641e03a2d95a78ab256b1ebcfedea32}
     restart: unless-stopped
     ports:
       # Host and container port tied together on purpose - the image reads

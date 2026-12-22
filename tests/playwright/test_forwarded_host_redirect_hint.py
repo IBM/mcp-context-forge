@@ -3,11 +3,12 @@
 Copyright contributors to the MCP-CONTEXT-FORGE project
 SPDX-License-Identifier: Apache-2.0
 
-Playwright tests verifying that the OAuth redirect_uri hint in the admin UI
-reflects the ``X-Forwarded-Host`` header when the gateway is behind a proxy.
+Playwright tests for the OAuth redirect_uri hint in the admin UI.
 
-Covers issue #4354: the admin UI's "Use: ..." hint for the OAuth redirect_uri
-should show the proxy's public host, not the gateway's internal address.
+The bundled nginx is the edge proxy: it clears inbound ``X-Forwarded-Host`` and
+sends its own scheme as ``X-Forwarded-Proto``. A browser cannot spoof the origin
+that the gateway renders into the hint. Trusted-proxy forwarding (issue #4354)
+is covered by ``tests/unit/mcpgateway/middleware/test_forwarded_host_middleware.py``.
 """
 
 # Standard
@@ -40,11 +41,10 @@ def _wait_for_admin_content(page: Page) -> None:
 
 @pytest.mark.ui
 class TestForwardedHostRedirectHint:
-    """Verify the OAuth redirect_uri hint reflects X-Forwarded-Host.
+    """Verify the OAuth redirect_uri hint ignores client-supplied forwarded headers.
 
-    Uses ``page.route()`` to intercept requests to the admin panel and
-    re-fetch them with ``X-Forwarded-Host`` / ``X-Forwarded-Proto`` headers
-    injected, simulating a reverse-proxy deployment.
+    Uses ``page.route()`` to re-fetch admin requests with spoofed
+    ``X-Forwarded-Host`` / ``X-Forwarded-Proto`` headers sent to the bundled nginx edge.
     """
 
     @pytest.fixture(autouse=True)
@@ -72,8 +72,8 @@ class TestForwardedHostRedirectHint:
         yield
         page.unroute_all(behavior="ignoreErrors")
 
-    def test_gateway_add_form_redirect_hint_uses_forwarded_host(self, page: Page, base_url: str):
-        """The redirect_uri hint in the Add Gateway form shows the proxy host."""
+    def test_gateway_add_form_redirect_hint_ignores_spoofed_forwarded_host(self, page: Page, base_url: str):
+        """The redirect_uri hint in the Add Gateway form ignores client-supplied forwarded headers."""
         _ensure_admin_logged_in(page, base_url)
 
         page.goto(f"{base_url.rstrip('/')}/admin/#gateways")
@@ -88,14 +88,14 @@ class TestForwardedHostRedirectHint:
         # #oauth-auth-code-fields-gw should already be visible.
         page.wait_for_selector("#oauth-auth-code-fields-gw", state="visible", timeout=5000)
 
-        # Assert the hint <code> element contains the forwarded host.
         hint_code = page.locator(_HINT_CODE_SELECTOR_GW)
         expect(hint_code).to_be_visible()
 
         hint_text = hint_code.text_content()
         assert hint_text is not None, "Hint <code> element has no text content"
 
-        expected_prefix = f"{_FORWARDED_PROTO}://{_FORWARDED_HOST}"
+        expected_prefix = base_url.rstrip("/") + "/"
+        assert _FORWARDED_HOST not in hint_text, f"Edge proxy must drop client-supplied X-Forwarded-Host, but got: '{hint_text}'"
         assert hint_text.startswith(expected_prefix), f"Expected redirect_uri hint to start with '{expected_prefix}', but got: '{hint_text}'"
         assert hint_text.endswith("oauth/callback"), f"Expected redirect_uri hint to end with 'oauth/callback', but got: '{hint_text}'"
 
