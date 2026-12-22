@@ -304,9 +304,11 @@ curl -X POST "http://localhost:4444/a2a/nonexistent-agent/jsonrpc" \
 
 Common error codes:
 - `-32001`: Agent not found
-- `-32603`: Agent execution error (internal error or forwarded from backend agent)
+- `-32603`: Agent execution error (internal error, or a failure of the backend agent)
 - `-32600`: Invalid JSON-RPC request format
 - `-32700`: Parse error
+
+**Error text.** The gateway does not forward the error text of a failed backend call. When the backend agent answers with an HTTP error, the message is `Agent returned HTTP <status>`. When the call fails for another reason, such as a network error, the message is `Failed to invoke A2A agent: An unexpected error occurred`, with a reference ID. The response body, the exception text, file paths, and internal addresses stay in the gateway logs. To return an error text to the caller, answer with HTTP 200 and a JSON-RPC `error` object. The gateway passes that object through.
 
 **Use when:**
 - Using standard A2A SDKs (Google ADK, etc.)

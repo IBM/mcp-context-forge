@@ -4104,7 +4104,8 @@ class A2AAgentService(BaseService):
                         error_details={"error_type": "A2AHTTPError", "error_message": error_message},
                         metadata={"event": "a2a_call_failed", "agent_name": agent_name, "agent_id": agent_id, "status_code": status_code},
                     )
-                    raise A2AAgentError(error_message)
+                    logger.error("A2A agent '%s' returned %s", agent_name, error_message)
+                    raise A2AAgentError(f"Agent returned HTTP {status_code}")
 
             except A2AAgentError:
                 # Re-raise A2AAgentError without wrapping
@@ -4117,7 +4118,7 @@ class A2AAgentService(BaseService):
                 logger.error("Failed to invoke A2A agent '%s': %s", agent_name, error_message)
                 if span:
                     set_span_error(span, error_message)
-                raise A2AAgentError(f"Failed to invoke A2A agent: {error_message}")
+                raise A2AAgentError(f"Failed to invoke A2A agent: {unexpected_error_detail(e)}")
 
             finally:
                 # ═══════════════════════════════════════════════════════════════════════════

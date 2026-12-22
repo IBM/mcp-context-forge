@@ -40,6 +40,7 @@
 - **Gateway transfer retry message and REST identity opt-out** ([#7930](https://github.com/IBM/mcp-context-forge/issues/7930)).
   - If a linked-tool row lock blocks a transfer, HTTP 400 returns `A linked tool is locked. Try again.`
   - An explicit gateway `identity_propagation.enabled: false` disables identity headers for linked REST calls even when the gateway withholds its credentials.
+- **A2A invocation errors no longer carry upstream detail** ([#5440](https://github.com/IBM/mcp-context-forge/issues/5440)) - When a backend agent answered with an HTTP error, the JSON-RPC and invoke responses repeated the whole response body, such as a stack trace, file paths, or internal addresses. They now return `Agent returned HTTP <status>`. Any other invocation failure returns `Failed to invoke A2A agent: An unexpected error occurred` with a reference ID, not the exception text. The gateway logs the full detail. A client that parsed the old text must read the HTTP status or the error code. A backend agent that returns a JSON-RPC `error` object in an HTTP 200 response is not affected.
 
 ### Changed
 
