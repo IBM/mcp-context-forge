@@ -10,7 +10,7 @@ password_change_required flag set. It prevents bypassing the password
 change requirement by directly navigating to admin routes.
 
 Security Design:
-- Only enforces on /admin/* routes (scoped to admin UI)
+- Only enforces on /admin/* and /v1/admin/* routes (scoped to admin UI)
 - Exempts password change and logout endpoints
 - Only applies to session tokens (not API tokens)
 - Runs after authentication (has access to user context)
@@ -29,6 +29,8 @@ from starlette.types import ASGIApp
 # First-Party
 from mcpgateway.config import settings
 from mcpgateway.db import EmailUser
+from mcpgateway.middleware.token_scoping import _normalize_scope_path, _strip_v1_prefix
+from mcpgateway.utils.paths import resolve_root_path
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,7 @@ class PasswordChangeEnforcementMiddleware(BaseHTTPMiddleware):
     access any admin route (except exempt paths).
 
     The middleware only enforces password changes for:
-    - Admin UI routes (/admin/*)
+    - Admin UI routes (/admin/* and /v1/admin/*)
     - Session-based authentication (not API tokens)
     - When password_change_enforcement_enabled is True
 
@@ -84,12 +86,16 @@ class PasswordChangeEnforcementMiddleware(BaseHTTPMiddleware):
         if not settings.password_change_enforcement_enabled:
             return await call_next(request)
 
+        root_path = resolve_root_path(request)
+        route_path = _normalize_scope_path(request.scope["path"], root_path)
+        path = _strip_v1_prefix(route_path)
+
         # Only enforce on /admin/* routes (scoped to admin UI)
-        if not request.url.path.startswith("/admin"):
+        if path != "/admin" and not path.startswith("/admin/"):
             return await call_next(request)
 
         # Skip exempt paths (password change page, login, logout)
-        if request.url.path in self.EXEMPT_PATHS:
+        if path in self.EXEMPT_PATHS:
             return await call_next(request)
 
         # Get user from request state (set by get_current_user dependency)
@@ -121,8 +127,9 @@ class PasswordChangeEnforcementMiddleware(BaseHTTPMiddleware):
 
             # Redirect to password change page
             # Use 303 See Other to ensure GET request after POST
+            version_prefix = "/v1" if route_path.startswith("/v1/") else ""
             return RedirectResponse(
-                url="/admin/change-password-required",
+                url=f"{root_path}{version_prefix}/admin/change-password-required",
                 status_code=303,
             )
 
