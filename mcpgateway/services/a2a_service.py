@@ -5842,7 +5842,7 @@ class A2AAgentService(BaseService):
         Two writers can store the same ``sequence``, so the row ID breaks ties and a page boundary between
         two such rows loses neither row. One case stays open: a writer that commits an event with the same
         ``sequence`` as an event on an earlier page, and a row ID below the cursor, after the client read that
-        page, is not returned. Only a unique constraint on ``(a2a_agent_id, task_id, sequence)`` closes it.
+        page, is not returned. Only a unique constraint on ``(a2a_agent_id, task_id, sequence)`` closes it. Issue #8022 tracks the constraint.
         The caller checks that the caller may see the task before it calls this method.
 
         Args:

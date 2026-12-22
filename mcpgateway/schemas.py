@@ -8047,7 +8047,7 @@ class A2ATaskEventResponse(BaseModel):
     eventId: str
     sequence: int
     eventType: str
-    payload: Optional[Dict[str, Any]] = None
+    payload: Optional[Any] = None
     createdAt: datetime
 
 

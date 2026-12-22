@@ -674,20 +674,55 @@ class TestTaskEvents:
         """An agent that does not exist returns 404."""
         assert _as(OWNER, ["team-1"]).get("/v1/a2a/nope/tasks/t0/events", headers=HEADERS).status_code == 404
 
-    @pytest.mark.parametrize("token", ["not-base64!!", "e30="], ids=["garbage", "empty-object"])
+    @pytest.mark.parametrize("token", ["not-base64!!", "e30=", base64.urlsafe_b64encode(b"[" * 5000).decode()], ids=["garbage", "empty-object", "nested"])
     def test_malformed_page_token_is_400(self, token):
         """A malformed pageToken returns 400 and no events."""
         assert _as(OWNER, ["team-1"]).get(EVENTS, params={"pageToken": token}, headers=HEADERS).status_code == 400
 
-    @pytest.mark.parametrize("page_size", [0, 501])
+    @pytest.mark.parametrize("page_size", [0, 101])
     def test_page_size_outside_the_range_is_422(self, page_size):
-        """pageSize accepts 1 to 500."""
+        """pageSize accepts 1 to 100."""
         assert _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": page_size}, headers=HEADERS).status_code == 422
 
     @pytest.mark.parametrize("teams", [[], ["team-1"]])
     def test_caller_who_does_not_manage_the_agent_gets_404(self, teams):
         """A caller who sees the public agent but did not create the task gets 404, with a public-only token or a team token."""
         assert _as(OTHER, teams).get(EVENTS, headers=HEADERS).status_code == 404
+
+    def test_team_narrowed_token_of_the_agent_owner_still_reads_the_events(self):
+        """The owner of the agent manages it, whatever team a narrowed API token names."""
+        assert _as(OWNER, ["team-9"]).get(EVENTS, headers=HEADERS).status_code == 200
+
+    def test_team_narrowed_token_does_not_widen_a_creator_to_other_tasks(self):
+        """A creator with a team token reads only the events of the task they created."""
+        c = _as(OTHER, ["team-1"])
+        assert c.get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).status_code == 200
+        assert c.get(EVENTS, headers=HEADERS).status_code == 404
+
+    def test_creator_gets_only_allow_listed_payload_fields(self, real_db):
+        """A creator who does not manage the agent never sees a payload field outside the allow-list, nor any payload of an unknown event type."""
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="leak", sequence=2, event_type="task_continued", payload={"message_id": "m", "text": "secret"}, created_at=base))
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="unknown", sequence=3, event_type="custom", payload={"text": "secret"}, created_at=base))
+        real_db.commit()
+        by_id = {e["eventId"]: e for e in _as(OTHER, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).json()["events"]}
+        assert by_id["leak"]["payload"] == {"message_id": "m"}
+        assert by_id["unknown"]["payload"] is None
+
+    def test_manager_gets_the_payload_as_stored(self, real_db):
+        """A caller who manages the agent reads the whole payload."""
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id="full", sequence=99, event_type="custom", payload={"text": "x"}, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        real_db.commit()
+        events = _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": 100}, headers=HEADERS).json()["events"]
+        assert events[-1]["payload"] == {"text": "x"}
+
+    def test_a_read_of_the_events_is_audited_with_ids_only(self):
+        """A successful read records one audit entry that holds IDs and no payload."""
+        with patch("mcpgateway.main.get_audit_trail_service") as audit:
+            assert _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).status_code == 200
+        kwargs = audit.return_value.log_action.call_args.kwargs
+        assert kwargs["action"] == "read_a2a_task_events"
+        assert kwargs["details"] == {"agent_id": "agent-1"}
 
     def test_creator_reads_the_events_of_their_own_task(self):
         """A caller who does not manage the agent reads the events of the task they created."""

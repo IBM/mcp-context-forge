@@ -5837,7 +5837,7 @@ def _extract_mcp_session_id(request: Request, body: Optional[Dict[str, Any]] = N
 A2A_TASKS_DEFAULT_PAGE_SIZE = 50
 A2A_TASKS_MAX_PAGE_SIZE = 100
 A2A_EVENTS_DEFAULT_PAGE_SIZE = 100
-A2A_EVENTS_MAX_PAGE_SIZE = 500
+A2A_EVENTS_MAX_PAGE_SIZE = 100
 A2A_MAX_EVENT_SEQUENCE = 2**63 - 1
 A2A_PAGE_TOKEN_MAX_ID_LENGTH = 36
 _CursorT = TypeVar("_CursorT")
@@ -5863,7 +5863,7 @@ def _decode_a2a_cursor(page_token: str, read_fields: Callable[[Dict[str, Any]], 
     """
     try:
         return read_fields(json.loads(base64.urlsafe_b64decode(page_token.encode())))
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise HTTPException(status_code=400, detail="Invalid pageToken")
 
 
@@ -5872,6 +5872,25 @@ def _cursor_row_id(value: Any) -> str:
     if not isinstance(value, str) or not value or len(value) > A2A_PAGE_TOKEN_MAX_ID_LENGTH:
         raise ValueError("invalid cursor field")
     return value
+
+
+A2A_EVENT_CREATOR_PAYLOAD_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "task_continued": ("message_id", "parts", "previous_state", "state"),
+}
+
+
+def _filter_a2a_event_payloads(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only the allow-listed payload fields of each event, for a caller who does not manage the agent.
+
+    An event type with no allow-list entry returns no payload, so a new writer cannot disclose content by default.
+    """
+    filtered = []
+    for event in events:
+        allowed = A2A_EVENT_CREATOR_PAYLOAD_FIELDS.get(event["eventType"], ())
+        payload = event.get("payload")
+        kept = {key: payload[key] for key in allowed if key in payload} if isinstance(payload, dict) and allowed else None
+        filtered.append({**event, "payload": kept})
+    return filtered
 
 
 def _next_a2a_page(rows: List[Tuple[Dict[str, Any], _CursorT, str]], page_size: int, make_token: Callable[[_CursorT, str], str]) -> Tuple[List[Dict[str, Any]], str]:
@@ -6020,6 +6039,23 @@ def _audit_a2a_extended_card_read(request: Request, user: Any, agent_id: str) ->
     )
 
 
+def _audit_a2a_task_events_read(request: Request, user: Any, agent_id: str, task_id: str) -> None:
+    """Record an audit entry for a read of the events of a task. The entry holds IDs only."""
+    user_email, _ = get_request_identity(request, user)
+    get_audit_trail_service().log_action(
+        action="read_a2a_task_events",
+        resource_type="a2a_task",
+        resource_id=task_id,
+        user_id=user_email or "unknown",
+        user_email=user_email,
+        client_ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        request_path=request.url.path,
+        request_method=request.method,
+        details={"agent_id": agent_id},
+    )
+
+
 def _audit_a2a_card_refresh(request: Request, user: Any, agent_id: str, result: A2ACardRefreshResponse) -> None:
     """Record an audit entry for an Agent Card refresh, which fetches from an external host and can store a card version."""
     user_email, _ = get_request_identity(request, user)
@@ -6137,7 +6173,8 @@ async def list_a2a_task_events(
     """List the events of an A2A task in ``sequence`` order with ``pageToken`` pagination.
 
     A caller who manages the agent reads the events of every task. Any other caller who can see the agent
-    reads only the events of the tasks they created. The ``payload`` of an event is returned as stored.
+    reads only the events of the tasks they created, with the allow-listed payload fields of each event type.
+    A manager gets the ``payload`` as stored.
 
     Args:
         agent_id: Owning agent ID.
@@ -6161,6 +6198,9 @@ async def list_a2a_task_events(
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     rows = service.list_task_events_page(db, agent_id, task_id, after=after, limit=page_size + 1)
     events, next_token = _next_a2a_page(rows, page_size, _encode_a2a_event_page_token)
+    if owner_email is not None:
+        events = _filter_a2a_event_payloads(events)
+    _audit_a2a_task_events_read(request, user, agent_id, task_id)
     return {"events": events, "nextPageToken": next_token}
 
 
