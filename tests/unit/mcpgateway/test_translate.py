@@ -37,6 +37,7 @@ from __future__ import annotations
 # Standard Library
 import asyncio
 import importlib
+import json
 import sys
 import types
 from typing import Any, Sequence
@@ -106,10 +107,20 @@ def test_translate_module_level_import_fallbacks(monkeypatch):
     assert mod.httpx is None
     assert mod.DEFAULT_KEEP_ALIVE_INTERVAL == 30
     assert mod.DEFAULT_KEEPALIVE_ENABLED is True
+    assert mod.DEFAULT_RESPONSE_TIMEOUT == 50.0
     assert mod.DEFAULT_SSL_VERIFY is True
 
     # Clean up so other tests can import the normal module variant.
     sys.modules.pop("mcpgateway.translate", None)
+
+
+def test_default_response_timeout_keeps_the_gateway_margin(translate):
+    """The bridge must answer inside the gateway's tool budget, not on the same tick."""
+    # First-Party
+    from mcpgateway.config import settings
+
+    assert translate.DEFAULT_RESPONSE_TIMEOUT == max(1.0, float(settings.tool_timeout) - 10.0)
+    assert translate.DEFAULT_RESPONSE_TIMEOUT < float(settings.tool_timeout)
 
 
 # ---------------------------------------------------------------------------#
@@ -2288,6 +2299,11 @@ def test_main_function_stdio(monkeypatch, translate):
     # Test that main() calls the right function
     translate.main(["--stdio", "echo test"])
     mock_multi_protocol.assert_called_once()
+    assert mock_multi_protocol.call_args.kwargs["response_timeout"] == translate.DEFAULT_RESPONSE_TIMEOUT
+
+    mock_multi_protocol.reset_mock()
+    translate.main(["--stdio", "echo test", "--response-timeout", "90"])
+    assert mock_multi_protocol.call_args.kwargs["response_timeout"] == 90.0
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
@@ -5723,7 +5739,7 @@ async def test_multi_protocol_server_mcp_post_branches_asgi_wrapper_shutdown_ide
     assert accepted.status_code == 202
     pubsub.truthy = True
 
-    # TimeoutError -> accepted no response yet (covers TimeoutError break).
+    # TimeoutError -> correlated JSON-RPC error, never 202 (covers TimeoutError break).
     async def timeout_wait_for(queue_get_coro, timeout=None):
         _ = timeout
         queue_get_coro.close()
@@ -5731,7 +5747,11 @@ async def test_multi_protocol_server_mcp_post_branches_asgi_wrapper_shutdown_ide
 
     monkeypatch.setattr(translate.asyncio, "wait_for", timeout_wait_for)
     no_resp = await mcp_handler(IdReq())
-    assert no_resp.status_code == 202
+    assert no_resp.status_code == 200
+    assert no_resp.body is not None
+    no_resp_body = json.loads(no_resp.body)
+    assert no_resp_body["id"] == 1
+    assert no_resp_body["error"]["code"] == -32603
 
     # Skip non-JSON and wrong-id candidate, then timeout.
     msgs = iter(["not json", '{"id": 999, "result": "no"}'])
@@ -5746,9 +5766,10 @@ async def test_multi_protocol_server_mcp_post_branches_asgi_wrapper_shutdown_ide
 
     monkeypatch.setattr(translate.asyncio, "wait_for", seq_wait_for)
     no_match = await mcp_handler(IdReq())
-    assert no_match.status_code == 202
+    assert no_match.status_code == 200
+    assert json.loads(no_match.body)["error"]["code"] == -32603
 
-    # remaining==0 path -> accept.
+    # remaining==0 path -> same correlated error.
     times = iter([0.0, 10.0])
 
     class Loop:
@@ -5761,7 +5782,8 @@ async def test_multi_protocol_server_mcp_post_branches_asgi_wrapper_shutdown_ide
     try:
         monkeypatch.setattr(translate.asyncio, "wait_for", timeout_wait_for)
         remaining_zero = await mcp_handler(IdReq())
-        assert remaining_zero.status_code == 202
+        assert remaining_zero.status_code == 200
+        assert json.loads(remaining_zero.body)["id"] == 1
     finally:
         translate.asyncio.get_event_loop = real_get_event_loop  # type: ignore[assignment]
 
