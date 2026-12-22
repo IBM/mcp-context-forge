@@ -360,13 +360,13 @@ update:
 
 # Validate .env in production mode
 check-env:
-	@echo "🔎  Validating .env against .env.example using Python (prod)..."
-	@python -m mcpgateway.scripts.validate_env .env.example
+	@echo "🔎  Validating .env using Python (prod)..."
+	@$(UV_BIN) run python -m mcpgateway.scripts.validate_env .env
 
 # Validate .env in development mode (warnings do not fail)
 check-env-dev:
 	@echo "🔎  Validating .env (dev, warnings do not fail)..."
-	@python -c "import sys; from mcpgateway.scripts import validate_env as ve; sys.exit(ve.main(env_file='.env', exit_on_warnings=False))"
+	@$(UV_BIN) run python -c "import sys; from mcpgateway.scripts import validate_env as ve; sys.exit(ve.main(env_file='.env', exit_on_warnings=False))"
 
 # help: init-secrets          - Generate secrets → .env.secrets for manual review; copy values into .env when ready
 # help: init-secrets-force    - Regenerate .env.secrets unconditionally (no prompt)
