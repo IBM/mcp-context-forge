@@ -1113,7 +1113,7 @@ plugins:
 
       # Simple default template
       default_template: |
-        {
+        {% raw %}{
           "event": "{{event}}",
           "plugin": "{{plugin_name}}",
           "timestamp": "{{timestamp}}",
@@ -1122,7 +1122,7 @@ plugins:
           "tenant_id": "{{tenant_id}}",
           "violation": {{violation}},
           "metadata": {{metadata}}
-        }
+        }{% endraw %}
 
       include_payload_data: false
       max_payload_size: 1000

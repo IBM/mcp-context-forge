@@ -15,6 +15,7 @@ The schema-alignment check runs without Redis and stays green everywhere.
 """
 
 # Standard
+import json
 import logging
 import pathlib
 
@@ -93,3 +94,47 @@ async def test_shipped_plugins_config_has_no_unknown_keys(caplog, monkeypatch):
         f"do not recognise.  Drop them from the yaml or fix typos.  "
         f"Captured warnings: {unknown_warnings}"
     )
+
+
+def test_webhook_notification_default_template_preserves_placeholders():
+    """WebhookNotification's ``default_template`` in ``plugins/config.yaml``
+    must survive ``ConfigLoader.load_config``'s Jinja pass with its runtime
+    placeholders intact and render valid JSON once substituted.
+    """
+    cfg = ConfigLoader.load_config(_CONFIG_YAML)
+    webhook_cfg = next(p for p in cfg.plugins if p.name == "WebhookNotification")
+    template = webhook_cfg.config["default_template"]
+
+    expected_placeholders = {
+        "event": "violation",
+        "plugin_name": "WebhookNotification",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "request_id": "req-123",
+        "user": "alice",
+        "tenant_id": "tenant-1",
+        "violation": "null",
+        "metadata": "{}",
+    }
+    for key in expected_placeholders:
+        assert f"{{{{{key}}}}}" in template, (
+            f"Placeholder {{{{{key}}}}} was stripped during config loading: {template!r}"
+        )
+
+    assert "{% raw %}" not in template
+    assert "{% endraw %}" not in template
+
+    rendered = template
+    for key, value in expected_placeholders.items():
+        rendered = rendered.replace(f"{{{{{key}}}}}", value)
+
+    parsed = json.loads(rendered)
+    assert parsed == {
+        "event": "violation",
+        "plugin": "WebhookNotification",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "request_id": "req-123",
+        "user": "alice",
+        "tenant_id": "tenant-1",
+        "violation": None,
+        "metadata": {},
+    }
