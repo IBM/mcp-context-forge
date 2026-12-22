@@ -14,12 +14,15 @@ insert on PostgreSQL and OAuth sign-in failed.
 # Standard
 import importlib
 import inspect as pyinspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 # Third-Party
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.pool import StaticPool
@@ -29,6 +32,17 @@ REVISION = "a9b8c7d6e5f4"  # pragma: allowlist secret
 DOWN_REVISION = "d7a3c5e9b1f4"  # pragma: allowlist secret
 TABLE_NAME = "oauth_tokens"
 LONG_CLIENT_ID = "ClickUp-" + ("x" * 285)
+ALEMBIC_INI = Path(__file__).resolve().parents[4] / "mcpgateway" / "alembic.ini"
+
+
+def test_alembic_has_a_single_head():
+    """The migration follows the previous head, and the repository keeps one head that includes it."""
+    module = importlib.import_module(MODULE_NAME)
+    assert (module.revision, module.down_revision) == (REVISION, DOWN_REVISION)
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert REVISION in {revision.revision for revision in script.walk_revisions(base="base", head=heads[0])}
 
 
 def _make_engine():
