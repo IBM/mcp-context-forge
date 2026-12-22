@@ -1127,6 +1127,7 @@ Before starting, ensure `.env` has a real JWT secret (the default `.env` ships w
 ```bash
 # Generate secrets and merge into .env (skip if already done)
 make init-secrets
+make setup
 # Confirm JWT_SECRET_KEY is no longer the placeholder
 grep JWT_SECRET_KEY .env   # must not contain __REPLACE_ME__
 ```
@@ -1216,10 +1217,18 @@ curl -s -X POST -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
 curl -s -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" $BASE_URL/servers | jq '[.[] | {id, name, associatedTools}]'
 ```
 
-Export the configuration for backup verification. Override `HOST`/`PORT` via env — do not use a `--url` flag:
+Export the configuration for backup verification. The export endpoint requires the `admin.export` permission, which only the `platform_admin` role grants. The token created above has no `is_admin` claim, so the export fails with `403 {"detail":"Access denied"}`. Generate a platform admin token with the `--admin` flag and use it for the export. Override `HOST`/`PORT` via env — do not use a `--url` flag:
 
 ```bash
-MCPGATEWAY_BEARER_TOKEN=$MCPGATEWAY_BEARER_TOKEN HOST=localhost PORT=8080 \
+export MCPGATEWAY_ADMIN_TOKEN=$(python -m mcpgateway.utils.create_jwt_token \
+  --username admin@example.com \
+  --admin \
+  --exp 10080 \
+  --secret "$JWT_SECRET_KEY" \
+  --algo HS256 \
+  2>/dev/null | tail -n 1)
+
+MCPGATEWAY_BEARER_TOKEN=$MCPGATEWAY_ADMIN_TOKEN HOST=localhost PORT=8080 \
   python -m mcpgateway.cli export --out release-test-export.json
 ```
 
