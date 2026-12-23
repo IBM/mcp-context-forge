@@ -5230,13 +5230,24 @@ class A2AAgentService(BaseService):
 
     @staticmethod
     def _record_task_event(db: Session, agent_id: str, task_id: str, event_type: str, payload: Dict[str, Any]) -> None:
-        """Append an event to the task log with the next sequence number."""
+        """Append an event to the task log with the next sequence number.
+
+        Retries when a concurrent writer claims the same ``(a2a_agent_id, task_id, sequence)`` slot.
+        """
         # First-Party
         from mcpgateway.db import A2ATaskEvent  # pylint: disable=import-outside-toplevel
 
-        last_sequence = db.query(func.max(A2ATaskEvent.sequence)).filter(A2ATaskEvent.task_id == task_id, A2ATaskEvent.a2a_agent_id == agent_id).scalar()
-        db.add(A2ATaskEvent(a2a_agent_id=agent_id, task_id=task_id, event_id=str(uuid.uuid4()), sequence=(last_sequence or 0) + 1, event_type=event_type, payload=payload))
-        db.commit()
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            last_sequence = db.query(func.max(A2ATaskEvent.sequence)).filter(A2ATaskEvent.task_id == task_id, A2ATaskEvent.a2a_agent_id == agent_id).scalar()
+            db.add(A2ATaskEvent(a2a_agent_id=agent_id, task_id=task_id, event_id=str(uuid.uuid4()), sequence=(last_sequence or 0) + 1, event_type=event_type, payload=payload))
+            try:
+                db.commit()
+                return
+            except IntegrityError:
+                db.rollback()
+                if attempt == max_attempts - 1:
+                    raise
 
     @staticmethod
     def _resolve_unique_task(db: Session, task_id: str, agent_id: Optional[str]) -> Optional[A2ATask]:
