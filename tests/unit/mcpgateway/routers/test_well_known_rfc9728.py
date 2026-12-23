@@ -349,6 +349,43 @@ def test_discovery_outputs_share_public_origin(app, monkeypatch, peer, forwarded
     assert challenge.headers["www-authenticate"] == f'Bearer resource_metadata="{origin}{app_root_path}{metadata_path}"'
 
 
+@pytest.mark.parametrize(
+    "peer,headers",
+    [
+        ("192.0.2.10", {}),
+        ("192.0.2.10", {"X-Forwarded-Proto": "https"}),
+        ("127.0.0.1", {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "mcp-gateway.example.com"}),
+    ],
+    ids=["plain-http", "untrusted-proxy-headers", "trusted-proxy-headers"],
+)
+def test_metadata_resource_matches_app_domain_when_proxy_terminates_tls(app, monkeypatch, peer, headers):
+    """Advertise the enforced audience when a TLS-terminating proxy leaves the gateway on HTTP."""
+    # First-Party
+    from mcpgateway.routers import well_known
+    from mcpgateway.utils.server_urls import build_server_mcp_url
+
+    monkeypatch.setattr(well_known.settings, "app_domain", "https://mcp-gateway.example.com")
+    with db.SessionLocal.begin() as session:
+        server = db.Server(
+            name=f"tls-proxy-{peer}-{len(headers)}",
+            visibility="public",
+            oauth_enabled=True,
+            oauth_config_approved=True,
+            oauth_config_generation="approved-generation",
+            oauth_config={"authorization_servers": ["https://idp.example.com"]},
+        )
+        session.add(server)
+        session.flush()
+        server_id = server.id
+
+    client = TestClient(app, base_url="http://mcp-gateway.internal:4444", client=(peer, 1234))
+    response = client.get(f"/.well-known/oauth-protected-resource/servers/{server_id}/mcp", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["resource"] == f"https://mcp-gateway.example.com/servers/{server_id}/mcp"
+    assert response.json()["resource"] == build_server_mcp_url(server_id)
+
+
 class TestServiceLayerRFC9728Compliance:
     """Tests for server_service.py RFC 9728 compliance."""
 
