@@ -302,6 +302,23 @@ async def test_start_and_shutdown_run_and_stop_the_loop(make_service):
     assert service._task is None  # pylint: disable=protected-access
 
 
+def test_a_failed_pass_logs_the_rows_it_already_committed(session_factory, make_service, monkeypatch, caplog):
+    """A batch that commits before the pass fails is still counted in the log."""
+    with session_factory() as db:
+        agent_id = _agent(db)
+        _task(db, agent_id, "old", "completed", finished=OLD, events=(OLD, OLD))
+    service = make_service(batch_size=1)
+
+    def fail():
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(service, "_pause", fail)
+    with caplog.at_level(logging.INFO, logger=cleanup_module.logger.name), pytest.raises(RuntimeError):
+        service.cleanup_sync()
+
+    assert "deleted 1 expired task event row(s)" in caplog.text
+
+
 def _run_on_new_loop(coroutine):
     """Run ``coroutine`` on a new event loop and close the loop without cancelling its tasks."""
     loop = asyncio.new_event_loop()

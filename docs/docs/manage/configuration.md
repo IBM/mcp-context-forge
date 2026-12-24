@@ -1207,7 +1207,7 @@ The gateway includes built-in observability features for tracking HTTP requests,
 
 ### A2A Task Retention
 
-A cleanup job on the primary worker deletes old A2A task and event rows. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`. With `false`, nothing is cleaned, even when old rows exist. The first pass runs `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` seconds after startup (default 60), then every `A2A_TASK_CLEANUP_INTERVAL_HOURS` hours.
+A cleanup job on the primary worker deletes old A2A task and event rows. Retention is off by default. Set `A2A_TASK_RETENTION_DAYS` or `A2A_TASK_EVENT_RETENTION_DAYS` above `0` to start the job. A delete cannot be undone. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`. With `false`, nothing is cleaned, even when old rows exist. The first pass runs `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` seconds after startup (default 60), then every `A2A_TASK_CLEANUP_INTERVAL_HOURS` hours.
 
 - A task ages from its completion time, or from its last update when it has no completion time.
 - A terminal task older than the task window is deleted. Its events go first, in batches, and the task row goes last. No event outlives its task.
@@ -1220,10 +1220,18 @@ A cleanup job on the primary worker deletes old A2A task and event rows. The job
 
 **Multi-host deployments:** the primary-worker election picks one worker for each host with the default `filelock` backend. With several hosts on one database, every host runs the job. Set the `redis` election backend to run one job for the whole cluster.
 
+**Upgrading a large PostgreSQL database:** the upgrade adds the index `ix_a2a_task_events_created_at`. The build blocks inserts into `a2a_task_events` until it finishes. To keep inserts running, create the index before you upgrade. The upgrade then skips it.
+
+```sql
+CREATE INDEX CONCURRENTLY ix_a2a_task_events_created_at ON a2a_task_events (created_at);
+```
+
+A failed concurrent build leaves an invalid index. Drop that index and run the statement again.
+
 | Setting                           | Description                                                              | Default | Options   |
 | --------------------------------- | ------------------------------------------------------------------------ | ------- | --------- |
-| `A2A_TASK_RETENTION_DAYS`         | Days to keep a terminal task. Its events go with it (`0` disables)       | `30`    | 0-3650    |
-| `A2A_TASK_EVENT_RETENTION_DAYS`   | Days to keep an event of a terminal or missing task (`0` disables). The shorter window wins | `30`    | 0-3650    |
+| `A2A_TASK_RETENTION_DAYS`         | Days to keep a terminal task. Its events go with it (`0` disables)       | `0`     | 0-3650    |
+| `A2A_TASK_EVENT_RETENTION_DAYS`   | Days to keep an event of a terminal or missing task (`0` disables). The shorter window wins | `0`     | 0-3650    |
 | `A2A_TASK_CLEANUP_INTERVAL_HOURS` | Hours between cleanup passes                                             | `6`     | 1-168     |
 | `A2A_TASK_CLEANUP_BATCH_SIZE`     | Task rows (task pass) or event rows (event pass) per transaction. The task pass deletes the events of expired tasks in their own batches first | `1000`  | 10-100000 |
 | `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` | Seconds between startup and the first cleanup pass                | `60`    | 0-3600    |

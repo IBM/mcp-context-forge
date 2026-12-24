@@ -550,7 +550,7 @@ Set `A2A_CARD_SYNC_ENABLED=true` to re-fetch the card of every enabled agent wit
 
 Every distinct card the agent serves is stored as a version. Applied versions stay. `A2A_CARD_RETAINED_VERSIONS` (1 to 1000, default 10) sets how many versions each agent keeps. Each agent keeps its newest superseded versions, its newest rejected versions and its newest extended cards, up to that number each, and deletes older ones. Applied and pending public versions are never deleted. The extended card is outside the pending flow: the gateway stores a changed extended card at once and never applies it to the agent. A value outside the range stops the gateway at startup.
 
-The gateway deletes old task and task event rows on a schedule, so `tasks/get`, `tasks/list` and the task event route return not found for a terminal task after its retention window. See [A2A Task Retention](../../manage/configuration.md#a2a-task-retention).
+When you set a retention window, the gateway deletes old task and task event rows on a schedule. Then `tasks/get`, `tasks/list` and the task event route return not found for a terminal task after its retention window. See [A2A Task Retention](../../manage/configuration.md#a2a-task-retention).
 
 ### Unverified agents
 

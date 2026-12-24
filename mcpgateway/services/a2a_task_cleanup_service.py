@@ -18,7 +18,7 @@ them. This service deletes rows past a retention window on a schedule.
 - A task that is not terminal is never deleted, because it can still wait on the caller. Every
   DELETE repeats the terminal and age conditions, so a task that changes between the batch read and
   the delete stays.
-- A window of ``0`` disables that part of the pass.
+- A window of ``0`` disables that part of the pass. Both windows default to ``0``.
 - Each batch deletes at most ``A2A_TASK_CLEANUP_BATCH_SIZE`` rows from one table in one transaction,
   and the pass sleeps between batches.
 - The first pass runs after ``A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS`` (default 60), then every interval. Only one worker per cluster should
@@ -164,8 +164,8 @@ class A2ATaskCleanupService:
     """Delete A2A task and event rows that are past their retention window.
 
     Configuration (environment variables):
-    - A2A_TASK_RETENTION_DAYS: days to keep a terminal task (default 30, 0 disables)
-    - A2A_TASK_EVENT_RETENTION_DAYS: days to keep an event of a terminal or missing task (default 30, 0 disables)
+    - A2A_TASK_RETENTION_DAYS: days to keep a terminal task (default 0, 0 disables)
+    - A2A_TASK_EVENT_RETENTION_DAYS: days to keep an event of a terminal or missing task (default 0, 0 disables)
     - A2A_TASK_CLEANUP_INTERVAL_HOURS: hours between passes (default 6)
     - A2A_TASK_CLEANUP_BATCH_SIZE: maximum rows deleted from one table per transaction (default 1000)
     """
@@ -277,8 +277,9 @@ class A2ATaskCleanupService:
         Returns:
             The number of task and event rows the pass deleted.
         """
+        started = time.monotonic()
         result = await asyncio.to_thread(self.cleanup_sync)
-        logger.info("A2A task cleanup pass: deleted %s task row(s) and %s event row(s)", result.tasks_deleted, result.events_deleted)
+        logger.info("A2A task cleanup pass: deleted %s task row(s) and %s event row(s) in %.1fs", result.tasks_deleted, result.events_deleted, time.monotonic() - started)
         return result
 
     def cleanup_sync(self) -> A2ATaskCleanupResult:
@@ -303,7 +304,7 @@ class A2ATaskCleanupService:
         if sleep_ms > 0:
             time.sleep(sleep_ms / 1000)
 
-    def _delete_batches(self, db: Session, build_delete: Callable[[int, Optional[str]], ReturningDelete[Tuple[str]]]) -> int:
+    def _delete_batches(self, db: Session, phase: str, build_delete: Callable[[int, Optional[str]], ReturningDelete[Tuple[str]]]) -> int:
         """Run a batch DELETE until it deletes no row, with a commit per batch, and stop when the service shuts down.
 
         The statement selects its own batch, so the read and the delete happen in one statement and the
@@ -311,8 +312,11 @@ class A2ATaskCleanupService:
         last row ID of the previous batch, so the scan never revisits the rows it passed and a pass over a
         large backlog takes time in proportion to the table size.
 
+        The count of committed rows is logged even when a later batch fails.
+
         Args:
             db: Database session.
+            phase: Name of the rows the phase deletes, for the log.
             build_delete: Function that takes the batch size and the row ID to start after, and returns the batch DELETE statement.
 
         Returns:
@@ -320,14 +324,17 @@ class A2ATaskCleanupService:
         """
         total = 0
         after_id: Optional[str] = None
-        while not self._stopping():
-            deleted_ids = [str(row[0]) for row in db.execute(build_delete(self.batch_size, after_id)).all()]
-            db.commit()
-            if not deleted_ids:
-                break
-            total += len(deleted_ids)
-            after_id = max(deleted_ids)
-            self._pause()
+        try:
+            while not self._stopping():
+                deleted_ids = [str(row[0]) for row in db.execute(build_delete(self.batch_size, after_id)).all()]
+                db.commit()
+                if not deleted_ids:
+                    break
+                total += len(deleted_ids)
+                after_id = max(deleted_ids)
+                self._pause()
+        finally:
+            logger.info("A2A task cleanup: deleted %s %s row(s)", total, phase)
         return total
 
     def _delete_expired_tasks(self, db: Session, cutoff: datetime) -> Tuple[int, int]:
@@ -343,8 +350,8 @@ class A2ATaskCleanupService:
         Returns:
             The number of task rows and event rows deleted.
         """
-        events_deleted = self._delete_batches(db, lambda limit, after_id: _delete_events_of_expired_tasks(cutoff, limit, after_id))
-        tasks_deleted = self._delete_batches(db, lambda limit, after_id: _delete_expired_tasks_without_events(cutoff, limit, after_id))
+        events_deleted = self._delete_batches(db, "expired task event", lambda limit, after_id: _delete_events_of_expired_tasks(cutoff, limit, after_id))
+        tasks_deleted = self._delete_batches(db, "expired task", lambda limit, after_id: _delete_expired_tasks_without_events(cutoff, limit, after_id))
         return tasks_deleted, events_deleted
 
     def _delete_expired_events(self, db: Session, cutoff: datetime) -> int:
@@ -357,7 +364,7 @@ class A2ATaskCleanupService:
         Returns:
             The number of event rows deleted.
         """
-        return self._delete_batches(db, lambda limit, after_id: _delete_old_events_of_finished_tasks(cutoff, limit, after_id))
+        return self._delete_batches(db, "old event", lambda limit, after_id: _delete_old_events_of_finished_tasks(cutoff, limit, after_id))
 
 
 _a2a_task_cleanup_service: Optional[A2ATaskCleanupService] = None

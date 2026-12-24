@@ -2869,7 +2869,7 @@ def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, capl
 
 
 def test_a2a_task_retention_defaults(monkeypatch):
-    """The A2A task retention settings default to a 30 day task window, a 30 day event window, a 6 hour interval and a 1000 row batch (#7797)."""
+    """The A2A task retention settings default to disabled task and event windows, a 6 hour interval and a 1000 row batch (#7797)."""
     for name in ("A2A_TASK_RETENTION_DAYS", "A2A_TASK_EVENT_RETENTION_DAYS", "A2A_TASK_CLEANUP_INTERVAL_HOURS", "A2A_TASK_CLEANUP_BATCH_SIZE", "A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS"):
         monkeypatch.delenv(name, raising=False)
     settings = Settings(_env_file=None)
@@ -2879,7 +2879,7 @@ def test_a2a_task_retention_defaults(monkeypatch):
         settings.a2a_task_cleanup_interval_hours,
         settings.a2a_task_cleanup_batch_size,
         settings.a2a_task_cleanup_startup_delay_seconds,
-    ) == (30, 30, 6, 1000, 60)
+    ) == (0, 0, 6, 1000, 60)
 
 
 @pytest.mark.parametrize(
