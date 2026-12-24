@@ -12,10 +12,13 @@ exclusion) are exercised as actual SQL rather than mocked query results.
 
 # Standard
 from datetime import datetime, timedelta, timezone
+import hmac
+from secrets import token_hex
 from unittest.mock import MagicMock
 
 # Third-Party
 from fastapi import HTTPException
+from pydantic import SecretStr
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -239,8 +242,11 @@ async def test_cursor_pages_through_visible_rows_with_timestamp_ties(db_session,
 
 
 @pytest.mark.asyncio
-async def test_activity_scope_tracks_effective_access_on_heads_and_pages(db_session, grant_permissions, scope):
+@pytest.mark.parametrize("key_type", [SecretStr, str])
+async def test_activity_scope_tracks_effective_access_on_heads_and_pages(db_session, grant_permissions, scope, monkeypatch, key_type):
     """Keep the marker stable across pages and vary it when visibility changes."""
+    key = token_hex(32)
+    monkeypatch.setattr(log_search.settings, "jwt_secret_key", key_type(key))
     grant_permissions()
     scope("user@example.com", ["team-a", "team-b"])
     head = await call_feed(db_session)
@@ -248,7 +254,8 @@ async def test_activity_scope_tracks_effective_access_on_heads_and_pages(db_sess
     scope("user@example.com", ["team-b", "team-a", "team-a"])
     cursor = {"before": BASE_TIME, "before_id": "audit:cursor"}
     assert (await call_feed(db_session, **cursor)).visibility_scope == head.visibility_scope
-    assert len(bytes.fromhex(head.visibility_scope)) == 32
+    expected_scope = hmac.digest(key.encode(), b'activity-feed:v1:["user@example.com", ["team-a", "team-b"], true]', "sha256").hex()
+    assert head.visibility_scope == expected_scope
 
     grant_permissions(denied=("security:read",))
     audit_only = (await call_feed(db_session, **cursor)).visibility_scope

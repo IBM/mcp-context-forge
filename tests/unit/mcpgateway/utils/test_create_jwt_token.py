@@ -35,17 +35,8 @@ import pytest
 # First-Party
 from mcpgateway.utils import create_jwt_token as jwt_util  # noqa: E402
 
-# --------------------------------------------------------------------------- #
-# Patch module-level constants **before** we start calling helpers            #
-# --------------------------------------------------------------------------- #
 TEST_SECRET = "unit-test-jwt-secret-key-with-minimum-32-bytes"  # pragma: allowlist secret
 TEST_ALGO = "HS256"
-
-jwt_util.DEFAULT_SECRET = TEST_SECRET
-jwt_util.DEFAULT_ALGO = TEST_ALGO
-# NB: settings.jwt_secret_key is read at *runtime* in _decode(), so patch too
-jwt_util.settings.jwt_secret_key = TEST_SECRET
-jwt_util.settings.jwt_algorithm = TEST_ALGO
 
 # Short aliases keep test lines tidy
 _create: Any = jwt_util._create_jwt_token  # pylint: disable=protected-access
@@ -55,6 +46,14 @@ _parse_args: Any = jwt_util._parse_args  # pylint: disable=protected-access
 create_async = jwt_util.create_jwt_token
 get_default = jwt_util.get_jwt_token
 main_cli = jwt_util.main
+
+
+@pytest.fixture(autouse=True)
+def jwt_test_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set JWT test values for each test."""
+    monkeypatch.setattr(jwt_util, "DEFAULT_ALGO", TEST_ALGO)
+    monkeypatch.setattr(jwt_util.settings, "jwt_secret_key", TEST_SECRET)
+    monkeypatch.setattr(jwt_util.settings, "jwt_algorithm", TEST_ALGO)
 
 
 # --------------------------------------------------------------------------- #

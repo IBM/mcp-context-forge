@@ -1151,8 +1151,9 @@ async def get_activity_feed(
 
         # Keep actor and team identifiers private while binding pages to their visibility.
         visibility = json.dumps([user_email, None if is_admin_feed else sorted(set(token_teams or [])), bool(can_read_security and (is_admin_feed or user_email))])
-        secret = settings.jwt_secret_key.get_secret_value().encode()
-        visibility_scope = hmac.digest(secret, b"activity-feed:v1:" + visibility.encode(), "sha256").hex()
+        key = settings.jwt_secret_key
+        secret = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+        visibility_scope = hmac.digest(secret.encode(), b"activity-feed:v1:" + visibility.encode(), "sha256").hex()
         return ActivityListResponse(items=items[:limit], has_more=len(items) > limit, visibility_scope=visibility_scope)
 
     except HTTPException:
