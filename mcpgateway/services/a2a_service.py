@@ -5033,6 +5033,31 @@ class A2AAgentService(BaseService):
         Returns:
             Task data as a dict, or None if not found or not visible.
         """
+        task = await self._find_visible_task(db, task_id, agent_id, user_email, token_teams, owner_email)
+        return self._task_to_wire(task) if task is not None else None
+
+    async def _find_visible_task(
+        self,
+        db: Session,
+        task_id: str,
+        agent_id: Optional[str],
+        user_email: Optional[str],
+        token_teams: Optional[List[str]],
+        owner_email: Optional[str],
+    ) -> Optional[A2ATask]:
+        """Find a task row that the caller may see.
+
+        Args:
+            db: Database session.
+            task_id: The agent-side task ID.
+            agent_id: Optional agent ID filter.
+            user_email: Caller's email for visibility scoping.
+            token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, match only a task that this caller created.
+
+        Returns:
+            The task row, or None if it does not exist or the caller may not see it.
+        """
         task = self._resolve_unique_task(db, task_id, agent_id)
         if task is None:
             return None
@@ -5042,7 +5067,33 @@ class A2AAgentService(BaseService):
             return None
         if owner_email is not None and task.owner_email != owner_email:
             return None
-        return self._task_to_wire(task)
+        return task
+
+    async def task_is_visible(
+        self,
+        db: Session,
+        task_id: str,
+        agent_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+        token_teams: Optional[List[str]] = None,
+        owner_email: Optional[str] = None,
+    ) -> bool:
+        """Check that a task exists and the caller may see it, without building the task in wire format.
+
+        Use this when a route needs only the answer. :meth:`get_task` converts the history and the artifacts too.
+
+        Args:
+            db: Database session.
+            task_id: The agent-side task ID.
+            agent_id: Optional agent ID filter.
+            user_email: Caller's email for visibility scoping.
+            token_teams: Caller's teams for visibility scoping.
+            owner_email: When set, match only a task that this caller created.
+
+        Returns:
+            True when the task exists and the caller may see it.
+        """
+        return await self._find_visible_task(db, task_id, agent_id, user_email, token_teams, owner_email) is not None
 
     async def cancel_task(
         self,
@@ -5774,6 +5825,46 @@ class A2AAgentService(BaseService):
             count += 1
         db.commit()
         return count
+
+    def list_task_events_page(
+        self,
+        db: Session,
+        agent_id: str,
+        task_id: str,
+        *,
+        after: Optional[Tuple[int, str]] = None,
+        limit: int = 100,
+    ) -> List[Tuple[Dict[str, Any], int, str]]:
+        """Return the events of one task of one agent in ``(sequence, id)`` order, in the v1 wire format.
+
+        Two agents can use the same ``task_id``, so the query filters on the agent as well. An event row
+        with no ``a2a_agent_id`` belongs to no agent and never appears here, although ``replay_events`` returns it.
+        Two writers can store the same ``sequence``, so the row ID breaks ties and a page boundary between
+        two such rows loses neither row. One case stays open: a writer that commits an event with the same
+        ``sequence`` as an event on an earlier page, and a row ID below the cursor, after the client read that
+        page, is not returned. Only a unique constraint on ``(a2a_agent_id, task_id, sequence)`` closes it. Issue #8022 tracks the constraint.
+        The caller checks that the caller may see the task before it calls this method.
+
+        Args:
+            db: Database session.
+            agent_id: ID of the agent that owns the task.
+            task_id: Agent-side task ID.
+            after: ``(sequence, row id)`` of the last event of the previous page.
+            limit: Maximum number of events to return.
+
+        Returns:
+            Tuples of ``(wire dict, sequence, row id)``. The wire dict holds ``eventId``, ``sequence``,
+            ``eventType``, ``payload`` and ``createdAt``. The ``payload`` is returned as stored.
+        """
+        # First-Party
+        from mcpgateway.db import A2ATaskEvent  # pylint: disable=import-outside-toplevel
+
+        query = db.query(A2ATaskEvent).filter(A2ATaskEvent.a2a_agent_id == agent_id, A2ATaskEvent.task_id == task_id)
+        if after is not None:
+            after_sequence, after_id = after
+            query = query.filter(or_(A2ATaskEvent.sequence > after_sequence, and_(A2ATaskEvent.sequence == after_sequence, A2ATaskEvent.id > after_id)))
+        events = query.order_by(A2ATaskEvent.sequence, A2ATaskEvent.id).limit(limit).all()
+        return [({"eventId": e.event_id, "sequence": e.sequence, "eventType": e.event_type, "payload": e.payload, "createdAt": e.created_at}, e.sequence, e.id) for e in events]
 
     def replay_events(self, db: Session, task_id: str, after_sequence: int, limit: int = 1000) -> List[Dict[str, Any]]:
         """Return events for task_id with sequence > after_sequence.

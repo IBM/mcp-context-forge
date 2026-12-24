@@ -655,6 +655,7 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 |--------|------|------------|
 | GET | `/v1/a2a/{agent_id}/tasks` | `a2a.read` |
 | GET | `/v1/a2a/{agent_id}/tasks/{task_id}` | `a2a.read` |
+| GET | `/v1/a2a/{agent_id}/tasks/{task_id}/events` | `a2a.read` |
 | POST | `/v1/a2a/{agent_id}/tasks/{task_id}/cancel` | `a2a.invoke` |
 | POST | `/v1/a2a/{agent_id}/tasks/{task_id}/messages` | `a2a.invoke` |
 | POST, GET | `/v1/a2a/{agent_id}/tasks/{task_id}/pushNotificationConfigs` | `a2a.update`, `a2a.read` |
@@ -668,9 +669,10 @@ ContextForge stores A2A task state and serves it under `/v1/a2a/{agent_id}/tasks
 - The list route accepts `pageSize` (1-100) and `pageToken`. Pass `nextPageToken` from one response as `pageToken` in the next request. An empty `nextPageToken` marks the last page. A malformed `pageToken` returns `400`.
 - The list response includes `stateCounts`: the number of the agent's tasks in each state across all pages. A caller who does not manage the agent gets the counts of only the tasks they created. The counts ignore `pageSize`, `pageToken` and the `state` filter. Keys are the stored state values, so a task saved as `TASK_STATE_INPUT_REQUIRED` appears under that key. A state without tasks has no key. The gateway reads the counts in a separate query from the page, so the counts can differ from the page if a task changes between the two reads.
 - The `state` filter accepts the A2A task states: `submitted`, `working`, `input-required`, `auth-required`, `completed`, `canceled`, `failed`, `rejected`.
+- The events route returns the event log of one task in `sequence` order. Each event has `eventId`, `sequence`, `eventType`, `payload` and `createdAt`. The response holds `events` and `nextPageToken`. An empty `nextPageToken` marks the last page. The route accepts `pageSize` (1-100, default 100) and `pageToken`. A `pageSize` outside 1-100 returns `422`, and a malformed `pageToken` returns `400`. The token holds the `sequence` and row ID of the last event of the page, so a later event never moves a page boundary, and two events with the same `sequence` both appear. An unknown task returns `404`. A caller who manages the agent reads the events of every task. Any other caller who can see the agent reads only the events of the tasks they created. A caller who manages the agent gets `payload` as stored. Any other caller gets only the allow-listed fields of each event type, and `null` for an event type with no allow-list entry. Only `task_continued` events exist today, because the follow-up route is the only writer. That event omits message content. A task with no follow-up has no events. The route skips an event stored with no agent ID. The task snapshot holds only the last reply, so the history of a task lives in these events.
 - The cancel route changes the task state in the gateway only. It does not signal the remote agent. A task in a terminal state is returned unchanged.
 - Creating a push notification config returns `201`. Posting the same `webhook_url` again updates the config and returns `200`. Responses never include `auth_token`.
-- Cancel, follow-up message, and push config writes create audit trail entries. The follow-up entry holds IDs only.
+- Cancel, follow-up message, and push config writes, and event reads, create audit trail entries. The follow-up entry holds IDs only.
 
 ### Follow-up Messages
 

@@ -14,6 +14,7 @@ from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine
@@ -21,8 +22,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 # First-Party
-from mcpgateway.db import A2AAgent, A2APushNotificationConfig, A2ATask, Base
-from mcpgateway.main import _decode_a2a_page_token, _encode_a2a_page_token, app, get_current_user_with_permissions, get_db
+from mcpgateway.db import A2AAgent, A2APushNotificationConfig, A2ATask, A2ATaskEvent, Base
+from mcpgateway.main import _decode_a2a_event_page_token, _decode_a2a_page_token, _encode_a2a_event_page_token, _encode_a2a_page_token, app, get_current_user_with_permissions, get_db
 from mcpgateway.services.a2a_service import A2AAgentService
 
 BASE = "/v1/a2a/agent-1/tasks"
@@ -281,6 +282,7 @@ class TestTokenScopeMapping:
             return next((p for m, rx, p in table if m == method and rx.match(path)), None)
 
         assert perm("GET", "/a2a/a/tasks/t") == "a2a.read"
+        assert perm("GET", "/a2a/a/tasks/t/events") == "a2a.read"
         assert perm("POST", "/a2a/a/tasks/t/cancel") == "a2a.invoke"
         assert perm("POST", "/a2a/a/tasks/t/pushNotificationConfigs") == "a2a.update"
         assert perm("DELETE", "/a2a/a/tasks/t/pushNotificationConfigs/c") == "a2a.update"
@@ -518,6 +520,249 @@ class TestKeysetPagination:
         assert len(first["tasks"]) + len(rest["tasks"]) == 5
 
 
+EVENTS = "/v1/a2a/agent-1/tasks/t0/events"
+
+
+@pytest.fixture
+def events_db(real_db):
+    """Add events for t0 (five, inserted out of order) and a same-named task with an event on another agent."""
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for sequence in (3, 1, 5, 2, 4):
+        real_db.add(
+            A2ATaskEvent(
+                a2a_agent_id="agent-1", task_id="t0", event_id=f"e{sequence}", sequence=sequence, event_type="task_continued", payload={"n": sequence}, created_at=base + timedelta(seconds=sequence)
+            )
+        )
+    real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="mine", sequence=1, event_type="task_continued", payload={"n": 1}, created_at=base))
+    real_db.add(A2AAgent(id="agent-5", name="b5", slug="b5", endpoint_url="https://other.example.com", owner_email=OWNER, visibility="public", team_id="team-1"))
+    real_db.add(A2ATask(id="row-x", a2a_agent_id="agent-5", task_id="t0", state="working"))
+    real_db.add(A2ATaskEvent(a2a_agent_id="agent-5", task_id="t0", event_id="foreign", sequence=1, event_type="task_continued", payload={"agent": "two"}, created_at=base))
+    real_db.commit()
+    return real_db
+
+
+class TestEventPageToken:
+    """Event pageToken round trip and validation."""
+
+    def test_round_trip(self):
+        """An encoded cursor decodes to itself, and no token starts at the first event."""
+        assert _decode_a2a_event_page_token(_encode_a2a_event_page_token(42, "row-1")) == (42, "row-1")
+        assert _decode_a2a_event_page_token(None) is None
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"s": -1, "i": "x"},
+            {"s": "3", "i": "x"},
+            {"s": True, "i": "x"},
+            {"s": 2**63, "i": "x"},
+            {"s": 1},
+            {"s": 1, "i": 7},
+            {"s": 1, "i": ""},
+            {"s": 1, "i": "x" * 37},
+            {"s": 1.5, "i": "x"},
+            {"x": 1},
+            [1],
+            7,
+            "text",
+            None,
+        ],
+        ids=["negative", "string", "bool", "overflow", "no-id", "int-id", "empty-id", "long-id", "float-sequence", "missing", "list", "scalar-number", "scalar-string", "scalar-null"],
+    )
+    def test_malformed_token_is_400(self, payload):
+        """A token outside the cursor shape is rejected."""
+        with pytest.raises(HTTPException) as excinfo:
+            _decode_a2a_event_page_token(_raw_token(payload))
+        assert excinfo.value.status_code == 400
+
+    def test_garbage_token_is_400(self):
+        """A token that is not base64 JSON is rejected."""
+        with pytest.raises(HTTPException):
+            _decode_a2a_event_page_token("not-base64!!")
+
+
+@pytest.mark.usefixtures("events_db", "allow_rbac")
+class TestTaskEvents:
+    """GET /v1/a2a/{agent_id}/tasks/{task_id}/events (issue #7788)."""
+
+    def test_manager_reads_events_in_sequence_order(self):
+        """Events come back ordered by sequence in the wire shape, whatever the insert order."""
+        body = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).json()
+        assert [e["sequence"] for e in body["events"]] == [1, 2, 3, 4, 5]
+        assert body["nextPageToken"] == ""
+        first = body["events"][0]
+        assert set(first) == {"eventId", "sequence", "eventType", "payload", "createdAt"}
+        assert (first["eventId"], first["eventType"], first["payload"]) == ("e1", "task_continued", {"n": 1})
+
+    def test_full_walk_has_no_gaps_or_duplicates(self):
+        """Pages of two return each event once, and the last page has an empty token."""
+        c = _as(OWNER, ["team-1"])
+        seen, token, pages = [], None, 0
+        while True:
+            params = {"pageSize": 2, **({"pageToken": token} if token else {})}
+            body = c.get(EVENTS, params=params, headers=HEADERS).json()
+            seen += [e["sequence"] for e in body["events"]]
+            token, pages = body["nextPageToken"], pages + 1
+            if not token:
+                break
+        assert seen == [1, 2, 3, 4, 5] and pages == 3
+
+    def test_page_ending_on_the_last_event_has_no_token(self):
+        """A page that holds exactly the remaining events does not offer an empty next page."""
+        body = _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": 5}, headers=HEADERS).json()
+        assert len(body["events"]) == 5 and body["nextPageToken"] == ""
+
+    def test_event_added_between_pages_appears_on_a_later_page(self, events_db):
+        """A new event has a higher sequence, so a cursor never skips it."""
+        c = _as(OWNER, ["team-1"])
+        first = c.get(EVENTS, params={"pageSize": 5}, headers=HEADERS).json()
+        events_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id="e6", sequence=6, event_type="task_continued", payload=None, created_at=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+        events_db.commit()
+        last = events_db.query(A2ATaskEvent).filter(A2ATaskEvent.task_id == "t0", A2ATaskEvent.a2a_agent_id == "agent-1", A2ATaskEvent.sequence == 5).one()
+        later = c.get(EVENTS, params={"pageToken": _encode_a2a_event_page_token(first["events"][-1]["sequence"], last.id)}, headers=HEADERS).json()
+        assert [e["sequence"] for e in later["events"]] == [6]
+
+    def test_events_with_the_same_sequence_are_each_returned_once(self, events_db):
+        """Two writers can store the same sequence. A page that ends between them loses neither event."""
+        base = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        for event_id in ("dup-a", "dup-b", "dup-c"):
+            events_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id=event_id, sequence=9, event_type="task_continued", payload=None, created_at=base))
+        events_db.commit()
+        c = _as(OWNER, ["team-1"])
+        seen, token = [], None
+        for _ in range(10):
+            body = c.get(EVENTS, params={"pageSize": 1, **({"pageToken": token} if token else {})}, headers=HEADERS).json()
+            seen += [e["eventId"] for e in body["events"]]
+            token = body["nextPageToken"]
+            if not token:
+                break
+        assert sorted(seen) == ["dup-a", "dup-b", "dup-c", "e1", "e2", "e3", "e4", "e5"]
+        assert len(seen) == len(set(seen))
+
+    def test_the_events_route_checks_the_task_without_building_it_in_wire_format(self):
+        """The route needs only the answer, so it does not convert the history and the artifacts of the task for every page."""
+        with patch("mcpgateway.main.a2a_service.get_task", AsyncMock(side_effect=AssertionError("get_task must not run"))):
+            response = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS)
+
+        assert response.status_code == 200 and len(response.json()["events"]) == 5
+
+    def test_an_event_stored_with_no_agent_id_is_not_returned(self, events_db):
+        """The route reads only the events of the agent in the path, so an event with no agent ID stays out."""
+        events_db.add(A2ATaskEvent(a2a_agent_id=None, task_id="t0", event_id="orphan", sequence=7, event_type="task_continued", payload=None, created_at=datetime(2026, 1, 3, tzinfo=timezone.utc)))
+        events_db.commit()
+        body = _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": 50}, headers=HEADERS).json()
+        assert "orphan" not in {e["eventId"] for e in body["events"]}
+
+    def test_events_of_another_agent_with_the_same_task_id_are_not_returned(self):
+        """Two agents can share a task_id. The route returns only the events of the agent in the path."""
+        body = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).json()
+        assert "foreign" not in {e["eventId"] for e in body["events"]}
+        other = _as(OWNER, ["team-1"]).get("/v1/a2a/agent-5/tasks/t0/events", headers=HEADERS).json()
+        assert [e["eventId"] for e in other["events"]] == ["foreign"]
+
+    def test_unknown_task_is_404(self):
+        """A task the gateway does not store returns 404."""
+        assert _as(OWNER, ["team-1"]).get("/v1/a2a/agent-1/tasks/missing/events", headers=HEADERS).status_code == 404
+
+    def test_events_without_a_task_row_are_not_readable(self, events_db):
+        """Events whose task row is gone return 404, so a deleted task leaves no readable history."""
+        events_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="gone", event_id="g1", sequence=1, event_type="task_continued", payload=None, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        events_db.commit()
+        assert _as(OWNER, ["team-1"]).get("/v1/a2a/agent-1/tasks/gone/events", headers=HEADERS).status_code == 404
+
+    def test_unknown_agent_is_404(self):
+        """An agent that does not exist returns 404."""
+        assert _as(OWNER, ["team-1"]).get("/v1/a2a/nope/tasks/t0/events", headers=HEADERS).status_code == 404
+
+    @pytest.mark.parametrize("token", ["not-base64!!", "e30=", base64.urlsafe_b64encode(b"[" * 5000).decode()], ids=["garbage", "empty-object", "nested"])
+    def test_malformed_page_token_is_400(self, token):
+        """A malformed pageToken returns 400 and no events."""
+        assert _as(OWNER, ["team-1"]).get(EVENTS, params={"pageToken": token}, headers=HEADERS).status_code == 400
+
+    @pytest.mark.parametrize("page_size", [0, 101])
+    def test_page_size_outside_the_range_is_422(self, page_size):
+        """pageSize accepts 1 to 100."""
+        assert _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": page_size}, headers=HEADERS).status_code == 422
+
+    @pytest.mark.parametrize("teams", [[], ["team-1"]])
+    def test_caller_who_does_not_manage_the_agent_gets_404(self, teams):
+        """A caller who sees the public agent but did not create the task gets 404, with a public-only token or a team token."""
+        assert _as(OTHER, teams).get(EVENTS, headers=HEADERS).status_code == 404
+
+    def test_team_narrowed_token_of_the_agent_owner_still_reads_the_events(self):
+        """The owner of the agent manages it, whatever team a narrowed API token names."""
+        assert _as(OWNER, ["team-9"]).get(EVENTS, headers=HEADERS).status_code == 200
+
+    def test_team_narrowed_token_does_not_widen_a_creator_to_other_tasks(self):
+        """A creator with a team token reads only the events of the task they created."""
+        c = _as(OTHER, ["team-1"])
+        assert c.get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).status_code == 200
+        assert c.get(EVENTS, headers=HEADERS).status_code == 404
+
+    def test_creator_gets_only_allow_listed_payload_fields(self, real_db):
+        """A creator who does not manage the agent never sees a payload field outside the allow-list, nor any payload of an unknown event type."""
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="leak", sequence=2, event_type="task_continued", payload={"message_id": "m", "text": "secret"}, created_at=base))
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t3", event_id="unknown", sequence=3, event_type="custom", payload={"text": "secret"}, created_at=base))
+        real_db.commit()
+        by_id = {e["eventId"]: e for e in _as(OTHER, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).json()["events"]}
+        assert by_id["leak"]["payload"] == {"message_id": "m"}
+        assert by_id["unknown"]["payload"] is None
+
+    def test_manager_gets_the_payload_as_stored(self, real_db):
+        """A caller who manages the agent reads the whole payload."""
+        real_db.add(A2ATaskEvent(a2a_agent_id="agent-1", task_id="t0", event_id="full", sequence=99, event_type="custom", payload={"text": "x"}, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        real_db.commit()
+        events = _as(OWNER, ["team-1"]).get(EVENTS, params={"pageSize": 100}, headers=HEADERS).json()["events"]
+        assert events[-1]["payload"] == {"text": "x"}
+
+    def test_a_read_of_the_events_is_audited_with_ids_only(self):
+        """A successful read records one audit entry that holds IDs and no payload."""
+        with patch("mcpgateway.main.get_audit_trail_service") as audit:
+            assert _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).status_code == 200
+        kwargs = audit.return_value.log_action.call_args.kwargs
+        assert kwargs["action"] == "read_a2a_task_events"
+        assert kwargs["details"] == {"agent_id": "agent-1"}
+
+    def test_creator_reads_the_events_of_their_own_task(self):
+        """A caller who does not manage the agent reads the events of the task they created."""
+        response = _as(OTHER, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS)
+        assert response.status_code == 200
+        assert [e["eventId"] for e in response.json()["events"]] == ["mine"]
+
+    def test_creator_cannot_read_the_events_of_a_task_another_caller_created(self):
+        """The events of a task follow the task: another non-manager gets 404, like the single-task route."""
+        assert _as(THIRD, []).get("/v1/a2a/agent-1/tasks/t3/events", headers=HEADERS).status_code == 404
+
+    def test_caller_outside_the_team_cannot_read_a_team_agent(self, events_db):
+        """A caller who cannot see the agent gets 404 and learns nothing about its tasks."""
+        events_db.add(A2AAgent(id="agent-3", name="c", slug="c", endpoint_url="https://third.example.com", owner_email=OWNER, visibility="team", team_id="team-9"))
+        events_db.add(A2ATask(id="row-y", a2a_agent_id="agent-3", task_id="t0", state="working"))
+        events_db.commit()
+        assert _as(OTHER, []).get("/v1/a2a/agent-3/tasks/t0/events", headers=HEADERS).status_code == 404
+
+
+@pytest.mark.usefixtures("events_db")
+class TestTaskEventsDenyPaths:
+    """The events route refuses a caller without the permission, without authentication, or when A2A is off."""
+
+    def test_missing_permission_is_403(self):
+        """a2a.read is required."""
+        with patch("mcpgateway.middleware.rbac.PermissionService.check_permission", new=AsyncMock(return_value=False)):
+            assert _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS).status_code == 403
+
+    def test_unauthenticated_is_401(self):
+        """A request without credentials does not reach the route."""
+        app.dependency_overrides.pop(get_current_user_with_permissions, None)
+        assert TestClient(app).get(EVENTS).status_code == 401
+
+    def test_a2a_disabled_is_404(self, allow_rbac):
+        """With A2A turned off, an authenticated caller gets the typed 404."""
+        with patch("mcpgateway.main.settings.mcpgateway_a2a_enabled", False):
+            response = _as(OWNER, ["team-1"]).get(EVENTS, headers=HEADERS)
+        assert response.status_code == 404
+
+
 class TestManageAccess:
     """check_agent_manage_access on the service."""
 
@@ -557,6 +802,7 @@ class TestOpenApiTypes:
         assert counts["type"] == "object" and counts["additionalProperties"] == {"type": "integer"}
         assert ref(f"{path}/{{task_id}}", "get").endswith("/A2ATaskResponse")
         assert ref(f"{path}/{{task_id}}/cancel", "post").endswith("/A2ATaskResponse")
+        assert ref(f"{path}/{{task_id}}/events", "get").endswith("/A2ATaskEventListResponse")
         assert ref(f"{path}/{{task_id}}/pushNotificationConfigs", "get").endswith("/A2APushNotificationConfigListResponse")
         register = schema["paths"][f"{path}/{{task_id}}/pushNotificationConfigs"]["post"]["responses"]
         for status in ("200", "201"):
