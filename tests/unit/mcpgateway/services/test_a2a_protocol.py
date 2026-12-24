@@ -239,6 +239,54 @@ class TestNormalizePart:
         result = _normalize_part(part, "1.0")
         assert result == {"data": "abc"}
 
+    def test_v0_3_file_bytes_to_v1(self):
+        part = {"kind": "file", "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"}}
+        result = _normalize_part(part, "1.0")
+        assert result == {"raw": "AQI=", "mediaType": "image/png", "filename": "a.png"}
+
+    def test_v0_3_file_uri_to_v1(self):
+        part = {"kind": "file", "file": {"uri": "s3://bucket/a.png", "mimeType": "image/png", "name": "a.png"}}
+        result = _normalize_part(part, "1.0")
+        assert result == {"url": "s3://bucket/a.png", "mediaType": "image/png", "filename": "a.png"}
+
+    def test_v0_3_file_metadata_to_v1(self):
+        part = {
+            "kind": "file",
+            "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"},
+            "metadata": {"source": "camera"},
+        }
+        result = _normalize_part(part, "1.0")
+        assert result == {
+            "raw": "AQI=",
+            "mediaType": "image/png",
+            "filename": "a.png",
+            "metadata": {"source": "camera"},
+        }
+
+    def test_v1_raw_file_to_v0_3(self):
+        part = {"raw": "AQI=", "mediaType": "image/png", "filename": "a.png"}
+        result = _normalize_part(part, "0.3")
+        assert result == {"kind": "file", "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"}}
+
+    def test_v1_file_metadata_to_v0_3(self):
+        part = {
+            "raw": "AQI=",
+            "mediaType": "image/png",
+            "filename": "a.png",
+            "metadata": {"source": "camera"},
+        }
+        result = _normalize_part(part, "0.3")
+        assert result == {
+            "kind": "file",
+            "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"},
+            "metadata": {"source": "camera"},
+        }
+
+    def test_v1_url_file_to_v0_3(self):
+        part = {"url": "s3://bucket/a.png", "mediaType": "image/png", "filename": "a.png", "kind": "file"}
+        result = _normalize_part(part, "0.3")
+        assert result == {"kind": "file", "file": {"uri": "s3://bucket/a.png", "mimeType": "image/png", "name": "a.png"}}
+
     def test_legacy_adds_kind_from_discriminator(self):
         part = {"kind": "text", "text": "hello"}
         result = _normalize_part(part, "0.3")
@@ -268,6 +316,42 @@ class TestNormalizePart:
         part = {"custom": "value"}
         result = _normalize_part(part, "0.3")
         assert "kind" not in result
+
+    def test_v1_media_metadata_without_file_content_does_not_become_file(self):
+        part = {
+            "data": "example",
+            "mediaType": "text/plain",
+            "filename": "example.txt",
+        }
+
+        result = _normalize_part(part, "0.3")
+
+        assert result["kind"] == "data"
+
+    def test_v1_file_object_without_known_keys_keeps_its_wrapper_and_metadata(self):
+        """A file object with no known keys is not a file part, so the part stays as it is."""
+        part = {"file": {"unknown": 1}, "metadata": {"source": "camera"}}
+
+        assert _normalize_part(part, "1.0") == part
+
+    @pytest.mark.parametrize(
+        ("part", "version"),
+        [
+            ({"kind": "file", "file": {"bytes": "AQI=", "uri": "s3://bucket/a.png"}}, "1.0"),
+            ({"raw": "AQI=", "url": "s3://bucket/a.png"}, "0.3"),
+            ({"text": "caption", "url": "s3://bucket/a.png"}, "0.3"),
+            ({"text": "caption", "file": {"bytes": "AQI="}}, "1.0"),
+            ({"data": {"a": 1}, "raw": "AQI="}, "0.3"),
+        ],
+        ids=["v0.3-bytes-and-uri", "v1-raw-and-url", "v1-text-and-url", "v0.3-text-and-file", "v1-data-and-raw"],
+    )
+    def test_mixed_content_part_is_not_converted_to_a_file(self, part, version):
+        """Invalid mixed input keeps every field. The gateway does not pick one and drop the other."""
+        result = _normalize_part(part, version)
+
+        for key, value in part.items():
+            if key != "kind":
+                assert result[key] == value
 
 
 # ── _normalize_task_state ────────────────────────────────────────────────────
@@ -449,6 +533,63 @@ class TestNormalizeA2AParams:
         params = {"status": "completed"}
         result = normalize_a2a_params(params, "1.0")
         assert result["status"] == "TASK_STATE_COMPLETED"
+
+    def test_message_file_part_normalizes(self):
+        params = {
+            "message": {
+                "messageId": "m",
+                "role": "user",
+                "parts": [{"kind": "file", "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"}}],
+            }
+        }
+        result = normalize_a2a_params(params, "1.0")
+        assert result["message"]["parts"][0] == {"raw": "AQI=", "mediaType": "image/png", "filename": "a.png"}
+
+    def test_message_v1_file_part_normalizes_to_v0_3(self):
+        params = {
+            "message": {
+                "messageId": "m",
+                "role": "user",
+                "parts": [{"raw": "AQI=", "mediaType": "image/png", "filename": "a.png"}],
+            }
+        }
+        result = normalize_a2a_params(params, "0.3")
+        assert result["message"]["parts"][0] == {
+            "kind": "file",
+            "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"},
+        }
+
+    @pytest.mark.parametrize("field", ["history", "messages"])
+    def test_history_file_part_converts_in_both_directions(self, field):
+        legacy = {"kind": "file", "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"}, "metadata": {"source": "camera"}}
+        v1 = {"raw": "AQI=", "mediaType": "image/png", "filename": "a.png", "metadata": {"source": "camera"}}
+        task = {"id": "t1", field: [{"messageId": "m", "role": "user", "parts": [legacy]}]}
+
+        to_v1 = normalize_a2a_params(task, "1.0")
+        to_legacy = normalize_a2a_params({"id": "t1", field: [{"messageId": "m", "role": "user", "parts": [v1]}]}, "0.3")
+
+        assert to_v1[field][0]["parts"] == [v1]
+        assert to_legacy[field][0]["parts"] == [legacy]
+
+    def test_task_artifact_and_history_file_parts_convert_in_both_directions(self):
+        legacy = {"kind": "file", "file": {"uri": "s3://bucket/a.png", "mimeType": "image/png", "name": "a.png"}}
+        v1 = {"url": "s3://bucket/a.png", "mediaType": "image/png", "filename": "a.png"}
+
+        def task(part):
+            return {"task": {"id": "t1", "artifacts": [{"artifactId": "a1", "parts": [part]}], "history": [{"messageId": "m", "role": "user", "parts": [part]}]}}
+
+        to_v1 = normalize_a2a_params(task(legacy), "1.0")["task"]
+        to_legacy = normalize_a2a_params(task(v1), "0.3")["task"]
+
+        assert to_v1["artifacts"][0]["parts"] == [v1] and to_v1["history"][0]["parts"] == [v1]
+        assert to_legacy["artifacts"][0]["parts"] == [legacy] and to_legacy["history"][0]["parts"] == [legacy]
+
+    def test_file_part_round_trips_between_versions(self):
+        legacy = {"kind": "file", "file": {"bytes": "AQI=", "mimeType": "image/png", "name": "a.png"}, "metadata": {"source": "camera"}}
+
+        round_trip = _normalize_part(_normalize_part(legacy, "1.0"), "0.3")
+
+        assert round_trip == legacy
 
     def test_other_keys_passed_through(self):
         params = {"foo": "bar", "count": 5}

@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A2A file attachments cross protocol versions** ([#7098](https://github.com/IBM/mcp-context-forge/issues/7098), [#7124](https://github.com/IBM/mcp-context-forge/pull/7124)) - A file part sent between a 0.3 caller and a 1.0 agent, or the reverse, was lost or rejected. The gateway now converts the file fields: `file.bytes` and `raw`, `file.uri` and `url`, `file.mimeType` and `mediaType`, `file.name` and `filename`. It adds `kind: "file"` on the 0.3 side and carries the part `metadata` across. The conversion covers message parts, task history, and artifact parts. A part that mixes content kinds stays unchanged.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview
