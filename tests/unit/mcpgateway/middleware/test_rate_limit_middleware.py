@@ -1706,3 +1706,81 @@ def test_handshake_uses_connection_test_rate_tier(path):
     tier = middleware.get_endpoint_tier(path, "POST")
     assert tier["limit"] == settings.rate_limit_critical_rpm
     assert tier["burst"] == 0
+
+
+def test_lockout_logs_rate_limit_lockout_event_not_brute_force():
+    """Rate-limit lockouts must log RATE_LIMIT_LOCKOUT at MEDIUM severity, not BRUTE_FORCE_ATTEMPT."""
+    from mcpgateway.middleware.rate_limit_middleware import RateLimitMiddleware
+    from mcpgateway.services.security_logger import SecurityEventType, SecuritySeverity
+
+    with patch.object(RateLimitMiddleware, "_init_redis"):
+        middleware = RateLimitMiddleware(MagicMock())
+
+    mock_security_logger = MagicMock()
+    middleware.security_logger = mock_security_logger
+
+    mock_request = MagicMock()
+    mock_request.url.path = "/oauth/status"
+    mock_request.method = "GET"
+    mock_request.headers = {}
+    mock_request.scope = {"client": ("127.0.0.1", 12345)}
+    mock_request.client.host = "127.0.0.1"
+    mock_request.state.user_id = "user1"
+    mock_request.state.user_email = "user1@example.com"
+    mock_request.state.team_id = "team1"
+
+    middleware._log_security_event(
+        request=mock_request,
+        dimension="ip:127.0.0.1",
+        dimensions=["ip:127.0.0.1", "user:user1@example.com", "team:team1"],
+        tier={"limit": 30},
+        tier_name="HIGH",
+        is_lockout=True,
+    )
+
+    mock_security_logger._create_security_event.assert_called_once()
+    call_kwargs = mock_security_logger._create_security_event.call_args.kwargs
+    assert call_kwargs["event_type"] == SecurityEventType.RATE_LIMIT_LOCKOUT
+    assert call_kwargs["event_type"] != SecurityEventType.BRUTE_FORCE_ATTEMPT
+    assert call_kwargs["severity"] == SecuritySeverity.MEDIUM
+    assert call_kwargs["threat_score"] == 0.5
+    assert call_kwargs["context"]["dimensions"] == ["ip:127.0.0.1", "user:user1@example.com", "team:team1"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_logs_single_lockout_event_across_multiple_dimensions():
+    """Blocked lockout request emits one RATE_LIMIT_LOCKOUT event with all locked dimensions."""
+    from mcpgateway.middleware.rate_limit_middleware import RateLimitMiddleware
+    from mcpgateway.services.security_logger import SecurityEventType
+
+    with patch.object(RateLimitMiddleware, "_init_redis"):
+        middleware = RateLimitMiddleware(MagicMock())
+    middleware.enabled = True
+    mock_security_logger = MagicMock()
+    middleware.security_logger = mock_security_logger
+
+    mock_request = MagicMock()
+    mock_request.url.path = "/oauth/status"
+    mock_request.method = "GET"
+    mock_request.headers = {}
+    mock_request.scope = {"client": ("127.0.0.1", 12345)}
+    mock_request.client.host = "127.0.0.1"
+    mock_request.state.user_id = "user1"
+    mock_request.state.user_email = "user1@example.com"
+    mock_request.state.team_id = "team1"
+
+    with (
+        patch("mcpgateway.middleware.rate_limit_middleware.is_trusted_internal_mcp_request", return_value=False),
+        patch.object(middleware, "_should_lockout", return_value=True),
+    ):
+        response = await middleware.dispatch(mock_request, AsyncMock())
+
+    assert response.status_code == 429
+    mock_security_logger._create_security_event.assert_called_once()
+    call_kwargs = mock_security_logger._create_security_event.call_args.kwargs
+    assert call_kwargs["event_type"] == SecurityEventType.RATE_LIMIT_LOCKOUT
+    assert call_kwargs["context"]["dimensions"] == [
+        "ip:127.0.0.1",
+        "user:user1@example.com",
+        "team:team1",
+    ]
