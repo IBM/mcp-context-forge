@@ -9,6 +9,7 @@ Verify complete MCP catalog traversal and authorization-bound continuation.
 # Standard
 import base64
 from contextlib import asynccontextmanager, AsyncExitStack
+from math import ceil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -105,6 +106,11 @@ async def test_complete_catalog_pages(catalog_db, method, key, model, count, ser
     result = await _traverse(catalog_db, method, key, server_id=server_id, user_email="user@example.com", token_teams=[])
     assert [item["name"] for item in result] == [f"item-{index:03d}" for index in range(count)]
     assert statements and all("LIMIT" in statement for statement in statements)
+    if model is Resource:
+        assert len(statements) == max(1, ceil(count / settings.mcp_list_page_size))
+        for statement in statements:
+            assert "text_content" not in statement
+            assert "binary_content" not in statement
 
 
 @pytest.mark.asyncio
