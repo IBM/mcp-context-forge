@@ -5009,7 +5009,9 @@ class TestMetricsEndpoints:
 # A2A Agent API Tests                                   #
 # ----------------------------------------------------- #
 def _a2a_metrics(**overrides):
-    values = dict(total_agents=0, active_agents=0, total_interactions=0, successful_interactions=0, failed_interactions=0, success_rate=0.0, avg_response_time=0.0, min_response_time=0.0, max_response_time=0.0)
+    values = dict(
+        total_agents=0, active_agents=0, total_interactions=0, successful_interactions=0, failed_interactions=0, success_rate=0.0, avg_response_time=0.0, min_response_time=0.0, max_response_time=0.0
+    )
     values.update(overrides)
     return A2AAgentAggregateMetrics(**values)
 
@@ -5262,6 +5264,37 @@ class TestA2AAgentEndpoints:
         kwargs = mock_service.test_agent.call_args.kwargs
         assert kwargs["query"] == "hi"
         assert "interaction_type" not in kwargs
+
+    @pytest.mark.parametrize("body", [{"reply": "Paris"}, {"requestState": "", "reply": "Paris"}], ids=["reply-only", "empty-request-state"])
+    @patch("mcpgateway.main.a2a_service")
+    def test_test_a2a_agent_reply_without_request_state_is_a_body_validation_422(self, mock_service, test_client, auth_headers, body):
+        """A reply without a requestState fails body validation with the default FastAPI 422 list, and the service is not called."""
+        mock_service.test_agent = AsyncMock()
+
+        response = test_client.post("/a2a/agent-1/test", json=body, headers=auth_headers)
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert isinstance(detail, list) and "requestState is required with reply" in json.dumps(detail)
+        mock_service.test_agent.assert_not_awaited()
+
+    @patch("mcpgateway.main.a2a_service")
+    def test_test_a2a_agent_input_required_is_camel_case_and_absent_otherwise(self, mock_service, test_client, auth_headers):
+        """inputRequired appears under its camelCase name for a waiting task, and is left out of every other reply."""
+        required = {"resultType": "input_required", "requestState": "sealed"}
+        mock_service.test_agent = AsyncMock(
+            side_effect=[
+                A2ATestOutcome(200, {"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0, "inputRequired": required}),
+                A2ATestOutcome(200, {"success": True, "result": {}, "agent_name": "a", "test_timestamp": 1.0}),
+            ]
+        )
+        waiting = test_client.post("/a2a/agent-1/test", json={"requestState": "sealed", "reply": "Paris"}, headers=auth_headers)
+        other = test_client.post("/a2a/agent-1/test", headers=auth_headers)
+
+        assert waiting.json()["inputRequired"] == required
+        assert set(other.json()) == {"success", "result", "agent_name", "test_timestamp"}
+        kwargs = mock_service.test_agent.call_args_list[0].kwargs
+        assert (kwargs["request_state"], kwargs["reply"]) == ("sealed", "Paris")
 
     @patch("mcpgateway.main.a2a_service")
     def test_test_a2a_agent_no_body_uses_service_default(self, mock_service, test_client, auth_headers):
@@ -8305,7 +8338,9 @@ class TestTokenExchangeActorRestDenyPaths:
         """A platform admin sets the actor; the stored secret is ciphertext and the response masks it."""
         gateway_id = self._seed_gateway(owner_email="test_user@example.com", oauth_config=dict(self._STORED_CONFIG))
 
-        response = test_client.put(f"/gateways/{gateway_id}", json=self._update_body({"client_id": "contextforge", "client_secret": "actor-plain-secret"}), headers=auth_headers)  # pragma: allowlist secret
+        response = test_client.put(
+            f"/gateways/{gateway_id}", json=self._update_body({"client_id": "contextforge", "client_secret": "actor-plain-secret"}), headers=auth_headers  # pragma: allowlist secret
+        )  # pragma: allowlist secret
 
         assert response.status_code == 200, response.text
         assert "actor-plain-secret" not in response.text

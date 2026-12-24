@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **MCP clients can continue an A2A task that waits for input** ([#7785](https://github.com/IBM/mcp-context-forge/issues/7785)) - A tool call to an A2A agent whose task is in the `input-required` or `auth-required` state returns an MCP `input_required` result to a client on `2026-07-28` that declared form elicitation. The result holds the agent message and a signed `requestState`. The client repeats the call with `inputResponses` and `requestState`, and the agent receives the reply in the open task. The gateway signs `requestState` with `AUTH_ENCRYPTION_SECRET` and binds it to the agent, the task and the caller. It refuses a state for another caller, for another agent, after 15 minutes, or for a task that no longer waits. The gateway issues a state only for a task it holds for the caller, and never to a caller without an email address or under the placeholder secret. A tool call now saves a task row for a task that waits for input, and updates that row on later replies, through the same owner rules as the agent routes. The row holds the task ID, the state, the context ID and the creator, and never the agent message or the reply. A tool call that names a task the gateway does not hold creates no row. Other callers keep the current result. `POST /v1/a2a/{agent_id}/test` returns the same result as `inputRequired` and accepts `requestState` and `reply`. A continuation saves only the task state; a `reply` without `requestState` returns `422`. The `reply` text and the question skip the `tool_pre_invoke` and `tool_post_invoke` hooks.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview

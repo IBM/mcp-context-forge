@@ -7866,16 +7866,41 @@ class A2AInvocationResponse(BaseModel):
 class A2ATestRequest(BaseModel):
     """Schema for the optional body of ``POST /v1/a2a/{agent_id}/test``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     query: Optional[str] = Field(None, max_length=4096, description="Test message. A neutral default is used when omitted or empty.")
+    request_state: Optional[str] = Field(
+        None, alias="requestState", max_length=4096, description="``requestState`` of an earlier ``inputRequired`` result. Send it with ``reply`` to continue that task."
+    )
+    reply: Optional[str] = Field(None, max_length=4096, description="Answer to the agent question in ``inputRequired``. Needs ``requestState``.")
+
+    @model_validator(mode="after")
+    def _reply_needs_request_state(self) -> "A2ATestRequest":
+        """Reject a ``reply`` sent without the ``requestState`` that names the task it answers.
+
+        Returns:
+            A2ATestRequest: The validated request.
+
+        Raises:
+            ValueError: If ``reply`` is set and ``requestState`` is empty.
+        """
+        if self.reply and not self.request_state:
+            raise ValueError("requestState is required with reply")
+        return self
 
 
 class A2ATestResponse(BaseModel):
     """Schema for a successful ``POST /v1/a2a/{agent_id}/test`` response."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     success: bool = Field(True, description="Always true on success")
     result: Any = Field(..., description="Agent response")
+    input_required: Optional[Dict[str, Any]] = Field(
+        None,
+        alias="inputRequired",
+        description="The MCP ``input_required`` result for a task that waits for input or authentication. It is the result a tool call returns for the same task state. Absent for any other reply.",
+    )
     agent_name: str = Field(..., description="Name of the tested agent")
     test_timestamp: float = Field(..., description="Unix timestamp of the test")
 

@@ -7,6 +7,7 @@ Tests for A2A Agent Service functionality.
 """
 
 # Standard
+from contextlib import contextmanager
 import asyncio
 import base64
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from mcpgateway.services.a2a_service import (
     A2ARegistrationToolError,
     A2ATaskOwnerError,
 )
+from mcpgateway.services.a2a_input_required import build_input_required, claim_reply, release_reply, TaskWait
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.tool_service import ToolNameConflictError
 
@@ -1075,6 +1077,41 @@ class TestA2AAgentService:
         # Execute and verify exception
         with pytest.raises(A2AAgentNotFoundError):
             await service.delete_agent(mock_db, "non-existent-id")
+
+    @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
+    @patch("mcpgateway.services.a2a_service.fresh_db_session")
+    @patch("mcpgateway.services.http_client_service.get_http_client")
+    @patch("mcpgateway.services.a2a_service.get_for_update")
+    @pytest.mark.parametrize("save_task_content", [True, False])
+    async def test_invoke_agent_keeps_the_task_content_out_when_told(self, mock_get_for_update, mock_get_client, mock_fresh_db, _mock_metrics, save_task_content, service, mock_db, sample_db_agent):
+        """A follow-up reply that the agent echoes in the history never reaches the task row (#7785)."""
+        task = {"id": "t1", "status": {"state": "completed", "message": {"parts": [{"text": "echo"}]}}, "history": [{"parts": [{"text": "secret-reply"}]}]}
+        mock_response = MagicMock(status_code=200)
+        mock_response.json.return_value = {"jsonrpc": "2.0", "id": 1, "result": task}
+        mock_get_client.return_value = AsyncMock(post=AsyncMock(return_value=mock_response))
+        mock_db.execute.return_value.scalar_one_or_none.return_value = sample_db_agent.id
+        mock_get_for_update.return_value = MagicMock(
+            id=sample_db_agent.id,
+            enabled=True,
+            endpoint_url=sample_db_agent.endpoint_url,
+            auth_type=None,
+            auth_value=None,
+            auth_query_params=None,
+            protocol_version=sample_db_agent.protocol_version,
+            agent_type="generic",
+            visibility="public",
+            team_id=None,
+            owner_email=None,
+        )
+        mock_fresh_db.return_value.__enter__.return_value = MagicMock()
+
+        with patch.object(service, "upsert_task", AsyncMock()) as upsert:
+            await service.invoke_agent(mock_db, "agent", {"message": {"taskId": "t1", "parts": []}}, save_task_content=save_task_content)
+
+        saved = upsert.await_args.kwargs
+        assert saved["clear_content"] is not save_task_content
+        assert ("secret-reply" in str(saved["payload"])) is save_task_content
+        assert (saved["latest_message"] is not None) is save_task_content
 
     @patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service")
     @patch("mcpgateway.services.a2a_service.fresh_db_session")
@@ -4611,6 +4648,17 @@ class TestUpsertTaskOwner:
         assert (row.state, row.owner_email) == ("completed", stored_owner)
 
     @pytest.mark.asyncio
+    async def test_clear_content_removes_the_stored_message_and_history(self, service, real_task_db):
+        row = self._row(real_task_db, "creator@test.com")
+        row.latest_message, row.payload, row.last_error = {"question": True}, {"history": [1]}, "old"
+        real_task_db.commit()
+
+        await service.upsert_task(real_task_db, "agent-1", "task-1", "completed", owner_email="creator@test.com", clear_content=True)
+
+        real_task_db.refresh(row)
+        assert (row.state, row.latest_message, row.payload, row.last_error) == ("completed", None, None, None)
+
+    @pytest.mark.asyncio
     async def test_does_not_create_a_row_when_the_request_cannot_create_one(self, service, real_task_db):
         result = await service.upsert_task(real_task_db, "agent-1", "never-stored", "working", owner_email="caller@test.com", create=False)
 
@@ -4632,6 +4680,195 @@ class TestUpsertTaskOwner:
 
         real_task_db.refresh(row)
         assert (row.owner_email, real_task_db.query(A2ATask).count()) == ("first@test.com", 1)
+
+
+class TestRecordToolTaskState:
+    """The tool path saves the state of a task through upsert_task, so it follows the same owner rules as the agent routes (#7785)."""
+
+    @pytest.fixture
+    def service(self):
+        return A2AAgentService()
+
+    @staticmethod
+    def _reply(task_id="task-1", state="input-required", **extra):
+        return {"jsonrpc": "2.0", "id": 1, "result": {"id": task_id, "contextId": "ctx-1", "status": {"state": state, "message": {"parts": [{"text": "secret question"}]}}, **extra}}
+
+    async def _record(self, service, db, reply, parameters=None, owner="creator@test.com", manager=False):
+        with patch.object(service, "check_agent_manage_access", AsyncMock(return_value=manager)):
+            return await service.record_tool_task_state(db, "agent-1", reply, {"query": "hi"} if parameters is None else parameters, owner_email=owner, token_teams=[])
+
+    @pytest.mark.asyncio
+    async def test_a_new_task_is_saved_with_the_caller_as_owner_and_only_the_state_and_the_context(self, service, real_task_db):
+        owned = await self._record(service, real_task_db, self._reply(history=[{"parts": [{"text": "secret"}]}], artifacts=[{"parts": [{"text": "secret"}]}]))
+
+        row = real_task_db.query(A2ATask).one()
+        assert owned is True
+        assert (row.task_id, row.state, row.context_id, row.owner_email) == ("task-1", "input-required", "ctx-1", "creator@test.com")
+        assert row.latest_message is None and row.payload is None and row.last_error is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "parameters",
+        [{"jsonrpc": "2.0", "method": "tasks/get", "params": {"id": "task-1"}}, {"message": {"taskId": "task-1", "parts": []}}, {"taskId": "task-1"}],
+        ids=["tasks-get", "message-with-task-id", "task-id-beside-message"],
+    )
+    async def test_a_request_that_names_a_task_never_creates_the_row_and_the_caller_does_not_own_it(self, service, real_task_db, parameters):
+        owned = await self._record(service, real_task_db, self._reply(), parameters)
+
+        assert owned is False
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_another_caller_created_stays_unchanged_and_the_caller_does_not_own_it(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="working", context_id="ctx-0", owner_email="someone-else@test.com")
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"))
+
+        real_task_db.refresh(row)
+        assert owned is False
+        assert (row.state, row.context_id, row.owner_email, row.completed_at) == ("working", "ctx-0", "someone-else@test.com", None)
+
+    @pytest.mark.asyncio
+    async def test_a_manager_who_continues_the_task_of_another_caller_owns_the_update_and_the_creator_stays(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="input-required", owner_email="creator@test.com")
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"), owner="manager@test.com", manager=True)
+
+        real_task_db.refresh(row)
+        assert owned is True
+        assert (row.state, row.owner_email, row.completed_at is not None) == ("completed", "creator@test.com", True)
+
+    @pytest.mark.asyncio
+    async def test_the_creator_updates_their_own_row_and_a_terminal_state_stamps_the_completion_time(self, service, real_task_db):
+        row = A2ATask(a2a_agent_id="agent-1", task_id="task-1", state="input-required", context_id="ctx-1", owner_email="creator@test.com", latest_message={"kept": True}, payload={"kept": True})
+        real_task_db.add(row)
+        real_task_db.commit()
+
+        owned = await self._record(service, real_task_db, self._reply("task-1", "completed"))
+
+        real_task_db.refresh(row)
+        assert owned is True
+        assert row.state == "completed" and row.completed_at is not None
+        assert row.latest_message == {"kept": True} and row.payload == {"kept": True}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply", [None, "text", {"response": "plain"}, {"error": {"code": -1, "message": "x"}}, {"result": {"id": "t1"}}, {"result": {"status": {"state": "working"}}}])
+    async def test_a_reply_without_a_task_saves_nothing(self, service, real_task_db, reply):
+        assert await self._record(service, real_task_db, reply) is False
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_wrapped_a2a_1_task_is_saved(self, service, real_task_db):
+        reply = {"result": {"task": {"id": "task-9", "contextId": "ctx-9", "status": {"state": "TASK_STATE_AUTH_REQUIRED"}}}}
+
+        assert await self._record(service, real_task_db, reply) is True
+        assert real_task_db.query(A2ATask).one().task_id == "task-9"
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_does_not_wait_creates_no_row(self, service, real_task_db):
+        for reply in (self._reply("task-1", "completed"), self._reply("task-2", "working"), {"id": "42", "state": "CA"}):
+            assert await self._record(service, real_task_db, reply) is False
+
+        assert real_task_db.query(A2ATask).count() == 0
+
+    @pytest.mark.asyncio
+    async def test_a_failure_to_save_does_not_fail_the_call_and_the_caller_does_not_own_the_task(self, service, real_task_db):
+        with patch.object(service, "upsert_task", AsyncMock(side_effect=RuntimeError("db down"))):
+            assert await service.record_tool_task_state(real_task_db, "agent-1", self._reply(), {"query": "hi"}, owner_email="creator@test.com", token_teams=[]) is False
+
+    @staticmethod
+    def _stored(db, state):
+        db.add(A2ATask(a2a_agent_id="agent-1", task_id="task-1", state=state))
+        db.commit()
+
+    @staticmethod
+    def _state(db):
+        db.expire_all()
+        return db.query(A2ATask.state).scalar()
+
+    @pytest.fixture
+    def claim_sessions(self, real_task_db, monkeypatch):
+        """Point the release at the test database."""
+
+        @contextmanager
+        def session():
+            yield real_task_db
+
+        monkeypatch.setattr("mcpgateway.services.a2a_input_required.fresh_db_session", session)
+
+    @pytest.mark.parametrize("stored", ["input-required", "TASK_STATE_AUTH_REQUIRED"])
+    def test_only_one_claim_takes_a_waiting_task_and_a_release_restores_it(self, real_task_db, claim_sessions, stored):
+        self._stored(real_task_db, stored)
+
+        claim = claim_reply(real_task_db, "agent-1", "task-1")
+        with pytest.raises(ValueError, match="no longer waits"):
+            claim_reply(real_task_db, "agent-1", "task-1")
+        assert self._state(real_task_db) == "working"
+
+        release_reply(claim)
+
+        assert self._state(real_task_db) == stored
+
+    @pytest.mark.parametrize("stored", ["working", "completed", "canceled", "TASK_STATE_FAILED"])
+    def test_a_task_that_does_not_wait_cannot_be_claimed(self, real_task_db, stored):
+        self._stored(real_task_db, stored)
+
+        with pytest.raises(ValueError, match="no longer waits"):
+            claim_reply(real_task_db, "agent-1", "task-1")
+        assert self._state(real_task_db) == stored
+
+    def test_a_task_the_gateway_does_not_hold_has_no_claim(self, real_task_db):
+        assert claim_reply(real_task_db, "agent-1", "task-1") is None
+
+    def test_a_release_keeps_a_state_that_changed_during_the_call(self, real_task_db, claim_sessions):
+        self._stored(real_task_db, "input-required")
+        claim = claim_reply(real_task_db, "agent-1", "task-1")
+        real_task_db.query(A2ATask).update({A2ATask.state: "canceled"})
+        real_task_db.commit()
+
+        release_reply(claim)
+
+        assert self._state(real_task_db) == "canceled"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [None, A2AAgentError("agent down")], ids=["reply", "failure"])
+    async def test_a_second_retry_is_refused_while_the_first_one_runs(self, service, real_task_db, claim_sessions, monkeypatch, failure):
+        """Two retries with one state reach the agent once. A failed call lets the caller retry."""
+        monkeypatch.setattr(settings, "auth_encryption_secret", "a-real-secret-value-for-the-tests-0000")  # pragma: allowlist secret
+        self._stored(real_task_db, "input-required")
+        state = build_input_required("agent-1", TaskWait("task-1", "input-required", None, ""), "u@x.com").request_state
+        running, finish, calls = asyncio.Event(), asyncio.Event(), []
+
+        async def invoke(*_args, **_kwargs):
+            calls.append(1)
+            running.set()
+            await finish.wait()
+            if failure is not None:
+                raise failure
+            return {"result": {"id": "task-1", "status": {"state": "completed"}}}
+
+        agent = SimpleNamespace(id="agent-1", name="agent", agent_type="generic", endpoint_url="https://agent.example.com")
+        monkeypatch.setattr(service, "_load_accessible_agent", AsyncMock(return_value=agent))
+        monkeypatch.setattr(service, "invoke_agent", invoke)
+
+        def retry():
+            return service.test_agent(real_task_db, "agent-1", user_email="u@x.com", request_state=state, reply="Paris")
+
+        first = asyncio.create_task(retry())
+        await running.wait()
+        second = await retry()
+        finish.set()
+        outcome = await first
+
+        assert second.status_code == 422 and "no longer waits" in second.body["error"]
+        assert len(calls) == 1
+        assert outcome.status_code == (200 if failure is None else 502)
+        if failure is not None:
+            assert self._state(real_task_db) == "input-required"
 
 
 class TestTaskOwnerFilters:

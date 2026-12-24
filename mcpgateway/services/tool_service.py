@@ -89,8 +89,9 @@ from mcpgateway.schemas import (
     ToolUpdate,
     TopPerformer,
 )
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, input_required_for, release_reply, ReplyClaim, reply_text, verified_follow_up
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
+from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation, task_from_response
 from mcpgateway.services.a2a_reachability import observation_for, record_a2a_reachability
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
@@ -1410,6 +1411,13 @@ def _build_retry_policy_config(raw_cfg: Optional[Dict[str, Any]], tool_name: str
     effective_cfg["max_retries"] = min(effective_cfg["max_retries"], settings.max_tool_retries)
 
     return effective_cfg
+
+
+class ToolRetryRejected(ToolInvocationError):
+    """A retry whose ``requestState`` or reply the gateway refuses before the agent runs.
+
+    This is a client error. The call skips the post-invoke hooks and the plugin retry handling.
+    """
 
 
 class ToolInputRequired(Exception):
@@ -5631,6 +5639,7 @@ class ToolService(BaseService):
         allow_input_required: bool = False,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        client_can_elicit: bool = False,
     ) -> "ToolResult":
         """Sleep for the plugin-requested delay, then recursively re-invoke the tool.
 
@@ -5660,6 +5669,7 @@ class ToolService(BaseService):
             allow_input_required: Whether the retried invocation may return an InputRequiredResult (MRTR).
             input_responses: Client responses to a prior InputRequiredResult, forwarded on retry.
             request_state: Opaque server state echoed back with input_responses on retry.
+            client_can_elicit: Whether the caller declared form elicitation, forwarded to the retried invocation.
 
         Returns:
             ToolResult from the retried invocation.
@@ -5695,6 +5705,7 @@ class ToolService(BaseService):
                 allow_input_required=allow_input_required,
                 input_responses=input_responses,
                 request_state=request_state,
+                client_can_elicit=client_can_elicit,
             )
 
     async def _resolve_tool_for_invocation(
@@ -5978,6 +5989,7 @@ class ToolService(BaseService):
         allow_input_required: bool = False,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        client_can_elicit: bool = False,
     ) -> ToolResult:
         """
         Invoke a registered tool and record execution metrics, except for a call cancelled before a failure is known.
@@ -6013,6 +6025,8 @@ class ToolService(BaseService):
                 is surfaced via ToolInputRequired instead of failing the call.
             input_responses: Client answers to a prior InputRequiredResult, forwarded upstream.
             request_state: Opaque state echoed from a prior InputRequiredResult, forwarded upstream.
+            client_can_elicit: When True, the caller declared form elicitation. An A2A task that waits for input then returns an InputRequiredResult
+                (with ``allow_input_required``). Without it, the call returns the agent reply as an ordinary result.
 
         Returns:
             Tool invocation result.
@@ -6421,6 +6435,7 @@ class ToolService(BaseService):
         if is_input_capture_enabled("tool.invoke"):
             span_attributes["langfuse.observation.input"] = serialize_trace_payload(arguments or {})
 
+        reply_claim: Optional[ReplyClaim] = None
         with create_span("tool.invoke", span_attributes) as span:
             try:
                 # Create a lightweight lookup child span so Langfuse shows the invoke breakdown.
@@ -7585,11 +7600,20 @@ class ToolService(BaseService):
 
                     a2a_oauth_headers = await resolve_a2a_agent_oauth_headers(a2a_agent_id_value, a2a_agent_name, a2a_agent_endpoint_url, a2a_agent_auth_type, a2a_agent_oauth_config)
 
+                    a2a_parameters = arguments if isinstance(arguments, dict) else {}
+                    if request_state:
+                        # The retry of a task that waited for the caller: the signed state fixes the task, the agent and the caller.
+                        try:
+                            with fresh_db_session() as state_db:
+                                a2a_parameters, reply_claim = verified_follow_up(state_db, request_state, a2a_agent_id_value, user_email, reply_text(input_responses))
+                        except A2ARequestStateError as state_error:
+                            raise ToolRetryRejected(str(state_error)) from state_error
+
                     prepared = prepare_a2a_invocation(
                         agent_type=a2a_agent_type,
                         endpoint_url=a2a_agent_endpoint_url,
                         protocol_version=a2a_agent_protocol_version,
-                        parameters=arguments if isinstance(arguments, dict) else {},
+                        parameters=a2a_parameters,
                         interaction_type=str(arguments.get("interaction_type", "query")) if isinstance(arguments, dict) else "query",
                         auth_type=a2a_agent_auth_type,
                         auth_value=a2a_agent_auth_value,
@@ -7682,6 +7706,23 @@ class ToolService(BaseService):
                                 error_message = sanitize_exception_message(jsonrpc_error, prepared.sensitive_query_param_names)[: settings.rest_response_text_max_length]
                             tool_result = ToolResult(content=content, is_error=is_error)
                             success = not is_error
+                            if not is_error:
+                                # The task row holds the state only. The agent message and the caller reply stay out of it, because a reply can carry a credential.
+                                owns_task = False
+                                if task_from_response(response_data) is not None:
+                                    # First-Party
+                                    from mcpgateway.services.a2a_service import A2AAgentService  # pylint: disable=import-outside-toplevel,cyclic-import
+
+                                    with fresh_db_session() as task_db:
+                                        owns_task = await A2AAgentService().record_tool_task_state(
+                                            task_db, a2a_agent_id_value, response_data, a2a_parameters, owner_email=user_email, token_teams=token_teams
+                                        )
+                                if owns_task and reply_claim is not None:
+                                    reply_claim.settled = True
+                                if owns_task and allow_input_required and client_can_elicit:
+                                    input_required = input_required_for(a2a_agent_id_value, response_data, user_email)
+                                    if input_required is not None:
+                                        raise ToolInputRequired(input_required)
                         else:
                             error_message = f"HTTP {status_code}: {response_text}"
                             content = [TextContent(type="text", text=f"A2A agent error: {error_message}")]
@@ -7720,6 +7761,7 @@ class ToolService(BaseService):
                 else:
                     tool_result = ToolResult(content=[TextContent(type="text", text="Invalid tool type")], is_error=True)
 
+                release_reply(reply_claim)  # Before the post-invoke hook can start a retry of this call
                 with create_child_span("tool.post_process", {"tool.name": name, "tool.id": tool_id}):
                     post_result = None
                     # Plugin hook: tool post-invoke
@@ -7789,6 +7831,7 @@ class ToolService(BaseService):
                             allow_input_required=allow_input_required,
                             input_responses=input_responses,
                             request_state=request_state,
+                            client_can_elicit=client_can_elicit,
                         )
 
                 # Emit CPEX control-execution telemetry for this invocation (best-effort).
@@ -7824,6 +7867,7 @@ class ToolService(BaseService):
                 if span:
                     set_span_error(span, error_message)
 
+                release_reply(reply_claim)
                 # Retry if the post-invoke hook (called by the timeout handler) requested it.
                 if e.retry_delay_ms > 0 and retry_attempt < settings.max_tool_retries:
                     return await self._retry_tool_invocation(
@@ -7848,6 +7892,7 @@ class ToolService(BaseService):
                         allow_input_required=allow_input_required,
                         input_responses=input_responses,
                         request_state=request_state,
+                        client_can_elicit=client_can_elicit,
                     )
                 raise
             except asyncio.CancelledError:
@@ -7858,6 +7903,9 @@ class ToolService(BaseService):
                 raise
             except ToolInputRequired:
                 # 2026 MRTR control flow, not a failure - let the transport handle it.
+                raise
+            except ToolRetryRejected:
+                # The agent never ran: a client error that no plugin retry can fix.
                 raise
             except BaseException as e:
                 # Extract root cause from ExceptionGroup (Python 3.11+)
@@ -7906,6 +7954,7 @@ class ToolService(BaseService):
                 # Retry if the plugin requested a delayed retry and we haven't hit the ceiling.
                 # Same counting convention as the success path: retry_attempt is 0-based,
                 # so this allows up to max_tool_retries retry attempts beyond the original call.
+                release_reply(reply_claim)
                 if exc_post_result is not None and exc_post_result.retry_delay_ms > 0 and retry_attempt < settings.max_tool_retries:
                     return await self._retry_tool_invocation(
                         exc_post_result.retry_delay_ms,
@@ -7929,10 +7978,12 @@ class ToolService(BaseService):
                         allow_input_required=allow_input_required,
                         input_responses=input_responses,
                         request_state=request_state,
+                        client_can_elicit=client_can_elicit,
                     )
 
                 raise ToolInvocationError(f"Tool invocation failed: {error_message}")
             finally:
+                release_reply(reply_claim)
                 # Calculate duration
                 duration_ms = (time.monotonic() - start_time) * 1000
 
