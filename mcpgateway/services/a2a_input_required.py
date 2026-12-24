@@ -26,9 +26,12 @@ import uuid
 
 # Third-Party
 from mcp import types
+from sqlalchemy.orm import Session
 
 # First-Party
+from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
+from mcpgateway.db import A2ATask, fresh_db_session
 from mcpgateway.services.a2a_protocol import is_waiting_task_state, normalize_task_state, task_from_response, task_state
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,7 @@ REQUEST_STATE_TTL_SECONDS = 900
 REPLY_FIELD = "reply"
 _STATE_VERSION = 1
 _PLACEHOLDER_SECRET_PREFIX = "__REPLACE_ME__"  # nosec B105 - marks an unset secret, not a credential
+_CLAIMED_STATE = "working"
 
 
 class A2ARequestStateError(ValueError):
@@ -189,12 +193,12 @@ def verify_request_state(token: Any, agent_id: str, user: Optional[str], now: Op
     try:
         payload, signature = token.split(".")
         expected = _b64(hmac.new(key, payload.encode(), hashlib.sha256).digest())
-        if not hmac.compare_digest(signature, expected):
+        if not hmac.compare_digest(signature.encode(), expected.encode()):
             raise A2ARequestStateError("The requestState is not valid")
         body = json.loads(_unb64(payload))
     except A2ARequestStateError:
         raise
-    except (ValueError, binascii.Error, UnicodeError) as error:
+    except (TypeError, ValueError, binascii.Error, UnicodeError) as error:
         raise A2ARequestStateError("The requestState is not valid") from error
     if not isinstance(body, dict) or body.get("v") != _STATE_VERSION:
         raise A2ARequestStateError("The requestState is not valid")
@@ -310,3 +314,121 @@ def follow_up_from_retry(request_state: Any, agent_id: str, user: Optional[str],
     if not reply or not reply.strip():
         raise A2ARequestStateError("A reply is required with requestState")
     return follow_up_parameters(state, reply), state
+
+
+@dataclass
+class ReplyClaim:
+    """A waiting task that one retry holds while the agent runs.
+
+    Attributes:
+        agent_id: ID of the agent that owns the task.
+        task_id: Agent-side task ID.
+        previous_state: Stored state before the claim.
+        settled: True once the call stored a new state, or once the claim was released.
+    """
+
+    agent_id: str
+    task_id: str
+    previous_state: str
+    settled: bool = False
+
+
+def claim_reply(db: Session, agent_id: str, task_id: str) -> Optional[ReplyClaim]:
+    """Take a waiting task for one retry, so no second retry can send a reply while the agent runs.
+
+    One conditional UPDATE moves the task to ``working``. A task the gateway does not hold counts as open,
+    because the agent then decides, and there is no row to claim.
+
+    Args:
+        db: Database session. The claim commits.
+        agent_id: ID of the agent that owns the task.
+        task_id: Agent-side task ID.
+
+    Returns:
+        The claim, or ``None`` when the gateway holds no row for the task.
+
+    Raises:
+        A2ARequestStateError: If the stored task does not wait for a reply, or another retry took it first.
+    """
+    task = (A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id)
+    stored_state = db.query(A2ATask.state).filter(*task).scalar()
+    if stored_state is None:
+        return None
+    changed = 0
+    if is_waiting_task_state(stored_state):
+        changed = db.query(A2ATask).filter(*task, A2ATask.state == stored_state).update({A2ATask.state: _CLAIMED_STATE}, synchronize_session=False)
+        db.commit()
+    if changed != 1:
+        raise A2ARequestStateError("The task no longer waits for a reply")
+    return ReplyClaim(agent_id=agent_id, task_id=task_id, previous_state=stored_state)
+
+
+def release_reply(claim: Optional[ReplyClaim]) -> None:
+    """Return a claimed task to its waiting state when the call stored no new state.
+
+    A state that changed during the call, such as a cancel, stays. A failure is logged and does not
+    replace the error of the call.
+
+    Args:
+        claim: The claim, or ``None``. A settled claim does nothing.
+    """
+    if claim is None or claim.settled:
+        return
+    claim.settled = True
+    try:
+        with fresh_db_session() as db:
+            db.query(A2ATask).filter(A2ATask.a2a_agent_id == claim.agent_id, A2ATask.task_id == claim.task_id, A2ATask.state == _CLAIMED_STATE).update(
+                {A2ATask.state: claim.previous_state}, synchronize_session=False
+            )
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to release the reply claim for agent %s", SecurityValidator.sanitize_log_message(claim.agent_id), exc_info=True)
+
+
+def verified_follow_up(db: Session, request_state: Any, agent_id: str, user: Optional[str], reply: Optional[str]) -> Tuple[Dict[str, Any], Optional[ReplyClaim]]:
+    """Accept or refuse a retry, claim the task, and build the invoke parameters that send the reply.
+
+    The tool call and the test route both use this function. A refusal is logged without the state or the reply.
+    The caller must pass the claim to :func:`release_reply` when the call stores no new state.
+
+    Args:
+        db: Database session.
+        request_state: The ``requestState`` the client sent back.
+        agent_id: ID of the agent the retried call targets.
+        user: Email of the caller of the retry.
+        reply: The text the caller answered.
+
+    Returns:
+        ``(parameters, claim)``: invoke parameters with one user message bound to the task, and the claim.
+
+    Raises:
+        A2ARequestStateError: If the state or the reply is not valid, or the task no longer waits.
+    """
+    try:
+        parameters, state = follow_up_from_retry(request_state, agent_id, user, reply)
+        claim = claim_reply(db, agent_id, state["task_id"])
+    except A2ARequestStateError as error:
+        logger.warning("Refused an A2A task retry for agent %s from %s: %s", SecurityValidator.sanitize_log_message(agent_id), SecurityValidator.sanitize_log_message(str(user)), error)
+        raise
+    return parameters, claim
+
+
+def input_required_for(agent_id: str, response: Any, user: Optional[str]) -> Optional[types.InputRequiredResult]:
+    """Return the ``input_required`` result for an agent reply, when the reply waits and the caller can get a state.
+
+    Args:
+        agent_id: ID of the agent that owns the task.
+        response: Agent reply.
+        user: Email of the caller.
+
+    Returns:
+        The result, or ``None``.
+
+    Examples:
+        >>> input_required_for("agent-1", {"result": {"id": "t1", "status": {"state": "completed"}}}, "a@example.com") is None
+        True
+    """
+    wait = find_task_wait(response)
+    if wait is None or not user or not request_state_available(user):
+        return None
+    return build_input_required(agent_id, wait, user)

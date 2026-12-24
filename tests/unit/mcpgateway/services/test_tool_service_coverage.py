@@ -11778,7 +11778,13 @@ class TestInvokeToolA2AInputRequired:
             return owns_task
 
         monkeypatch.setattr("mcpgateway.services.a2a_service.A2AAgentService.record_tool_task_state", record)
-        monkeypatch.setattr("mcpgateway.services.a2a_service.A2AAgentService.task_accepts_reply", staticmethod(lambda _db, _agent_id, _task_id: accepts_reply))
+        def claim(_db, agent_id, task_id):
+            if not accepts_reply:
+                raise a2a_input_required_module.A2ARequestStateError("The task no longer waits for a reply")
+            return a2a_input_required_module.ReplyClaim(agent_id, task_id, "input-required")
+
+        monkeypatch.setattr("mcpgateway.services.a2a_input_required.claim_reply", claim)
+        monkeypatch.setattr("mcpgateway.services.a2a_input_required.fresh_db_session", MagicMock())
         monkeypatch.setattr("mcpgateway.services.tool_service.fresh_db_session", MagicMock())
 
         with (
@@ -11853,6 +11859,24 @@ class TestInvokeToolA2AInputRequired:
         assert "Paris" in json.dumps(message["parts"])
         assert outcome.is_error is False and "sunny" in outcome.content[0].text
         assert len(saved) == 1 and "Paris" not in json.dumps([entry[:2] for entry in saved]), "the saved reply does not carry the caller reply"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply_kind,owns_task,settled",
+        [("completed", True, True), ("completed", False, False), ("jsonrpc-error", True, False)],
+        ids=["state-stored", "state-not-stored", "agent-error"],
+    )
+    async def test_a_retry_releases_its_claim_unless_the_call_stored_a_new_state(self, tool_service, monkeypatch, reply_kind, owns_task, settled):
+        """An unsettled claim goes back to the waiting state, so the caller can retry."""
+        state = build_input_required("agent-uuid-1", TaskWait("task-1", "input-required", "ctx-1", "Which city?"), self.CALLER).request_state
+        responses = {"reply": types.ElicitResult(action="accept", content={"reply": "Paris"})}
+        reply = self._task("completed") if reply_kind == "completed" else {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "no"}}
+        released = []
+        monkeypatch.setattr("mcpgateway.services.tool_service.release_reply", lambda claim: released.append(claim.settled if claim else None))
+
+        await self._invoke(tool_service, monkeypatch, reply, owns_task=owns_task, request_state=state, input_responses=responses)
+
+        assert released and released[0] is settled
 
     @pytest.mark.asyncio
     async def test_retry_with_a_state_issued_to_another_caller_is_refused_before_the_agent_is_called(self, tool_service, monkeypatch):

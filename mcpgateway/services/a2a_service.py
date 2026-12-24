@@ -66,7 +66,7 @@ from mcpgateway.schemas import (
 )
 from mcpgateway.services.a2a_card_import import apply_extended_result, changed_card_paths, fetch_agent_card, fetch_stored_extended_card, normalize_card, same_json, same_origin, suggest_agent_fields
 from mcpgateway.services.a2a_errors import A2AAgentError
-from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_from_retry, request_state_available
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, input_required_for, release_reply, verified_follow_up
 from mcpgateway.services.a2a_oauth import A2A_OAUTH_TOKEN_PURPOSE, forget_a2a_oauth_failures, resolve_a2a_agent_oauth_headers
 from mcpgateway.services.a2a_protocol import (
     dump_agent_skills,
@@ -3528,10 +3528,9 @@ class A2AAgentService(BaseService):
         try:
             agent = await self._load_accessible_agent(db, agent_id, user_email, token_teams)
             message = query or DEFAULT_A2A_TEST_MESSAGE
+            claim = None
             if request_state:
-                test_params, verified_state = follow_up_from_retry(request_state, agent.id, user_email, reply)
-                if not self.task_accepts_reply(db, agent.id, verified_state["task_id"]):
-                    raise A2ARequestStateError("The task no longer waits for a reply")
+                test_params, claim = verified_follow_up(db, request_state, agent.id, user_email, reply)
             elif reply:
                 raise A2ARequestStateError("A requestState is required with reply")
             elif agent.agent_type in ["generic", "jsonrpc"] or agent.endpoint_url.endswith("/"):
@@ -3539,24 +3538,31 @@ class A2AAgentService(BaseService):
             else:
                 test_params = {"query": message, "message": message, "test": True, "timestamp": int(time.time())}
 
-            result = await self.invoke_agent(
-                db,
-                agent.name,
-                test_params,
-                interaction_type,
-                agent_id=agent.id,
-                user_email=user_email,
-                user_id=user_id,
-                token_teams=token_teams,
-                hop_count=hop_count,
-                bearer_token=bearer_token,
-                content_type=content_type,
-                request_headers=request_headers,
-            )
+            try:
+                result = await self.invoke_agent(
+                    db,
+                    agent.name,
+                    test_params,
+                    interaction_type,
+                    agent_id=agent.id,
+                    user_email=user_email,
+                    user_id=user_id,
+                    token_teams=token_teams,
+                    hop_count=hop_count,
+                    bearer_token=bearer_token,
+                    content_type=content_type,
+                    request_headers=request_headers,
+                    save_task_content=not request_state,
+                )
+                if claim is not None:
+                    task = task_from_response(result)
+                    claim.settled = bool(task and task_state(task) and (task.get("id") or task.get("task_id")) == claim.task_id)
+            finally:
+                release_reply(claim)
             body: Dict[str, Any] = {"success": True, "result": result, "agent_name": agent.name, "test_timestamp": time.time()}
-            task_wait = find_task_wait(result)
-            if task_wait is not None and user_email and request_state_available(user_email):
-                body["inputRequired"] = build_input_required(agent.id, task_wait, user_email).model_dump(by_alias=True, mode="json", exclude_none=True)
+            input_required = input_required_for(agent.id, result, user_email)
+            if input_required is not None:
+                body["inputRequired"] = input_required.model_dump(by_alias=True, mode="json", exclude_none=True)
             return A2ATestOutcome(200, body)
         except A2ARequestStateError as e:
             return self._test_failure(422, str(e), "validation_error", agent_id)
@@ -3593,6 +3599,7 @@ class A2AAgentService(BaseService):
         bearer_token: Optional[str] = None,
         content_type: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
+        save_task_content: bool = True,
     ) -> Dict[str, Any]:
         """Invoke an A2A agent by name or ID (UUID/UAID).
 
@@ -3615,6 +3622,8 @@ class A2AAgentService(BaseService):
             bearer_token: Bearer token to forward for RBAC enforcement in cross-gateway calls.
             content_type: Content-Type of the inbound request (for plugin context).
             request_headers: Inbound request headers (for plugin context in PRE_INVOKE hook).
+            save_task_content: False saves only the state and context ID of the task, and clears its stored
+                message, history, artifacts and error. A follow-up reply passes False, because the agent can echo it.
 
         Returns:
             Agent response.
@@ -4049,17 +4058,19 @@ class A2AAgentService(BaseService):
                             resp_task_id = task_data.get("id") or task_data.get("task_id")
                             resp_state = task_state(task_data)
                             if resp_task_id and resp_state:
+                                content = task_data if save_task_content else {}
                                 await self.upsert_task(
                                     db,
                                     agent_id,
                                     str(resp_task_id),
                                     resp_state,
                                     context_id=task_data.get("contextId"),
-                                    latest_message=task_data.get("status", {}).get("message") if isinstance(task_data.get("status"), dict) else None,
+                                    latest_message=content.get("status", {}).get("message") if isinstance(content.get("status"), dict) else None,
                                     owner_email=user_email,
                                     token_teams=token_teams,
                                     create=_request_may_create_task(parameters),
-                                    payload={"history": task_data.get("history"), "artifacts": task_data.get("artifacts")} if task_data.get("history") or task_data.get("artifacts") else None,
+                                    payload={"history": content.get("history"), "artifacts": content.get("artifacts")} if content.get("history") or content.get("artifacts") else None,
+                                    clear_content=not save_task_content,
                                 )
                             else:
                                 logger.info(
@@ -4965,6 +4976,7 @@ class A2AAgentService(BaseService):
         owner_email: Optional[str] = None,
         token_teams: Optional[List[str]] = None,
         create: bool = True,
+        clear_content: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Create or update a task row and return the wire-format dict.
 
@@ -4992,6 +5004,7 @@ class A2AAgentService(BaseService):
             token_teams: Teams of the caller, for the manage check.
             create: Create the row when none exists. A request that only reads or changes a task passes ``False``,
                 so a caller cannot take a task ID that the gateway never stored.
+            clear_content: True clears the stored message, history, artifacts and error of the task.
 
         Returns:
             The task in wire format, or ``None`` when no row exists and ``create`` is false.
@@ -5012,6 +5025,8 @@ class A2AAgentService(BaseService):
         task.state = state
         if context_id is not None:
             task.context_id = context_id
+        if clear_content:
+            task.latest_message = task.payload = task.last_error = None
         if latest_message is not None:
             task.latest_message = latest_message
         if payload is not None:
@@ -5039,7 +5054,8 @@ class A2AAgentService(BaseService):
         The row holds the task ID, the state, the context ID and the caller who created it. It never holds the
         agent message, the history, the artifacts or the caller reply, because a reply to an ``auth-required``
         task can carry a credential. The write uses :meth:`upsert_task`, so the tool path and the agent routes
-        share one ownership rule. A request that names an existing task never creates a row.
+        share one ownership rule. Only a waiting task creates a row, because only that task takes a retry. Any
+        other state updates a row that exists. A request that names an existing task never creates a row.
 
         Args:
             db: Database session.
@@ -5060,33 +5076,18 @@ class A2AAgentService(BaseService):
             return False
         context_id = task.get("contextId") if isinstance(task.get("contextId"), str) else None
         try:
-            stored = await self.upsert_task(db, agent_id, task_id, state, context_id=context_id, owner_email=owner_email, token_teams=token_teams, create=_request_may_create_task(parameters))
+            stored = await self.upsert_task(
+                db, agent_id, task_id, state, context_id=context_id, owner_email=owner_email, token_teams=token_teams, create=is_waiting_task_state(state) and _request_may_create_task(parameters)
+            )
         except A2ATaskOwnerError:
             db.rollback()
+            logger.debug("Skipped the state of an A2A task for agent %s, because another caller created it", agent_id)
             return False
         except Exception:  # noqa: BLE001 - saving the row must not fail the call
             db.rollback()
             logger.warning("Failed to save the state of A2A task %s for agent %s", task_id, agent_id, exc_info=True)
             return False
         return stored is not None
-
-    @staticmethod
-    def task_accepts_reply(db: Session, agent_id: str, task_id: str) -> bool:
-        """Return whether a stored task can still take the reply of a caller.
-
-        A task the gateway does not hold counts as open, because the agent then decides. A stored task accepts
-        a reply only while it waits for the caller, so a replayed ``requestState`` cannot reach a task that finished or was canceled.
-
-        Args:
-            db: Database session.
-            agent_id: ID of the agent that owns the task.
-            task_id: Agent-side task ID.
-
-        Returns:
-            False when the stored task is in a state other than ``input-required`` or ``auth-required``.
-        """
-        stored_state = db.query(A2ATask.state).filter(A2ATask.a2a_agent_id == agent_id, A2ATask.task_id == task_id).scalar()
-        return stored_state is None or is_waiting_task_state(stored_state)
 
     async def get_task(
         self,

@@ -123,7 +123,7 @@ class TestRequestState:
             with pytest.raises(A2ARequestStateError, match="not valid"):
                 verify_request_state(token, "agent-1", CALLER)
 
-    @pytest.mark.parametrize("token", [None, 5, "", "nodot", "a.b.c", "!!!.???", "e30.e30", []], ids=["none", "int", "empty", "no-dot", "three-parts", "bad-base64", "bad-signature", "list"])
+    @pytest.mark.parametrize("token", [None, 5, "", "nodot", "a.b.c", "!!!.???", "e30.e30", [], "abc.\u00e9\u00e9", "\u00e9.abc"], ids=["none", "int", "empty", "no-dot", "three-parts", "bad-base64", "bad-signature", "list", "non-ascii-signature", "non-ascii-payload"])
     def test_malformed_state_is_refused(self, token):
         with pytest.raises(A2ARequestStateError):
             verify_request_state(token, "agent-1", CALLER)

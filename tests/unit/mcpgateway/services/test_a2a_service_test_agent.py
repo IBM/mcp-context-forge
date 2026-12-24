@@ -8,6 +8,7 @@ Unit tests for A2AAgentService.test_agent.
 
 # Standard
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,6 +39,7 @@ def _db(stored_state=None):
     """Return a session whose task lookup finds ``stored_state``, or no row when it is ``None``."""
     db = MagicMock()
     db.query.return_value.filter.return_value.scalar.return_value = stored_state
+    db.query.return_value.filter.return_value.update.return_value = 1
     return db
 
 
@@ -401,3 +403,33 @@ async def test_a_caller_who_cannot_see_the_agent_is_refused_before_a_state_is_ch
 
     assert outcome.status_code == 404
     service.invoke_agent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_only_a_continuation_tells_invoke_to_keep_the_content_out_of_the_task():
+    """A follow-up reply can come back in the agent history, so the continuation saves the state only."""
+    # First-Party
+    from mcpgateway.services.a2a_input_required import build_input_required, TaskWait
+
+    state = build_input_required("a1", TaskWait("t1", "input-required", None, ""), "u@x.com").request_state
+    service = _service("generic", invoke=AsyncMock(return_value={"result": {"id": "t1", "status": {"state": "completed"}}}))
+
+    await service.test_agent(_db(), "a1", user_email="u@x.com")
+    assert service.invoke_agent.call_args.kwargs["save_task_content"] is True
+
+    await service.test_agent(_db(), "a1", user_email="u@x.com", request_state=state, reply="Paris")
+    assert service.invoke_agent.call_args.kwargs["save_task_content"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_refused_retry_is_logged_without_the_state_or_the_reply(caplog):
+    # First-Party
+    from mcpgateway.services.a2a_input_required import build_input_required, TaskWait
+
+    state = build_input_required("a1", TaskWait("t1", "input-required", None, ""), "u@x.com").request_state
+
+    with caplog.at_level(logging.WARNING):
+        await _service("generic").test_agent(_db(), "a1", user_email="other@x.com", request_state=state, reply="secret-reply")
+
+    assert "Refused an A2A task retry" in caplog.text and "not issued to this caller" in caplog.text
+    assert state not in caplog.text and "secret-reply" not in caplog.text

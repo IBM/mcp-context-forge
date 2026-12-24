@@ -15,7 +15,6 @@ It handles:
 
 # Standard
 import asyncio
-import importlib
 import base64
 import binascii
 from collections import OrderedDict
@@ -90,9 +89,9 @@ from mcpgateway.schemas import (
     ToolUpdate,
     TopPerformer,
 )
+from mcpgateway.services.a2a_input_required import A2ARequestStateError, input_required_for, release_reply, ReplyClaim, reply_text, verified_follow_up
 from mcpgateway.services.a2a_oauth import resolve_a2a_agent_oauth_headers
-from mcpgateway.services.a2a_input_required import A2ARequestStateError, build_input_required, find_task_wait, follow_up_from_retry, reply_text, request_state_available
-from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation
+from mcpgateway.services.a2a_protocol import jsonrpc_error_message, prepare_a2a_invocation, prepare_pinned_a2a_invocation, task_from_response
 from mcpgateway.services.a2a_reachability import observation_for, record_a2a_reachability
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.base_service import BaseService
@@ -1412,11 +1411,6 @@ def _build_retry_policy_config(raw_cfg: Optional[Dict[str, Any]], tool_name: str
     effective_cfg["max_retries"] = min(effective_cfg["max_retries"], settings.max_tool_retries)
 
     return effective_cfg
-
-
-def _a2a_agent_service_class() -> Any:
-    """Return the ``A2AAgentService`` class, imported when first needed because that module imports this one."""
-    return importlib.import_module("mcpgateway.services.a2a_service").A2AAgentService
 
 
 class ToolRetryRejected(ToolInvocationError):
@@ -6441,6 +6435,7 @@ class ToolService(BaseService):
         if is_input_capture_enabled("tool.invoke"):
             span_attributes["langfuse.observation.input"] = serialize_trace_payload(arguments or {})
 
+        reply_claim: Optional[ReplyClaim] = None
         with create_span("tool.invoke", span_attributes) as span:
             try:
                 # Create a lightweight lookup child span so Langfuse shows the invoke breakdown.
@@ -7609,10 +7604,8 @@ class ToolService(BaseService):
                     if request_state:
                         # The retry of a task that waited for the caller: the signed state fixes the task, the agent and the caller.
                         try:
-                            a2a_parameters, verified_state = follow_up_from_retry(request_state, a2a_agent_id_value, user_email, reply_text(input_responses))
                             with fresh_db_session() as state_db:
-                                if not _a2a_agent_service_class().task_accepts_reply(state_db, a2a_agent_id_value, verified_state["task_id"]):
-                                    raise A2ARequestStateError("The task no longer waits for a reply")
+                                a2a_parameters, reply_claim = verified_follow_up(state_db, request_state, a2a_agent_id_value, user_email, reply_text(input_responses))
                         except A2ARequestStateError as state_error:
                             raise ToolRetryRejected(str(state_error)) from state_error
 
@@ -7715,13 +7708,21 @@ class ToolService(BaseService):
                             success = not is_error
                             if not is_error:
                                 # The task row holds the state only. The agent message and the caller reply stay out of it, because a reply can carry a credential.
-                                with fresh_db_session() as task_db:
-                                    owns_task = await _a2a_agent_service_class()().record_tool_task_state(
-                                        task_db, a2a_agent_id_value, response_data, a2a_parameters, owner_email=user_email, token_teams=token_teams
-                                    )
-                                task_wait = find_task_wait(response_data)
-                                if task_wait is not None and owns_task and user_email and allow_input_required and client_can_elicit and request_state_available(user_email):
-                                    raise ToolInputRequired(build_input_required(a2a_agent_id_value, task_wait, user_email))
+                                owns_task = False
+                                if task_from_response(response_data) is not None:
+                                    # First-Party
+                                    from mcpgateway.services.a2a_service import A2AAgentService  # pylint: disable=import-outside-toplevel,cyclic-import
+
+                                    with fresh_db_session() as task_db:
+                                        owns_task = await A2AAgentService().record_tool_task_state(
+                                            task_db, a2a_agent_id_value, response_data, a2a_parameters, owner_email=user_email, token_teams=token_teams
+                                        )
+                                if owns_task and reply_claim is not None:
+                                    reply_claim.settled = True
+                                if owns_task and allow_input_required and client_can_elicit:
+                                    input_required = input_required_for(a2a_agent_id_value, response_data, user_email)
+                                    if input_required is not None:
+                                        raise ToolInputRequired(input_required)
                         else:
                             error_message = f"HTTP {status_code}: {response_text}"
                             content = [TextContent(type="text", text=f"A2A agent error: {error_message}")]
@@ -7760,6 +7761,7 @@ class ToolService(BaseService):
                 else:
                     tool_result = ToolResult(content=[TextContent(type="text", text="Invalid tool type")], is_error=True)
 
+                release_reply(reply_claim)  # Before the post-invoke hook can start a retry of this call
                 with create_child_span("tool.post_process", {"tool.name": name, "tool.id": tool_id}):
                     post_result = None
                     # Plugin hook: tool post-invoke
@@ -7865,6 +7867,7 @@ class ToolService(BaseService):
                 if span:
                     set_span_error(span, error_message)
 
+                release_reply(reply_claim)
                 # Retry if the post-invoke hook (called by the timeout handler) requested it.
                 if e.retry_delay_ms > 0 and retry_attempt < settings.max_tool_retries:
                     return await self._retry_tool_invocation(
@@ -7951,6 +7954,7 @@ class ToolService(BaseService):
                 # Retry if the plugin requested a delayed retry and we haven't hit the ceiling.
                 # Same counting convention as the success path: retry_attempt is 0-based,
                 # so this allows up to max_tool_retries retry attempts beyond the original call.
+                release_reply(reply_claim)
                 if exc_post_result is not None and exc_post_result.retry_delay_ms > 0 and retry_attempt < settings.max_tool_retries:
                     return await self._retry_tool_invocation(
                         exc_post_result.retry_delay_ms,
@@ -7979,6 +7983,7 @@ class ToolService(BaseService):
 
                 raise ToolInvocationError(f"Tool invocation failed: {error_message}")
             finally:
+                release_reply(reply_claim)
                 # Calculate duration
                 duration_ms = (time.monotonic() - start_time) * 1000
 
