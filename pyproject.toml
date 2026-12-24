@@ -384,7 +384,7 @@ mcpgateway = [
 ]
 
 # --------------------------------------------------------------------
-#  🛠  Tool configurations (black, mypy, etc.)
+#  🛠  Tool configurations (ruff, mypy, etc.)
 # --------------------------------------------------------------------
 [tool.pyright]
 typeCheckingMode = "standard"
