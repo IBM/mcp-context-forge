@@ -27,6 +27,11 @@ see [main.py]()).
 |---|---|---|
 | `LLMCHAT_ENABLED` | `true` | Master flag. When `false`, the proxy, config, and admin routers are all disabled. |
 
+For Anthropic providers, the proxy converts the OpenAI `stop` parameter to
+Anthropic `stop_sequences`. A string becomes a one-item list. A list retains
+its order and values. Both streaming and non-streaming requests use this mapping.
+The proxy omits `stop_sequences` when `stop` is absent or an empty list.
+
 ## Authentication & RBAC
 
 | Feature | Detail |

@@ -379,6 +379,9 @@ class LLMProxyService:
         elif provider.default_temperature:
             body["temperature"] = provider.default_temperature
 
+        if request.stop:
+            body["stop_sequences"] = [request.stop] if isinstance(request.stop, str) else list(request.stop)
+
         if request.stream:
             body["stream"] = True
 
