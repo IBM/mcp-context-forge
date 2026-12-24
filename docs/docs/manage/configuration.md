@@ -337,7 +337,7 @@ The banner remains informational after the notice date. It does not disable the 
 
 **Configuration Effects:**
 
-- `MCPGATEWAY_A2A_ENABLED=false`: Completely disables A2A features (API endpoints return 404, admin tab hidden)
+- `MCPGATEWAY_A2A_ENABLED=false`: Completely disables A2A features (API endpoints return 404, admin tab hidden). The A2A task cleanup job does not run either. See [A2A Task Retention](#a2a-task-retention).
 - `MCPGATEWAY_A2A_METRICS_ENABLED=false`: Disables metrics collection while keeping functionality. `GET /v1/a2a/metrics` returns 404 with `A2A metrics are disabled`, and `GET /v1/metrics` omits the A2A key
 
 ### Experimental Dataplane Publisher
@@ -1204,6 +1204,37 @@ The gateway includes built-in observability features for tracking HTTP requests,
 | `METRICS_DELETE_RAW_AFTER_ROLLUP_HOURS` | Hours to retain raw when rollup exists        | `1`      | 1-8760      |
 | `USE_POSTGRESDB_PERCENTILES`         | Use PostgreSQL-native percentile_cont            | `true`   | bool        |
 | `YIELD_BATCH_SIZE`                   | Rows per batch when streaming rollup queries     | `1000`   | 100-10000   |
+
+### A2A Task Retention
+
+A cleanup job on the primary worker deletes old A2A task and event rows. Retention is off by default. Set `A2A_TASK_RETENTION_DAYS` or `A2A_TASK_EVENT_RETENTION_DAYS` above `0` to start the job. A delete cannot be undone. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`. With `false`, nothing is cleaned, even when old rows exist. The first pass runs `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` seconds after startup (default 60), then every `A2A_TASK_CLEANUP_INTERVAL_HOURS` hours.
+
+- A task ages from its completion time, or from its last update when it has no completion time.
+- A terminal task older than the task window is deleted. Its events go first, in batches, and the task row goes last. No event outlives its task.
+- An event of a terminal or missing task is deleted once it is older than the event window. The event window is independent of the task window, so the shorter window wins for the events of a terminal task. An event window longer than the task window has no effect for a terminal task.
+- A task that is not terminal is never deleted, and neither are its events, because the task can still wait on the caller. Each DELETE repeats this check, so a task that changes between batches stays. A task that becomes active while one DELETE runs keeps its row. The job can still delete the events of that task in the same statement, as if the change had come just after the statement.
+- A window of `0` disables that part of the pass. Each pass logs the number of task and event rows it deleted.
+- The job pauses `METRICS_CLEANUP_BATCH_SLEEP_MS` milliseconds between batches.
+
+**Effects on the A2A API and other tables:** `tasks/get`, `tasks/list` and the task event route return not found for a deleted task. A client that polls an old task ID gets a 404 after the window. The job does not delete push notification configs or server task mappings of a deleted task. The state filter is not indexed. On SQLite, a pass that deletes nothing takes about 5 seconds for 200,000 tasks with 600,000 events, and about 25 seconds for 1,000,000 tasks with 3,000,000 events. The time grows in proportion to the table size. On PostgreSQL 18, a first pass that deletes 160,000 expired tasks and 320,000 events takes about 10 seconds, and 320,000 tasks with 640,000 events take about 32 seconds. The time grows a little faster than the row count. An index on `lower(state)` or on the finish time did not shorten the pass in this test. The migration adds an index on the creation time of the events.
+
+**Multi-host deployments:** the primary-worker election picks one worker for each host with the default `filelock` backend. With several hosts on one database, every host runs the job. Set the `redis` election backend to run one job for the whole cluster.
+
+**Upgrading a large PostgreSQL database:** the upgrade adds the index `ix_a2a_task_events_created_at`. The build blocks inserts into `a2a_task_events` until it finishes. To keep inserts running, create the index before you upgrade. The upgrade then skips it.
+
+```sql
+CREATE INDEX CONCURRENTLY ix_a2a_task_events_created_at ON a2a_task_events (created_at);
+```
+
+A failed concurrent build leaves an invalid index. Drop that index and run the statement again.
+
+| Setting                           | Description                                                              | Default | Options   |
+| --------------------------------- | ------------------------------------------------------------------------ | ------- | --------- |
+| `A2A_TASK_RETENTION_DAYS`         | Days to keep a terminal task. Its events go with it (`0` disables)       | `0`     | 0-3650    |
+| `A2A_TASK_EVENT_RETENTION_DAYS`   | Days to keep an event of a terminal or missing task (`0` disables). The shorter window wins | `0`     | 0-3650    |
+| `A2A_TASK_CLEANUP_INTERVAL_HOURS` | Hours between cleanup passes                                             | `6`     | 1-168     |
+| `A2A_TASK_CLEANUP_BATCH_SIZE`     | Task rows (task pass) or event rows (event pass) per transaction. The task pass deletes the events of expired tasks in their own batches first | `1000`  | 10-100000 |
+| `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` | Seconds between startup and the first cleanup pass                | `60`    | 0-3600    |
 
 ### Transport
 

@@ -3342,6 +3342,33 @@ class Settings(  # pylint: disable=too-many-ancestors
         description="Seconds between scheduled Agent Card re-syncs, run on the primary worker (default: 3600)",
     )
 
+    a2a_task_retention_days: int = Field(
+        default=0,
+        ge=0,
+        le=3650,
+        description="Days to keep a terminal A2A task row. A task ages from its completion time, or from its last update when it has no completion time. Its events are deleted with it, unless the event window deletes them first. A task that is not terminal is never deleted. 0 disables task cleanup (default: 0, disabled)",
+    )
+
+    a2a_task_event_retention_days: int = Field(
+        default=0,
+        ge=0,
+        le=3650,
+        description="Days to keep an A2A task event whose task is terminal or gone. Events of a task that is not terminal are kept. The window is independent of the task window, so the shorter window wins for the events of a terminal task. 0 disables event cleanup (default: 0, disabled)",
+    )
+
+    a2a_task_cleanup_interval_hours: int = Field(default=6, ge=1, le=168, description="Hours between A2A task and event cleanup passes, run on the primary worker (default: 6)")
+
+    a2a_task_cleanup_startup_delay_seconds: int = Field(
+        default=60, ge=0, le=3600, description="Seconds between startup and the first A2A task and event cleanup pass. Later passes follow every A2A_TASK_CLEANUP_INTERVAL_HOURS (default: 60)"
+    )
+
+    a2a_task_cleanup_batch_size: int = Field(
+        default=1000,
+        ge=10,
+        le=100000,
+        description="Maximum A2A task rows (task pass) or event rows (event pass) to delete in one transaction. The task pass deletes the events of expired tasks in their own batches first (default: 1000)",
+    )
+
     # Redis Parser Configuration (ADR-026)
     # hiredis C parser provides up to 83x faster response parsing for large responses
     redis_parser: Literal["auto", "hiredis", "python"] = Field(

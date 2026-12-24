@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Retention for A2A task and event rows** ([#7797](https://github.com/IBM/mcp-context-forge/issues/7797)) - The `a2a_tasks` and `a2a_task_events` tables grew without limit. A cleanup job on the primary worker can now delete them. Retention is off by default. The job deletes a terminal task once it is older than `A2A_TASK_RETENTION_DAYS` (default `0`). A task ages from its completion time, or from its last update when it has no completion time. The job deletes the events of such a task first, in batches, and the task row last. It deletes an event of a terminal or missing task once it is older than `A2A_TASK_EVENT_RETENTION_DAYS` (default `0`). The two windows are independent, so the shorter one wins for the events of a terminal task. A task that is not terminal is never deleted, and neither are its events. Each DELETE repeats this check, so a task that changes during a pass stays. A window of `0` disables that part of the pass. `A2A_TASK_CLEANUP_INTERVAL_HOURS` (default `6`) and `A2A_TASK_CLEANUP_BATCH_SIZE` (default `1000`) tune the job. The job runs only when `MCPGATEWAY_A2A_ENABLED` is `true`, and its first pass runs `A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS` seconds after startup (default `60`). Each pass logs the number of task and event rows it deleted. A new migration adds an index on `a2a_task_events.created_at`. On a large PostgreSQL table, create the index with `CREATE INDEX CONCURRENTLY` before the upgrade, as the configuration guide describes. **Upgrade note:** an upgrade deletes no rows. After you set a window, `tasks/get`, `tasks/list` and the event route return not found for the deleted tasks, and a delete cannot be undone. The job does not delete push notification configs or server task mappings of a deleted task. With several hosts on one database, use the `redis` primary-worker election backend, or every host runs the job.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview

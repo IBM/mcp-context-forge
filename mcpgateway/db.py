@@ -5376,7 +5376,7 @@ class A2ATaskEvent(Base):
     payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
-    __table_args__ = (Index("ix_a2a_task_events_task_seq", "task_id", "sequence"),)
+    __table_args__ = (Index("ix_a2a_task_events_task_seq", "task_id", "sequence"), Index("ix_a2a_task_events_created_at", "created_at"))
 
     def __repr__(self) -> str:
         """Return a string representation of the A2ATaskEvent instance."""

@@ -2866,3 +2866,38 @@ def test_no_warning_unless_both_names_differ_within_one_source(monkeypatch, capl
         Settings()
 
     assert not any(_CONFLICT_WARNING in record.getMessage() for record in caplog.records)
+
+
+def test_a2a_task_retention_defaults(monkeypatch):
+    """The A2A task retention settings default to disabled task and event windows, a 6 hour interval and a 1000 row batch (#7797)."""
+    for name in ("A2A_TASK_RETENTION_DAYS", "A2A_TASK_EVENT_RETENTION_DAYS", "A2A_TASK_CLEANUP_INTERVAL_HOURS", "A2A_TASK_CLEANUP_BATCH_SIZE", "A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    assert (
+        settings.a2a_task_retention_days,
+        settings.a2a_task_event_retention_days,
+        settings.a2a_task_cleanup_interval_hours,
+        settings.a2a_task_cleanup_batch_size,
+        settings.a2a_task_cleanup_startup_delay_seconds,
+    ) == (0, 0, 6, 1000, 60)
+
+
+@pytest.mark.parametrize(
+    "name, attribute, minimum, maximum",
+    [
+        ("A2A_TASK_RETENTION_DAYS", "a2a_task_retention_days", 0, 3650),
+        ("A2A_TASK_EVENT_RETENTION_DAYS", "a2a_task_event_retention_days", 0, 3650),
+        ("A2A_TASK_CLEANUP_INTERVAL_HOURS", "a2a_task_cleanup_interval_hours", 1, 168),
+        ("A2A_TASK_CLEANUP_BATCH_SIZE", "a2a_task_cleanup_batch_size", 10, 100000),
+        ("A2A_TASK_CLEANUP_STARTUP_DELAY_SECONDS", "a2a_task_cleanup_startup_delay_seconds", 0, 3600),
+    ],
+)
+def test_a2a_task_retention_bounds(monkeypatch, name, attribute, minimum, maximum):
+    """Each A2A task retention setting accepts its limits and rejects a value one step outside them (#7797)."""
+    for value in (minimum, maximum):
+        monkeypatch.setenv(name, str(value))
+        assert getattr(Settings(_env_file=None), attribute) == value
+    for value in (minimum - 1, maximum + 1):
+        monkeypatch.setenv(name, str(value))
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
