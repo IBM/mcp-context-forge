@@ -145,9 +145,12 @@ def decode_cursor(cursor: str) -> Dict[str, Any]:
     """
     try:
         json_bytes = base64.urlsafe_b64decode(cursor.encode())
-        return orjson.loads(json_bytes)
+        payload = orjson.loads(json_bytes)
+        if not isinstance(payload, dict):
+            raise ValueError("Cursor payload must be a JSON object")
+        return payload
     except (ValueError, orjson.JSONDecodeError) as e:
-        raise ValueError(f"Invalid cursor: {e}")
+        raise ValueError(f"Invalid cursor: {e}") from e
 
 
 def generate_pagination_links(
