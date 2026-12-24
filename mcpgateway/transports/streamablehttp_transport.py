@@ -2270,6 +2270,7 @@ async def call_tool(
     types.CallToolResult,
     List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]],
     Tuple[List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]], Dict[str, Any]],
+    Tuple[List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]], Optional[Dict[str, Any]], Dict[str, Any]],
 ]:
     """
     Handles tool invocation via the MCP Server.
@@ -2497,6 +2498,7 @@ async def call_tool(
                     structured = result_data.get("structured_content")
                 structured = _structured_for_caller(unstructured, structured)
                 is_error = bool(result_data.get("isError") or result_data.get("is_error"))
+                forwarded_meta = result_data.get("_meta")
                 if is_error:
                     # Preserve the upstream error payload verbatim (#4202). Wrap
                     # in CallToolResult so the MCP SDK's server-side
@@ -2505,7 +2507,6 @@ async def call_tool(
                     # and doesn't clobber the message with "Output validation
                     # error: outputSchema defined but no structured output
                     # returned".
-                    forwarded_meta = result_data.get("_meta")
                     return types.CallToolResult(
                         content=unstructured,
                         structured_content=structured,
@@ -2514,9 +2515,15 @@ async def call_tool(
                     )
                 # Success path: return the list/tuple shape so the MCP SDK's
                 # server-side validator runs and enforces the tool's
-                # outputSchema against the structured payload.
+                # outputSchema against the structured payload. Keep upstream
+                # result ``_meta`` as a trailing tuple element: the tuple shape
+                # otherwise drops it, so MCP Apps and clients lose result
+                # metadata (for example short-lived review tickets).
+                success_meta = forwarded_meta if isinstance(forwarded_meta, dict) and forwarded_meta else None
                 if structured is not None:
-                    return (unstructured, structured)
+                    return (unstructured, structured, success_meta) if success_meta is not None else (unstructured, structured)
+                if success_meta is not None:
+                    return (unstructured, None, success_meta)
                 return unstructured
         except RuntimeError:
             # Pool not initialized - execute locally
@@ -2549,10 +2556,39 @@ async def call_tool(
                 )
             finally:
                 await _drain_progress(progress_relay)
-            # A result may carry its data only in structuredContent; only an empty result on both counts is "no content".
-            if not result or (not result.content and not isinstance(getattr(result, "structured_content", None), (dict, list, str, int, float, bool))):
+            # A result may carry its data only in structuredContent or in result _meta;
+            # only an empty result on all three counts is "no content".
+            # Helper to convert gateway meta to dict for MCP SDK compatibility
+            def _convert_meta(meta: Any) -> dict[str, Any] | None:
+                """Convert gateway meta to dict for MCP SDK compatibility.
+
+                Args:
+                    meta: Gateway meta object, dict, or None.
+
+                Returns:
+                    Dict representation of meta, or None.
+                """
+                if meta is None:
+                    return None
+                if isinstance(meta, dict):
+                    return meta
+                if hasattr(meta, "model_dump"):
+                    return meta.model_dump(by_alias=True, mode="json")
+                return None
+
+            result_meta = None
+            meta_error = None
+            if result:
+                try:
+                    result_meta = _convert_meta(getattr(result, "meta", None))
+                except Exception as exc:
+                    meta_error = exc
+            has_meta = isinstance(result_meta, dict) and bool(result_meta)
+            if not result or (not result.content and not has_meta and not isinstance(getattr(result, "structured_content", None), (dict, list, str, int, float, bool))):
                 logger.warning("No content returned by tool: %s", name)
                 return []
+            if meta_error is not None:
+                raise meta_error
 
             # Normalize unstructured content to MCP SDK types, preserving metadata (annotations, _meta, size)
             # Helper to convert gateway Annotations to dict for MCP SDK compatibility
@@ -2572,23 +2608,6 @@ async def call_tool(
                     return ann
                 if hasattr(ann, "model_dump"):
                     return ann.model_dump(by_alias=True, mode="json")
-                return None
-
-            def _convert_meta(meta: Any) -> dict[str, Any] | None:
-                """Convert gateway meta to dict for MCP SDK compatibility.
-
-                Args:
-                    meta: Gateway meta object, dict, or None.
-
-                Returns:
-                    Dict representation of meta, or None.
-                """
-                if meta is None:
-                    return None
-                if isinstance(meta, dict):
-                    return meta
-                if hasattr(meta, "model_dump"):
-                    return meta.model_dump(by_alias=True, mode="json")
                 return None
 
             unstructured: list[types.TextContent | types.ImageContent | types.AudioContent | types.ResourceLink | types.EmbeddedResource] = []
@@ -2675,7 +2694,6 @@ async def call_tool(
                 # and doesn't clobber the message with "Output validation
                 # error: outputSchema defined but no structured output
                 # returned".
-                result_meta = _convert_meta(getattr(result, "meta", None))
                 return types.CallToolResult(
                     content=unstructured,
                     structured_content=structured,
@@ -2685,9 +2703,15 @@ async def call_tool(
 
             # Success path: return the list/tuple shape so the MCP SDK's
             # server-side validator runs and enforces the tool's
-            # outputSchema against the structured payload.
+            # outputSchema against the structured payload. Keep upstream
+            # result ``_meta`` as a trailing tuple element: the tuple shape
+            # otherwise drops it, so MCP Apps and clients lose result
+            # metadata (for example short-lived review tickets).
+            success_meta = result_meta if isinstance(result_meta, dict) and result_meta else None
             if structured is not None:
-                return (unstructured, structured)
+                return (unstructured, structured, success_meta) if success_meta is not None else (unstructured, structured)
+            if success_meta is not None:
+                return (unstructured, None, success_meta)
             return unstructured
     except ToolInputRequired as e:
         # 2026 MRTR: return the upstream question to the modern client, which
@@ -4148,7 +4172,7 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
     """v2 (ctx, params) -> v1 call_tool(name, arguments) -> CallToolResult.
 
     v1 call_tool may return ``CallToolResult`` directly, a ``(content, structured)``
-    tuple, or a bare content list — handle each shape.
+    or ``(content, structured, meta)`` tuple, or a bare content list — handle each shape.
     """
     token = _v2_request_ctx.set(ctx)
     try:
@@ -4157,9 +4181,14 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
             return result
         if isinstance(result, types.CallToolResult):
             return result
-        if isinstance(result, tuple) and len(result) == 2:
-            content, structured = result
-            return types.CallToolResult(content=list(content), structured_content=structured)
+        if isinstance(result, tuple) and len(result) in (2, 3):
+            content, structured = result[0], result[1]
+            meta = result[2] if len(result) == 3 else None
+            return types.CallToolResult(
+                content=list(content),
+                structured_content=structured,
+                _meta=meta if isinstance(meta, dict) and meta else None,
+            )
         if isinstance(result, list):
             return types.CallToolResult(content=result)
         return types.CallToolResult(content=[result] if result is not None else [])

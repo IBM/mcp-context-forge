@@ -22322,3 +22322,463 @@ async def test_streamable_http_rejects_jsonrpc_batch_array():
     assert start["status"] == 400
     assert payload["jsonrpc"] == "2.0"
     assert payload["error"]["code"] in (-32600, -32602)
+
+
+@pytest.mark.asyncio
+async def test_adapt_call_tool_tuple_shape_keeps_result_meta(monkeypatch):
+    """A three-element success tuple forwards upstream _meta to the client."""
+    # First-Party
+    from mcpgateway.transports import streamablehttp_transport as tr
+
+    content = [types.TextContent(type="text", text="ok")]
+
+    async def fake_call_tool(name, arguments):
+        return (content, {"k": 1}, {"tkapp/reviewInstance": "ticket"})
+
+    monkeypatch.setattr(tr, "call_tool", fake_call_tool)
+    result = await tr._adapt_call_tool(object(), SimpleNamespace(name="tool1", arguments=None))
+
+    assert isinstance(result, types.CallToolResult)
+    assert list(result.content) == content
+    assert result.structured_content == {"k": 1}
+    assert result.meta == {"tkapp/reviewInstance": "ticket"}
+    # Pin the wire contract: the serialized result keeps ``_meta`` (not just the attribute).
+    dumped = result.model_dump(by_alias=True, exclude_none=True)
+    assert dumped["_meta"] == {"tkapp/reviewInstance": "ticket"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_meta_only_success_keeps_the_result_meta(monkeypatch):
+    """Local path: a result carrying only _meta is not discarded as empty."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = False
+    mock_result.meta = {"tkapp/reviewInstance": "ticket"}
+    mock_result.model_dump = lambda by_alias=True: {"content": [], "_meta": {"tkapp/reviewInstance": "ticket"}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert isinstance(result, tuple) and len(result) == 3
+    unstructured, structured, meta = result
+    assert unstructured == []
+    assert structured is None
+    assert meta == {"tkapp/reviewInstance": "ticket"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_error_meta_only_keeps_the_result_meta(monkeypatch):
+    """Local path: a meta-only error result is not discarded as empty."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = True
+    mock_result.meta = {"tkapp/reviewInstance": "ticket"}
+    mock_result.model_dump = lambda by_alias=True: {"content": [], "isError": True, "_meta": {"tkapp/reviewInstance": "ticket"}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert isinstance(result, types.CallToolResult)
+    assert result.is_error is True
+    assert result.meta == {"tkapp/reviewInstance": "ticket"}
+    assert result.content == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_meta_conversion_error_keeps_empty_guard(monkeypatch):
+    """Local path: an unconvertible meta object keeps the previous empty-result behavior."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    class BrokenMeta:
+        def model_dump(self, **kwargs):
+            raise RuntimeError("bad meta")
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = False
+    mock_result.meta = BrokenMeta()
+    mock_result.model_dump = lambda by_alias=True: {"content": []}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_adapt_call_tool_meta_only_tuple_keeps_wire_meta(monkeypatch):
+    """A meta-only success tuple serializes with _meta and empty content."""
+    # First-Party
+    from mcpgateway.transports import streamablehttp_transport as tr
+
+    async def fake_call_tool(name, arguments):
+        return ([], None, {"tkapp/reviewInstance": "ticket"})
+
+    monkeypatch.setattr(tr, "call_tool", fake_call_tool)
+    result = await tr._adapt_call_tool(object(), SimpleNamespace(name="tool1", arguments=None))
+
+    assert isinstance(result, types.CallToolResult)
+    assert list(result.content) == []
+    assert result.structured_content is None
+    dumped = result.model_dump(by_alias=True, exclude_none=True)
+    assert dumped["_meta"] == {"tkapp/reviewInstance": "ticket"}
+    assert dumped["content"] == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_empty_meta_without_content_returns_empty_list(monkeypatch):
+    """Local path: an empty meta dict does not count as content."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = False
+    mock_result.meta = {}
+    mock_result.model_dump = lambda by_alias=True: {"content": [], "_meta": {}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_none_result_returns_empty_list(monkeypatch):
+    """Local path: a None result keeps returning an empty list."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=None))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_empty_meta_error_without_content_returns_empty_list(monkeypatch):
+    """Local path: an empty meta dict does not count as content for error results either."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = True
+    mock_result.meta = {}
+    mock_result.model_dump = lambda by_alias=True: {"content": [], "isError": True, "_meta": {}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_error", [False, True])
+async def test_call_tool_result_meta_model_is_converted_once(monkeypatch, is_error):
+    """Local path: a result meta model is dumped once and reused by the branch."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    # Third-Party
+    from pydantic import BaseModel
+    from typing import Iterable
+
+    class TicketMeta(BaseModel):
+        tickets: Iterable[str]
+
+    mock_content = MagicMock()
+    mock_content.type = "text"
+    mock_content.text = "ok"
+    mock_content.annotations = None
+    mock_content.meta = None
+    mock_result = MagicMock()
+    mock_result.content = [mock_content]
+    mock_result.structured_content = {"ok": True}
+    mock_result.is_error = is_error
+    mock_result.meta = TicketMeta(tickets=iter(["T-1"]))
+    mock_result.model_dump = lambda by_alias=True: {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"ok": True}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    if is_error:
+        assert isinstance(result, types.CallToolResult)
+        assert result.is_error is True
+        meta = result.meta
+    else:
+        assert isinstance(result, tuple) and len(result) == 3
+        meta = result[2]
+    assert meta == {"tickets": ["T-1"]}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_meta_only_result_meta_model_is_converted_once(monkeypatch):
+    """Local path: a meta-only result's meta model is dumped once."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    # Third-Party
+    from pydantic import BaseModel
+    from typing import Iterable
+
+    class TicketMeta(BaseModel):
+        tickets: Iterable[str]
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = False
+    mock_result.meta = TicketMeta(tickets=iter(["T-1"]))
+    mock_result.model_dump = lambda by_alias=True: {"content": []}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert isinstance(result, tuple) and len(result) == 3
+    unstructured, structured, meta = result
+    assert unstructured == []
+    assert structured is None
+    assert meta == {"tickets": ["T-1"]}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_non_dict_meta_model_dump_keeps_success_meta(monkeypatch):
+    """Local path: a non-dict meta object converts through model_dump."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    class MetaObject:
+        def model_dump(self, **kwargs):
+            return {"tkapp/reviewInstance": "ticket"}
+
+    mock_result = MagicMock()
+    mock_result.content = []
+    mock_result.structured_content = None
+    mock_result.is_error = False
+    mock_result.meta = MetaObject()
+    mock_result.model_dump = lambda by_alias=True: {"content": []}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert isinstance(result, tuple) and len(result) == 3
+    unstructured, structured, meta = result
+    assert unstructured == []
+    assert structured is None
+    assert meta == {"tkapp/reviewInstance": "ticket"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_meta_property_error_keeps_empty_guard(monkeypatch):
+    """Local path: a meta property that raises keeps the previous empty-result behavior."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service
+
+    class RaisingMetaResult:
+        content = []
+        structured_content = None
+        is_error = False
+
+        @property
+        def meta(self):
+            raise RuntimeError("bad meta property")
+
+        def model_dump(self, by_alias=True):
+            return {"content": []}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=RaisingMetaResult()))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_success_keeps_the_result_meta(monkeypatch):
+    """Local path: a successful result exposes upstream _meta through the success tuple."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, tool_service, types
+
+    mock_content = MagicMock()
+    mock_content.type = "text"
+    mock_content.text = "ok"
+    mock_content.annotations = None
+    mock_content.meta = None
+    mock_result = MagicMock()
+    mock_result.content = [mock_content]
+    mock_result.structured_content = {"ok": True}
+    mock_result.is_error = False
+    mock_result.meta = {"tkapp/reviewInstance": "ticket"}
+    mock_result.model_dump = lambda by_alias=True: {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"ok": True}}
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(tool_service, "invoke_tool", AsyncMock(return_value=mock_result))
+
+    token = tr._v2_request_ctx.set(SimpleNamespace(protocol_version="2026-07-28", meta=None, request=None))
+    try:
+        result = await call_tool("mytool", {})
+    finally:
+        tr._v2_request_ctx.reset(token)
+
+    assert isinstance(result, tuple) and len(result) == 3
+    unstructured, structured, meta = result
+    assert structured == {"ok": True}
+    assert meta == {"tkapp/reviewInstance": "ticket"}
+    assert isinstance(unstructured[0], types.TextContent)
+    assert unstructured[0].text == "ok"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_forwarded_success_keeps_the_result_meta(monkeypatch):
+    """Worker-forwarded path: a successful result keeps upstream _meta in the success tuple."""
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import call_tool, request_headers_var, user_context_var
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcpgateway_session_affinity_enabled", True)
+
+    h_token = request_headers_var.set({"mcp-session-id": "abc-123-valid-session"})
+    u_token = user_context_var.set({"email": "user@test.com", "teams": ["t1"], "is_admin": False})
+
+    mock_pool = MagicMock()
+    mock_pool.forward_request_to_owner = AsyncMock(
+        return_value={"result": {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"ok": True}, "_meta": {"tkapp/reviewInstance": "ticket"}}}
+    )
+    mock_pool.register_session_mapping = AsyncMock()
+
+    mock_cache = AsyncMock()
+    mock_cache.get = AsyncMock(return_value=None)
+
+    mock_session_class = MagicMock()
+    mock_session_class.is_valid_mcp_session_id = MagicMock(return_value=True)
+
+    try:
+        with (
+            patch("mcpgateway.services.session_affinity.get_session_affinity", return_value=mock_pool),
+            patch("mcpgateway.services.session_affinity.SessionAffinity", mock_session_class),
+            patch("mcpgateway.cache.tool_lookup_cache.tool_lookup_cache", mock_cache),
+        ):
+            result = await call_tool("my_tool", {})
+        assert isinstance(result, tuple) and len(result) == 3
+        unstructured, structured, meta = result
+        assert structured == {"ok": True}
+        assert meta == {"tkapp/reviewInstance": "ticket"}
+        assert isinstance(unstructured[0], types.TextContent)
+    finally:
+        request_headers_var.reset(h_token)
+        user_context_var.reset(u_token)
