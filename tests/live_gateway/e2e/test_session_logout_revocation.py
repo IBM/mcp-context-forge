@@ -26,14 +26,14 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
 _PASSWORD = "E2eLogoutRevoke!42-privileged"  # pragma: allowlist secret
 
 
-def _create_user(gateway: _GatewayFixture, *, is_admin: bool) -> str:
+def _create_user(gateway: GatewayFixture, *, is_admin: bool) -> str:
     """Create a user through the admin API and return its email."""
     admin, _token, _base_url, _key = gateway
     email = f"logout-{uuid.uuid4().hex[:8]}@example.com"
@@ -45,7 +45,7 @@ def _create_user(gateway: _GatewayFixture, *, is_admin: bool) -> str:
     return email
 
 
-def _login(gateway: _GatewayFixture, email: str) -> str:
+def _login(gateway: GatewayFixture, email: str) -> str:
     """Log in as ``email`` and return the session token."""
     _admin, _token, base_url, _key = gateway
     login = httpx.post(f"{base_url}/auth/email/login", json={"email": email, "password": _PASSWORD}, timeout=20, trust_env=False)
@@ -59,7 +59,7 @@ def _profile_status(base_url: str, session: str) -> int:
 
 
 @pytest.mark.parametrize("is_admin", [False, True], ids=["user", "admin"])
-def test_logged_out_session_is_refused_on_cached_routes(isolated_gateway: _GatewayFixture, is_admin: bool) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_logged_out_session_is_refused_on_cached_routes(isolated_gateway: GatewayFixture, is_admin: bool) -> None:
     """After logout, the session token cannot read the profile or mint an API token."""
     _admin, _token, base_url, _key = isolated_gateway
     email = _create_user(isolated_gateway, is_admin=is_admin)
@@ -80,7 +80,7 @@ def test_logged_out_session_is_refused_on_cached_routes(isolated_gateway: _Gatew
 
 
 @pytest.mark.xfail(strict=True, reason="POST /auth/refresh rejects login session tokens with 'Session token does not match authenticated user' (#7481)")
-def test_rotated_out_session_is_refused_on_cached_routes(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_rotated_out_session_is_refused_on_cached_routes(isolated_gateway: GatewayFixture) -> None:
     """After a refresh, the predecessor token is refused and the successor token works."""
     _admin, _token, base_url, _key = isolated_gateway
     session = _login(isolated_gateway, _create_user(isolated_gateway, is_admin=False))
@@ -93,7 +93,7 @@ def test_rotated_out_session_is_refused_on_cached_routes(isolated_gateway: _Gate
     assert _profile_status(base_url, refreshed.json()["access_token"]) == 200
 
 
-def test_admin_cookie_logout_refused_on_cached_routes(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_admin_cookie_logout_refused_on_cached_routes(isolated_gateway: GatewayFixture) -> None:
     """After ``GET /admin/logout`` with the session cookie, the token is refused on cached routes."""
     _admin, _token, base_url, _key = isolated_gateway
     session = _login(isolated_gateway, _create_user(isolated_gateway, is_admin=True))

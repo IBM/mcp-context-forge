@@ -26,7 +26,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers, make_test_jwt
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = pytest.mark.e2e
 
@@ -95,7 +95,7 @@ def _create_records(client: httpx.Client, team_id: str, marker: str) -> tuple[st
 class _Tenants:
     """A reader holding ``admin.export`` and a victim, each with a colliding private prompt and resource."""
 
-    def __init__(self, gateway: _GatewayFixture) -> None:
+    def __init__(self, gateway: GatewayFixture) -> None:
         """Create both tenants and their colliding records."""
         self.admin, _token, self.base_url, self.key = gateway
         self.reader_team, self.reader = _create_tenant(self.admin, "reader")
@@ -112,7 +112,7 @@ class _Tenants:
             return reader_client.post("/v1/export/selective", json=entity_selections)
 
 
-def test_selective_export_by_shared_name_and_uri_returns_only_reader_records(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_selective_export_by_shared_name_and_uri_returns_only_reader_records(isolated_gateway: GatewayFixture) -> None:
     """Selecting a shared prompt name and resource URI exports the reader's records and none of the victim's."""
     tenants = _Tenants(isolated_gateway)
 
@@ -125,7 +125,7 @@ def test_selective_export_by_shared_name_and_uri_returns_only_reader_records(iso
     assert "VICTIM_MARKER" not in response.text
 
 
-def test_selective_export_by_other_tenants_id_returns_nothing(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_selective_export_by_other_tenants_id_returns_nothing(isolated_gateway: GatewayFixture) -> None:
     """Negative control: selecting the victim's prompt by ID exports no prompt."""
     tenants = _Tenants(isolated_gateway)
 
@@ -136,7 +136,7 @@ def test_selective_export_by_other_tenants_id_returns_nothing(isolated_gateway: 
     assert "VICTIM_MARKER" not in response.text
 
 
-def test_selective_export_by_own_id_still_returns_the_record(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_selective_export_by_own_id_still_returns_the_record(isolated_gateway: GatewayFixture) -> None:
     """The fix blocks other tenants' records only: the reader still exports its own prompt by ID."""
     tenants = _Tenants(isolated_gateway)
 

@@ -19,7 +19,7 @@ import uuid
 import pytest
 
 # Local
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 from tests.live_gateway.e2e.test_global_only_admin_permissions import _Actor, _api
 
 pytestmark = pytest.mark.e2e
@@ -28,7 +28,7 @@ pytestmark = pytest.mark.e2e
 class _Delegate(_Actor):
     """A non-admin actor with one custom global role."""
 
-    def __init__(self, gateway: _GatewayFixture, permissions: list[str]) -> None:
+    def __init__(self, gateway: GatewayFixture, permissions: list[str]) -> None:
         """Create the actor and grant a global role that holds ``permissions``."""
         super().__init__(gateway)
         self.role_id = _api(self.admin, "POST", "/rbac/roles", json={"name": f"delegate-{uuid.uuid4().hex[:8]}", "scope": "global", "permissions": permissions})["id"]
@@ -39,7 +39,7 @@ class _Delegate(_Actor):
         return sorted(_api(self.admin, "GET", f"/rbac/roles/{role_id}")["permissions"])
 
 
-def test_audit_delegate_cannot_rewrite_own_role_to_wildcard(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_audit_delegate_cannot_rewrite_own_role_to_wildcard(isolated_gateway: GatewayFixture) -> None:
     """An ``admin.security_audit``-only delegate cannot rewrite its role to ``*`` or reach role administration."""
     actor = _Delegate(isolated_gateway, ["admin.security_audit"])
     with actor.client() as client:
@@ -49,7 +49,7 @@ def test_audit_delegate_cannot_rewrite_own_role_to_wildcard(isolated_gateway: _G
     assert actor.role_permissions(actor.role_id) == ["admin.security_audit"]
 
 
-def test_config_delegate_cannot_delete_roles(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_config_delegate_cannot_delete_roles(isolated_gateway: GatewayFixture) -> None:
     """An ``admin.system_config``-only delegate cannot delete a custom role."""
     actor = _Delegate(isolated_gateway, ["admin.system_config"])
     other = _api(actor.admin, "POST", "/rbac/roles", json={"name": f"other-{uuid.uuid4().hex[:8]}", "scope": "global", "permissions": ["tools.read"]})["id"]
@@ -58,7 +58,7 @@ def test_config_delegate_cannot_delete_roles(isolated_gateway: _GatewayFixture) 
     assert actor.role_permissions(other) == ["tools.read"]
 
 
-def test_user_manager_cannot_grant_beyond_own_permissions(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_user_manager_cannot_grant_beyond_own_permissions(isolated_gateway: GatewayFixture) -> None:
     """An ``admin.user_management`` delegate cannot mint, inherit or assign permissions it lacks."""
     actor = _Delegate(isolated_gateway, ["admin.user_management", "tools.read"])
     with actor.client() as client:
@@ -70,7 +70,7 @@ def test_user_manager_cannot_grant_beyond_own_permissions(isolated_gateway: _Gat
 
 
 @pytest.mark.parametrize("permissions,expected", [(["admin.security_audit"], 200), (["admin.user_management"], 403), (["admin.system_config"], 403)])
-def test_compliance_requires_security_audit(isolated_gateway: _GatewayFixture, permissions: list[str], expected: int) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_compliance_requires_security_audit(isolated_gateway: GatewayFixture, permissions: list[str], expected: int) -> None:
     """``/compliance/frameworks`` accepts ``admin.security_audit`` only."""
     actor = _Delegate(isolated_gateway, permissions)
     with actor.client() as client:

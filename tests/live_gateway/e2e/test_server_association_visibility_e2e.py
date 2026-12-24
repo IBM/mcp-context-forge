@@ -22,7 +22,6 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
 from tests.live_gateway.e2e.test_server_create_nested_team_override import _World, _api, _grant, _login, _mint_api_token, world  # noqa: F401,F811  pylint: disable=unused-import
 
 pytestmark = pytest.mark.e2e

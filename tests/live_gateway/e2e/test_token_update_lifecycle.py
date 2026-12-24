@@ -36,7 +36,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [
     pytest.mark.e2e,
@@ -80,7 +80,7 @@ def _list_tools(gateway: _Gateway, bearer: str) -> int:
 
 
 @pytest.fixture
-def gateway(isolated_gateway: _GatewayFixture) -> _Gateway:  # noqa: F811  pylint: disable=redefined-outer-name
+def gateway(isolated_gateway: GatewayFixture) -> _Gateway:
     """Expose the admin client and base URL of the private gateway."""
     client, _, base_url, _ = isolated_gateway
     return _Gateway(client, base_url)

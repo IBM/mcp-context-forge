@@ -25,7 +25,7 @@ import pytest
 
 # Local
 from tests.helpers.auth import make_auth_headers
-from tests.live_gateway.e2e.test_candidate_credential_handshake import _GatewayFixture, isolated_gateway  # noqa: F401  pylint: disable=unused-import
+from tests.live_gateway.helpers.isolated_gateway import GatewayFixture
 
 pytestmark = [pytest.mark.e2e]
 
@@ -34,7 +34,7 @@ LOOPBACK_UNTRUSTED = {"FORWARDED_ALLOW_IPS": "192.0.2.1"}
 LOOPBACK_TRUSTED = {"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}
 
 
-def _list_tools_with_restricted_token(gateway: _GatewayFixture, cidr: str) -> int:
+def _list_tools_with_restricted_token(gateway: GatewayFixture, cidr: str) -> int:
     """Mint a token restricted to ``cidr`` and return the ``GET /tools`` status with a forwarded address.
 
     Raises:
@@ -49,18 +49,18 @@ def _list_tools_with_restricted_token(gateway: _GatewayFixture, cidr: str) -> in
 
 
 @pytest.mark.parametrize("isolated_gateway", [LOOPBACK_UNTRUSTED], indirect=True)
-def test_untrusted_peer_cannot_spoof_allowed_ip(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_untrusted_peer_cannot_spoof_allowed_ip(isolated_gateway: GatewayFixture) -> None:
     """A forwarded address from an untrusted peer does not satisfy the token IP restriction."""
     assert _list_tools_with_restricted_token(isolated_gateway, f"{FORWARDED_IP}/32") == 403
 
 
 @pytest.mark.parametrize("isolated_gateway", [LOOPBACK_UNTRUSTED], indirect=True)
-def test_untrusted_peer_matched_on_socket_ip(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_untrusted_peer_matched_on_socket_ip(isolated_gateway: GatewayFixture) -> None:
     """The token IP restriction checks the socket address of an untrusted peer."""
     assert _list_tools_with_restricted_token(isolated_gateway, "127.0.0.1/32") == 200
 
 
 @pytest.mark.parametrize("isolated_gateway", [LOOPBACK_TRUSTED], indirect=True)
-def test_trusted_loopback_proxy_forwards_client_ip(isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
+def test_trusted_loopback_proxy_forwards_client_ip(isolated_gateway: GatewayFixture) -> None:
     """A loopback proxy listed in ``FORWARDED_ALLOW_IPS`` forwards the client address."""
     assert _list_tools_with_restricted_token(isolated_gateway, f"{FORWARDED_IP}/32") == 200
