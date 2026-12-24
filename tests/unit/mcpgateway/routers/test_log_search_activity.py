@@ -12,10 +12,13 @@ exclusion) are exercised as actual SQL rather than mocked query results.
 
 # Standard
 from datetime import datetime, timedelta, timezone
+import hmac
+from secrets import token_hex
 from unittest.mock import MagicMock
 
 # Third-Party
 from fastapi import HTTPException
+from pydantic import SecretStr
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -145,7 +148,7 @@ def make_security(db, *, offset_seconds=0, severity="HIGH", user_email="user@exa
     return row
 
 
-async def call_feed(db, *, user_email="user@example.com", limit=50, since=None, token_scopes=None):
+async def call_feed(db, *, user_email="user@example.com", limit=50, since=None, before=None, before_id=None, token_scopes=None):
     """Invoke the activity feed handler directly.
 
     Args:
@@ -153,6 +156,8 @@ async def call_feed(db, *, user_email="user@example.com", limit=50, since=None, 
         user_email: Email placed in the authenticated user context.
         limit: Maximum merged items to request.
         since: Strictly-after timestamp filter.
+        before: Upper cursor timestamp.
+        before_id: Source-qualified upper cursor ID.
         token_scopes: Layer 1 token scopes for the user context, or None for unscoped.
 
     Returns:
@@ -162,6 +167,8 @@ async def call_feed(db, *, user_email="user@example.com", limit=50, since=None, 
         request=MagicMock(),
         limit=limit,
         since=since,
+        before=before,
+        before_id=before_id,
         user={"email": user_email, "db": db, "token_scopes": token_scopes},
         db=db,
     )
@@ -203,6 +210,92 @@ async def test_limit_truncates_across_the_union(db_session, grant_permissions, s
     timestamps = [i.timestamp for i in response.items]
     assert timestamps == sorted(timestamps, reverse=True)
     assert timestamps == [BASE_TIME + timedelta(seconds=s) for s in (9, 8, 7, 6)]
+    assert response.has_more is True
+
+
+@pytest.mark.asyncio
+async def test_cursor_pages_through_visible_rows_with_timestamp_ties(db_session, grant_permissions, scope):
+    """Page across both sources without counting rows outside the caller's scope."""
+    grant_permissions()
+    scope("user@example.com", ["allowed"])
+    for row_id in ("b", "A", "c", "a"):
+        make_audit(db_session, id=row_id, team_id="allowed")
+        make_security(db_session, id=row_id)
+    make_audit(db_session, id="newest", offset_seconds=1, team_id="allowed")
+    make_audit(db_session, id="older", offset_seconds=-1)
+    make_audit(db_session, id="other-team", team_id="other")
+    make_audit(db_session, id="restricted", team_id="allowed", data_classification="restricted")
+    make_security(db_session, id="other-user", user_email="other@example.com")
+
+    page = await call_feed(db_session, limit=2)
+    make_audit(db_session, id="inserted", offset_seconds=2, team_id="allowed")
+    seen = []
+    for index in range(5):
+        seen.extend(item.id for item in page.items)
+        assert page.has_more is (index < 4)
+        last = page.items[-1]
+        page = await call_feed(db_session, limit=2, before=last.timestamp.astimezone(timezone(timedelta(hours=3))), before_id=last.id)
+
+    assert seen == ["audit:newest", "security:c", "security:b", "security:a", "security:A", "audit:c", "audit:b", "audit:a", "audit:A", "audit:older"]
+    assert page.items == []
+    assert page.has_more is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_type", [SecretStr, str])
+async def test_activity_scope_tracks_effective_access_on_heads_and_pages(db_session, grant_permissions, scope, monkeypatch, key_type):
+    """Keep the marker stable across pages and vary it when visibility changes."""
+    key = token_hex(32)
+    monkeypatch.setattr(log_search.settings, "jwt_secret_key", key_type(key))
+    grant_permissions()
+    scope("user@example.com", ["team-a", "team-b"])
+    head = await call_feed(db_session)
+
+    scope("user@example.com", ["team-b", "team-a", "team-a"])
+    cursor = {"before": BASE_TIME, "before_id": "audit:cursor"}
+    assert (await call_feed(db_session, **cursor)).visibility_scope == head.visibility_scope
+    expected_scope = hmac.digest(key.encode(), b'activity-feed:v1:["user@example.com", ["team-a", "team-b"], true]', "sha256").hex()
+    assert head.visibility_scope == expected_scope
+
+    grant_permissions(denied=("security:read",))
+    audit_only = (await call_feed(db_session, **cursor)).visibility_scope
+    assert audit_only != head.visibility_scope
+    scope("user@example.com", ["team-a"])
+    assert (await call_feed(db_session, **cursor)).visibility_scope != audit_only
+    scope("user@example.com", [])
+    public_only = (await call_feed(db_session)).visibility_scope
+    scope("user@example.com", None)
+    assert (await call_feed(db_session)).visibility_scope != public_only
+
+
+@pytest.mark.asyncio
+async def test_cursor_keeps_since_bound_and_security_permission(db_session, grant_permissions, scope):
+    """Apply both time bounds and count only the authorized audit source."""
+    grant_permissions(denied=("security:read",))
+    scope("user@example.com", [])
+    make_audit(db_session, id="newer", offset_seconds=2)
+    make_audit(db_session, id="visible", offset_seconds=1)
+    make_audit(db_session, id="at-since")
+    make_security(db_session, id="hidden", offset_seconds=1)
+
+    response = await call_feed(db_session, limit=1, since=BASE_TIME, before=BASE_TIME + timedelta(seconds=2), before_id="audit:newer")
+
+    assert [item.id for item in response.items] == ["audit:visible"]
+    assert response.has_more is False
+
+
+@pytest.mark.asyncio
+async def test_cursor_excludes_unattributed_rows_without_actor_email(db_session, grant_permissions, scope):
+    """A request without an actor email cannot match unattributed rows."""
+    grant_permissions()
+    scope(None, [])
+    make_audit(db_session, user_email=None)
+    make_security(db_session, user_email=None)
+
+    response = await call_feed(db_session, before=BASE_TIME + timedelta(seconds=1), before_id="audit:cursor")
+
+    assert response.items == []
+    assert response.has_more is False
 
 
 @pytest.mark.asyncio
@@ -229,7 +322,7 @@ async def test_audit_timestamp_ties_at_limit_resolve_by_id(db_session, grant_per
     scope("admin@example.com", None)
     # Insertion order is deliberately not id order: without the SQL tiebreak SQLite
     # returns these ties in reverse-insertion order, which would keep tie-a instead.
-    for suffix in ("b", "c", "a"):
+    for suffix in ("b", "c", "a", "0"):
         make_audit(db_session, offset_seconds=0, id=f"tie-{suffix}")
 
     response = await call_feed(db_session, limit=2)
@@ -242,7 +335,7 @@ async def test_security_timestamp_ties_at_limit_resolve_by_id(db_session, grant_
     """The security source has the same deterministic (timestamp, id) boundary."""
     grant_permissions()
     scope("admin@example.com", None)
-    for suffix in ("b", "c", "a"):
+    for suffix in ("b", "c", "a", "0"):
         make_security(db_session, offset_seconds=0, id=f"tie-{suffix}")
 
     response = await call_feed(db_session, limit=2)

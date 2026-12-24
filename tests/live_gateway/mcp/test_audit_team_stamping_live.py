@@ -94,6 +94,58 @@ def _headers(email: str, teams: list[str] | None, *, session: bool = False) -> d
     return make_auth_headers(token)
 
 
+def test_activity_cursor_through_http(audit_context):
+    """Round-trip a cursor and check query validation and team scope over HTTP."""
+    actor = audit_context["actor"]
+    team_a, team_b = audit_context["teams"]
+    now = datetime.now(timezone.utc)
+    with audit_context["session_factory"]() as db:
+        rows = [
+            AuditTrail(
+                id=uuid.uuid4().hex, timestamp=now, action="create", resource_type="tool", user_id=actor, user_email=actor, team_id=team_id, success=True, data_classification=classification
+            )
+            for team_id, classification in ((team_a, None), (team_a, None), (team_a, "restricted"), (team_b, None))
+        ]
+        expected = sorted((f"audit:{row.id}" for row in rows[:2]), reverse=True)
+        db.add_all(rows)
+        db.commit()
+
+    with httpx.Client(base_url=BASE_URL, timeout=20.0) as client:
+        headers = _headers(actor, [team_a])
+        url = "/api/logs/activity"
+        response = client.get(url, headers=headers, params={"limit": 1})
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert [item["id"] for item in page["items"]] == expected[:1]
+        assert page["has_more"] is True
+        visibility_scope = page["visibility_scope"]
+
+        cursor = {"before": page["items"][0]["timestamp"], "before_id": expected[0]}
+        response = client.get(url, headers=headers, params={"limit": 1, **cursor})
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert [item["id"] for item in page["items"]] == expected[1:]
+        assert page["has_more"] is False
+        assert page["visibility_scope"] == visibility_scope
+
+        response = client.get(url, headers=_headers(actor, []), params=cursor)
+        assert response.status_code == 200, response.text
+        assert response.json()["visibility_scope"] != visibility_scope
+
+        for invalid in (
+            {"before": cursor["before"]},
+            {"before_id": cursor["before_id"]},
+            {**cursor, "before": "invalid"},
+            {**cursor, "before_id": "unknown:1"},
+            {**cursor, "before_id": "audit:"},
+        ):
+            response = client.get(url, headers=headers, params=invalid)
+            assert response.status_code == 422, response.text
+
+        assert client.get(url, params=cursor).status_code == 401
+        assert client.get(url, headers=_headers(audit_context["denied"], []), params=cursor).status_code == 403
+
+
 def test_server_lifecycle_audits_and_actor_token_isolation(audit_context):
     """HTTP server writes persist resource teams and isolate one actor across token scopes."""
     actor = audit_context["actor"]
