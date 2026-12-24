@@ -118,7 +118,7 @@ def analyze_logs(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     n1_patterns: Counter = Counter()
     for e in entries:
         for issue in e.get("n1_issues") or []:
-            pattern = issue.get("pattern", "")[:100]
+            pattern = issue.get("pattern", "")
             table = issue.get("table", "unknown")
             n1_patterns[f"{table}: {pattern}"] += issue.get("count", 1)
 
@@ -176,7 +176,7 @@ def print_report(analysis: Dict[str, Any]) -> None:
     if analysis["top_n1_patterns"]:
         print("\n🔴 TOP N+1 PATTERNS")
         for pattern, count in analysis["top_n1_patterns"]:
-            print(f"   {count:4}x  {pattern[:70]}...")
+            print(f"   {count:4}x  {pattern}")
 
     print("\n📈 ENDPOINTS BY QUERY COUNT (top 15)")
     print(f"   {'Endpoint':<40} {'Reqs':>6} {'Queries':>8} {'Avg':>6} {'Max':>5} {'N+1':>4}")

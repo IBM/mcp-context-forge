@@ -119,6 +119,36 @@ def test_print_report_outputs_high_query_recommendations(capsys: pytest.CaptureF
     assert "GET /hot" in captured
 
 
+def test_n1_patterns_with_shared_long_prefix_stay_separate(capsys: pytest.CaptureFixture[str]):
+    prefix = "SELECT id, title, description, category, created_at, updated_at, published_at, display_name FROM books WHERE "
+    assert len(prefix) > 100
+    entries = [
+        {
+            "method": "GET",
+            "path": "/catalog",
+            "query_count": 16,
+            "total_query_ms": 32,
+            "n1_issues": [
+                {"table": "books", "pattern": prefix + "author_id = ?", "count": 4},
+                {"table": "books", "pattern": prefix + "editor_id = ?", "count": 5},
+                {"table": "books", "pattern": "SELECT * FROM books WHERE id = ?", "count": 7},
+            ],
+        }
+    ]
+
+    analysis = analyze_query_log.analyze_logs(entries)
+    analyze_query_log.print_report(analysis)
+    captured = capsys.readouterr().out
+
+    assert analysis["top_n1_patterns"] == [
+        ("books: SELECT * FROM books WHERE id = ?", 7),
+        (f"books: {prefix}editor_id = ?", 5),
+        (f"books: {prefix}author_id = ?", 4),
+    ]
+    assert "editor_id = ?" in captured
+    assert "author_id = ?" in captured
+
+
 def test_main_missing_log_file(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
     missing_path = tmp_path / "missing.jsonl"
     monkeypatch.setattr(sys, "argv", ["prog", "--json", str(missing_path)])
