@@ -2556,10 +2556,39 @@ async def call_tool(
                 )
             finally:
                 await _drain_progress(progress_relay)
-            # A result may carry its data only in structuredContent; only an empty result on both counts is "no content".
-            if not result or (not result.content and not isinstance(getattr(result, "structured_content", None), (dict, list, str, int, float, bool))):
+            # A result may carry its data only in structuredContent or in result _meta;
+            # only an empty result on all three counts is "no content".
+            # Helper to convert gateway meta to dict for MCP SDK compatibility
+            def _convert_meta(meta: Any) -> dict[str, Any] | None:
+                """Convert gateway meta to dict for MCP SDK compatibility.
+
+                Args:
+                    meta: Gateway meta object, dict, or None.
+
+                Returns:
+                    Dict representation of meta, or None.
+                """
+                if meta is None:
+                    return None
+                if isinstance(meta, dict):
+                    return meta
+                if hasattr(meta, "model_dump"):
+                    return meta.model_dump(by_alias=True, mode="json")
+                return None
+
+            result_meta = None
+            meta_error = None
+            if result:
+                try:
+                    result_meta = _convert_meta(getattr(result, "meta", None))
+                except Exception as exc:
+                    meta_error = exc
+            has_meta = isinstance(result_meta, dict) and bool(result_meta)
+            if not result or (not result.content and not has_meta and not isinstance(getattr(result, "structured_content", None), (dict, list, str, int, float, bool))):
                 logger.warning("No content returned by tool: %s", name)
                 return []
+            if meta_error is not None:
+                raise meta_error
 
             # Normalize unstructured content to MCP SDK types, preserving metadata (annotations, _meta, size)
             # Helper to convert gateway Annotations to dict for MCP SDK compatibility
@@ -2579,23 +2608,6 @@ async def call_tool(
                     return ann
                 if hasattr(ann, "model_dump"):
                     return ann.model_dump(by_alias=True, mode="json")
-                return None
-
-            def _convert_meta(meta: Any) -> dict[str, Any] | None:
-                """Convert gateway meta to dict for MCP SDK compatibility.
-
-                Args:
-                    meta: Gateway meta object, dict, or None.
-
-                Returns:
-                    Dict representation of meta, or None.
-                """
-                if meta is None:
-                    return None
-                if isinstance(meta, dict):
-                    return meta
-                if hasattr(meta, "model_dump"):
-                    return meta.model_dump(by_alias=True, mode="json")
                 return None
 
             unstructured: list[types.TextContent | types.ImageContent | types.AudioContent | types.ResourceLink | types.EmbeddedResource] = []
@@ -2682,7 +2694,6 @@ async def call_tool(
                 # and doesn't clobber the message with "Output validation
                 # error: outputSchema defined but no structured output
                 # returned".
-                result_meta = _convert_meta(getattr(result, "meta", None))
                 return types.CallToolResult(
                     content=unstructured,
                     structured_content=structured,
@@ -2696,7 +2707,6 @@ async def call_tool(
             # result ``_meta`` as a trailing tuple element: the tuple shape
             # otherwise drops it, so MCP Apps and clients lose result
             # metadata (for example short-lived review tickets).
-            result_meta = _convert_meta(getattr(result, "meta", None))
             success_meta = result_meta if isinstance(result_meta, dict) and result_meta else None
             if structured is not None:
                 return (unstructured, structured, success_meta) if success_meta is not None else (unstructured, structured)
