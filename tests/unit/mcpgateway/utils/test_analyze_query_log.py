@@ -51,6 +51,32 @@ def test_analyze_logs_basic_stats():
     assert analysis["top_n1_patterns"][0][0].startswith("t:")
 
 
+def test_analyze_logs_keeps_long_patterns_sharing_prefix_separate():
+    """Patterns differing only after char 100 must not merge into one entry."""
+    prefix = "SELECT id, title, description, category, created_at, updated_at, " "published_at, display_name FROM books WHERE "
+    entries = [
+        {
+            "method": "GET",
+            "path": "/catalog",
+            "query_count": 16,
+            "total_query_ms": 32,
+            "n1_issues": [
+                {"pattern": prefix + "author_id = ?", "table": "books", "count": 4},
+                {"pattern": prefix + "editor_id = ?", "table": "books", "count": 5},
+                {"pattern": "SELECT * FROM books WHERE id = ?", "table": "books", "count": 7},
+            ],
+        }
+    ]
+
+    analysis = analyze_query_log.analyze_logs(entries)
+
+    assert analysis["top_n1_patterns"] == [
+        ("books: SELECT * FROM books WHERE id = ?", 7),
+        (f"books: {prefix}editor_id = ?", 5),
+        (f"books: {prefix}author_id = ?", 4),
+    ]
+
+
 def test_analyze_logs_skips_average_calc_when_endpoint_count_zero(monkeypatch: pytest.MonkeyPatch):
     """Cover the defensive avg-calculation guard for count==0."""
 

@@ -118,7 +118,7 @@ def analyze_logs(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     n1_patterns: Counter = Counter()
     for e in entries:
         for issue in e.get("n1_issues") or []:
-            pattern = issue.get("pattern", "")[:100]
+            pattern = issue.get("pattern", "")
             table = issue.get("table", "unknown")
             n1_patterns[f"{table}: {pattern}"] += issue.get("count", 1)
 
