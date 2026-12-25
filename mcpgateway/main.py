@@ -1762,6 +1762,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await metrics_cleanup_service.start()
             logger.info("Metrics cleanup service initialized (retention: %d days)", settings.metrics_retention_days)
 
+        # Initialize observability cleanup service for automatic deletion of old traces and metrics
+        if settings.observability_enabled and settings.observability_cleanup_enabled:
+            # First-Party
+            from mcpgateway.services.observability_cleanup_service import get_observability_cleanup_service  # pylint: disable=import-outside-toplevel
+
+            observability_cleanup_service = get_observability_cleanup_service()
+            await observability_cleanup_service.start()
+            logger.info(
+                "Observability cleanup service initialized (retention: %d days, max_traces: %d, interval: %dh)",
+                settings.observability_trace_retention_days,
+                settings.observability_max_traces,
+                settings.observability_cleanup_interval_hours,
+            )
+
         # Initialize MCP Apps session cleanup service for automatic deletion of expired AppBridge sessions
         if settings.mcpgateway_mcp_apps_enabled and settings.mcpgateway_mcp_apps_session_cleanup_enabled:
             mcp_app_session_cleanup_service = get_mcp_app_session_cleanup_service()
@@ -1992,6 +2006,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
             metrics_cleanup_service = get_metrics_cleanup_service()
             services_to_shutdown.insert(2, metrics_cleanup_service)
+
+        # Add observability cleanup service if enabled
+        if settings.observability_enabled and settings.observability_cleanup_enabled:
+            # First-Party
+            from mcpgateway.services.observability_cleanup_service import get_observability_cleanup_service  # pylint: disable=import-outside-toplevel
+
+            observability_cleanup_service = get_observability_cleanup_service()
+            services_to_shutdown.insert(3, observability_cleanup_service)
 
         if settings.mcpgateway_mcp_apps_enabled and settings.mcpgateway_mcp_apps_session_cleanup_enabled:
             mcp_app_session_cleanup_service = get_mcp_app_session_cleanup_service()

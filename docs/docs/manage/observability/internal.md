@@ -111,8 +111,12 @@ http://localhost:4444/admin/observability
 
 | Variable | Description | Default | Range |
 |----------|-------------|---------|-------|
-| `OBSERVABILITY_TRACE_RETENTION_DAYS` | Days to retain trace data | `7` | 1-365 |
-| `OBSERVABILITY_MAX_TRACES` | Maximum traces to store | `100000` | 1000+ |
+| `OBSERVABILITY_TRACE_RETENTION_DAYS` | Days to retain trace and metric data | `7` | 1+ |
+| `OBSERVABILITY_MAX_TRACES` | Maximum traces to store (oldest traces evicted when exceeded) | `100000` | 1000+ |
+| `OBSERVABILITY_CLEANUP_ENABLED` | Enable automatic background cleanup of old traces and metrics (when `OBSERVABILITY_ENABLED=true`) | `true` | `true`, `false` |
+| `OBSERVABILITY_CLEANUP_INTERVAL_HOURS` | Hours between automatic observability cleanup runs | `1` | 1-168 |
+| `OBSERVABILITY_CLEANUP_BATCH_SIZE` | Batch size for observability DELETE statements | `1000` | 100-100000 |
+| `OBSERVABILITY_CLEANUP_BATCH_SLEEP_MS` | Sleep milliseconds between consecutive full delete batches | `50` | 0-5000 |
 
 ### Sampling & Filtering
 

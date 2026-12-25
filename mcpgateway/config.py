@@ -2409,6 +2409,30 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Maximum traces to store (prevents unbounded growth)
     observability_max_traces: int = Field(default=100000, ge=1000, description="Maximum number of traces to retain")
 
+    # Automatic background cleanup for observability traces and metrics
+    observability_cleanup_enabled: bool = Field(
+        default=True,
+        description="Enable automatic background cleanup of old observability traces and metrics when observability is enabled",
+    )
+    observability_cleanup_interval_hours: int = Field(
+        default=1,
+        ge=1,
+        le=168,
+        description="Hours between automatic observability cleanup runs",
+    )
+    observability_cleanup_batch_size: int = Field(
+        default=1000,
+        ge=100,
+        le=100000,
+        description="Batch size for observability trace and metric deletion (prevents long locks)",
+    )
+    observability_cleanup_batch_sleep_ms: int = Field(
+        default=50,
+        ge=0,
+        le=5000,
+        description="Milliseconds to sleep between batch DELETEs during observability cleanup (0 = no sleep)",
+    )
+
     # Sample rate (0.0 to 1.0) - 1.0 means trace everything
     observability_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0, description="Trace sampling rate (0.0-1.0)")
 
