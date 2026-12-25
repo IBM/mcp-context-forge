@@ -638,17 +638,22 @@ class TestRequireAnyPermissionTokenScopes:
         perm_service.check_permission.assert_not_called()
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
+@pytest.fixture
+def mock_get_plugin_manager(monkeypatch):
+    """Keep each permission-hook test independent of the real plugin singleton."""
+    get_manager = AsyncMock(return_value=None)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", get_manager)
+    return get_manager
+
+
 @pytest.mark.asyncio
-async def test_require_permission_skips_hooks_when_has_hooks_for_false(monkeypatch):
+async def test_require_permission_skips_hooks_when_has_hooks_for_false(monkeypatch, mock_get_plugin_manager):
     """Test that hook invocation is skipped when has_hooks_for returns False.
 
     This test verifies the optimization added in issue #1778: when plugin manager
     exists but has_hooks_for returns False, the code should skip hook invocation
     and fall through directly to PermissionService.check_permission.
     """
-    # Standard
-    import importlib
 
     async def dummy_func(user=None):
         return "ok"
@@ -664,36 +669,26 @@ async def test_require_permission_skips_hooks_when_has_hooks_for_false(monkeypat
     mock_pm.has_hooks_for = MagicMock(return_value=False)
     mock_pm.invoke_hook = AsyncMock()  # Should NOT be called
 
-    # Use importlib to ensure the module is loaded, then patch get_plugin_manager
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: mock_pm
+    mock_get_plugin_manager.return_value = mock_pm
 
-        decorated = rbac.require_permission("tools.read")(dummy_func)
-        result = await decorated(user=mock_user)
+    decorated = rbac.require_permission("tools.read")(dummy_func)
+    result = await decorated(user=mock_user)
 
-        assert result == "ok"
-        # The key assertion: invoke_hook should NOT have been called
-        # because has_hooks_for returned False
-        mock_pm.invoke_hook.assert_not_called()
-        # PermissionService.check_permission should have been called as fallback
-        mock_perm_service.check_permission.assert_called_once()
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    assert result == "ok"
+    mock_get_plugin_manager.assert_awaited_once_with()
+    mock_pm.has_hooks_for.assert_called_once()
+    mock_pm.invoke_hook.assert_not_called()
+    # PermissionService.check_permission should have been called as fallback
+    mock_perm_service.check_permission.assert_awaited_once()
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_require_permission_calls_hooks_when_has_hooks_for_true(monkeypatch):
+async def test_require_permission_calls_hooks_when_has_hooks_for_true(monkeypatch, mock_get_plugin_manager):
     """Test that hook invocation occurs when has_hooks_for returns True.
 
     This test verifies that when plugins ARE registered for the permission hook,
     the invoke_hook method is called with the appropriate payload.
     """
-    # Standard
-    import importlib
-
     # First-Party
     from cpex.framework import PluginResult
 
@@ -713,40 +708,27 @@ async def test_require_permission_calls_hooks_when_has_hooks_for_true(monkeypatc
     mock_pm.has_hooks_for = MagicMock(return_value=True)
     mock_pm.invoke_hook = AsyncMock(return_value=(mock_plugin_result, None))
 
-    # Use importlib to ensure the module is loaded, then patch get_plugin_manager
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: mock_pm
+    mock_get_plugin_manager.return_value = mock_pm
 
-        decorated = rbac.require_permission("tools.read")(dummy_func)
-        result = await decorated(user=mock_user)
+    decorated = rbac.require_permission("tools.read")(dummy_func)
+    result = await decorated(user=mock_user)
 
-        assert result == "ok"
-        # The key assertion: invoke_hook SHOULD have been called
-        mock_pm.invoke_hook.assert_called_once()
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    assert result == "ok"
+    mock_pm.invoke_hook.assert_awaited_once()
 
 
 # ============================================================================
 # Tests for team_id fallback from user_context (Issue #2183)
 # ============================================================================
-# Note: These tests require mocking the plugin manager singleton, which is flaky
-# in parallel execution (pytest-xdist). They are skipped by default but can be
-# run individually with: pytest tests/unit/mcpgateway/middleware/test_rbac.py -k "team_id" -v
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_require_permission_uses_user_context_team_id_when_no_kwarg(monkeypatch):
+async def test_require_permission_uses_user_context_team_id_when_no_kwarg(monkeypatch, mock_get_plugin_manager):
     """Verify check_permission receives team_id from user_context when no team_id kwarg is passed.
 
     This tests the fix for issue #2183: when team_id is not in path/query parameters,
     the decorator should fall back to user_context.team_id from the JWT token.
     """
-    # Standard
-    import importlib
 
     async def dummy_func(user=None):
         return "ok"
@@ -757,25 +739,16 @@ async def test_require_permission_uses_user_context_team_id_when_no_kwarg(monkey
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
-        decorated = rbac.require_permission("gateways.read")(dummy_func)
-        result = await decorated(user=mock_user)
-        assert result == "ok"
-        mock_perm_service.check_permission.assert_called_once()
-        assert mock_perm_service.check_permission.call_args.kwargs["team_id"] == "team-123"
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    decorated = rbac.require_permission("gateways.read")(dummy_func)
+    result = await decorated(user=mock_user)
+    assert result == "ok"
+    mock_perm_service.check_permission.assert_awaited_once()
+    assert mock_perm_service.check_permission.await_args.kwargs["team_id"] == "team-123"
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_require_permission_prefers_kwarg_team_id(monkeypatch):
+async def test_require_permission_prefers_kwarg_team_id(monkeypatch, mock_get_plugin_manager):
     """Verify kwarg team_id takes precedence over user_context.team_id."""
-    # Standard
-    import importlib
 
     async def dummy_func(user=None, team_id=None):
         return "ok"
@@ -786,25 +759,16 @@ async def test_require_permission_prefers_kwarg_team_id(monkeypatch):
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
-        decorated = rbac.require_permission("gateways.read")(dummy_func)
-        result = await decorated(user=mock_user, team_id="team-B")
-        assert result == "ok"
-        mock_perm_service.check_permission.assert_called_once()
-        assert mock_perm_service.check_permission.call_args.kwargs["team_id"] == "team-B"
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    decorated = rbac.require_permission("gateways.read")(dummy_func)
+    result = await decorated(user=mock_user, team_id="team-B")
+    assert result == "ok"
+    mock_perm_service.check_permission.assert_awaited_once()
+    assert mock_perm_service.check_permission.await_args.kwargs["team_id"] == "team-B"
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
 async def test_require_any_permission_uses_user_context_team_id_when_no_kwarg(monkeypatch):
     """Verify require_any_permission uses user_context.team_id when no team_id kwarg."""
-    # Standard
-    import importlib
 
     async def dummy_func(user=None):
         return "any-ok"
@@ -815,25 +779,16 @@ async def test_require_any_permission_uses_user_context_team_id_when_no_kwarg(mo
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
-        decorated = rbac.require_any_permission(["gateways.read", "gateways.list"])(dummy_func)
-        result = await decorated(user=mock_user)
-        assert result == "any-ok"
-        assert mock_perm_service.check_permission.called
-        assert mock_perm_service.check_permission.call_args.kwargs["team_id"] == "team-456"
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    decorated = rbac.require_any_permission(["gateways.read", "gateways.list"])(dummy_func)
+    result = await decorated(user=mock_user)
+    assert result == "any-ok"
+    mock_perm_service.check_permission.assert_awaited_once()
+    assert mock_perm_service.check_permission.await_args.kwargs["team_id"] == "team-456"
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
 async def test_require_any_permission_prefers_kwarg_team_id(monkeypatch):
     """Verify require_any_permission prefers kwarg team_id over user_context.team_id."""
-    # Standard
-    import importlib
 
     async def dummy_func(user=None, team_id=None):
         return "any-ok"
@@ -844,24 +799,15 @@ async def test_require_any_permission_prefers_kwarg_team_id(monkeypatch):
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
-        decorated = rbac.require_any_permission(["gateways.read"])(dummy_func)
-        result = await decorated(user=mock_user, team_id="team-B")
-        assert result == "any-ok"
-        assert mock_perm_service.check_permission.call_args.kwargs["team_id"] == "team-B"
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    decorated = rbac.require_any_permission(["gateways.read"])(dummy_func)
+    result = await decorated(user=mock_user, team_id="team-B")
+    assert result == "any-ok"
+    assert mock_perm_service.check_permission.await_args.kwargs["team_id"] == "team-B"
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_decorators_handle_none_user_context_team_id(monkeypatch):
+async def test_decorators_handle_none_user_context_team_id(monkeypatch, mock_get_plugin_manager):
     """Verify decorators work when user_context.team_id is None."""
-    # Standard
-    import importlib
 
     async def dummy_func(user=None):
         return "ok"
@@ -872,21 +818,14 @@ async def test_decorators_handle_none_user_context_team_id(monkeypatch):
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
-        decorated_perm = rbac.require_permission("gateways.read")(dummy_func)
-        result = await decorated_perm(user=mock_user)
-        assert result == "ok"
-        assert mock_perm_service.check_permission.call_args.kwargs["team_id"] is None
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    decorated_perm = rbac.require_permission("gateways.read")(dummy_func)
+    result = await decorated_perm(user=mock_user)
+    assert result == "ok"
+    assert mock_perm_service.check_permission.await_args.kwargs["team_id"] is None
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_plugin_permission_hook_receives_token_team_id(monkeypatch):
+async def test_plugin_permission_hook_receives_token_team_id(monkeypatch, mock_get_plugin_manager):
     """Test that plugin permission hook receives correct team_id from user_context.
 
     Scenario:
@@ -895,9 +834,6 @@ async def test_plugin_permission_hook_receives_token_team_id(monkeypatch):
     - User calls endpoint without team_id param
     Expected: Plugin's HttpAuthCheckPermissionPayload.team_id equals token's team_id
     """
-    # Standard
-    import importlib
-
     # First-Party
     from cpex.framework import HttpAuthCheckPermissionPayload, PluginResult
 
@@ -911,46 +847,30 @@ async def test_plugin_permission_hook_receives_token_team_id(monkeypatch):
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    # Create a mock plugin manager that captures the payload
-    captured_payload = None
-
-    async def capture_invoke_hook(hook_type, payload, global_context, local_contexts=None):
-        nonlocal captured_payload
-        captured_payload = payload
-        # Return result that continues processing (doesn't make decision)
-        return (PluginResult(modified_payload=None, continue_processing=True), None)
-
     mock_pm = MagicMock()
     mock_pm.has_hooks_for = MagicMock(return_value=True)
-    mock_pm.invoke_hook = AsyncMock(side_effect=capture_invoke_hook)
+    mock_pm.invoke_hook = AsyncMock(return_value=(PluginResult(modified_payload=None, continue_processing=True), None))
 
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: mock_pm
+    mock_get_plugin_manager.return_value = mock_pm
 
-        decorated = rbac.require_permission("gateways.read")(dummy_func)
-        result = await decorated(user=mock_user)
+    decorated = rbac.require_permission("gateways.read")(dummy_func)
+    result = await decorated(user=mock_user)
 
-        assert result == "ok"
-        # Key assertion: the plugin hook should have received the team_id from user_context
-        assert captured_payload is not None
-        assert isinstance(captured_payload, HttpAuthCheckPermissionPayload)
-        assert captured_payload.team_id == "team-from-token"
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    assert result == "ok"
+    # Key assertion: the plugin hook should have received the team_id from user_context
+    mock_pm.invoke_hook.assert_awaited_once()
+    captured_payload = mock_pm.invoke_hook.await_args.kwargs["payload"]
+    assert isinstance(captured_payload, HttpAuthCheckPermissionPayload)
+    assert captured_payload.team_id == "team-from-token"
 
 
-@pytest.mark.skip(reason="Flaky in parallel execution due to plugin manager singleton; run individually")
 @pytest.mark.asyncio
-async def test_require_permission_fallback_when_plugin_manager_none(monkeypatch):
+async def test_require_permission_fallback_when_plugin_manager_none(monkeypatch, mock_get_plugin_manager):
     """Test that RBAC falls back to PermissionService when plugin manager is None.
 
     This verifies the optimization handles the case where get_plugin_manager()
     returns None (plugins disabled).
     """
-    # Standard
-    import importlib
 
     async def dummy_func(user=None):
         return "ok"
@@ -961,20 +881,12 @@ async def test_require_permission_fallback_when_plugin_manager_none(monkeypatch)
     mock_perm_service.check_permission.return_value = True
     monkeypatch.setattr(rbac, "PermissionService", lambda db: mock_perm_service)
 
-    # Use importlib to ensure the module is loaded, then patch get_plugin_manager
-    plugin_framework = importlib.import_module("mcpgateway.plugins")
-    original_get_pm = plugin_framework.get_plugin_manager
-    try:
-        plugin_framework.get_plugin_manager = lambda: None
+    decorated = rbac.require_permission("tools.read")(dummy_func)
+    result = await decorated(user=mock_user)
 
-        decorated = rbac.require_permission("tools.read")(dummy_func)
-        result = await decorated(user=mock_user)
-
-        assert result == "ok"
-        # PermissionService.check_permission should have been called as fallback
-        mock_perm_service.check_permission.assert_called_once()
-    finally:
-        plugin_framework.get_plugin_manager = original_get_pm
+    assert result == "ok"
+    mock_get_plugin_manager.assert_awaited_once_with()
+    mock_perm_service.check_permission.assert_awaited_once()
 
 
 # ============================================================================
