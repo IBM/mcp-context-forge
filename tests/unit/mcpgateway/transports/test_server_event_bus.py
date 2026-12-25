@@ -709,6 +709,44 @@ async def test_redis_subscribe_subscribe_failure_calls_aclose(monkeypatch):
     assert fake_pubsub.aclose_calls == 1
 
 
+class _BlockingSubscribePubSub(_FakePubSub):
+    """PubSub double whose subscribe() suspends until the caller cancels it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.subscribe_started = asyncio.Event()
+
+    async def subscribe(self, channel: str) -> None:
+        self.subscribe_calls.append(channel)
+        self.subscribe_started.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_redis_subscribe_cancelled_during_subscribe_calls_aclose(monkeypatch):
+    """Cancelling subscribe() while pubsub.subscribe() is suspended must invoke aclose cleanup."""
+    # First-Party
+    from mcpgateway.transports.server_event_bus import RedisServerEventBus
+
+    fake_pubsub = _BlockingSubscribePubSub()
+    monkeypatch.setattr(
+        "mcpgateway.transports.server_event_bus.get_redis_client",
+        AsyncMock(return_value=_FakeRedis(fake_pubsub)),
+    )
+    bus = RedisServerEventBus(store=_FakeStore())
+
+    async def consume() -> None:
+        async for _ in bus.subscribe("sid-cancel-subscribe"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(fake_pubsub.subscribe_started.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fake_pubsub.aclose_calls == 1
+
+
 @pytest.mark.asyncio
 async def test_redis_subscribe_subscribe_failure_aclose_also_raises(monkeypatch, caplog):
     """Subscribe-failure cleanup: aclose raising is logged at debug, original exc propagates."""
