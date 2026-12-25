@@ -36,7 +36,7 @@ from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import server_tool_association
-from mcpgateway.schemas import GatewayRead, ResourceRead
+from mcpgateway.schemas import GatewayRead, ResourceRead, ToolRead
 from mcpgateway.services.gateway_service import gateway_requires_credentials
 from mcpgateway.services.tool_service import _decrypt_tool_header_value
 from mcpgateway.utils.portable_credentials import without_file_credentials
@@ -46,6 +46,23 @@ from mcpgateway.utils.header_filtering import is_sensitive_tool_header_name, is_
 # Service singletons are imported lazily in __init__ to avoid circular imports
 
 logger = logging.getLogger(__name__)
+
+
+REST_PASSTHROUGH_FIELDS = ("query_mapping", "header_mapping", "timeout_ms", "expose_passthrough", "allowlist", "plugin_chain_pre", "plugin_chain_post")
+
+
+def _rest_passthrough_settings(tool: DbTool | ToolRead) -> Dict[str, Any]:
+    """Return the REST passthrough settings of a tool for export.
+
+    Args:
+        tool: Tool row or tool read model.
+
+    Returns:
+        Passthrough settings keyed by field name, or an empty dict for a non-REST tool.
+    """
+    if tool.integration_type != "REST":
+        return {}
+    return {field: getattr(tool, field, None) for field in REST_PASSTHROUGH_FIELDS}
 
 
 def _portable_tool_headers(headers: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -500,6 +517,7 @@ class ExportService:
                 "tags": tool.tags or [],
                 "rate_limit": getattr(tool, "rate_limit", None),
                 "timeout": getattr(tool, "timeout", None),
+                **_rest_passthrough_settings(tool),
                 "is_active": tool.enabled,
                 "created_at": tool.created_at.isoformat() if hasattr(tool.created_at, "isoformat") and tool.created_at else None,
                 "updated_at": tool.updated_at.isoformat() if hasattr(tool.updated_at, "isoformat") and tool.updated_at else None,
@@ -981,6 +999,7 @@ class ExportService:
                 "tags": db_tool.tags or [],
                 "rate_limit": getattr(db_tool, "rate_limit", None),
                 "timeout": getattr(db_tool, "timeout", None),
+                **_rest_passthrough_settings(db_tool),
                 "is_active": db_tool.enabled,
                 "created_at": db_tool.created_at.isoformat() if db_tool.created_at else None,
                 "updated_at": db_tool.updated_at.isoformat() if db_tool.updated_at else None,

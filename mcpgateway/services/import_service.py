@@ -39,6 +39,7 @@ from mcpgateway.common.models import Root
 from mcpgateway.config import settings
 from mcpgateway.db import EmailTeam, EmailTeamMember, EmailUser, Gateway, Prompt, Resource, Server, Tool
 from mcpgateway.schemas import GatewayCreate, GatewayUpdate, PromptCreate, PromptUpdate, ResourceCreate, ResourceUpdate, ServerCreate, ServerUpdate, ToolCreate, ToolUpdate
+from mcpgateway.services.export_service import REST_PASSTHROUGH_FIELDS
 from mcpgateway.services.gateway_service import GatewayDuplicateConflictError, GatewayError, GatewayNameConflictError, gateway_requires_credentials, GatewayToolNameConflictError
 from mcpgateway.services.import_effects import pending_import_effects
 from mcpgateway.services.prompt_service import PromptError, PromptNameConflictError
@@ -1265,6 +1266,7 @@ class ImportService:
             jsonpath_filter=tool_data.get("jsonpath_filter"),
             tool_validation_policy=tool_data.get("tool_validation_policy"),
             tags=tool_data.get("tags", []),
+            **{field: tool_data[field] for field in REST_PASSTHROUGH_FIELDS if field in tool_data},
         )
 
     def _convert_to_tool_update(self, tool_data: Dict[str, Any]) -> ToolUpdate:
