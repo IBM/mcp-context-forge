@@ -276,7 +276,9 @@ services:
       - PROTECT_ALL_ADMINS=${PROTECT_ALL_ADMINS:-true}
       - PLATFORM_ADMIN_EMAIL=${PLATFORM_ADMIN_EMAIL:-admin@example.com}
       - "PLATFORM_ADMIN_PASSWORD=${PLATFORM_ADMIN_PASSWORD:?PLATFORM_ADMIN_PASSWORD is not set. Run: make setup (if .env does not exist) or make init-secrets-patch-env (if .env exists)}"  # pragma: allowlist secret
-      # Compose default off so /admin/* REST works without bootstrap redirect; override for production.
+      # Compose default is ON (security control). While a user must change their password (for example, the admin
+      # was bootstrapped with DEFAULT_USER_PASSWORD), /admin/* requests that do not use an API token redirect to
+      # /admin/change-password-required. Set to false only for local test stacks that call /admin/* REST endpoints.
       - PASSWORD_CHANGE_ENFORCEMENT_ENABLED=${PASSWORD_CHANGE_ENFORCEMENT_ENABLED:-true}
       - ACCOUNT_LOCKOUT_NOTIFICATION_ENABLED=${ACCOUNT_LOCKOUT_NOTIFICATION_ENABLED:-true}
       # Self-service password reset (feature flags + hardening controls)
