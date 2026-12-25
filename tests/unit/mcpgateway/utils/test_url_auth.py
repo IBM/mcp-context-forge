@@ -68,6 +68,20 @@ class TestApplyQueryParamAuth:
         assert "api_key=new_value" in result
         assert "old_value" not in result
 
+    def test_keeps_repeated_and_valueless_params(self):
+        """Keep every existing query parameter as written, and replace only the auth parameter."""
+        url = "https://api.example.com/mcp?scope=read&scope=write&flag&path=a%2Fb&api_key=old_value"
+        params = {"api_key": "new_value"}  # pragma: allowlist secret
+        result = apply_query_param_auth(url, params)
+        assert result == "https://api.example.com/mcp?scope=read&scope=write&flag&path=a%2Fb&api_key=new_value"
+
+    def test_replaces_every_occurrence_of_auth_param(self):
+        """Remove each existing occurrence of an auth parameter, including an encoded name."""
+        url = "https://api.example.com/mcp?api_key=one&q=test&api%5Fkey=two"
+        params = {"api_key": "new_value"}  # pragma: allowlist secret
+        result = apply_query_param_auth(url, params)
+        assert result == "https://api.example.com/mcp?q=test&api_key=new_value"
+
     def test_preserves_url_path_and_fragment(self):
         """Preserve URL path components when adding params."""
         url = "https://api.example.com/v1/mcp"
