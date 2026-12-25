@@ -199,7 +199,7 @@ class ResourcesPage(BasePage):
             Number of visible resource rows
         """
         self.page.wait_for_selector("#resources-table-body", state="attached")
-        return self.resource_rows.locator(":visible").count()
+        return self.resource_rows.filter(visible=True).count()
 
     # ==================== Resource Modal Interactions ====================
 
