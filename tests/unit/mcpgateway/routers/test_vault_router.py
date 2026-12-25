@@ -431,6 +431,31 @@ class TestVaultAuthorizeDenyPaths:
                         )
         assert exc_info.value.status_code == 403
 
+    @pytest.mark.asyncio
+    async def test_non_authorization_code_grant_returns_400(self):
+        """A client_credentials gateway is rejected before any OAuth flow starts."""
+        db = MagicMock()
+        db.get.return_value = _make_server()
+        gateway = _make_gateway(oauth_config={"grant_type": "client_credentials", "client_id": "test-client-id"})
+
+        with (
+            patch("mcpgateway.routers.vault_router._resolve_oauth_gateway", return_value=gateway),
+            patch("mcpgateway.routers.vault_router._check_server_visibility", return_value=True),
+            patch("mcpgateway.routers.vault_router._enforce_gateway_access", new_callable=AsyncMock),
+            patch("mcpgateway.routers.vault_router._default_redirect_uri", return_value="https://public.example.com/oauth/callback"),
+            patch("mcpgateway.routers.vault_router.OAuthManager") as mock_oauth_cls,
+        ):
+            mock_oauth = AsyncMock()
+            mock_oauth.initiate_authorization_code_flow.return_value = {"state": "xyz", "authorization_url": "https://idp.example.com/authorize"}
+            mock_oauth_cls.return_value = mock_oauth
+
+            with pytest.raises(HTTPException) as exc_info:
+                await vault_authorize(request=_make_request(), server_id="srv-123", gateway_url=None, db=db, current_user=_make_user())
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "Gateway is not configured for Authorization Code flow"
+        mock_oauth.initiate_authorization_code_flow.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Round-7 coverage: _resolve_oauth_gateway preferred_url not found (line 79),

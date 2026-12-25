@@ -180,6 +180,8 @@ async def vault_authorize(
             db,
             request=request,
         )
+        if gateway.oauth_config.get("grant_type") != "authorization_code":
+            raise HTTPException(status_code=400, detail="Gateway is not configured for Authorization Code flow")
 
         # Use the shared helper so session-token admins get jwt_teams_claim for
         # Vault path selection (token_teams is None for admins due to admin bypass
