@@ -21,7 +21,7 @@ import mcp_types as types
 import meteorjson as orjson
 from redis.exceptions import RedisError
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 # First-Party
 from mcpgateway.config import settings
@@ -292,6 +292,9 @@ async def list_catalog_page(
         if server_id:
             query = query.join(association, model.id == association.c[association_key]).where(association.c.server_id == server_id)
         if model is Resource:
+            # Listing only needs the descriptors; defer the stored bodies so
+            # resources/list does not load text_content/binary_content.
+            query = query.options(defer(Resource.text_content), defer(Resource.binary_content))
             query = query.where(Resource.uri_template.isnot(None) if method == "resources/templates/list" else Resource.uri_template.is_(None))
         query = await service._apply_access_control(query, db, user_email, token_teams)  # pylint: disable=protected-access
         size = settings.mcp_list_page_size
