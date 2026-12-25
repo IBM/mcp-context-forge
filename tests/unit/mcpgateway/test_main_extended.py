@@ -4601,6 +4601,8 @@ class TestLifespanAdvanced:
         monkeypatch.setattr(main_mod.settings, "metrics_buffer_enabled", True)
         monkeypatch.setattr(main_mod.settings, "db_metrics_recording_enabled", False)
         monkeypatch.setattr(main_mod.settings, "metrics_cleanup_enabled", True)
+        monkeypatch.setattr(main_mod.settings, "observability_enabled", True)
+        monkeypatch.setattr(main_mod.settings, "observability_cleanup_enabled", True)
         monkeypatch.setattr(main_mod.settings, "metrics_rollup_enabled", True)
         monkeypatch.setattr(main_mod.settings, "sso_enabled", True)
         monkeypatch.setattr(main_mod.settings, "metrics_aggregation_enabled", True)
@@ -4673,6 +4675,14 @@ class TestLifespanAdvanced:
             MagicMock(return_value=metrics_cleanup_service),
         )
 
+        observability_cleanup_service = MagicMock()
+        observability_cleanup_service.start = AsyncMock()
+        observability_cleanup_service.shutdown = AsyncMock()
+        monkeypatch.setattr(
+            "mcpgateway.services.observability_cleanup_service.get_observability_cleanup_service",
+            MagicMock(return_value=observability_cleanup_service),
+        )
+
         metrics_rollup_service = MagicMock()
         metrics_rollup_service.start = AsyncMock()
         metrics_rollup_service.shutdown = AsyncMock()
@@ -4724,6 +4734,8 @@ class TestLifespanAdvanced:
 
         mock_get_pm.assert_awaited_once()
         mock_shutdown_factory.assert_awaited()
+        observability_cleanup_service.start.assert_awaited_once()
+        observability_cleanup_service.shutdown.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_lifespan_exits_on_plugin_initialization_failed(self, monkeypatch):
