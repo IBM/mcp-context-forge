@@ -170,10 +170,81 @@ curl -X PUT "http://localhost:4444/servers/$SERVER_ID" \
   -d '{"associated_a2a_agents": []}'
 ```
 
-### 5. Use Agent via MCP Protocol
+### 5. Discover and Test the Agent as an MCP Tool via Virtual Server
+
+When you register an A2A agent, ContextForge automatically creates a derived MCP tool whose stored name is slugified as `a2a-<agent-slug>` (underscores become hyphens — for example, `hello_world_agent` becomes `a2a-hello-world-agent`). When you associate the agent with a virtual server via `associated_a2a_agents`, ContextForge automatically attaches that derived tool to the virtual server's tool list.
+
+!!! note "Visibility & State Requirements"
+    The derived A2A tool only appears in `tools/list` and can only be invoked when `MCPGATEWAY_A2A_ENABLED=true`, the agent is **enabled**, and the caller's token has visibility/permission to access both the virtual server and the A2A agent.
+
+#### 5.1 Initialize an MCP Session on the Virtual Server
+
+Use the `$SERVER_ID` returned in Step 4 to initialize a Streamable HTTP MCP session and capture the `mcp-session-id` response header:
 
 ```bash
-# A2A agents are now available as MCP tools
+curl -i -sS -X POST "http://localhost:4444/servers/$SERVER_ID/mcp/" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-11-25",
+      "capabilities": {},
+      "clientInfo": {"name": "a2a-test-client", "version": "1.0.0"}
+    }
+  }'
+```
+
+#### 5.2 Verify the Agent Appears in `tools/list`
+
+Send `tools/list` to the virtual server's MCP endpoint using the `mcp-session-id` header from Step 5.1 to confirm the derived `a2a-hello-world-agent` tool is exposed:
+
+```bash
+curl -sS -X POST "http://localhost:4444/servers/$SERVER_ID/mcp/" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
+  -H "mcp-session-id: $MCP_SESSION_ID" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/list",
+    "params": {}
+  }'
+```
+
+#### 5.3 Invoke the A2A Agent via `tools/call`
+
+Call the derived tool through the virtual server using its slugified name (`a2a-hello-world-agent`) and the required `query` argument:
+
+```bash
+curl -sS -X POST "http://localhost:4444/servers/$SERVER_ID/mcp/" \
+  -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
+  -H "mcp-session-id: $MCP_SESSION_ID" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "a2a-hello-world-agent",
+      "arguments": {
+        "query": "Hi!"
+      }
+    }
+  }'
+```
+
+You can also invoke the derived tool globally via the gateway `/rpc` endpoint:
+
+```bash
 curl -X POST "http://localhost:4444/rpc" \
   -H "Authorization: Bearer $MCPGATEWAY_BEARER_TOKEN" \
   -H "Content-Type: application/json" \
@@ -181,10 +252,9 @@ curl -X POST "http://localhost:4444/rpc" \
     "jsonrpc": "2.0",
     "method": "tools/call",
     "params": {
-      "name": "a2a_hello_world_agent",
+      "name": "a2a-hello-world-agent",
       "arguments": {
-        "method": "message/send",
-        "params": {"message": {"messageId": "test", "role": "user", "parts": [{"type": "text", "text": "Hi!"}]}}
+        "query": "Hi!"
       }
     },
     "id": 1
@@ -367,7 +437,7 @@ print(result["result"])
 
 ### Method 3: MCP Tool Bridge
 
-A2A agents are automatically exposed as MCP tools, allowing MCP clients to discover and invoke them:
+A2A agents are automatically exposed as derived MCP tools named `a2a-<agent-slug>` (slugified with hyphens) with a `query` input parameter, allowing MCP clients to discover them via `tools/list` and invoke them via `tools/call` — either through a virtual server's `/servers/$SERVER_ID/mcp/` endpoint (recommended for scoped MCP clients) or globally via `/rpc`:
 
 ```bash
 curl -X POST "http://localhost:4444/rpc" \
@@ -379,14 +449,7 @@ curl -X POST "http://localhost:4444/rpc" \
     "params": {
       "name": "a2a-working-a2a-agent1",
       "arguments": {
-        "method": "SendMessage",
-        "params": {
-          "message": {
-            "messageId": "msg-001",
-            "role": "ROLE_USER",
-            "parts": [{"text": "What is the weather?"}]
-          }
-        }
+        "query": "What is the weather?"
       }
     },
     "id": 1
