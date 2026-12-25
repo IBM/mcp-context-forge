@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 # Third-Party
 import httpx
 import pytest
+import orjson
 
 # First-Party
 from mcpgateway.db import LLMProviderType
@@ -1501,3 +1502,39 @@ async def test_chat_completion_stream_sets_langfuse_output_when_enabled(service,
     assert attrs["llm.stream"] is True
     output_attr = next(call.args[1] for call in span.set_attribute.call_args_list if call.args[0] == "langfuse.observation.output")
     assert "choices" in output_attr
+
+
+DONE_REASON_CASES = [("length", "length"), ("stop", "stop"), (None, "stop"), ("unload", "stop")]
+
+
+@pytest.mark.parametrize(("done_reason", "expected"), DONE_REASON_CASES)
+def test_transform_ollama_response_maps_done_reason(done_reason, expected):
+    """Non-streaming: Ollama done_reason 'length' must surface as finish_reason 'length'."""
+    data = {"message": {"role": "assistant", "content": "partial"}, "done": True, "prompt_eval_count": 5, "eval_count": 8}
+    if done_reason is not None:
+        data["done_reason"] = done_reason
+
+    result = LLMProxyService()._transform_ollama_response(data, "llama3")
+
+    assert result.choices[0].finish_reason == expected
+
+
+@pytest.mark.parametrize(("done_reason", "expected"), DONE_REASON_CASES)
+def test_transform_ollama_stream_chunk_maps_done_reason(done_reason, expected):
+    """Streaming: the final Ollama chunk must carry the right finish_reason."""
+    data = {"message": {"role": "assistant", "content": ""}, "done": True}
+    if done_reason is not None:
+        data["done_reason"] = done_reason
+
+    chunk = LLMProxyService()._transform_ollama_stream_chunk(data, "chatcmpl-test", 0, "llama3")
+
+    assert orjson.loads(chunk)["choices"][0]["finish_reason"] == expected
+
+
+def test_transform_ollama_stream_chunk_in_progress_has_no_finish_reason():
+    """Streaming: chunks before done=True keep finish_reason None."""
+    data = {"message": {"role": "assistant", "content": "hi"}, "done": False}
+
+    chunk = LLMProxyService()._transform_ollama_stream_chunk(data, "chatcmpl-test", 0, "llama3")
+
+    assert orjson.loads(chunk)["choices"][0]["finish_reason"] is None
