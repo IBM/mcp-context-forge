@@ -97,6 +97,19 @@ def test_middleware_strips_whitespace_from_header(client):
     assert data["correlation_id"] == "whitespace-id"
 
 
+@pytest.mark.parametrize("bad_id", ["INJECTED<script>alert(1)</script>", "has space", "a" * 256, "semi;colon"])
+def test_middleware_rejects_invalid_client_correlation_id(client, bad_id):
+    """Test that an unsafe client-supplied ID is replaced with a generated one."""
+    response = client.get("/test", headers={"X-Correlation-ID": bad_id})
+
+    assert response.status_code == 200
+    generated = response.json()["correlation_id"]
+
+    assert generated != bad_id
+    assert len(generated) == 32
+    assert response.headers["X-Correlation-ID"] == generated
+
+
 def test_middleware_clears_correlation_id_after_request(app):
     """Test that middleware clears correlation ID after request completes."""
     client = TestClient(app)
