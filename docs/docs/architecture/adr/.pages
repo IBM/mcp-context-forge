@@ -40,17 +40,25 @@ nav:
   - 35 Query Parameter Authentication: 035-query-parameter-authentication.md
   - 36 Bootstrap Custom Roles: 036-bootstrap-custom-roles.md
   - 37 External Plugin Stdio Launch: 037-external-plugin-stdio-launch.md
+  - 38 Experimental Rust Transport Backend (Superseded): 038-experimental-rust-transport-backend.md
   - 38b Multi-Worker Session Affinity: 038-multi-worker-session-affinity.md
   - 39 Adopt Fully Independent Plugin Crates Architecture: 039-adopt-fully-independent-plugin-crates-architecture.md
   - 40 Flexible Admin UI Section Visibility: 040-flexible-admin-ui-sections.md
   - 41 Top-Level Rust Workspace: 041-top-level-rust-workspace.md
+  - 41b End-User Identity Propagation: 041-identity-propagation.md
   - 42 Enforce Rust in the Build Process: 042-enforce-rust-in-build-process.md
   - 43 Rust MCP Runtime Sidecar and Mode Model: 043-rust-mcp-runtime-sidecar-mode-model.md
   - 44 Module Communication Protocol: 044-module-communication-protocol.md
   - 45 Auth Remains in Core: 045-auth-remains-in-core.md
   - 46 Shared-Nothing Between Modules: 046-shared-nothing-between-modules.md
   - 47 Incremental Migration Over Rewrite: 047-incremental-migration-over-rewrite.md
-  - 48 End-User Identity Propagation: 041-identity-propagation.md
+  - 48 Extract Rust-Backed Plugins First: 048-extract-rust-backed-plugins-first-and-preserve-python-examples.md
+  - 48b A2A v1.0 Protocol Migration: 048-a2a-v1-protocol-migration.md
+  - 49 Multi-Protocol Virtual Servers: 049-multi-protocol-virtual-servers.md
+  - 50 Defer Generic Cluster Settings Propagation: 050-defer-generic-cluster-settings-propagation-framework.md
+  - 51 Swappable MCP Ingress Mount: 051-swappable-mcp-ingress-mount.md
+  - 52 GET Stream and Server-Initiated Requests: 052-get-stream-and-server-initiated-requests.md
+  - 53 Governed MCP Extension Framework: 053-generic-mcp-extension-framework.md
   - 54 Remove Granian HTTP Server: 054-remove-granian-http-server.md
   - 55 Scope Tool Lookup Cache Entries: 055-scope-tool-lookup-cache.md
   - 56 CSP Hardening — No eval, No Inline Handlers: 056-csp-hardening-no-eval-no-inline-handlers.md
