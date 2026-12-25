@@ -436,6 +436,9 @@ class ResilientHttpClient:
                     retry_after = response.headers.get("Retry-After")
                     if retry_after:
                         retry_after_sec = float(retry_after)
+                        if retry_after_sec > self.max_delay:
+                            logger.warning(f"Retry-After {retry_after_sec}s exceeds max_delay {self.max_delay}s. Returning 429 response.")
+                            return response
                         logger.info(f"Rate-limited. Retrying after {retry_after_sec}s.")
                         await asyncio.sleep(retry_after_sec)
                         attempt += 1
@@ -585,6 +588,10 @@ class ResilientHttpClient:
                                     wait = float(ra)
                                 except ValueError:
                                     wait = None
+                                if wait and wait > self.max_delay:
+                                    logging.warning("Retry-After %ss exceeds max_delay %ss. Yielding 429 response.", wait, self.max_delay)
+                                    yield resp
+                                    return
                                 if wait:
                                     logging.info("Rate-limited. Sleeping Retry-After=%s", wait)
                                     await asyncio.sleep(wait)

@@ -77,6 +77,21 @@ async def test_retry_after_header_respected(client):
 
 
 @pytest.mark.asyncio
+async def test_retry_after_exceeding_max_delay_returns_429_without_sleeping():
+    """A 429 whose Retry-After exceeds max_delay returns the response without sleeping."""
+    client = ResilientHttpClient(max_retries=3, base_backoff=1.0, max_delay=5.0, jitter_max=0)
+    mock_resp = httpx.Response(429, headers={"Retry-After": "3600"})
+
+    with patch.object(client.client, "request", new=AsyncMock(return_value=mock_resp)) as mock_req:
+        with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+            resp = await client.get("http://retry-after-too-long.com")
+
+    assert resp.status_code == 429
+    assert mock_req.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_max_retry_reached_raises_exception(client):
     failing_func = AsyncMock(side_effect=httpx.ConnectTimeout("Connection failed"))
 
@@ -343,7 +358,7 @@ async def test_successful_response_return_when_not_retryable():
 @pytest.mark.asyncio
 async def test_stream_429_retry_after_header_handling(monkeypatch):
     """Test stream method handling of 429 responses with Retry-After headers."""
-    client = ResilientHttpClient(max_retries=3, base_backoff=0.1, max_delay=1, jitter_max=0)
+    client = ResilientHttpClient(max_retries=3, base_backoff=0.1, max_delay=2, jitter_max=0)
 
     call_count = 0
 
@@ -376,6 +391,38 @@ async def test_stream_429_retry_after_header_handling(monkeypatch):
 
     # Should have slept for the Retry-After duration
     mock_sleep.assert_called_with(2.0)
+
+
+@pytest.mark.asyncio
+async def test_stream_429_retry_after_exceeding_max_delay_yields_429(monkeypatch):
+    """A streamed 429 whose Retry-After exceeds max_delay yields the response without sleeping."""
+    client = ResilientHttpClient(max_retries=3, base_backoff=0.1, max_delay=1, jitter_max=0)
+
+    calls = 0
+
+    class AsyncContextManager:
+        async def __aenter__(self):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(status_code=429, is_success=False, headers={"Retry-After": "3600"})
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(client.client, "stream", lambda *args, **kwargs: AsyncContextManager())
+
+    sleep_calls = []
+
+    async def record_sleep(*args, **kwargs):
+        sleep_calls.append(args)
+
+    with patch("asyncio.sleep", new=record_sleep):
+        with patch.object(client, "_sleep_with_jitter", new=record_sleep):
+            async with client.stream("GET", "http://retry-after-too-long.com") as resp:
+                assert resp.status_code == 429
+
+    assert calls == 1
+    assert sleep_calls == []
 
 
 @pytest.mark.asyncio
