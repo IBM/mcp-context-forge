@@ -1155,6 +1155,27 @@ class TestParsePaginationParams:
         # Should be constrained to minimum
         assert params["per_page"] == settings.pagination_min_page_size
 
+    def test_parse_non_numeric_page_falls_back_to_default(self):
+        """A non-numeric page must not raise; it should fall back to the default."""
+        mock_request = MagicMock(spec=Request)
+        mock_request.query_params = {"page": "abc", "per_page": "50"}
+
+        params = parse_pagination_params(mock_request)
+
+        # Malformed page must not crash parsing (which would surface as a 500).
+        assert params["page"] == 1
+        assert params["per_page"] == 50
+
+    def test_parse_non_numeric_per_page_falls_back_to_default(self):
+        """A non-numeric per_page must not raise; it should fall back to the default."""
+        mock_request = MagicMock(spec=Request)
+        mock_request.query_params = {"per_page": "10.5"}
+
+        params = parse_pagination_params(mock_request)
+
+        # Malformed per_page must not crash parsing (which would surface as a 500).
+        assert params["per_page"] == settings.pagination_default_page_size
+
 
 class TestPaginationSchemas:
     """Test pagination schema models."""
