@@ -1813,6 +1813,7 @@ class TestTeamsRouter:
             mock_service.discover_public_teams = AsyncMock(return_value=public_teams)
             # Mock the batch cached method for member counts
             mock_service.get_member_counts_batch_cached = AsyncMock(return_value={str(mock_public_team.id): 5})
+            mock_service.get_pending_join_requests_batch = MagicMock(return_value={str(mock_public_team.id): None})
             MockService.return_value = mock_service
 
             from mcpgateway.routers.teams import discover_public_teams
@@ -1821,7 +1822,32 @@ class TestTeamsRouter:
 
             assert len(result) == 1
             assert result[0].name == mock_public_team.name
+            assert result[0].max_members == 200
+            assert result[0].has_pending_request is False
             assert result[0].is_joinable is True
+
+    @pytest.mark.asyncio
+    async def test_discover_public_teams_reports_pending_request_and_effective_max_members(self, mock_user_context, mock_public_team, mock_join_request, mock_db):
+        """Discover returns effective max_members fallback and pending request status."""
+        mock_public_team.max_members = None
+        public_teams = [mock_public_team]
+
+        with patch("mcpgateway.routers.teams.TeamManagementService") as MockService:
+            mock_service = AsyncMock(spec=TeamManagementService)
+            mock_service.discover_public_teams = AsyncMock(return_value=public_teams)
+            mock_service.get_member_counts_batch_cached = AsyncMock(return_value={str(mock_public_team.id): 5})
+            mock_service.get_pending_join_requests_batch = MagicMock(return_value={str(mock_public_team.id): mock_join_request})
+            MockService.return_value = mock_service
+
+            from mcpgateway.routers.teams import discover_public_teams
+            from mcpgateway.services.team_management_service import get_effective_max_members
+
+            result = await discover_public_teams(skip=0, limit=50, current_user_ctx=mock_user_context, db=mock_db)
+
+            assert len(result) == 1
+            assert result[0].max_members == get_effective_max_members(mock_public_team)
+            assert result[0].has_pending_request is True
+            mock_service.get_pending_join_requests_batch.assert_called_once_with(mock_user_context["email"], [str(mock_public_team.id)])
 
     @pytest.mark.asyncio
     async def test_request_to_join_team_success(self, mock_user_context, mock_db, mock_public_team, mock_join_request):
