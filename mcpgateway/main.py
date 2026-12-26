@@ -1449,6 +1449,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     aggregation_backfill_task: Optional[asyncio.Task] = None
     siem_export_service: Optional[Any] = None
     dataplane_publisher_service: Optional[Any] = None
+    observability_cleanup_service: Optional[Any] = None
 
     # Initialize logging service FIRST to ensure all logging goes to dual output
     await logging_service.initialize()
@@ -2007,12 +2008,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             metrics_cleanup_service = get_metrics_cleanup_service()
             services_to_shutdown.insert(2, metrics_cleanup_service)
 
-        # Add observability cleanup service if enabled
-        if settings.observability_enabled and settings.observability_cleanup_enabled:
-            # First-Party
-            from mcpgateway.services.observability_cleanup_service import get_observability_cleanup_service  # pylint: disable=import-outside-toplevel
-
-            observability_cleanup_service = get_observability_cleanup_service()
+        # Add observability cleanup service if started on this worker
+        if observability_cleanup_service is not None:
             services_to_shutdown.insert(3, observability_cleanup_service)
 
         if settings.mcpgateway_mcp_apps_enabled and settings.mcpgateway_mcp_apps_session_cleanup_enabled:
