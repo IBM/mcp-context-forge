@@ -109,8 +109,8 @@ def harness(monkeypatch):
         app.dependency_overrides[rbac.get_db] = lambda: db
         if admin_auth:
             app.add_middleware(main.AdminAuthMiddleware)
-        app.add_middleware(TokenUsageMiddleware)
         app.add_middleware(main.SSOUserProvisioningGateMiddleware, enabled=registered)
+        app.add_middleware(TokenUsageMiddleware)
         return TestClient(app), app, config
 
     return SimpleNamespace(build=build, service=service, user=user, context=context, authentication=authentication, db=db)
@@ -176,12 +176,10 @@ def test_no_legacy_provisioning_route(harness):
 
 
 def test_real_main_gate_precedes_auth_stack():
-    """The real app places the gate outside token usage and all auth middleware."""
+    """The real app places the gate outside all auth middleware."""
     classes: list[object] = [middleware.cls for middleware in main.app.user_middleware]
     gate_index = classes.index(main.SSOUserProvisioningGateMiddleware)
-    for cls in (main.AdminAuthMiddleware, TokenUsageMiddleware):
-        if cls in classes:
-            assert gate_index < classes.index(cls)
+    assert gate_index < classes.index(main.AdminAuthMiddleware)
     assert all("Auth" not in getattr(cls, "__name__", "") for cls in classes[:gate_index])
     if ClientDisconnectMiddleware in classes:
         assert classes.index(ClientDisconnectMiddleware) < gate_index

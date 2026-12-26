@@ -7,6 +7,7 @@ Unit tests for token usage logging middleware.
 """
 
 # Standard
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 # First-Party
+from mcpgateway.middleware.client_disconnect import ClientDisconnectMiddleware
 from mcpgateway.middleware.token_usage_middleware import TokenUsageMiddleware, _get_api_token_owner_email_by_jti
 
 
@@ -1115,3 +1117,31 @@ async def test_skips_logging_on_jti_verification_db_error():
 
     # Should NOT log usage because DB verification failed
     mock_token_service.log_token_usage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_logs_abandoned_request_without_status():
+    """A request that the client abandons is logged without a status and is not blocked."""
+
+    async def app(scope, receive, send):
+        scope["state"].update({"auth_method": "api_token", "jti": "jti-abandoned", "user_email": "user@example.com"})
+        await asyncio.Event().wait()
+
+    middleware = TokenUsageMiddleware(ClientDisconnectMiddleware(app))
+    scope = {"type": "http", "path": "/api/tools", "method": "GET", "state": {}, "headers": []}
+    receive = AsyncMock(side_effect=[{"type": "http.request", "body": b"", "more_body": False}, {"type": "http.disconnect"}])
+    mock_token_service = MagicMock()
+    mock_token_service.log_token_usage = AsyncMock()
+
+    with (
+        patch("mcpgateway.middleware.token_usage_middleware.fresh_db_session"),
+        patch("mcpgateway.middleware.token_usage_middleware.TokenCatalogService", return_value=mock_token_service),
+    ):
+        send = await _make_asgi_call(middleware, scope, receive=receive)
+
+    send.assert_not_awaited()
+    mock_token_service.log_token_usage.assert_awaited_once()
+    logged = mock_token_service.log_token_usage.call_args.kwargs
+    assert logged["jti"] == "jti-abandoned"
+    assert logged["status_code"] is None
+    assert logged["blocked"] is False

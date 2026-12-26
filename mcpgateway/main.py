@@ -3431,18 +3431,6 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
 
     register_auth_context_middleware(app)
 
-    # Add token usage logging middleware
-    # This tracks API token usage for analytics and security monitoring
-    # Note: Runs after AuthContextMiddleware so request.state.auth_method is available
-    if settings.token_usage_logging_enabled:
-        # First-Party
-        from mcpgateway.middleware.token_usage_middleware import TokenUsageMiddleware  # pylint: disable=import-outside-toplevel
-
-        app.add_middleware(TokenUsageMiddleware)
-        logger.info("📊 Token usage logging middleware enabled - tracking API token usage")
-    else:
-        logger.info("📊 Token usage logging middleware disabled")
-
     # Add observability middleware if enabled
     # Note: Middleware runs in REVERSE order (last added runs first)
     # If AuthContextMiddleware is already registered, ObservabilityMiddleware wraps it
@@ -3503,6 +3491,16 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
         logger.info("Client disconnect middleware enabled - cancels handlers on nginx timeout")
     else:
         logger.debug("Client disconnect middleware disabled (enable with CLIENT_DISCONNECT_MIDDLEWARE_ENABLED=true)")
+
+    # Keep this outside ClientDisconnectMiddleware, which cancels all the middleware inside it.
+    if settings.token_usage_logging_enabled:
+        # First-Party
+        from mcpgateway.middleware.token_usage_middleware import TokenUsageMiddleware  # pylint: disable=import-outside-toplevel
+
+        app.add_middleware(TokenUsageMiddleware)
+        logger.info("📊 Token usage logging middleware enabled - tracking API token usage")
+    else:
+        logger.info("📊 Token usage logging middleware disabled")
 
     # Check the direct peer before any middleware can resolve the client address or request origin.
     app.add_middleware(ForwardedOriginMiddleware, trusted_hosts=settings.forwarded_allow_ips)

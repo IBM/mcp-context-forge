@@ -51,13 +51,13 @@ The middleware stack in `mcpgateway/main.py` uses the main registration block an
 | 16 | `CSRFMiddleware` | CSRF token validation (state-changing requests) | `csrf_enabled` |
 | 17 | `PasswordChangeEnforcementMiddleware` | Redirects users requiring password change (admin-only) | `password_change_enforcement_enabled` |
 | 18 | `AuthContextMiddleware` | Extracts and validates JWT/session, sets `request.state.user` | `security_logging_enabled` OR `siem_export_enabled` with "auth" events OR `mcpgateway_admin_api_enabled` OR `password_change_enforcement_enabled` |
-| 19 | `TokenUsageMiddleware` | Logs token usage for analytics/audit | `token_usage_logging_enabled` |
-| 20 | `ObservabilityMiddleware` | Traces request spans for observability | `observability_enabled` |
-| 21 | `OpenTelemetryRequestMiddleware` | OTEL request root span | `otel_tracing_enabled()` |
-| 22 | `BaggageMiddleware` | OTEL baggage extraction from headers | `otel_baggage_enabled` AND `otel_tracing_enabled()` |
-| 23 | `DBQueryLoggingMiddleware` | Logs database queries for N+1 detection | `db_query_log_enabled` |
-| 24 | `SSOUserProvisioningGateMiddleware` | Applies the SSO user-provisioning gate | Always |
-| 25 | `ClientDisconnectMiddleware` | Cancels in-flight handlers on client disconnect | `client_disconnect_middleware_enabled` |
+| 19 | `ObservabilityMiddleware` | Traces request spans for observability | `observability_enabled` |
+| 20 | `OpenTelemetryRequestMiddleware` | OTEL request root span | `otel_tracing_enabled()` |
+| 21 | `BaggageMiddleware` | OTEL baggage extraction from headers | `otel_baggage_enabled` AND `otel_tracing_enabled()` |
+| 22 | `DBQueryLoggingMiddleware` | Logs database queries for N+1 detection | `db_query_log_enabled` |
+| 23 | `SSOUserProvisioningGateMiddleware` | Applies the SSO user-provisioning gate | Always |
+| 24 | `ClientDisconnectMiddleware` | Cancels in-flight handlers on client disconnect | `client_disconnect_middleware_enabled` |
+| 25 | `TokenUsageMiddleware` | Logs token usage for analytics/audit | `token_usage_logging_enabled` |
 | 26 | `ForwardedOriginMiddleware` | Checks the direct peer and normalizes client IP, scheme, and host | Always |
 | **27 (outlier)** | **`DeprecationHeadersMiddleware`** | **Adds RFC 8594 Sunset/Link headers to legacy routes** | **`legacy_api_enabled`** |
 
@@ -69,6 +69,10 @@ Leave server-level proxy processing disabled so the boundary receives the origin
 
 `AuthContextMiddleware` runs before `CSRFMiddleware` and `PasswordChangeEnforcementMiddleware`.
 See [State Dependencies](#state-dependencies-the-csrf-auth-middleware-ordering-bug).
+
+`TokenUsageMiddleware` runs outside `ClientDisconnectMiddleware`. ASGI servers signal a disconnect
+when a response completes, and `ClientDisconnectMiddleware` then cancels all the middleware inside it.
+Register middleware that must do work after the response outside `ClientDisconnectMiddleware`.
 
 ### The Outlier: `DeprecationHeadersMiddleware`
 
