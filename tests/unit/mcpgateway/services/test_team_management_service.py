@@ -1875,6 +1875,98 @@ class TestTeamManagementService:
         assert join_request.reviewed_by is None
 
     @pytest.mark.asyncio
+    async def test_get_user_pending_join_requests_filters_and_orders(self, test_db):
+        """Return only active, unexpired pending requests for the target user, newest first."""
+        suffix = uuid4().hex
+        owner_email = f"owner-{suffix}@example.com"
+        user_email = f"user-{suffix}@example.com"
+        other_email = f"other-{suffix}@example.com"
+        team_a_id = f"team-a-{suffix}"
+        team_b_id = f"team-b-{suffix}"
+        team_inactive_id = f"team-inactive-{suffix}"
+        team_expired_id = f"team-expired-{suffix}"
+        team_rejected_id = f"team-rejected-{suffix}"
+        now = datetime.now(timezone.utc)
+
+        test_db.add_all(
+            [
+                EmailUser(email=owner_email, password_hash="hash"),
+                EmailUser(email=user_email, password_hash="hash"),
+                EmailUser(email=other_email, password_hash="hash"),
+                EmailTeam(id=team_a_id, name="Team Alpha", slug=f"team-a-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeam(id=team_b_id, name="Team Beta", slug=f"team-b-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeam(id=team_inactive_id, name="Inactive Team", slug=f"team-i-{suffix}", created_by=owner_email, visibility="public", is_active=False),
+                EmailTeam(id=team_expired_id, name="Expired Team", slug=f"team-e-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeam(id=team_rejected_id, name="Rejected Team", slug=f"team-r-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeamJoinRequest(
+                    id=f"req-older-{suffix}",
+                    team_id=team_a_id,
+                    user_email=user_email,
+                    message="Older request",
+                    status="pending",
+                    requested_at=now - timedelta(hours=2),
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-newer-{suffix}",
+                    team_id=team_b_id,
+                    user_email=user_email,
+                    message="Newer request",
+                    status="pending",
+                    requested_at=now - timedelta(hours=1),
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-inactive-{suffix}",
+                    team_id=team_inactive_id,
+                    user_email=user_email,
+                    status="pending",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-expired-{suffix}",
+                    team_id=team_expired_id,
+                    user_email=user_email,
+                    status="pending",
+                    requested_at=now - timedelta(days=8),
+                    expires_at=now - timedelta(days=1),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-rejected-{suffix}",
+                    team_id=team_rejected_id,
+                    user_email=user_email,
+                    status="rejected",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-other-{suffix}",
+                    team_id=team_a_id,
+                    user_email=other_email,
+                    status="pending",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+            ]
+        )
+        test_db.commit()
+
+        real_service = TeamManagementService(test_db)
+        result = await real_service.get_user_pending_join_requests(user_email)
+
+        assert [req.id for req in result] == [f"req-newer-{suffix}", f"req-older-{suffix}"]
+        assert [req.team.name for req in result] == ["Team Beta", "Team Alpha"]
+
+    @pytest.mark.asyncio
+    async def test_get_user_pending_join_requests_raises_on_error(self, service, mock_db):
+        """Database errors propagate to callers instead of returning an empty list."""
+        mock_db.query.side_effect = RuntimeError("Database error")
+
+        with pytest.raises(RuntimeError, match="Database error"):
+            await service.get_user_pending_join_requests("user@example.com")
+
+    @pytest.mark.asyncio
     async def test_get_user_join_requests_with_team_filter(self, service, mock_db):
         """Test get_user_join_requests applies team filter."""
         mock_query = MagicMock()

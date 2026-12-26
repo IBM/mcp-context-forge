@@ -220,8 +220,9 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     # Metrics permissions
     ("GET", re.compile(r"^/metrics(?:$|/)"), Permissions.ADMIN_METRICS),
     ("POST", re.compile(r"^/metrics/reset(?:$|/)"), Permissions.ADMIN_METRICS),
-    # Invitee-facing team invitation routes
+    # Invitee-facing team invitation and join-request routes
     ("GET", re.compile(r"^/users/me/invitations/?$"), Permissions.TEAMS_JOIN),
+    ("GET", re.compile(r"^/users/me/join-requests/?$"), Permissions.TEAMS_JOIN),
     ("POST", re.compile(r"^/teams/invitations/[^/]+/(?:accept|decline)/?$"), Permissions.TEAMS_JOIN),
     # Token permissions
     ("GET", re.compile(r"^/tokens(?:$|/)"), Permissions.TOKENS_READ),

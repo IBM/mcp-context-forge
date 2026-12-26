@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import meteorjson as orjson
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload, Session
+from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.cache.admin_stats_cache import admin_stats_cache
@@ -2309,6 +2309,36 @@ class TeamManagementService:
         except Exception as e:
             self.db.rollback()
             logger.error("Failed to reject join request %s: %s", request_id, e)
+            raise
+
+    async def get_user_pending_join_requests(self, user_email: str) -> List["EmailTeamJoinRequest"]:
+        """List active, unexpired pending join requests made by a user.
+
+        Args:
+            user_email: Email address of the requesting user.
+
+        Returns:
+            List[EmailTeamJoinRequest]: Pending join requests for active teams.
+
+        Raises:
+            Exception: If the database query fails.
+        """
+        try:
+            return (
+                self.db.query(EmailTeamJoinRequest)
+                .options(joinedload(EmailTeamJoinRequest.team))
+                .join(EmailTeam, EmailTeamJoinRequest.team_id == EmailTeam.id)
+                .filter(
+                    EmailTeamJoinRequest.user_email == user_email,
+                    EmailTeamJoinRequest.status == "pending",
+                    EmailTeamJoinRequest.expires_at > utc_now(),
+                    EmailTeam.is_active.is_(True),
+                )
+                .order_by(EmailTeamJoinRequest.requested_at.desc())
+                .all()
+            )
+        except Exception as e:
+            logger.error("Failed to get pending join requests for user %s: %s", SecurityValidator.sanitize_log_message(user_email), e)
             raise
 
     async def get_user_join_requests(self, user_email: str, team_id: Optional[str] = None) -> List["EmailTeamJoinRequest"]:

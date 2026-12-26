@@ -3110,6 +3110,57 @@ class TestTeamInvitationLifecycle:
             invitee_api.dispose()
             _cleanup_user(admin_api, invitee)
 
+    def test_requester_lists_and_cancels_pending_join_request(self, admin_api: APIRequestContext, playwright: Playwright) -> None:
+        """Create, list across teams, and cancel a pending join request through the live gateway."""
+        suffix = uuid.uuid4().hex[:8]
+        email = f"{RBAC_PREFIX}-joiner-{suffix}@test.com"
+        joiner = _create_user_with_token(admin_api, playwright, email)
+        joiner_api = _api_context(playwright, joiner["access_token"])
+        team_id: str | None = None
+
+        try:
+            create_team_response = admin_api.post(
+                "/v1/teams/",
+                data={"name": f"{RBAC_PREFIX}-public-{suffix}", "visibility": "public"},
+            )
+            assert create_team_response.status == 201, f"Public team creation failed: {create_team_response.status} {create_team_response.text()}"
+            team = create_team_response.json()
+            team_id = team["id"]
+
+            join_response = joiner_api.post(
+                f"/v1/teams/{team_id}/join",
+                data={"message": "Please add me to this team"},
+            )
+            assert join_response.status == 200, f"Join request creation failed: {join_response.status} {join_response.text()}"
+            created = join_response.json()
+            request_id = created["id"]
+
+            owner_requests_response = admin_api.get("/v1/users/me/join-requests")
+            assert owner_requests_response.status == 200, f"Owner join-requests failed: {owner_requests_response.status} {owner_requests_response.text()}"
+            assert request_id not in {item["id"] for item in owner_requests_response.json()}
+
+            my_requests_response = joiner_api.get("/v1/users/me/join-requests")
+            assert my_requests_response.status == 200, f"Requester join-requests failed: {my_requests_response.status} {my_requests_response.text()}"
+            matching = [item for item in my_requests_response.json() if item["id"] == request_id]
+            assert len(matching) == 1
+            assert matching[0]["team_id"] == team_id
+            assert matching[0]["team_name"] == team["name"]
+            assert matching[0]["user_email"] == email
+            assert matching[0]["message"] == "Please add me to this team"
+            assert matching[0]["status"] == "pending"
+
+            cancel_response = joiner_api.delete(f"/v1/admin/teams/{team_id}/join-request/{request_id}")
+            assert cancel_response.status == 200, f"Join request cancel failed: {cancel_response.status} {cancel_response.text()}"
+
+            final_requests_response = joiner_api.get("/v1/users/me/join-requests")
+            assert final_requests_response.status == 200
+            assert request_id not in {item["id"] for item in final_requests_response.json()}
+        finally:
+            joiner_api.dispose()
+            if team_id:
+                admin_api.delete(f"/v1/teams/{team_id}")
+            _cleanup_user(admin_api, joiner)
+
 
 # ---------------------------------------------------------------------------
 # Test: Deny paths (security invariants)
