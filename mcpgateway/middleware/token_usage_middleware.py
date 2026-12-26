@@ -108,8 +108,8 @@ class TokenUsageMiddleware:
         # Record start time
         start_time = time.time()
 
-        # Capture response status
-        status_code = 200  # Default
+        # Capture response status; 0 means that no response started
+        status_code = 0
 
         async def send_wrapper(message: dict) -> None:
             """Wrap send to capture response status.
@@ -264,7 +264,7 @@ class TokenUsageMiddleware:
                     method=scope.get("method", "GET"),
                     ip_address=ip_address,
                     user_agent=user_agent,
-                    status_code=status_code,
+                    status_code=status_code or None,
                     response_time_ms=response_time_ms,
                     blocked=blocked,
                     block_reason=block_reason,

@@ -33,3 +33,15 @@ def test_client_disconnect_middleware_not_registered_when_disabled(monkeypatch):
 
     middleware_classes = [mw.cls.__name__ for mw in app.user_middleware]
     assert "ClientDisconnectMiddleware" not in middleware_classes
+
+
+def test_token_usage_runs_outside_client_disconnect(monkeypatch):
+    """Usage logging stays outside the cancelled stack and inside the trusted-peer check."""
+    monkeypatch.setattr(main_module.settings, "client_disconnect_middleware_enabled", True)
+    monkeypatch.setattr(main_module.settings, "token_usage_logging_enabled", True)
+
+    app = FastAPI()
+    main_module._register_middleware(app)  # pylint: disable=protected-access
+
+    names = [mw.cls.__name__ for mw in app.user_middleware]
+    assert names.index("ForwardedOriginMiddleware") < names.index("TokenUsageMiddleware") < names.index("ClientDisconnectMiddleware")
