@@ -758,7 +758,7 @@ class PermissionService:
         else:
             tt_suffix = f":{','.join(sorted(set(token_teams)))}"
 
-        if include_all_teams:
+        if team_id is None and include_all_teams:
             cache_key = f"{user_email}:__anyteam__{tt_suffix}"
         else:
             cache_key = f"{user_email}:{team_id or 'global'}{tt_suffix}"

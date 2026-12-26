@@ -863,3 +863,12 @@ async def test_global_only_permission_admin_bypass_unchanged(svc):
     svc.get_user_permissions = AsyncMock()
     assert await svc.check_permission("admin@example.com", "admin.user_management", check_any_team=True) is True
     svc.get_user_permissions.assert_not_awaited()
+
+
+def test_role_cache_key_team_id_does_not_collide_with_any_team():
+    """team_id lookup must not share cache key with include_all_teams lookup."""
+    any_team_key = PermissionService._role_cache_key("u@example.com", None, True, None)
+    team_and_any_key = PermissionService._role_cache_key("u@example.com", "team-a", True, None)
+    team_only_key = PermissionService._role_cache_key("u@example.com", "team-a", False, None)
+    assert team_and_any_key == team_only_key
+    assert team_and_any_key != any_team_key
