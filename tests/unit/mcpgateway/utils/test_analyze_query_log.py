@@ -51,6 +51,34 @@ def test_analyze_logs_basic_stats():
     assert analysis["top_n1_patterns"][0][0].startswith("t:")
 
 
+def test_analyze_logs_keeps_distinct_long_n1_patterns_separate():
+    prefix = (
+        "SELECT id, title, description, category, created_at, updated_at, "
+        "published_at, display_name FROM books WHERE "
+    )
+    entries = [
+        {
+            "method": "GET",
+            "path": "/catalog",
+            "query_count": 16,
+            "total_query_ms": 32,
+            "n1_issues": [
+                {"table": "books", "pattern": prefix + "author_id = ?", "count": 4},
+                {"table": "books", "pattern": prefix + "editor_id = ?", "count": 5},
+                {"table": "books", "pattern": "SELECT * FROM books WHERE id = ?", "count": 7},
+            ],
+        }
+    ]
+
+    analysis = analyze_query_log.analyze_logs(entries)
+
+    assert analysis["top_n1_patterns"] == [
+        ("books: SELECT * FROM books WHERE id = ?", 7),
+        (f"books: {prefix}editor_id = ?", 5),
+        (f"books: {prefix}author_id = ?", 4),
+    ]
+
+
 def test_analyze_logs_skips_average_calc_when_endpoint_count_zero(monkeypatch: pytest.MonkeyPatch):
     """Cover the defensive avg-calculation guard for count==0."""
 
