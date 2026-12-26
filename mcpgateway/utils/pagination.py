@@ -856,8 +856,17 @@ def parse_pagination_params(request: Request) -> Dict[str, Any]:
         >>> 'sort_by' in params_empty
         True
     """
-    page = int(request.query_params.get("page", 1))
-    per_page = int(request.query_params.get("per_page", settings.pagination_default_page_size))
+    # Parse page and per_page, falling back to defaults on malformed input
+    # instead of raising (an unhandled ValueError would surface as a 500 for
+    # bad query params such as ?page=abc or ?per_page=10.5).
+    try:
+        page = int(request.query_params.get("page", 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = int(request.query_params.get("per_page", settings.pagination_default_page_size))
+    except (TypeError, ValueError):
+        per_page = settings.pagination_default_page_size
     cursor = request.query_params.get("cursor")
     sort_by = request.query_params.get("sort_by", settings.pagination_default_sort_field)
     sort_order = request.query_params.get("sort_order", settings.pagination_default_sort_order)
