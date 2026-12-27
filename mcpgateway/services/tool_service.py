@@ -7762,6 +7762,14 @@ class ToolService(BaseService):
                                 except Exception:
                                     tool_result = ToolResult(content=[TextContent(type="text", text=str(modified_result))])
 
+                    # The post-invoke hook can replace ``tool_result`` and its ``is_error``
+                    # flag, so ``success`` has to be read back from the result the hook left
+                    # behind. Otherwise a plugin that turns a success into an error, or
+                    # recovers an upstream error, leaves a stale flag on the span and in the
+                    # tool and server metrics (#7612).
+                    if tool_result is not None:
+                        success = not getattr(tool_result, "is_error", False)
+
                     # Retry: if the plugin requested a delayed retry and we haven't hit the gateway ceiling.
                     # retry_attempt is 0-based (0 = original call).  The condition allows retry_attempt
                     # values 0..max_tool_retries-1, meaning up to max_tool_retries *retry* attempts on
