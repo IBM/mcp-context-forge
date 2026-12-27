@@ -445,6 +445,22 @@ class TestGatewayServiceExtended:
         assert broken_lock.acquire.call_count < 20
 
     @pytest.mark.asyncio
+    async def test_run_health_checks_backs_off_on_cycle_error_without_cache(self):
+        """Regression test: with ``cache_type=none``, a failed maintenance cycle waits one interval before the next attempt."""
+        service = GatewayService()
+        service._redis_client = None
+        service._health_check_interval = 7
+        service._run_gateway_maintenance_cycle = AsyncMock(side_effect=[RuntimeError("database unavailable"), asyncio.CancelledError()])
+
+        with patch("mcpgateway.services.gateway_service.settings") as mock_settings, patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            mock_settings.cache_type = "none"
+            with pytest.raises(asyncio.CancelledError):
+                await service._run_health_checks("user@example.com")
+
+        mock_sleep.assert_awaited_once_with(7)
+        assert service._run_gateway_maintenance_cycle.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_handle_gateway_failure(self):
         """Test _handle_gateway_failure method exists."""
         service = GatewayService()
