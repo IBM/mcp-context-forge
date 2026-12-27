@@ -36,7 +36,7 @@ from mcpgateway.common.query_params import QueryErrorCode
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import Gateway, get_db, Permissions
-from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
+from mcpgateway.middleware.rbac import check_permission_inline, get_current_user_with_permissions, require_permission
 from mcpgateway.middleware.token_scoping import ResourceOwnershipResult, token_scoping_middleware
 from mcpgateway.routers.email_auth import get_client_ip, get_user_agent
 from mcpgateway.schemas import EmailUserResponse, OAuthAccessTokenResponse
@@ -829,6 +829,63 @@ async def initiate_oauth_flow(
         safe_gateway_id = SecurityValidator.sanitize_log_message(gateway_id)
 
         if issuer and not client_id:
+            actor_email = get_user_email(current_user)
+            gateway_team_id = getattr(gateway, "team_id", None)
+
+            if not getattr(settings, "dcr_allow_implicit_registration_on_authorize", True):
+                _audit_oauth_client_registration(
+                    request,
+                    gateway_id,
+                    actor_email,
+                    issuer,
+                    success=False,
+                    team_id=gateway_team_id,
+                    reason="implicit_registration_disabled",
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail="Implicit OAuth client registration during authorization is disabled. Please configure client_id and client_secret or register the OAuth client explicitly.",
+                )
+
+            logger.warning(
+                "Implicit OAuth client registration during GET /oauth/authorize/%s is deprecated and will be removed in a future release; "
+                "set DCR_ALLOW_IMPLICIT_REGISTRATION_ON_AUTHORIZE=false to disable.",
+                safe_gateway_id,
+            )
+
+            perm_user = _permission_user_context(current_user, request)
+            has_client_create = await check_permission_inline(
+                perm_user,
+                Permissions.ADMIN_OAUTH_CLIENTS_CREATE,
+                team_id=None,
+                check_any_team=False,
+                db=db,
+                request=request,
+                allow_admin_bypass=False,
+            )
+            has_gateway_update = await check_permission_inline(
+                perm_user,
+                Permissions.GATEWAYS_UPDATE,
+                team_id=gateway_team_id,
+                db=db,
+                request=request,
+                allow_admin_bypass=False,
+            )
+            if not (has_client_create and has_gateway_update):
+                _audit_oauth_client_registration(
+                    request,
+                    gateway_id,
+                    actor_email,
+                    issuer,
+                    success=False,
+                    team_id=gateway_team_id,
+                    reason="insufficient_permissions",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Insufficient permissions to register an OAuth client for this gateway",
+                )
+
             reg_method = oauth_config.get("registration_method", "auto")
             if reg_method not in ("auto", "cimd", "dcr"):
                 reg_method = "auto"
@@ -860,8 +917,27 @@ async def initiate_oauth_flow(
                     oauth_config["token_endpoint_auth_method"] = settings.cimd_token_endpoint_auth_method
                     oauth_config["registration_method"] = "cimd"
                     await _persist_registered_oauth_config(gateway, oauth_config, db)
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=True,
+                        team_id=gateway_team_id,
+                        method="cimd",
+                    )
                     logger.info(f"Gateway {safe_gateway_id} registered with {SecurityValidator.sanitize_log_message(issuer)} via Client ID Metadata Document")
                 except Exception as cimd_ex:
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=False,
+                        team_id=gateway_team_id,
+                        method="cimd",
+                        reason=type(cimd_ex).__name__,
+                    )
                     logger.error(f"CIMD registration failed for gateway {safe_gateway_id}: {type(cimd_ex).__name__}")
                     raise HTTPException(status_code=500, detail="Failed to register OAuth client via CIMD")
             elif use_dcr and settings.dcr_enabled and settings.dcr_auto_register_on_missing_credentials:
@@ -910,20 +986,58 @@ async def initiate_oauth_flow(
 
                     await _fill_issuer_endpoints(oauth_config, dcr_service, issuer)
                     await _persist_registered_oauth_config(gateway, oauth_config, db)
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=True,
+                        team_id=gateway_team_id,
+                        method="dcr",
+                    )
 
                     logger.info(f"Updated gateway {safe_gateway_id} with DCR credentials and auth_type=oauth")
 
                 except DcrError as dcr_err:
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=False,
+                        team_id=gateway_team_id,
+                        method="dcr",
+                        reason=type(dcr_err).__name__,
+                    )
                     logger.error(f"DCR failed for gateway {safe_gateway_id}: {dcr_err}")
                     raise HTTPException(
                         status_code=500,
                         detail="Dynamic Client Registration failed. Please configure client_id and client_secret manually or check your OAuth server supports RFC 7591.",
                     )
                 except Exception as dcr_ex:
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=False,
+                        team_id=gateway_team_id,
+                        method="dcr",
+                        reason=type(dcr_ex).__name__,
+                    )
                     logger.error(f"Unexpected error during DCR for gateway {safe_gateway_id}: {dcr_ex}")
                     raise HTTPException(status_code=500, detail="Failed to register OAuth client")
             else:
                 # CIMD/DCR is unavailable
+                _audit_oauth_client_registration(
+                    request,
+                    gateway_id,
+                    actor_email,
+                    issuer,
+                    success=False,
+                    team_id=gateway_team_id,
+                    reason="registration_disabled",
+                )
                 logger.warning(f"Gateway {safe_gateway_id} has issuer but no client_id, and registration is disabled")
                 raise HTTPException(
                     status_code=400,
@@ -1875,6 +1989,63 @@ def _refuse_token_retrieval(request: Request, gateway_id: str, user_email: str, 
     """
     _audit_token_retrieval(request, gateway_id, user_email, success=False, reason=reason)
     return HTTPException(status_code=status_code, detail=detail)
+
+
+def _permission_user_context(current_user: dict[str, Any] | EmailUserResponse, request: Request) -> dict[str, Any]:
+    """Normalize current_user into the dict shape expected by check_permission_inline."""
+    if isinstance(current_user, dict):
+        return current_user
+    token_teams = getattr(request.state, "token_teams", None) if hasattr(request, "state") else None
+    return {
+        "email": get_user_email(current_user),
+        "is_admin": _extract_is_admin(current_user),
+        "token_teams": token_teams,
+    }
+
+
+def _audit_oauth_client_registration(
+    request: Request,
+    gateway_id: str,
+    user_email: str,
+    issuer: str,
+    success: bool,
+    *,
+    team_id: Optional[str] = None,
+    method: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> None:
+    """Record one OAuth client registration outcome in the audit trail.
+
+    Never records client secrets or registration access tokens.
+
+    Args:
+        request: Incoming request, used for client details.
+        gateway_id: Gateway whose OAuth client registration was attempted.
+        user_email: Authenticated caller's email, or ``unknown``.
+        issuer: Authorization Server issuer URL.
+        success: True when client registration succeeded.
+        team_id: Optional owning team ID of the gateway.
+        method: Optional registration method (``cimd`` or ``dcr``).
+        reason: Stable reason code or exception class name for a failure.
+    """
+    details: Dict[str, Any] = {"issuer": SecurityValidator.sanitize_log_message(issuer)}
+    if method:
+        details["registration_method"] = method
+    get_audit_trail_service().log_action(
+        action="gateway.oauth_client_registration",
+        resource_type="gateway",
+        resource_id=gateway_id,
+        user_id=user_email,
+        user_email=user_email,
+        team_id=team_id,
+        client_ip=get_client_ip(request),
+        user_agent=get_user_agent(request),
+        request_path=request.url.path,
+        request_method=request.method,
+        success=success,
+        error_message=reason,
+        details=details,
+    )
 
 
 def _audit_token_retrieval(request: Request, gateway_id: str, user_email: str, success: bool, reason: Optional[str] = None) -> None:

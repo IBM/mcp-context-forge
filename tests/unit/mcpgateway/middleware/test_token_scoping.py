@@ -490,6 +490,19 @@ class TestTokenScopingMiddleware:
         assert middleware._check_permission_restrictions("/oauth/token/gw1", "POST", [Permissions.TOKENS_CREATE]) is False
 
     @pytest.mark.asyncio
+    async def test_oauth_authorize_path_requires_gateways_read(self, middleware):
+        """GET /oauth/authorize/{gateway_id} maps to gateways.read at Layer 1.
+
+        Fine-grained gateway access and (when implicit client registration is needed)
+        gateways.update + admin.oauth_clients:create are enforced by the handler.
+        """
+        assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", [Permissions.GATEWAYS_READ]) is True
+        assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", ["*"]) is True
+        assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", ["gateways.*"]) is True
+        assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", [Permissions.TOOLS_READ]) is False
+        assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", [Permissions.ADMIN_OAUTH_CLIENTS_READ]) is False
+
+    @pytest.mark.asyncio
     async def test_other_oauth_paths_still_default_deny(self, middleware):
         """Adding registered-client mappings must not open other /oauth routes to scoped tokens."""
         assert middleware._check_permission_restrictions("/oauth/authorize/gw1", "GET", [Permissions.ADMIN_OAUTH_CLIENTS_READ]) is False
