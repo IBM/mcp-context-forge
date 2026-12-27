@@ -18,7 +18,7 @@ Examples:
 # Standard
 from datetime import datetime, timezone
 import logging
-from typing import Generator, Iterable, List, Optional
+from typing import Annotated, Generator, Iterable, List, Optional
 
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -680,21 +680,23 @@ async def get_my_roles(user=Depends(get_current_user_with_permissions), db: Sess
 @router.get("/my/permissions", response_model=List[str])
 async def get_my_permissions(
     team_id: QueryTeamContext = None,
+    include_all_teams: Annotated[bool, Query(description="Include permissions from all active non-personal teams when team_id is omitted")] = False,
     user=Depends(get_current_user_with_permissions),
     db: Session = Depends(get_db),
 ):
     """Get current user's effective permissions.
 
     Args:
-        team_id: Optional team context
-        user: Current authenticated user
-        db: Database session
+        team_id: Optional team context.
+        include_all_teams: Include active non-personal team roles when team_id is omitted.
+        user: Current authenticated user.
+        db: Database session.
 
     Returns:
-        List[str]: Current user's effective permissions
+        List[str]: Current user's effective permissions.
 
     Raises:
-        HTTPException: If retrieving user permissions fails
+        HTTPException: If retrieving user permissions fails.
 
     Examples:
         >>> import asyncio
@@ -703,7 +705,12 @@ async def get_my_permissions(
     """
     try:
         permission_service = PermissionService(db)
-        permissions = await permission_service.get_user_permissions(user_email=user["email"], team_id=team_id, token_teams=user.get("token_teams"))
+        permissions = await permission_service.get_user_permissions(
+            user_email=user["email"],
+            team_id=team_id,
+            include_all_teams=include_all_teams and team_id is None,
+            token_teams=user.get("token_teams"),
+        )
 
         result = sorted(list(permissions))
         db.commit()

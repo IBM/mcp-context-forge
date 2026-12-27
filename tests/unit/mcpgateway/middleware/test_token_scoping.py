@@ -1965,6 +1965,7 @@ class TestTokenScopingMiddleware:
         """Invitee routes require teams.join for scoped API tokens."""
         routes = [
             ("/users/me/invitations", "GET"),
+            ("/users/me/join-requests", "GET"),
             ("/teams/invitations/token-123/accept", "POST"),
             ("/teams/invitations/token-123/decline", "POST"),
         ]

@@ -544,7 +544,7 @@ async def test_my_permissions_forwards_token_teams(monkeypatch):
     result = await rbac_router.get_my_permissions(team_id=None, user=user, db=MagicMock())
 
     assert result == ["tools.read"]
-    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id=None, token_teams=["team-a"])
+    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id=None, include_all_teams=False, token_teams=["team-a"])
 
 
 @pytest.mark.asyncio
@@ -558,4 +558,64 @@ async def test_my_permissions_forwards_empty_token_teams(monkeypatch):
     result = await rbac_router.get_my_permissions(team_id=None, user=user, db=MagicMock())
 
     assert result == []
-    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id=None, token_teams=[])
+    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id=None, include_all_teams=False, token_teams=[])
+
+
+@pytest.mark.asyncio
+async def test_my_permissions_forwards_include_all_teams(monkeypatch):
+    """get_my_permissions forwards include_all_teams=True when team_id is omitted."""
+    perm_service = MagicMock()
+    perm_service.get_user_permissions = AsyncMock(return_value={"a2a.invoke", "tools.read"})
+    monkeypatch.setattr(rbac_router, "PermissionService", lambda db: perm_service)
+
+    user = {"email": "user@example.com", "token_teams": ["team-a", "team-b"]}
+    result = await rbac_router.get_my_permissions(team_id=None, include_all_teams=True, user=user, db=MagicMock())
+
+    assert result == ["a2a.invoke", "tools.read"]
+    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id=None, include_all_teams=True, token_teams=["team-a", "team-b"])
+
+
+@pytest.mark.asyncio
+async def test_my_permissions_team_id_overrides_include_all_teams(monkeypatch):
+    """Explicit team_id takes precedence over include_all_teams=True."""
+    perm_service = MagicMock()
+    perm_service.get_user_permissions = AsyncMock(return_value={"tools.read"})
+    monkeypatch.setattr(rbac_router, "PermissionService", lambda db: perm_service)
+
+    user = {"email": "user@example.com", "token_teams": ["team-a", "team-b"]}
+    result = await rbac_router.get_my_permissions(team_id="team-a", include_all_teams=True, user=user, db=MagicMock())
+
+    assert result == ["tools.read"]
+    perm_service.get_user_permissions.assert_called_once_with(user_email="user@example.com", team_id="team-a", include_all_teams=False, token_teams=["team-a", "team-b"])
+
+
+def test_my_permissions_query_param_parsing(monkeypatch):
+    """GET /rbac/my/permissions parses include_all_teams query parameter over HTTP."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    perm_service = MagicMock()
+    perm_service.get_user_permissions = AsyncMock(return_value={"tools.read"})
+    monkeypatch.setattr(rbac_router, "PermissionService", lambda db: perm_service)
+
+    def _fake_db():
+        return MagicMock()
+
+    app = FastAPI()
+    app.include_router(rbac_router.router)
+    app.dependency_overrides[rbac_router.get_current_user_with_permissions] = lambda: {"email": "user@example.com", "token_teams": ["team-a"]}
+    app.dependency_overrides[rbac_router.get_db] = _fake_db
+
+    client = TestClient(app)
+
+    resp = client.get("/rbac/my/permissions?include_all_teams=true")
+    assert resp.status_code == 200
+    assert resp.json() == ["tools.read"]
+    perm_service.get_user_permissions.assert_awaited_with(user_email="user@example.com", team_id=None, include_all_teams=True, token_teams=["team-a"])
+
+    resp_scoped = client.get("/rbac/my/permissions?team_id=team-a&include_all_teams=true")
+    assert resp_scoped.status_code == 200
+    perm_service.get_user_permissions.assert_awaited_with(user_email="user@example.com", team_id="team-a", include_all_teams=False, token_teams=["team-a"])
+
+    resp_invalid = client.get("/rbac/my/permissions?include_all_teams=notabool")
+    assert resp_invalid.status_code == 422

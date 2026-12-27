@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import meteorjson as orjson
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload, Session
+from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.cache.admin_stats_cache import admin_stats_cache
@@ -35,7 +35,7 @@ from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_d
 from mcpgateway.cache.auth_cache import auth_cache, get_auth_cache
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
-from mcpgateway.db import EmailTeam, EmailTeamInvitation, EmailTeamJoinRequest, EmailTeamMember, EmailTeamMemberHistory, EmailUser, utc_now
+from mcpgateway.db import EmailTeam, EmailTeamInvitation, EmailTeamJoinRequest, EmailTeamMember, EmailTeamMemberHistory, EmailUser, UserRole, utc_now
 from mcpgateway.schemas import MAX_TEAM_MEMBER_SEEDS, TeamMemberSeed
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.utils.create_slug import slugify
@@ -1153,6 +1153,9 @@ class TeamManagementService:
             self.db.query(EmailTeamInvitation).filter(EmailTeamInvitation.team_id == team_id, EmailTeamInvitation.is_active.is_(True)).update(
                 {EmailTeamInvitation.is_active: False}, synchronize_session=False
             )
+
+            # Deactivate team-scoped RBAC role assignments so deleted-team roles cannot grant permissions.
+            self.db.query(UserRole).filter(UserRole.scope == "team", UserRole.scope_id == team_id, UserRole.is_active.is_(True)).update({UserRole.is_active: False}, synchronize_session=False)
 
             self.db.commit()
             notify_dataplane()
@@ -2311,6 +2314,44 @@ class TeamManagementService:
             logger.error("Failed to reject join request %s: %s", request_id, e)
             raise
 
+    def _active_pending_join_requests_query(self, user_email: str):
+        """Build a query for a user's active, unexpired pending join requests.
+
+        Args:
+            user_email: Email address of the requesting user.
+
+        Returns:
+            SQLAlchemy query filtered to pending, unexpired requests on active teams.
+        """
+        return (
+            self.db.query(EmailTeamJoinRequest)
+            .join(EmailTeam, EmailTeamJoinRequest.team_id == EmailTeam.id)
+            .filter(
+                EmailTeamJoinRequest.user_email == user_email,
+                EmailTeamJoinRequest.status == "pending",
+                EmailTeamJoinRequest.expires_at > utc_now(),
+                EmailTeam.is_active.is_(True),
+            )
+        )
+
+    async def get_user_pending_join_requests(self, user_email: str) -> List["EmailTeamJoinRequest"]:
+        """List active, unexpired pending join requests made by a user.
+
+        Args:
+            user_email: Email address of the requesting user.
+
+        Returns:
+            List[EmailTeamJoinRequest]: Pending join requests for active teams.
+
+        Raises:
+            Exception: If the database query fails.
+        """
+        try:
+            return self._active_pending_join_requests_query(user_email).options(joinedload(EmailTeamJoinRequest.team)).order_by(EmailTeamJoinRequest.requested_at.desc()).all()
+        except Exception as e:
+            logger.error("Failed to get pending join requests for user %s: %s", SecurityValidator.sanitize_log_message(user_email), e)
+            raise
+
     async def get_user_join_requests(self, user_email: str, team_id: Optional[str] = None) -> List["EmailTeamJoinRequest"]:
         """Get join requests made by a user.
 
@@ -2477,10 +2518,8 @@ class TeamManagementService:
             return {}
 
         try:
-            # Single query for all pending requests across teams
-            results = (
-                self.db.query(EmailTeamJoinRequest).filter(EmailTeamJoinRequest.user_email == user_email, EmailTeamJoinRequest.team_id.in_(team_ids), EmailTeamJoinRequest.status == "pending").all()
-            )
+            # Single query for all active, unexpired pending requests across teams
+            results = self._active_pending_join_requests_query(user_email).filter(EmailTeamJoinRequest.team_id.in_(team_ids)).all()
 
             self.db.commit()  # Release transaction to avoid idle-in-transaction
 
