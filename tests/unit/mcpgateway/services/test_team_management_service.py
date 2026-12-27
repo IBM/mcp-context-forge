@@ -628,6 +628,40 @@ class TestTeamManagementService:
             mock_db.commit.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_delete_team_deactivates_team_user_roles(self, test_db):
+        """Soft-deleting a team deactivates its team-scoped UserRole rows only."""
+        from mcpgateway.db import Role, UserRole
+
+        suffix = uuid4().hex
+        owner_email = f"owner-{suffix}@example.com"
+        member_email = f"member-{suffix}@example.com"
+        deleted_team_id = f"team-del-{suffix}"
+        other_team_id = f"team-keep-{suffix}"
+        role = Role(id=f"role-{suffix}", name=f"role-{suffix}", scope="team", permissions=["tools.create"], created_by=owner_email)
+
+        test_db.add_all(
+            [
+                EmailUser(email=owner_email, password_hash="hash"),
+                EmailUser(email=member_email, password_hash="hash"),
+                role,
+                EmailTeam(id=deleted_team_id, name="Deleted Team", slug=f"del-{suffix}", created_by=owner_email, is_active=True),
+                EmailTeam(id=other_team_id, name="Active Team", slug=f"keep-{suffix}", created_by=owner_email, is_active=True),
+                EmailTeamMember(team_id=deleted_team_id, user_email=member_email, role="member", is_active=True),
+                UserRole(id=f"ur-del-{suffix}", user_email=member_email, role_id=role.id, scope="team", scope_id=deleted_team_id, granted_by=owner_email, is_active=True),
+                UserRole(id=f"ur-keep-{suffix}", user_email=member_email, role_id=role.id, scope="team", scope_id=other_team_id, granted_by=owner_email, is_active=True),
+            ]
+        )
+        test_db.commit()
+
+        real_service = TeamManagementService(test_db)
+        assert await real_service.delete_team(team_id=deleted_team_id, deleted_by=owner_email) is True
+
+        deleted_ur = test_db.query(UserRole).filter(UserRole.id == f"ur-del-{suffix}").one()
+        kept_ur = test_db.query(UserRole).filter(UserRole.id == f"ur-keep-{suffix}").one()
+        assert deleted_ur.is_active is False
+        assert kept_ur.is_active is True
+
+    @pytest.mark.asyncio
     async def test_delete_team_not_found(self, service):
         """Test deleting non-existent team."""
         with patch.object(service, "get_team_by_id", return_value=None):
@@ -2222,12 +2256,81 @@ class TestTeamManagementService:
         mock_request = MagicMock(spec=EmailTeamJoinRequest)
         mock_request.team_id = "team-1"
 
-        mock_db.query.return_value.filter.return_value.all.return_value = [mock_request]
+        mock_db.query.return_value.join.return_value.filter.return_value.filter.return_value.all.return_value = [mock_request]
 
         result = service.get_pending_join_requests_batch("user@example.com", ["team-1", "team-2"])
 
         assert result["team-1"] == mock_request
         assert result["team-2"] is None
+
+    @pytest.mark.asyncio
+    async def test_pending_join_requests_list_and_batch_agree_on_expired_and_inactive(self, test_db):
+        """List and batch helpers both exclude expired, rejected, and inactive-team rows."""
+        suffix = uuid4().hex
+        owner_email = f"owner-{suffix}@example.com"
+        user_email = f"user-{suffix}@example.com"
+        active_team_id = f"team-active-{suffix}"
+        expired_team_id = f"team-expired-{suffix}"
+        inactive_team_id = f"team-inactive-{suffix}"
+        rejected_team_id = f"team-rejected-{suffix}"
+        now = datetime.now(timezone.utc)
+
+        test_db.add_all(
+            [
+                EmailUser(email=owner_email, password_hash="hash"),
+                EmailUser(email=user_email, password_hash="hash"),
+                EmailTeam(id=active_team_id, name="Active", slug=f"act-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeam(id=expired_team_id, name="Expired", slug=f"exp-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeam(id=inactive_team_id, name="Inactive", slug=f"inact-{suffix}", created_by=owner_email, visibility="public", is_active=False),
+                EmailTeam(id=rejected_team_id, name="Rejected", slug=f"rej-{suffix}", created_by=owner_email, visibility="public", is_active=True),
+                EmailTeamJoinRequest(
+                    id=f"req-active-{suffix}",
+                    team_id=active_team_id,
+                    user_email=user_email,
+                    status="pending",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-expired-{suffix}",
+                    team_id=expired_team_id,
+                    user_email=user_email,
+                    status="pending",
+                    requested_at=now - timedelta(days=8),
+                    expires_at=now - timedelta(days=1),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-inactive-{suffix}",
+                    team_id=inactive_team_id,
+                    user_email=user_email,
+                    status="pending",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+                EmailTeamJoinRequest(
+                    id=f"req-rejected-{suffix}",
+                    team_id=rejected_team_id,
+                    user_email=user_email,
+                    status="rejected",
+                    requested_at=now,
+                    expires_at=now + timedelta(days=7),
+                ),
+            ]
+        )
+        test_db.commit()
+
+        real_service = TeamManagementService(test_db)
+        team_ids = [active_team_id, expired_team_id, inactive_team_id, rejected_team_id]
+
+        listed = await real_service.get_user_pending_join_requests(user_email)
+        batched = real_service.get_pending_join_requests_batch(user_email, team_ids)
+
+        assert [req.team_id for req in listed] == [active_team_id]
+        assert batched[active_team_id] is not None
+        assert batched[active_team_id].id == f"req-active-{suffix}"
+        assert batched[expired_team_id] is None
+        assert batched[inactive_team_id] is None
+        assert batched[rejected_team_id] is None
 
     def test_get_pending_join_requests_batch_database_error(self, service, mock_db):
         """Test get_pending_join_requests_batch handles database error."""

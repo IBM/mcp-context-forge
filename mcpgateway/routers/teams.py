@@ -365,6 +365,7 @@ async def discover_public_teams(
 
         discovery_responses = []
         for team in public_teams:
+            has_pending_request = bool(pending_requests.get(str(team.id)))
             discovery_responses.append(
                 TeamDiscoveryResponse(
                     id=team.id,
@@ -372,9 +373,9 @@ async def discover_public_teams(
                     description=team.description,
                     member_count=member_counts.get(str(team.id), 0),
                     max_members=get_effective_max_members(team),
-                    has_pending_request=bool(pending_requests.get(str(team.id))),
+                    has_pending_request=has_pending_request,
                     created_at=team.created_at,
-                    is_joinable=True,  # All returned teams are joinable
+                    is_joinable=not has_pending_request,
                 )
             )
 

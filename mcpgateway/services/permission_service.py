@@ -653,10 +653,9 @@ class PermissionService:
                 # Team is in scope: include team-scoped roles for this team
                 scope_conditions.append(and_(UserRole.scope == "team", or_(UserRole.scope_id == team_id, UserRole.scope_id.is_(None))))
         elif include_all_teams:
-            # Include ALL team-scoped roles EXCEPT personal team roles.
+            # Include team-scoped roles for active non-personal teams only.
             # Personal teams are auto-created for every user with team_admin permissions,
-            # so including them would grant every user full mutate permissions (servers.create,
-            # tools.create, etc.) when check_any_team=True, making RBAC ineffective.
+            # and soft-deleted teams must not continue granting permissions via check_any_team.
             # First-Party
             from mcpgateway.db import EmailTeam  # pylint: disable=import-outside-toplevel
 
@@ -664,7 +663,7 @@ class PermissionService:
                 UserRole.scope == "team",
                 or_(
                     UserRole.scope_id.is_(None),
-                    ~UserRole.scope_id.in_(select(EmailTeam.id).where(EmailTeam.is_personal.is_(True))),
+                    ~UserRole.scope_id.in_(select(EmailTeam.id).where(or_(EmailTeam.is_personal.is_(True), EmailTeam.is_active.is_(False)))),
                 ),
             )
 

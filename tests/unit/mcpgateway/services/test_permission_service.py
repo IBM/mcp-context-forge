@@ -872,3 +872,44 @@ def test_role_cache_key_team_id_does_not_collide_with_any_team():
     team_only_key = PermissionService._role_cache_key("u@example.com", "team-a", False, None)
     assert team_and_any_key == team_only_key
     assert team_and_any_key != any_team_key
+
+
+@pytest.mark.asyncio
+async def test_get_user_permissions_include_all_teams_excludes_inactive_and_personal_teams(test_db):
+    """include_all_teams ignores roles from both personal and soft-deleted teams."""
+    from uuid import uuid4
+
+    from mcpgateway.db import EmailTeam, EmailUser, Role, UserRole
+
+    suffix = uuid4().hex
+    user_email = f"member-{suffix}@example.com"
+    active_team_id = f"team-active-{suffix}"
+    inactive_team_id = f"team-inactive-{suffix}"
+    personal_team_id = f"team-personal-{suffix}"
+
+    active_role = Role(id=f"role-active-{suffix}", name=f"active-role-{suffix}", scope="team", permissions=["tools.read"], created_by=user_email)
+    inactive_role = Role(id=f"role-inactive-{suffix}", name=f"inactive-role-{suffix}", scope="team", permissions=["gateways.delete"], created_by=user_email)
+    personal_role = Role(id=f"role-personal-{suffix}", name=f"personal-role-{suffix}", scope="team", permissions=["servers.create"], created_by=user_email)
+
+    test_db.add_all(
+        [
+            EmailUser(email=user_email, password_hash="hash"),
+            active_role,
+            inactive_role,
+            personal_role,
+            EmailTeam(id=active_team_id, name="Active Team", slug=f"active-{suffix}", created_by=user_email, is_personal=False, is_active=True),
+            EmailTeam(id=inactive_team_id, name="Deleted Team", slug=f"deleted-{suffix}", created_by=user_email, is_personal=False, is_active=False),
+            EmailTeam(id=personal_team_id, name="Personal Team", slug=f"personal-{suffix}", created_by=user_email, is_personal=True, is_active=True),
+            UserRole(id=f"ur-active-{suffix}", user_email=user_email, role_id=active_role.id, scope="team", scope_id=active_team_id, granted_by=user_email, is_active=True),
+            UserRole(id=f"ur-inactive-{suffix}", user_email=user_email, role_id=inactive_role.id, scope="team", scope_id=inactive_team_id, granted_by=user_email, is_active=True),
+            UserRole(id=f"ur-personal-{suffix}", user_email=user_email, role_id=personal_role.id, scope="team", scope_id=personal_team_id, granted_by=user_email, is_active=True),
+        ]
+    )
+    test_db.commit()
+
+    real_svc = PermissionService(test_db, audit_enabled=False)
+    perms = await real_svc.get_user_permissions(user_email=user_email, team_id=None, include_all_teams=True)
+
+    assert "tools.read" in perms
+    assert "gateways.delete" not in perms
+    assert "servers.create" not in perms

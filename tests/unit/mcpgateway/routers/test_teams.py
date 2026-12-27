@@ -1847,6 +1847,7 @@ class TestTeamsRouter:
             assert len(result) == 1
             assert result[0].max_members == get_effective_max_members(mock_public_team)
             assert result[0].has_pending_request is True
+            assert result[0].is_joinable is False
             mock_service.get_pending_join_requests_batch.assert_called_once_with(mock_user_context["email"], [str(mock_public_team.id)])
 
     @pytest.mark.asyncio
