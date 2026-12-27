@@ -17,6 +17,7 @@ import {
   downloadConfig,
   goBackToSelection,
   generateConfig,
+  getCatalogUrl,
 } from "../../../mcpgateway/admin_ui/configExport.js";
 import { openModal, closeModal } from "../../../mcpgateway/admin_ui/modals.js";
 import {
@@ -501,5 +502,27 @@ describe("goBackToSelection", () => {
 
     expect(closeModal).toHaveBeenCalledTimes(3);
     expect(openModal).toHaveBeenCalledTimes(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// APP_ROOT_PATH in public server URLs
+// ---------------------------------------------------------------------------
+describe("server URLs under APP_ROOT_PATH", () => {
+  beforeEach(() => {
+    window.ROOT_PATH = "/cf";
+  });
+
+  test("includes ROOT_PATH in the server view URL", () => {
+    expect(getCatalogUrl({ id: "s1" })).toBe(`${window.location.origin}/cf/servers/s1`);
+  });
+
+  test.each([
+    ["sse", "/cf/servers/s1/sse"],
+    ["http", "/cf/servers/s1/mcp/"],
+  ])("includes ROOT_PATH in the %s config URL", (type, path) => {
+    const config = generateConfig({ id: "s1", name: "x" }, type);
+
+    expect(config.servers.x.url).toBe(`${window.location.origin}${path}`);
   });
 });
