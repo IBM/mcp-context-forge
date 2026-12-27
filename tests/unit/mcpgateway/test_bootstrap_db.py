@@ -14,6 +14,9 @@ from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 # Third-Party
 from pydantic import SecretStr
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 # First-Party
 from mcpgateway.bootstrap_db import (
@@ -26,6 +29,7 @@ from mcpgateway.bootstrap_db import (
     normalize_team_visibility,
 )
 from mcpgateway.common.validators import SecurityValidator
+from mcpgateway.db import Base, EmailTeam, EmailTeamMember, EmailUser, Gateway, Resource
 
 
 @pytest.fixture
@@ -1843,6 +1847,65 @@ class TestBootstrapResourceAssignments:
 
                                                 # Verify success message logged with 1 assigned resource
                                                 mock_logger.info.assert_any_call("Successfully assigned 1 orphaned resources to admin team")
+
+
+class TestBootstrapFederatedResourceUris:
+    """Orphan assignment against a real SQLite schema."""
+
+    @pytest.fixture
+    def engine(self):
+        """SQLite engine with the full schema and an admin that owns a personal team."""
+        engine = create_engine("sqlite://", poolclass=StaticPool)
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            db.add(EmailUser(email="admin@example.com", password_hash="x", is_admin=True))
+            team = EmailTeam(name="admin", slug="admin", created_by="admin@example.com", is_personal=True)
+            db.add(team)
+            db.flush()
+            db.add(EmailTeamMember(team_id=team.id, user_email="admin@example.com", role="owner"))
+            db.commit()
+        return engine
+
+    async def _assign_orphans(self, engine, mock_settings):
+        with patch("mcpgateway.bootstrap_db.settings", mock_settings), engine.connect() as conn:
+            await bootstrap_resource_assignments(conn)
+
+    @staticmethod
+    def _gateways(db):
+        gateways = [Gateway(name=name, slug=name, url=f"http://{name}/mcp", capabilities={}) for name in ("first", "second")]
+        db.add_all(gateways)
+        db.flush()
+        return gateways
+
+    @pytest.mark.asyncio
+    async def test_same_uri_from_another_gateway_is_not_renamed(self, engine, mock_settings):
+        """A URI is unique per gateway, so a second gateway can reuse it."""
+        with Session(engine) as db:
+            first, second = self._gateways(db)
+            db.add(Resource(uri="test://doc", name="doc", gateway_id=first.id))
+            db.commit()
+            second_id = second.id
+        await self._assign_orphans(engine, mock_settings)
+
+        with Session(engine) as db:
+            db.add(Resource(uri="test://doc", name="doc", gateway_id=second_id))
+            db.commit()
+        await self._assign_orphans(engine, mock_settings)
+
+        with Session(engine) as db:
+            assert [resource.uri for resource in db.query(Resource)] == ["test://doc", "test://doc"]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_uri_on_the_same_gateway_is_renamed(self, engine, mock_settings):
+        """Two orphans that would break the unique constraint still get distinct URIs."""
+        with Session(engine) as db:
+            first, _ = self._gateways(db)
+            db.add_all([Resource(uri="test://doc", name="doc", gateway_id=first.id, owner_email=owner) for owner in ("a@example.com", "b@example.com")])
+            db.commit()
+        await self._assign_orphans(engine, mock_settings)
+
+        with Session(engine) as db:
+            assert sorted(resource.uri for resource in db.query(Resource)) == ["test://doc", "test://doc-2"]
 
 
 class TestMain:

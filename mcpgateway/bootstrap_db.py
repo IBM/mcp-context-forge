@@ -745,19 +745,19 @@ async def bootstrap_resource_assignments(conn: Connection) -> None:
                     field = unique_field[resource_name]
                     field_col = getattr(resource_model, field)
 
+                    # Resource and prompt uniqueness includes gateway_id. The other types share one scope.
+                    per_gateway = resource_model in (Resource, Prompt)
+
                     # Collect unique field values from the orphaned batch
                     original_values = {getattr(r, field) for r in unassigned if getattr(r, field) is not None}
 
                     # One query: fetch all names already taken in the admin team that match any
                     # original value exactly or as a suffixed variant (value-N).
-                    # NOTE: This intentionally omits gateway_id from the filter, making it
-                    # conservative — for Resource/Prompt models whose uniqueness also depends
-                    # on gateway_id, this may produce unnecessary renames but can never miss a
-                    # real conflict. That is the correct tradeoff for one-time bootstrap code.
-                    existing_taken: set[str] = (
+                    columns = [field_col, resource_model.gateway_id] if per_gateway else [field_col]
+                    existing_taken: set[tuple[str | None, str]] = (
                         {
-                            row[0]
-                            for row in db.query(field_col).filter(
+                            (row[1] if per_gateway else None, row[0])
+                            for row in db.query(*columns).filter(
                                 resource_model.team_id == personal_team.id,
                                 resource_model.owner_email == admin_user.email,
                                 or_(*[cond for v in original_values for cond in (field_col == v, field_col.like(f"{_like_safe(v)}-%", escape="\\"))]),
@@ -771,7 +771,7 @@ async def bootstrap_resource_assignments(conn: Connection) -> None:
                     suffix_res = {v: re.compile(rf"^{re.escape(v)}-(\d+)$") for v in original_values}
 
                     # Track names claimed within this batch to catch intra-batch duplicates
-                    batch_assigned: set[str] = set()
+                    batch_assigned: set[tuple[str | None, str]] = set()
                     assigned_count = 0
 
                     for resource in unassigned:
@@ -779,7 +779,8 @@ async def bootstrap_resource_assignments(conn: Connection) -> None:
                         added_to_batch = None  # Track what we add to batch_assigned for cleanup on rollback
 
                         if original_value is not None:
-                            taken = existing_taken | batch_assigned
+                            scope = resource.gateway_id if per_gateway else None
+                            taken = {value for taken_scope, value in existing_taken | batch_assigned if taken_scope == scope}
                             if original_value in taken:
                                 # Parse numeric suffixes from taken values to find next free one
                                 suffix_re = suffix_res[original_value]
@@ -789,11 +790,11 @@ async def bootstrap_resource_assignments(conn: Connection) -> None:
                                     f"Name conflict for {SecurityValidator.sanitize_log_message(resource_name)} '{SecurityValidator.sanitize_log_message(original_value)}' — renaming to '{SecurityValidator.sanitize_log_message(new_value)}'"
                                 )
                                 setattr(resource, field, new_value)
-                                batch_assigned.add(new_value)
-                                added_to_batch = new_value
+                                added_to_batch = (scope, new_value)
+                                batch_assigned.add(added_to_batch)
                             else:
-                                batch_assigned.add(original_value)
-                                added_to_batch = original_value
+                                added_to_batch = (scope, original_value)
+                                batch_assigned.add(added_to_batch)
 
                         resource.team_id = personal_team.id
                         resource.owner_email = admin_user.email
