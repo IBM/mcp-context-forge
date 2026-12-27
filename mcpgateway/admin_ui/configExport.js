@@ -41,17 +41,11 @@ export const showConfigSelectionModal = function (serverId, serverName) {
  * @returns {string}
  */
 export const getCatalogUrl = function (server) {
-  const currentHost = window.location.hostname;
-  const currentPort =
-    window.location.port ||
-    (window.location.protocol === "https:" ? "443" : "80");
-  const protocol = window.location.protocol;
+  return `${getGatewayBaseUrl()}/servers/${server.id}`;
+};
 
-  const baseUrl = `${protocol}//${currentHost}${
-    currentPort !== "80" && currentPort !== "443" ? ":" + currentPort : ""
-  }`;
-
-  return `${baseUrl}/servers/${server.id}`;
+const getGatewayBaseUrl = function () {
+  return `${window.location.origin}${window.ROOT_PATH || ""}`;
 };
 
 /**
@@ -140,12 +134,7 @@ export const exportServerConfig = async function (serverId, configType) {
  * @returns {Object} - Generated configuration object
  */
 export const generateConfig = function (server, configType) {
-  const currentHost = window.location.hostname;
-  const currentPort =
-    window.location.port ||
-    (window.location.protocol === "https:" ? "443" : "80");
-  const protocol = window.location.protocol;
-  const baseUrl = `${protocol}//${currentHost}${currentPort !== "80" && currentPort !== "443" ? ":" + currentPort : ""}`;
+  const baseUrl = getGatewayBaseUrl();
 
   // Clean server name for use as config key (alphanumeric and hyphens only)
   const cleanServerName = server.name
