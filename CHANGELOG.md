@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Upstream headers from resource and prompt pre-fetch plugins** ([#7919](https://github.com/IBM/mcp-context-forge/issues/7919)) - A `resource_pre_fetch` or `prompt_pre_fetch` plugin with the `write_headers` capability can set upstream request headers in `extensions.http.headers`. ContextForge sends these headers to the upstream MCP server for resource reads and prompt gets, and they replace stored gateway headers with the same name in any letter case. Only plugins in `sequential` or `transform` mode can set headers. If the last plugin that changes the extensions does not have `write_headers`, or a later plugin removes the headers, the read or get stops and the client receives a generic plugin error. The gateway log names the plugin and the reason. Headers apply when ContextForge opens a new upstream session, as for tool calls.
+
 ## [1.1.4] - A2A Task Creator Scoping, Virtual Server Visibility, Session Revocation Cache Invalidation, and Security Hardening
 
 ### Overview

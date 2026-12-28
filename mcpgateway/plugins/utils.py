@@ -15,7 +15,9 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 # Third-Party
-from cpex.framework.extensions import Extensions, RequestExtension
+from cpex.framework import PluginError, PluginErrorModel, PluginManager, PluginMode, PluginResult
+from cpex.framework.extensions import Capability, Extensions, RequestExtension
+from cpex.framework.extensions.tiers import merge_extensions, TierViolationError
 
 logger = logging.getLogger(__name__)
 
@@ -431,6 +433,151 @@ def build_request_extensions() -> Optional[Extensions]:
     except Exception:  # noqa: BLE001 - best-effort helper, must never raise into the request path
         logger.debug("Failed to build CPEX request Extensions from active trace context", exc_info=True)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Extension headers from pre-hook results
+# ---------------------------------------------------------------------------
+
+# Only these modes carry their extension changes into the hook chain result.
+_EXTENSION_WRITER_MODES = frozenset({PluginMode.SEQUENTIAL, PluginMode.TRANSFORM})
+
+# Client-facing text for a rejected header write. The details go only to the ERROR log.
+_REJECTED_EXTENSIONS_CLIENT_MESSAGE = "A plugin error occurred."
+
+
+def _configured_capabilities(plugin_manager: PluginManager, plugin_name: str) -> frozenset[str]:
+    """Return the capabilities that the manager's own configuration declares for a plugin.
+
+    Args:
+        plugin_manager: The plugin manager that ran the hook chain.
+        plugin_name: Name of the plugin.
+
+    Returns:
+        The declared capabilities, or an empty set when the plugin is not in the configuration.
+    """
+    config = getattr(plugin_manager, "config", None)
+    for plugin_config in getattr(config, "plugins", None) or []:
+        if plugin_config.name == plugin_name:
+            return frozenset(plugin_config.capabilities)
+    return frozenset()
+
+
+def _rejected_extensions(plugin_name: str, code: str, reason: str) -> PluginError:
+    """Log a rejected extension write and return the error that stops the request.
+
+    The returned error carries only a generic message, so the client response names no plugin and no reason.
+
+    Args:
+        plugin_name: Name of the plugin that the rejection concerns.
+        code: Short machine-readable rejection code for the log.
+        reason: Description of the rejection for the log.
+
+    Returns:
+        The error to raise.
+    """
+    logger.error("Rejected extension headers from plugin %s [%s]: %s. The request stops.", plugin_name, code, reason)
+    return PluginError(error=PluginErrorModel(message=_REJECTED_EXTENSIONS_CLIENT_MESSAGE, plugin_name=""))
+
+
+def accepted_extension_headers(plugin_manager: PluginManager, result: PluginResult, extensions: Optional[Extensions]) -> Dict[str, str]:
+    """Return the ``extensions.http.headers`` that a pre-hook chain sets for the upstream request.
+
+    cpex keeps the ``modified_extensions`` of the last writer and does not check capabilities.
+    Writers are the SEQUENTIAL and TRANSFORM plugins whose execution record has ``extensions_modified``.
+    This function applies these rules:
+
+    1. No writer: return an empty dict.
+    2. The final extensions carry HTTP headers: apply cpex ``merge_extensions`` with the capabilities of the last writer.
+       Return the headers when that writer has ``write_headers``.
+    3. The final extensions carry no HTTP headers, and a writer with ``write_headers`` exists: stop the request.
+       A later writer replaced the headers, so the upstream request would run with the gateway credentials.
+       This rule also stops a chain where a writer with ``write_headers`` changed only other extension slots.
+    4. The final extensions carry no HTTP headers, and no writer has ``write_headers``: return an empty dict.
+
+    A rejected write raises ``PluginError`` with the generic message "A plugin error occurred.".
+    The plugin name and the reason go only to the ERROR log.
+
+    Args:
+        plugin_manager: The plugin manager that ran the hook chain.
+        result: The ``PluginResult`` of the hook chain.
+        extensions: The extensions given to ``invoke_hook``.
+
+    Returns:
+        The accepted headers.
+
+    Raises:
+        PluginError: If the last writer sets HTTP headers without ``write_headers``,
+            breaks an extension tier rule, or replaces headers that a writer with ``write_headers`` set.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> from cpex.framework.extensions import HttpExtension
+        >>> modified = Extensions(http=HttpExtension(headers={"Authorization": "Bearer caller"}))
+        >>> record = SimpleNamespace(plugin_name="auth", mode=PluginMode.SEQUENTIAL, extensions_modified=True)
+        >>> result = SimpleNamespace(modified_extensions=modified, executions=[record])
+        >>> def manager(capabilities):
+        ...     return SimpleNamespace(config=SimpleNamespace(plugins=[SimpleNamespace(name="auth", capabilities=capabilities)]))
+        >>> accepted_extension_headers(manager(["write_headers"]), result, None)
+        {'Authorization': 'Bearer caller'}
+        >>> accepted_extension_headers(manager([]), result, None)
+        Traceback (most recent call last):
+        ...
+        cpex.framework.errors.PluginError: A plugin error occurred.
+        >>> accepted_extension_headers(manager(["write_headers"]), SimpleNamespace(modified_extensions=None, executions=[]), None)
+        {}
+    """
+    writers = [record for record in (getattr(result, "executions", None) or []) if record.extensions_modified and record.mode in _EXTENSION_WRITER_MODES]
+    if not writers:
+        return {}
+    modified = getattr(result, "modified_extensions", None)
+    if modified is None or modified.http is None:
+        header_writers = [record for record in writers if Capability.WRITE_HEADERS.value in _configured_capabilities(plugin_manager, record.plugin_name)]
+        if header_writers:
+            raise _rejected_extensions(
+                header_writers[-1].plugin_name,
+                "EXTENSION_HEADERS_LOST",
+                f"the final extensions of the chain carry no HTTP headers after this write_headers plugin changed them (last writer: {writers[-1].plugin_name})",
+            )
+        return {}
+    last_writer = writers[-1]
+    capabilities = _configured_capabilities(plugin_manager, last_writer.plugin_name)
+    try:
+        merged = merge_extensions(extensions or Extensions(), modified, capabilities, last_writer.plugin_name)
+    except TierViolationError as exc:
+        raise _rejected_extensions(last_writer.plugin_name, "EXTENSION_TIER_VIOLATION", str(exc)) from exc
+    if merged is None or merged.http is None:
+        raise _rejected_extensions(last_writer.plugin_name, "EXTENSION_HEADERS_NO_CAPABILITY", "the plugin set HTTP headers without the write_headers capability")
+    return dict(merged.http.headers)
+
+
+def merge_extension_headers(headers: Optional[Dict[str, str]], extension_headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Return upstream headers with the plugin extension headers on top.
+
+    A plugin header replaces a header with the same name in any letter case.
+    When the plugin headers hold two names that differ only in letter case, the last one wins.
+
+    Args:
+        headers: The headers that the gateway built for the upstream request.
+        extension_headers: The headers from ``accepted_extension_headers``.
+
+    Returns:
+        ``headers`` unchanged when there are no extension headers, else a new dict with the merged headers.
+
+    Examples:
+        >>> merge_extension_headers({"Authorization": "Bearer stored", "X-Other": "1"}, {"authorization": "Bearer caller"})
+        {'X-Other': '1', 'authorization': 'Bearer caller'}
+        >>> merge_extension_headers({"Authorization": "Bearer stored"}, None)
+        {'Authorization': 'Bearer stored'}
+        >>> merge_extension_headers(None, {"X-A": "1", "x-a": "2"})
+        {'x-a': '2'}
+    """
+    if not extension_headers:
+        return headers
+    by_lower_name = {name.lower(): (name, value) for name, value in extension_headers.items()}
+    merged = {name: value for name, value in (headers or {}).items() if name.lower() not in by_lower_name}
+    merged.update(dict(by_lower_name.values()))
+    return merged
 
 
 # ---------------------------------------------------------------------------
