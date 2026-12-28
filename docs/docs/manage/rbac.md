@@ -546,7 +546,7 @@ Permissions are defined in the `Permissions` class and control what actions user
 | **Prompts** | prompts.create, prompts.read, prompts.update, prompts.delete, prompts.execute |
 | **Servers** | servers.create, servers.read, servers.use, servers.update, servers.delete, servers.manage |
 | **Tokens** | tokens.create, tokens.read, tokens.update, tokens.revoke |
-| **Admin** | admin.system_config, admin.user_management, admin.security_audit, admin.overview, admin.dashboard, admin.events, admin.grpc, admin.plugins, admin.oauth_clients:read, admin.oauth_clients:delete |
+| **Admin** | admin.system_config, admin.user_management, admin.security_audit, admin.overview, admin.dashboard, admin.events, admin.grpc, admin.plugins, admin.oauth_clients:create, admin.oauth_clients:read, admin.oauth_clients:delete |
 | **A2A** | a2a.create, a2a.read, a2a.update, a2a.delete, a2a.invoke |
 | **Tags** | tags.read, tags.create, tags.update, tags.delete |
 | **Wildcard** | `*` (all permissions) |
@@ -579,26 +579,35 @@ The endpoint is disabled unless `OAUTH_TOKEN_RETRIEVAL_ENABLED=true`.
 See [OAuth token retrieval](oauth.md#retrieve-your-stored-access-token) for configuration and response details.
 
 !!! note "Registered OAuth clients require un-narrowed admin scope"
-    `admin.oauth_clients:read` and `admin.oauth_clients:delete` gate DCR management routes
-    (`GET /oauth/registered-clients`, `GET /oauth/registered-clients/{gateway_id}`,
+    `admin.oauth_clients:create`, `admin.oauth_clients:read`, and `admin.oauth_clients:delete`
+    gate DCR/CIMD client registration and management routes
+    (`GET /oauth/authorize/{gateway_id}` when implicit registration is needed,
+    `GET /oauth/registered-clients`, `GET /oauth/registered-clients/{gateway_id}`,
     `DELETE /oauth/registered-clients/{client_id}`). Registered clients have no team column.
     These routes require an admin identity without team narrowing.
     Admin bypass is disabled on these routes. The caller roles must carry the permission directly, through `*`, or through role inheritance.
     The database `is_admin` flag alone is not sufficient.
 
-    Scoped API tokens cannot carry `admin.oauth_clients:read` or `admin.oauth_clients:delete`.
+    Scoped API tokens cannot carry `admin.oauth_clients:create`, `admin.oauth_clients:read`, or `admin.oauth_clients:delete`.
     `TokenScopeRequest` validator only accepts plain `resource.action` or `*`.
     It rejects colon-form and wildcard-suffix permissions at token creation time.
     Only session tokens and `*`-scoped tokens reach these routes through Layer 1.
     The Layer 1 mapping for colon-form permissions matches the `<category>.*` wildcard delegation precedent in `token_scope_grants()` (`mcpgateway/middleware/rbac.py`).
 
-    Grant `admin.oauth_clients:read` / `admin.oauth_clients:delete` via a **global**-scope role
+    Grant `admin.oauth_clients:create` / `admin.oauth_clients:read` / `admin.oauth_clients:delete` via a **global**-scope role
     (such as `platform_admin`) rather than a team-scoped role. Registered OAuth clients are global
-    resources with no team ownership, so all three routes pass `global_only=True` to
-    `require_permission()`: team derivation is skipped entirely and only global/personal roles
-    (plus team roles with `scope_id=NULL`, i.e. roles that apply to every team) are evaluated. A
+    resources with no team ownership, so these checks evaluate only global/personal roles
+    (plus team roles with `scope_id=NULL`, i.e. roles that apply to every team). A
     role granted on a specific team does **not** satisfy the permission on any of these routes,
     even for a gateway owned by that team.
+
+    **Upgrade note**: Default `team_admin` and `developer` roles hold `gateways.update` but do not
+    hold `admin.oauth_clients:create`. On existing deployments, gateways configured with an `issuer`
+    and no `client_id` will return `403 Forbidden` during `GET /oauth/authorize/{gateway_id}` for
+    those roles until an administrator with `platform_admin` (or a global role carrying
+    `admin.oauth_clients:create` + `gateways.update`) completes the initial registration, configures
+    `client_id` manually, or sets `DCR_ALLOW_IMPLICIT_REGISTRATION_ON_AUTHORIZE=false` to disable
+    implicit registration.
 
 !!! warning "Global-only administration permissions"
     `admin.user_management`, `admin.security_audit` and `admin.sso_providers:*` administer users,
@@ -981,7 +990,7 @@ Create a JSON file containing an array of role definitions:
 | Prompts | `prompts.create`, `prompts.read`, `prompts.update`, `prompts.delete` |
 | Servers | `servers.create`, `servers.read`, `servers.use`, `servers.update`, `servers.delete`, `servers.manage` |
 | Gateways | `gateways.create`, `gateways.read`, `gateways.update`, `gateways.delete`, `gateways.token_read` |
-| OAuth clients | `admin.oauth_clients:read`, `admin.oauth_clients:delete` |
+| OAuth clients | `admin.oauth_clients:create`, `admin.oauth_clients:read`, `admin.oauth_clients:delete` |
 | Teams | `teams.create`, `teams.read`, `teams.update`, `teams.delete`, `teams.join` |
 
 ### Docker Compose Example

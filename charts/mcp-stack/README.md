@@ -839,6 +839,7 @@ For detailed guidance on resource limits and process management, see `docs/docs/
 | mcpContextForge.secret.OAUTH_MAX_RETRIES | string | `"3"` |  |
 | mcpContextForge.secret.DCR_ENABLED | string | `"true"` |  |
 | mcpContextForge.secret.DCR_AUTO_REGISTER_ON_MISSING_CREDENTIALS | string | `"true"` |  |
+| mcpContextForge.secret.DCR_ALLOW_IMPLICIT_REGISTRATION_ON_AUTHORIZE | string | `"true"` |  |
 | mcpContextForge.secret.DCR_DEFAULT_SCOPES | string | `"[\"mcp:read\"]"` |  |
 | mcpContextForge.secret.DCR_ALLOWED_ISSUERS | string | `"[]"` |  |
 | mcpContextForge.secret.DCR_TOKEN_ENDPOINT_AUTH_METHOD | string | `"client_secret_basic"` |  |

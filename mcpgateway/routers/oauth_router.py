@@ -898,6 +898,16 @@ async def initiate_oauth_flow(
             if reg_method == "cimd":
                 failed_guard = cimd_service.failed_guard(issuer, oauth_config["redirect_uri"])
                 if failed_guard:
+                    _audit_oauth_client_registration(
+                        request,
+                        gateway_id,
+                        actor_email,
+                        issuer,
+                        success=False,
+                        team_id=gateway_team_id,
+                        method="cimd",
+                        reason=failed_guard,
+                    )
                     logger.warning(f"CIMD registration refused for gateway {safe_gateway_id}: guard {failed_guard} failed")
                     raise HTTPException(status_code=400, detail=f"CIMD registration is not permitted for this gateway ({failed_guard})")
                 use_cimd = True
@@ -1995,11 +2005,13 @@ def _permission_user_context(current_user: dict[str, Any] | EmailUserResponse, r
     """Normalize current_user into the dict shape expected by check_permission_inline."""
     if isinstance(current_user, dict):
         return current_user
-    token_teams = getattr(request.state, "token_teams", None) if hasattr(request, "state") else None
+    state = getattr(request, "state", None)
     return {
         "email": get_user_email(current_user),
         "is_admin": _extract_is_admin(current_user),
-        "token_teams": token_teams,
+        "token_teams": getattr(state, "token_teams", None) if state is not None else None,
+        "token_use": getattr(state, "token_use", None) if state is not None else None,
+        "token_scopes": getattr(state, "token_scopes", None) if state is not None else None,
     }
 
 

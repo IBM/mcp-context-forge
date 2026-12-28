@@ -824,7 +824,17 @@ def test_get_roles_for_audit_empty(svc):
 
 # ---------- Global-only permissions ----------
 
-_GLOBAL_ONLY = ("admin.security_audit", "admin.sso_providers:create", "admin.sso_providers:delete", "admin.sso_providers:read", "admin.sso_providers:update", "admin.user_management")
+_GLOBAL_ONLY = (
+    "admin.oauth_clients:create",
+    "admin.oauth_clients:delete",
+    "admin.oauth_clients:read",
+    "admin.security_audit",
+    "admin.sso_providers:create",
+    "admin.sso_providers:delete",
+    "admin.sso_providers:read",
+    "admin.sso_providers:update",
+    "admin.user_management",
+)
 
 
 def test_global_only_permissions_set():

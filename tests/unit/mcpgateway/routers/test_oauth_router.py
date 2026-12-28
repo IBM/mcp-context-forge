@@ -7199,3 +7199,48 @@ class TestAuthorizeClientRegistrationAuthorization:
 
         assert isinstance(result, RedirectResponse)
         mock_perm.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cimd_failed_guard_is_audited(self, mock_db):
+        """A CIMD failed_guard refusal emits an audit record with method='cimd' and reason=failed_guard."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        gateway = self._gateway_needing_registration(mock_db, visibility="public", team_id=None)
+        gateway.oauth_config["registration_method"] = "cimd"
+        request = self._request(token_teams=None)
+        user = self._session_user("platform-admin@example.com", is_admin=True)
+        audit_mock = Mock()
+        fake_cimd = Mock()
+        fake_cimd.failed_guard = Mock(return_value="issuer_not_allowed")
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.CimdService", return_value=fake_cimd),
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(return_value=True)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 400
+        audit_mock.log_action.assert_called_once()
+        audit_kwargs = audit_mock.log_action.call_args.kwargs
+        assert audit_kwargs["action"] == "gateway.oauth_client_registration"
+        assert audit_kwargs["success"] is False
+        assert audit_kwargs["error_message"] == "issuer_not_allowed"
+        assert audit_kwargs["details"]["registration_method"] == "cimd"
+
+    def test_permission_user_context_carries_token_use_and_scopes(self, mock_current_user):
+        """Non-dict user contexts preserve token_teams, token_use, and token_scopes from request.state."""
+        from mcpgateway.routers.oauth_router import _permission_user_context
+
+        request = Mock(spec=Request)
+        request.state = SimpleNamespace(token_teams=["team-1"], token_use="session", token_scopes=["*"])
+
+        ctx = _permission_user_context(mock_current_user, request)
+        assert ctx["email"] == "test@example.com"
+        assert ctx["token_teams"] == ["team-1"]
+        assert ctx["token_use"] == "session"
+        assert ctx["token_scopes"] == ["*"]

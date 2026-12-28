@@ -47,6 +47,7 @@ Dynamic Client Registration is defined in [RFC 7591](https://tools.ietf.org/html
 # DCR Feature Control
 DCR_ENABLED=true                              # Enable/disable DCR (default: true)
 DCR_AUTO_REGISTER_ON_MISSING_CREDENTIALS=true # Auto-register when gateway has issuer but no client_id (default: true)
+DCR_ALLOW_IMPLICIT_REGISTRATION_ON_AUTHORIZE=true # Allow deprecated implicit client registration during GET /oauth/authorize/{gateway_id} (default: true)
 
 # DCR Configuration
 DCR_DEFAULT_SCOPES='["mcp:read"]'                        # Default scopes to request
