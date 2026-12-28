@@ -1154,6 +1154,74 @@ def apply_mapping_into_target(data_obj: dict, mapping_obj: dict | None, target_o
     return {**target_obj, **{mapping_obj[k]: v for k, v in data_obj.items() if k in mapping_obj}}
 
 
+def _take_body_argument(payload: dict[str, Any], body_argument: str, header_mapping: dict[str, str] | None, tool_name: str) -> Any:
+    """Return the value of the argument that is the whole request body of a REST tool.
+
+    Every other argument must be a header_mapping source. Path arguments are already removed from ``payload``.
+
+    Args:
+        payload: Tool arguments after URL template substitution.
+        body_argument: Name of the argument that holds the whole body.
+        header_mapping: Header mapping of the tool, or None.
+        tool_name: Tool name for error messages.
+
+    Returns:
+        The body argument value, sent as the JSON body without changes.
+
+    Raises:
+        ToolInvocationError: If the body argument is missing, or another argument has no location.
+
+    Examples:
+        >>> _take_body_argument({"items": [1, 2], "trace": "t"}, "items", {"trace": "X-Trace"}, "list_items")
+        [1, 2]
+    """
+    if body_argument not in payload:
+        raise ToolInvocationError(f"Tool '{tool_name}': body_argument '{body_argument}' is missing from the arguments")
+    unplaced = sorted(key for key in payload if key != body_argument and key not in (header_mapping or {}))
+    if unplaced:
+        raise ToolInvocationError(f"Tool '{tool_name}': arguments {unplaced} have no location, because body_argument '{body_argument}' is the whole body")
+    return payload[body_argument]
+
+
+def _validate_stored_body_argument(tool: DbTool) -> None:
+    """Check that a tool's stored body_argument still fits the rest of the stored tool.
+
+    An update sends only some fields, so the schema cannot check these rules. They are the
+    rules that ``ToolCreate`` applies at registration, checked on the merged state.
+
+    Args:
+        tool: Tool row after all update fields are applied.
+
+    Raises:
+        PublicValidationError: If body_argument is set and the tool is GET, has no input_schema
+            property of that name, has a query_mapping, maps the same argument to a header, or
+            sends a form body. Stored header values are decrypted before the Content-Type check.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> row = SimpleNamespace(body_argument="items", request_type="POST", input_schema={"properties": {"items": {}}}, query_mapping=None, header_mapping=None, headers=None)
+        >>> _validate_stored_body_argument(row)
+        >>> row.query_mapping = {"q": "q"}
+        >>> _validate_stored_body_argument(row)
+        Traceback (most recent call last):
+        ...
+        mcpgateway.utils.error_formatter.PublicValidationError: body_argument cannot be combined with query_mapping
+    """
+    body_argument = tool.body_argument
+    if not isinstance(body_argument, str):
+        return
+    if tool.request_type == "GET" or body_argument not in ((tool.input_schema or {}).get("properties") or {}):
+        raise PublicValidationError(f"body_argument '{body_argument}' requires a non-GET request type and an input_schema property of that name")
+    if tool.query_mapping:
+        raise PublicValidationError("body_argument cannot be combined with query_mapping")
+    if body_argument in (tool.header_mapping or {}):
+        raise PublicValidationError(f"body_argument '{body_argument}' is also a header_mapping source")
+    stored_headers = _decrypt_tool_headers_for_runtime(tool.headers)
+    content_type = next((str(value) for key, value in stored_headers.items() if key.lower() == "content-type"), "").lower().split(";")[0].strip()
+    if content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
+        raise PublicValidationError(f"body_argument requires a JSON body, not {content_type}")
+
+
 # Result ``_meta`` key under which the gateway reports the JSON-RPC error code of the
 # failure its upstream call raised: the code the upstream answered with, or the one the
 # SDK client made up for a transport fault (the result text says which). The failure
@@ -1718,6 +1786,7 @@ class ToolService(BaseService):
             "visibility": tool.visibility,
             "query_mapping": tool.query_mapping,
             "header_mapping": tool.header_mapping,
+            "body_argument": tool.body_argument,
         }
 
         gateway_payload = None
@@ -2901,6 +2970,7 @@ class ToolService(BaseService):
                 path_template=tool.path_template if tool.integration_type == "REST" else None,
                 query_mapping=tool.query_mapping if tool.integration_type == "REST" else None,
                 header_mapping=tool.header_mapping if tool.integration_type == "REST" else None,
+                body_argument=tool.body_argument if tool.integration_type == "REST" else None,
                 timeout_ms=tool.timeout_ms if tool.integration_type == "REST" else None,
                 expose_passthrough=(tool.expose_passthrough if tool.integration_type == "REST" and tool.expose_passthrough is not None else True) if tool.integration_type == "REST" else None,
                 allowlist=tool.allowlist if tool.integration_type == "REST" else None,
@@ -3611,6 +3681,7 @@ class ToolService(BaseService):
                         existing_tool.path_template = tool.path_template
                         existing_tool.query_mapping = tool.query_mapping
                         existing_tool.header_mapping = tool.header_mapping
+                        existing_tool.body_argument = tool.body_argument
                         existing_tool.timeout_ms = tool.timeout_ms
                         existing_tool.expose_passthrough = tool.expose_passthrough if tool.expose_passthrough is not None else True
                         existing_tool.allowlist = tool.allowlist
@@ -3738,6 +3809,7 @@ class ToolService(BaseService):
             path_template=tool.path_template if tool.integration_type == "REST" else None,
             query_mapping=tool.query_mapping if tool.integration_type == "REST" else None,
             header_mapping=tool.header_mapping if tool.integration_type == "REST" else None,
+            body_argument=tool.body_argument if tool.integration_type == "REST" else None,
             timeout_ms=tool.timeout_ms if tool.integration_type == "REST" else None,
             expose_passthrough=((tool.expose_passthrough if tool.integration_type == "REST" and tool.expose_passthrough is not None else True) if tool.integration_type == "REST" else None),
             allowlist=tool.allowlist if tool.integration_type == "REST" else None,
@@ -6119,6 +6191,7 @@ class ToolService(BaseService):
         tool_header_mapping = tool_payload.get("header_mapping") if isinstance(tool_payload.get("header_mapping"), dict) else None
         if tool_header_mapping is not None:
             tool_header_mapping = _validate_mapping_contents(tool_header_mapping, "header_mapping", name)
+        tool_body_argument = tool_payload.get("body_argument") if isinstance(tool_payload.get("body_argument"), str) else None
 
         # Get effective timeout: per-tool timeout_ms (in seconds) or global fallback
         # timeout_ms is stored in milliseconds, convert to seconds
@@ -6579,6 +6652,13 @@ class ToolService(BaseService):
                     # Supports application/x-www-form-urlencoded and multipart/form-data in addition to the default JSON.
                     _ct_base = next((v for k, v in headers.items() if k.lower() == "content-type"), "").lower().split(";")[0].strip()
 
+                    json_body: Any = payload
+                    sends_body_argument = tool_body_argument is not None and method != "GET"
+                    if sends_body_argument:
+                        if _ct_base in ("application/x-www-form-urlencoded", "multipart/form-data"):
+                            raise ToolInvocationError(f"Tool '{name}': body_argument requires a JSON body, not {_ct_base}")
+                        json_body = _take_body_argument(payload, tool_body_argument, tool_header_mapping, name)
+
                     # For non-GET form-urlencoded and multipart requests without mappings,
                     # extract URL query params so they are forwarded via params= (query string)
                     # rather than being silently embedded in the URL or lost.  GET has its own
@@ -6679,8 +6759,10 @@ class ToolService(BaseService):
                                     timeout=effective_timeout,
                                 )
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
+                            if sends_body_argument and query_params:
+                                request_options["params"] = query_params
                             return await asyncio.wait_for(
-                                rest_http_client.request(method, final_url, json=payload, **request_options),
+                                rest_http_client.request(method, final_url, json=json_body, **request_options),
                                 timeout=effective_timeout,
                             )
 
@@ -8580,6 +8662,12 @@ class ToolService(BaseService):
                 tool.modified_via = modified_via
             if modified_user_agent is not None:
                 tool.modified_user_agent = modified_user_agent
+
+            if "body_argument" in getattr(tool_update, "model_fields_set", ()):
+                if tool_update.body_argument is not None and tool.integration_type != "REST":
+                    raise PublicValidationError("Field 'body_argument' is only allowed for integration_type 'REST'.")
+                tool.body_argument = tool_update.body_argument
+            _validate_stored_body_argument(tool)
 
             # Increment version
             if hasattr(tool, "version") and tool.version is not None:
