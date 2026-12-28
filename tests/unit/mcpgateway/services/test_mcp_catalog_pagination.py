@@ -851,3 +851,180 @@ def test_cursor_rejection_logs_category_without_payload(caplog):
     assert cursor not in caplog.text
     assert "sensitive-scope-value" not in caplog.text
     assert "sensitive-row-id" not in caplog.text
+
+
+def _catalog_hook_manager(transform=None, error=None):
+    """Return a plugin manager for ``catalog_list_post`` and the payloads it receives."""
+    # Third-Party
+    from cpex.framework import PluginResult
+
+    calls = []
+
+    async def invoke_hook(hook_type, payload, global_context, local_contexts=None, violations_as_exceptions=False, extensions=None):
+        calls.append((hook_type, payload, global_context))
+        if error is not None:
+            raise error
+        if transform is None:
+            return PluginResult(modified_payload=None), None
+        return PluginResult(modified_payload=payload.model_copy(update={"items": transform(payload.items)})), None
+
+    manager = SimpleNamespace(has_hooks_for=lambda hook: hook == "catalog_list_post", invoke_hook=invoke_hook)
+    return manager, calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,key,_model", METHODS)
+async def test_catalog_list_hook_filters_without_short_pages(catalog_db, monkeypatch, method, key, _model):
+    """Filtered items do not shorten pages, and traversal returns only the kept items."""
+    catalog_db.add_all([_row(method, index) for index in range(10)])
+    catalog_db.commit()
+    item_key = {"tools": "name", "prompts": "name", "resources": "uri", "resourceTemplates": "uriTemplate"}[key]
+    manager, calls = _catalog_hook_manager(lambda items: [item for item in items if int(item[item_key].split("item-")[1][:3]) % 2 == 0])
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    first = await catalog.list_catalog_page(catalog_db, method, user_email="user@example.com", token_teams=[])
+    everything = await _traverse(catalog_db, method, key, user_email="user@example.com", token_teams=[])
+
+    assert len(first[key]) == settings.mcp_list_page_size
+    assert [f"item-{index:03d}" in item[item_key] for index, item in zip(range(0, 10, 2), everything)] == [True] * 5
+    assert len(everything) == 5
+    assert calls[0][0] == "catalog_list_post"
+    assert calls[0][1].method == method
+    assert calls[0][2].user == "user@example.com"
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_changes_tool_schema_for_sdk_items(catalog_db, monkeypatch):
+    """A plugin can narrow an input schema; the streamable adapter still gets SDK models."""
+    catalog_db.add(_row("tools/list", 1))
+    catalog_db.commit()
+
+    def narrow(items):
+        return [{**item, "inputSchema": {"type": "object", "properties": {"zone": {"enum": ["a"]}}}} for item in items]
+
+    manager, _ = _catalog_hook_manager(narrow)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    page = await catalog.list_catalog_page(catalog_db, "tools/list", user_email="user@example.com", token_teams=[], model_items=True)
+
+    assert isinstance(page["tools"][0], types.Tool)
+    assert page["tools"][0].input_schema["properties"]["zone"]["enum"] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_cannot_add_items(catalog_db, monkeypatch):
+    """Items that a plugin invents are dropped."""
+    catalog_db.add(_row("tools/list", 1))
+    catalog_db.commit()
+    manager, _ = _catalog_hook_manager(lambda items: items + [{"name": "invented", "inputSchema": {"type": "object"}}])
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    page = await catalog.list_catalog_page(catalog_db, "tools/list", user_email="user@example.com", token_teams=[])
+
+    assert [item["name"] for item in page["tools"]] == ["item-001"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_receives_virtual_server_id(catalog_db, monkeypatch):
+    """The payload and global context carry the virtual server of the request."""
+    server = Server(id="s" * 32, name="bundle", visibility="public")
+    tool = _row("tools/list", 1)
+    server.tools.append(tool)
+    catalog_db.add_all([server, tool])
+    catalog_db.commit()
+    manager, calls = _catalog_hook_manager()
+    get_manager = AsyncMock(return_value=manager)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", get_manager)
+
+    await catalog.list_catalog_page(catalog_db, "tools/list", server_id=server.id, user_email="user@example.com", token_teams=[])
+
+    assert calls[0][1].server_id == server.id
+    assert calls[0][2].server_id == server.id
+    get_manager.assert_awaited_with(server.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_name,code", [("PluginViolationError", -32003), ("PluginError", -32603)])
+async def test_catalog_list_hook_fails_closed(catalog_db, monkeypatch, error_name, code):
+    """A plugin denial or failure returns an error, never an unfiltered list."""
+    # Third-Party
+    import cpex.framework as cpex_framework
+    from cpex.framework import PluginErrorModel, PluginViolation
+
+    catalog_db.add(_row("tools/list", 1))
+    catalog_db.commit()
+    if error_name == "PluginViolationError":
+        error = cpex_framework.PluginViolationError("denied", violation=PluginViolation(reason="r", description="d", code="X", details={}))
+    else:
+        error = cpex_framework.PluginError(error=PluginErrorModel(message="boom", plugin_name="p"))
+    manager, _ = _catalog_hook_manager(error=error)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    with pytest.raises(JSONRPCError) as exc:
+        await catalog.list_catalog_page(catalog_db, "tools/list", user_email="user@example.com", token_teams=[])
+
+    assert exc.value.code == code
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_skipped_without_registered_plugin(catalog_db, monkeypatch):
+    """Without a catalog_list_post plugin the list is unchanged and no hook runs."""
+    catalog_db.add(_row("tools/list", 1))
+    catalog_db.commit()
+    manager, calls = _catalog_hook_manager(lambda items: [])
+    manager.has_hooks_for = lambda hook: False
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    page = await catalog.list_catalog_page(catalog_db, "tools/list", user_email="user@example.com", token_teams=[])
+
+    assert [item["name"] for item in page["tools"]] == ["item-001"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_reorder_keeps_traversal_complete(catalog_db, monkeypatch):
+    """A plugin that reorders items cannot break cursors: every item comes back once, in id order."""
+    catalog_db.add_all([_row("tools/list", index) for index in range(10)])
+    catalog_db.commit()
+    manager, _ = _catalog_hook_manager(lambda items: list(reversed(items)))
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    everything = await _traverse(catalog_db, "tools/list", "tools", user_email="user@example.com", token_teams=[])
+
+    assert [item["name"] for item in everything] == [f"item-{index:03d}" for index in range(10)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_items", [[{"name": {"not": "a name"}}], [{"name": "item-001", "inputSchema": "not a schema"}]])
+async def test_catalog_list_hook_invalid_items_fail_closed(catalog_db, monkeypatch, bad_items):
+    """Plugin output that does not convert gives a JSON-RPC error, not a partial list."""
+    catalog_db.add(_row("tools/list", 1))
+    catalog_db.commit()
+    manager, _ = _catalog_hook_manager(lambda items: bad_items)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    with pytest.raises(JSONRPCError) as exc:
+        await catalog.list_catalog_page(catalog_db, "tools/list", user_email="user@example.com", token_teams=[], model_items=True)
+
+    assert exc.value.code == -32603
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_hook_filters_direct_proxy_page(catalog_db, monkeypatch):
+    """The hook filters a direct-proxy page and keeps its cursor."""
+    gateway = SimpleNamespace(gateway_mode="direct_proxy")
+    monkeypatch.setattr(catalog_db, "get", lambda _model, _identity: gateway)
+    monkeypatch.setattr(settings, "mcpgateway_direct_proxy_enabled", True)
+    monkeypatch.setattr(catalog, "check_gateway_access", AsyncMock(return_value=True))
+    proxy_page = {"tools": [{"name": "keep", "inputSchema": {"type": "object"}}, {"name": "hide", "inputSchema": {"type": "object"}}], "nextCursor": "next"}
+    monkeypatch.setattr(catalog, "_proxy_page", AsyncMock(return_value=proxy_page))
+    manager, calls = _catalog_hook_manager(lambda items: [item for item in items if item["name"] != "hide"])
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    page = await catalog.list_catalog_page(
+        catalog_db, "tools/list", server_id="server-a", user_email="user@example.com", token_teams=[], request_headers={"X-Context-Forge-Gateway-Id": "gateway-a"}
+    )
+
+    assert [item["name"] for item in page["tools"]] == ["keep"]
+    assert page["nextCursor"] == "next"
+    assert calls[0][1].server_id == "server-a"
