@@ -7089,14 +7089,17 @@ class TestInvokeToolCancellationOutcome:
         recorders.observability.end_span.assert_called_once()
         end_span_kwargs = recorders.observability.end_span.call_args.kwargs
         assert end_span_kwargs["status"] == "ok"
+        assert end_span_kwargs["status_message"] is None
         assert end_span_kwargs["attributes"]["success"] is True
         recorders.set_span_attribute.assert_any_call(recorders.otel_span, "success", True)
         assert not [c for c in structured_logger.error.call_args_list if "invocation failed" in c.args[0]]
         assert len([c for c in structured_logger.info.call_args_list if "invoked successfully" in c.args[0]]) == 1
         recorders.metrics_buffer.record_tool_metric.assert_called_once()
         assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["success"] is True
+        assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["error_message"] is None
         recorders.metrics_buffer.record_server_metric.assert_called_once()
         assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["success"] is True
+        assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["error_message"] is None
 
     @staticmethod
     def _post_invoke_plugin_manager(modified_payload):
@@ -7185,7 +7188,10 @@ class TestInvokeToolCancellationOutcome:
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
 
         assert mock_sleep.await_count == (1 if cancel_point == "retry_sleep" else 0)
-        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=None)
+        # Only the variant that reaches the recompute carries the result's text; a cancellation inside
+        # the hook never gets there and keeps the empty message.
+        expected_message = "upstream unavailable" if cancel_point == "retry_sleep" else None
+        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=expected_message)
 
     @pytest.mark.asyncio
     async def test_cancellation_in_timeout_post_invoke_keeps_timeout_failure(self, tool_service, rest_tool, test_db, recorders, mock_logging_services):
@@ -7377,7 +7383,8 @@ class TestInvokeToolCancellationOutcome:
                 await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
 
         mock_sleep.assert_awaited_once()
-        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message=None)
+        # The message the plugin left on the result now reaches the record.
+        self._assert_failure_recorded(mock_logging_services["structured_logger"], recorders, error_message="x")
 
     @pytest.mark.asyncio
     async def test_post_invoke_plugin_error_after_success_records_failure(self, tool_service, rest_tool, test_db, recorders, mock_logging_services):
@@ -7395,12 +7402,15 @@ class TestInvokeToolCancellationOutcome:
         recorders.observability.end_span.assert_called_once()
         end_span_kwargs = recorders.observability.end_span.call_args.kwargs
         assert end_span_kwargs["status"] == "error"
+        assert end_span_kwargs["status_message"] == "blocked by plugin"
         assert end_span_kwargs["attributes"]["success"] is False
         recorders.set_span_attribute.assert_any_call(recorders.otel_span, "success", False)
         recorders.metrics_buffer.record_tool_metric.assert_called_once()
         assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["success"] is False
+        assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["error_message"] == "blocked by plugin"
         recorders.metrics_buffer.record_server_metric.assert_called_once()
         assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["success"] is False
+        assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["error_message"] == "blocked by plugin"
         structured_logger = mock_logging_services["structured_logger"]
         assert len([c for c in structured_logger.error.call_args_list if "invocation failed" in c.args[0]]) == 1
         assert not [c for c in structured_logger.info.call_args_list if "invoked successfully" in c.args[0]]
@@ -7419,6 +7429,69 @@ class TestInvokeToolCancellationOutcome:
 
         assert result.is_error is False
         self._assert_success_recorded(mock_logging_services["structured_logger"], recorders)
+
+    @pytest.mark.asyncio
+    async def test_post_invoke_plugin_null_is_error_keeps_the_upstream_error(self, tool_service, rest_tool, test_db, recorders, mock_logging_services):
+        """A plugin payload carrying ``isError: null`` keeps the upstream error instead of recording a success (#7612)."""
+        # Third-Party
+        from cpex.framework import ToolPostInvokePayload
+
+        tool_service._http_client.request.return_value = self._upstream_error_response(500)
+        null_payload = ToolPostInvokePayload(name="test_tool", result={"content": [{"type": "text", "text": "still broken"}], "isError": None})
+
+        with patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=self._post_invoke_plugin_manager(null_payload))):
+            result = await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
+
+        assert result.is_error is True
+        recorders.observability.end_span.assert_called_once()
+        end_span_kwargs = recorders.observability.end_span.call_args.kwargs
+        assert end_span_kwargs["status"] == "error"
+        assert end_span_kwargs["attributes"]["success"] is False
+        recorders.metrics_buffer.record_tool_metric.assert_called_once()
+        assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["success"] is False
+        recorders.metrics_buffer.record_server_metric.assert_called_once()
+        assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["success"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("plugin_exception", ["violation", "error"], ids=["violation", "plugin-error"])
+    async def test_post_invoke_plugin_raise_records_failure(self, tool_service, rest_tool, test_db, recorders, mock_logging_services, plugin_exception):
+        """A post-invoke hook that raises records a failure, not the upstream success the dispatch left behind (#7612)."""
+        # Third-Party
+        from cpex.framework.errors import PluginError, PluginViolationError
+        from cpex.framework.models import PluginErrorModel
+
+        tool_service._http_client.request.return_value = self._upstream_ok_response()
+        if plugin_exception == "violation":
+            raised = PluginViolationError("response blocked")
+            raised.executions = []
+        else:
+            raised = PluginError(PluginErrorModel(message="plugin crashed", plugin_name="p1"))
+
+        def invoke_hook_side_effect(hook_type, *_args, **_kwargs):
+            if hook_type == ToolHookType.TOOL_POST_INVOKE:
+                raise raised
+            return (PluginResult(continue_processing=True, violation=None, modified_payload=None), None)
+
+        plugin_manager = Mock()
+        plugin_manager.has_hooks_for.return_value = True
+        plugin_manager.invoke_hook = AsyncMock(side_effect=invoke_hook_side_effect)
+
+        with patch.object(tool_service, "_get_plugin_manager", AsyncMock(return_value=plugin_manager)):
+            with pytest.raises(type(raised)):
+                await tool_service.invoke_tool(test_db, "test_tool", {"param": "value"}, request_headers=None, server_id="server-1")
+
+        structured_logger = mock_logging_services["structured_logger"]
+        assert structured_logger.error.call_args.kwargs["custom_fields"]["error_message"]
+        recorders.observability.end_span.assert_called_once()
+        end_span_kwargs = recorders.observability.end_span.call_args.kwargs
+        assert end_span_kwargs["status"] == "error"
+        assert end_span_kwargs["status_message"]
+        assert end_span_kwargs["attributes"]["success"] is False
+        recorders.metrics_buffer.record_tool_metric.assert_called_once()
+        assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["success"] is False
+        assert recorders.metrics_buffer.record_tool_metric.call_args.kwargs["error_message"]
+        recorders.metrics_buffer.record_server_metric.assert_called_once()
+        assert recorders.metrics_buffer.record_server_metric.call_args.kwargs["success"] is False
 
 
 class TestApplyMappingIntoTarget:
