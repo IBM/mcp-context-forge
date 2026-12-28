@@ -73,7 +73,7 @@ state_data = {
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/oauth/authorize/{gateway_id}` | GET | Initiates OAuth flow, redirects to provider |
+| `/oauth/authorize/{gateway_id}` | GET | Initiates OAuth flow, redirects to provider. Implicit client registration (when `issuer` is set without `client_id`) additionally requires `admin.oauth_clients:create` and `gateways.update` |
 | `/vault/authorize/{server_id}` | GET | Per-user OAuth credential connection for team virtual servers (shared access control with `/oauth/authorize/{gateway_id}`) |
 | `/oauth/callback` | GET | Handles OAuth callback, exchanges code for tokens |
 | `/oauth/status/{gateway_id}` | GET | Returns OAuth configuration status; for `authorization_code` gateways also includes the caller's own `user_token_status` (valid/near_expiry/expired/missing/unknown) |
@@ -528,6 +528,7 @@ If using DCR (RFC 7591) for automatic client registration:
 # Enable DCR
 DCR_ENABLED=true
 DCR_AUTO_REGISTER_ON_MISSING_CREDENTIALS=true
+DCR_ALLOW_IMPLICIT_REGISTRATION_ON_AUTHORIZE=true
 
 # Default scopes for registered clients
 DCR_DEFAULT_SCOPES=["mcp:read"]

@@ -720,6 +720,7 @@ class TestOAuthRouter:
         with (
             patch("mcpgateway.routers.oauth_router.settings") as mock_settings,
             patch("mcpgateway.routers.oauth_router.DcrService") as mock_dcr_class,
+            patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)),
         ):
             mock_settings.dcr_enabled = True
             mock_settings.dcr_auto_register_on_missing_credentials = True
@@ -2991,7 +2992,7 @@ async def _run_dcr_initiate(mock_db, mock_request, mock_current_user, oauth_conf
         async def discover_as_metadata(self, _issuer):
             return metadata
 
-    with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+    with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
         with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
             mock_mgr = Mock()
             mock_mgr.initiate_authorization_code_flow = AsyncMock(return_value={"authorization_url": f"{_DCR_ISSUER}/auth", "state": "test-state"})
@@ -3083,7 +3084,7 @@ class TestOAuthRouterAdditionalCoverage:
             async def discover_as_metadata(self, _issuer):
                 return {"authorization_endpoint": "https://issuer.example.com/auth", "token_endpoint": "https://issuer.example.com/token"}
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
                 mock_mgr = Mock()
                 mock_mgr.initiate_authorization_code_flow = AsyncMock(return_value=auth_data)
@@ -3144,7 +3145,7 @@ class TestOAuthRouterAdditionalCoverage:
             async def discover_as_metadata(self, _issuer):
                 return {"authorization_endpoint": "https://issuer.example.com/auth", "token_endpoint": "https://issuer.example.com/token"}
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
                 mock_mgr = Mock()
                 mock_mgr.initiate_authorization_code_flow = AsyncMock(return_value=auth_data)
@@ -3207,7 +3208,7 @@ class TestOAuthRouterAdditionalCoverage:
             async def discover_as_metadata(self, _issuer):
                 return {"authorization_endpoint": "https://issuer.example.com/auth", "token_endpoint": "https://issuer.example.com/token"}
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
                 mock_mgr = Mock()
                 mock_mgr.initiate_authorization_code_flow = AsyncMock(return_value=auth_data)
@@ -3266,7 +3267,7 @@ class TestOAuthRouterAdditionalCoverage:
             async def discover_as_metadata(self, _issuer):
                 return {"authorization_endpoint": "https://issuer.example.com/auth", "token_endpoint": "https://issuer.example.com/token"}
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
                 mock_mgr = Mock()
                 mock_mgr.initiate_authorization_code_flow = AsyncMock(return_value=auth_data)
@@ -3389,7 +3390,7 @@ class TestOAuthRouterAdditionalCoverage:
             def is_encrypted(value):
                 return isinstance(value, str) and value.startswith("enc::")
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             with patch("mcpgateway.services.encryption_service.get_encryption_service", return_value=_Encryption()):
                 with patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr:
                     mock_mgr = Mock()
@@ -3502,7 +3503,7 @@ class TestOAuthRouterAdditionalCoverage:
 
                 raise DcrError("boom")
 
-        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()):
+        with patch("mcpgateway.routers.oauth_router.DcrService", return_value=_FakeDcrService()), patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
             # First-Party
             from mcpgateway.routers.oauth_router import initiate_oauth_flow
 
@@ -6386,6 +6387,11 @@ class TestGetGatewayOauthToken:
 class TestCimdRegistrationPreference:
     """CIMD is preferred over the deprecated DCR fallback at authorize time."""
 
+    @pytest.fixture(autouse=True)
+    def _allow_client_registration(self):
+        with patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
+            yield
+
     @staticmethod
     def _gateway(mock_db):
         gateway = Mock(spec=Gateway)
@@ -6783,6 +6789,11 @@ class TestCimdRegistrationPreference:
 class TestCimdIntegration:
     """Authorize -> callback integration tests against a CIMD-capable mock Authorization Server."""
 
+    @pytest.fixture(autouse=True)
+    def _allow_client_registration(self):
+        with patch("mcpgateway.routers.oauth_router.check_permission_inline", AsyncMock(return_value=True)):
+            yield
+
     @pytest.mark.asyncio
     async def test_cimd_authorize_to_callback_integration(self, mock_db, mock_request, mock_current_user):
         from mcpgateway.routers.oauth_router import initiate_oauth_flow, oauth_callback
@@ -6904,3 +6915,332 @@ class TestCimdIntegration:
             iss=None,
             validated_state={"gateway_id": "gateway_cimd_int", "state": "mock_state_456", "code_verifier": "verifier", "app_user_email": "user@example.com", "team_id": None},
         )
+
+
+class TestAuthorizeClientRegistrationAuthorization:
+    """Authorization, feature-flag, deprecation, and audit checks for implicit registration in GET /oauth/authorize/{gateway_id} (#7395)."""
+
+    @staticmethod
+    def _gateway_needing_registration(mock_db, *, visibility="public", team_id=None):
+        gateway = Mock(spec=Gateway)
+        gateway.id = "gateway-reg-1"
+        gateway.name = "Unregistered Gateway"
+        gateway.url = "https://mcp.example.com"
+        gateway.visibility = visibility
+        gateway.team_id = team_id
+        gateway.owner_email = None
+        gateway.auth_type = None
+        gateway.oauth_config = {
+            "grant_type": "authorization_code",
+            "issuer": _DCR_ISSUER,
+            "redirect_uri": "https://gateway.example.com/oauth/callback",
+        }
+        mock_db.execute.return_value.scalar_one_or_none.return_value = gateway
+        return gateway
+
+    @staticmethod
+    def _session_user(email="user@example.com", *, is_admin=False, token_teams=None):
+        return {
+            "email": email,
+            "is_admin": is_admin,
+            "token_use": "session",
+            "token_teams": token_teams,
+            "token_scopes": None,
+        }
+
+    @staticmethod
+    def _request(token_teams=None):
+        request = Mock(spec=Request)
+        request.url = Mock()
+        request.url.scheme = "https"
+        request.url.netloc = "gateway.example.com"
+        request.url.path = "/oauth/authorize/gateway-reg-1"
+        request.method = "GET"
+        request.client = Mock()
+        request.client.host = "127.0.0.1"
+        request.headers = {}
+        request.scope = {"root_path": ""}
+        request.state = SimpleNamespace(token_teams=token_teams)
+        return request
+
+    @pytest.mark.asyncio
+    async def test_denies_unprivileged_user_on_public_gateway_and_audits(self, mock_db):
+        """A regular authenticated user on a public gateway cannot trigger client registration."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        self._gateway_needing_registration(mock_db, visibility="public", team_id=None)
+        request = self._request(token_teams=None)
+        user = self._session_user("member@example.com", is_admin=False)
+        audit_mock = Mock()
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.DcrService") as mock_dcr,
+            patch("mcpgateway.routers.oauth_router.CimdService") as mock_cimd,
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(return_value=False)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 403
+        mock_dcr.assert_not_called()
+        mock_cimd.assert_not_called()
+        mock_db.commit.assert_not_called()
+        audit_mock.log_action.assert_called_once()
+        audit_kwargs = audit_mock.log_action.call_args.kwargs
+        assert audit_kwargs["action"] == "gateway.oauth_client_registration"
+        assert audit_kwargs["user_email"] == "member@example.com"
+        assert audit_kwargs["success"] is False
+        assert audit_kwargs["error_message"] == "insufficient_permissions"
+        assert audit_kwargs["details"]["issuer"] == _DCR_ISSUER
+
+    @pytest.mark.asyncio
+    async def test_denies_team_admin_with_only_gateways_update(self, mock_db):
+        """Having gateways.update on the team without global admin.oauth_clients:create is rejected."""
+        from mcpgateway.db import Permissions
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        self._gateway_needing_registration(mock_db, visibility="team", team_id="team-1")
+        request = self._request(token_teams=["team-1"])
+        user = self._session_user("teamadmin@example.com", is_admin=False, token_teams=["team-1"])
+        audit_mock = Mock()
+
+        async def _check_perm(*, permission, **_kwargs):
+            return permission == Permissions.GATEWAYS_UPDATE
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.TeamManagementService") as mock_team_svc,
+            patch("mcpgateway.routers.oauth_router.DcrService") as mock_dcr,
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_team_svc.return_value.get_user_role_in_team = AsyncMock(return_value="owner")
+            mock_ps_cls.return_value.check_permission = AsyncMock(side_effect=_check_perm)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 403
+        mock_dcr.assert_not_called()
+        mock_db.commit.assert_not_called()
+        assert audit_mock.log_action.call_args.kwargs["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_denies_client_create_without_gateways_update(self, mock_db):
+        """Having admin.oauth_clients:create without gateways.update on the gateway is rejected."""
+        from mcpgateway.db import Permissions
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        self._gateway_needing_registration(mock_db, visibility="public", team_id="team-1")
+        request = self._request(token_teams=None)
+        user = self._session_user("clientcreator@example.com", is_admin=False)
+        audit_mock = Mock()
+
+        async def _check_perm(*, permission, **_kwargs):
+            return permission == Permissions.ADMIN_OAUTH_CLIENTS_CREATE
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.DcrService") as mock_dcr,
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(side_effect=_check_perm)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 403
+        mock_dcr.assert_not_called()
+        mock_db.commit.assert_not_called()
+        assert audit_mock.log_action.call_args.kwargs["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_admin_bypass_disabled_for_registration_permissions(self, mock_db):
+        """is_admin=True without explicit role permissions must not bypass registration checks."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        self._gateway_needing_registration(mock_db, visibility="public", team_id=None)
+        request = self._request(token_teams=None)
+        user = self._session_user("admin-no-role@example.com", is_admin=True)
+        seen_allow_bypass = []
+
+        async def _check_perm(*, allow_admin_bypass=True, **_kwargs):
+            seen_allow_bypass.append(allow_admin_bypass)
+            return False
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service"),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(side_effect=_check_perm)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 403
+        assert seen_allow_bypass
+        assert all(flag is False for flag in seen_allow_bypass)
+
+    @pytest.mark.asyncio
+    async def test_authorized_caller_succeeds_logs_deprecation_and_audits_without_secrets(self, mock_db, caplog):
+        """Authorized caller with admin.oauth_clients:create + gateways.update registers, logs deprecation, and audits safely."""
+        import logging
+
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        gateway = self._gateway_needing_registration(mock_db, visibility="team", team_id="team-1")
+        request = self._request(token_teams=None)
+        user = self._session_user("platform-admin@example.com", is_admin=True, token_teams=None)
+        audit_mock = Mock()
+
+        class _Registered:
+            client_id = "client-reg-1"
+            client_secret_encrypted = "enc-secret"
+            registration_access_token_encrypted = "enc-rat"  # pragma: allowlist secret
+            token_endpoint_auth_method = "client_secret_post"
+
+        class _Encryption:
+            async def decrypt_secret_async(self, _value):
+                return "super-secret-value"
+
+            async def encrypt_secret_async(self, value):
+                return f"enc::{value}"
+
+            @staticmethod
+            def is_encrypted(value):
+                return isinstance(value, str) and value.startswith("enc::")
+
+        fake_dcr = Mock()
+        fake_dcr.get_or_register_client = AsyncMock(return_value=_Registered())
+        fake_dcr.discover_as_metadata = AsyncMock(return_value={"authorization_endpoint": f"{_DCR_ISSUER}/auth", "token_endpoint": f"{_DCR_ISSUER}/token"})
+        fake_cimd = Mock()
+        fake_cimd.is_applicable = AsyncMock(return_value=False)
+        fake_cimd.skip_reason = "not_advertised"
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.DcrService", return_value=fake_dcr),
+            patch("mcpgateway.routers.oauth_router.CimdService", return_value=fake_cimd),
+            patch("mcpgateway.services.encryption_service.get_encryption_service", return_value=_Encryption()),
+            patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr,
+            patch("mcpgateway.routers.oauth_router.TokenStorageService"),
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(return_value=True)
+            mock_oauth_mgr.return_value.initiate_authorization_code_flow = AsyncMock(return_value={"authorization_url": f"{_DCR_ISSUER}/auth", "state": "s1"})
+
+            with caplog.at_level(logging.WARNING):
+                result = await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert isinstance(result, RedirectResponse)
+        assert gateway.oauth_config["client_id"] == "client-reg-1"
+        assert "deprecated" in caplog.text.lower()
+        audit_mock.log_action.assert_called_once()
+        audit_kwargs = audit_mock.log_action.call_args.kwargs
+        assert audit_kwargs["action"] == "gateway.oauth_client_registration"
+        assert audit_kwargs["user_email"] == "platform-admin@example.com"
+        assert audit_kwargs["success"] is True
+        assert audit_kwargs["details"]["issuer"] == _DCR_ISSUER
+        assert audit_kwargs["details"]["registration_method"] == "dcr"
+        serialized_audit = str(audit_kwargs)
+        assert "super-secret-value" not in serialized_audit
+        assert "enc-secret" not in serialized_audit
+        assert "enc-rat" not in serialized_audit
+
+    @pytest.mark.asyncio
+    async def test_implicit_registration_flag_disabled_blocks_registration(self, mock_db):
+        """Setting dcr_allow_implicit_registration_on_authorize=False blocks implicit registration and audits."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        self._gateway_needing_registration(mock_db, visibility="public", team_id=None)
+        request = self._request(token_teams=None)
+        user = self._session_user("platform-admin@example.com", is_admin=True)
+        audit_mock = Mock()
+
+        with (
+            patch("mcpgateway.routers.oauth_router.settings") as mock_settings,
+            patch("mcpgateway.routers.oauth_router.DcrService") as mock_dcr,
+            patch("mcpgateway.routers.oauth_router.CimdService") as mock_cimd,
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_settings.dcr_allow_implicit_registration_on_authorize = False
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 400
+        mock_dcr.assert_not_called()
+        mock_cimd.assert_not_called()
+        mock_db.commit.assert_not_called()
+        audit_kwargs = audit_mock.log_action.call_args.kwargs
+        assert audit_kwargs["success"] is False
+        assert audit_kwargs["error_message"] == "implicit_registration_disabled"
+
+    @pytest.mark.asyncio
+    async def test_existing_client_id_allows_regular_user_without_registration_perms(self, mock_db, mock_request, mock_gateway, mock_current_user):
+        """When client_id is already configured, regular users with gateway access can still authorize."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        mock_db.execute.return_value.scalar_one_or_none.return_value = mock_gateway
+        with (
+            patch("mcpgateway.routers.oauth_router.check_permission_inline") as mock_perm,
+            patch("mcpgateway.routers.oauth_router.OAuthManager") as mock_oauth_mgr,
+            patch("mcpgateway.routers.oauth_router.TokenStorageService"),
+        ):
+            mock_oauth_mgr.return_value.initiate_authorization_code_flow = AsyncMock(return_value={"authorization_url": "https://oauth.example.com/authorize?state=1", "state": "s1"})
+            result = await initiate_oauth_flow("gateway123", mock_request, mock_current_user, mock_db)
+
+        assert isinstance(result, RedirectResponse)
+        mock_perm.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cimd_failed_guard_is_audited(self, mock_db):
+        """A CIMD failed_guard refusal emits an audit record with method='cimd' and reason=failed_guard."""
+        from mcpgateway.routers.oauth_router import initiate_oauth_flow
+
+        gateway = self._gateway_needing_registration(mock_db, visibility="public", team_id=None)
+        gateway.oauth_config["registration_method"] = "cimd"
+        request = self._request(token_teams=None)
+        user = self._session_user("platform-admin@example.com", is_admin=True)
+        audit_mock = Mock()
+        fake_cimd = Mock()
+        fake_cimd.failed_guard = Mock(return_value="issuer_not_allowed")
+
+        with (
+            patch("mcpgateway.middleware.rbac._permission_plugin_decision", AsyncMock(return_value=None)),
+            patch("mcpgateway.middleware.rbac.PermissionService") as mock_ps_cls,
+            patch("mcpgateway.routers.oauth_router.CimdService", return_value=fake_cimd),
+            patch("mcpgateway.routers.oauth_router.get_audit_trail_service", return_value=audit_mock),
+        ):
+            mock_ps_cls.return_value.check_permission = AsyncMock(return_value=True)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await initiate_oauth_flow("gateway-reg-1", request, user, mock_db)
+
+        assert exc_info.value.status_code == 400
+        audit_mock.log_action.assert_called_once()
+        audit_kwargs = audit_mock.log_action.call_args.kwargs
+        assert audit_kwargs["action"] == "gateway.oauth_client_registration"
+        assert audit_kwargs["success"] is False
+        assert audit_kwargs["error_message"] == "issuer_not_allowed"
+        assert audit_kwargs["details"]["registration_method"] == "cimd"
+
+    def test_permission_user_context_carries_token_use_and_scopes(self, mock_current_user):
+        """Non-dict user contexts preserve token_teams, token_use, and token_scopes from request.state."""
+        from mcpgateway.routers.oauth_router import _permission_user_context
+
+        request = Mock(spec=Request)
+        request.state = SimpleNamespace(token_teams=["team-1"], token_use="session", token_scopes=["*"])
+
+        ctx = _permission_user_context(mock_current_user, request)
+        assert ctx["email"] == "test@example.com"
+        assert ctx["token_teams"] == ["team-1"]
+        assert ctx["token_use"] == "session"
+        assert ctx["token_scopes"] == ["*"]

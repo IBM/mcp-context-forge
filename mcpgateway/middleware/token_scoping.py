@@ -195,6 +195,11 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     # permissions list does not include gateways.read is rejected at the middleware
     # layer rather than reaching the handler and failing there.
     ("GET", re.compile(r"^/vault/authorize/[^/]+(?:$|/)"), Permissions.GATEWAYS_READ),
+    # OAuth Authorization Code flow initiation (oauth_router, prefix="/oauth").
+    # The handler enforces gateway access via _enforce_gateway_access and, when
+    # implicit client registration is needed, additionally checks gateways.update
+    # and admin.oauth_clients:create inline.
+    ("GET", re.compile(r"^/oauth/authorize/[^/]+(?:$|/)"), Permissions.GATEWAYS_READ),
     # OAuth per-caller token status (oauth_router, prefix="/oauth") - single-gateway
     # and batch variants. The handler enforces gateway-level access via
     # _enforce_gateway_access, so this entry adds defence-in-depth only: it ensures a

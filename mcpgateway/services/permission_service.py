@@ -36,6 +36,9 @@ GLOBAL_ONLY_PERMISSIONS: frozenset[str] = frozenset(
         Permissions.ADMIN_SSO_PROVIDERS_READ,
         Permissions.ADMIN_SSO_PROVIDERS_UPDATE,
         Permissions.ADMIN_SSO_PROVIDERS_DELETE,
+        Permissions.ADMIN_OAUTH_CLIENTS_CREATE,
+        Permissions.ADMIN_OAUTH_CLIENTS_READ,
+        Permissions.ADMIN_OAUTH_CLIENTS_DELETE,
     }
 )
 
