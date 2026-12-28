@@ -42,6 +42,7 @@ from mcpgateway.routers.email_auth import get_client_ip, get_user_agent
 from mcpgateway.schemas import EmailUserResponse, OAuthAccessTokenResponse
 from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.cimd_service import CimdService
+from mcpgateway.services.csrf_service import ADMIN_CSRF_COOKIE_NAME
 from mcpgateway.services.dcr_service import DcrError, DcrService, validate_issuer_scoped_endpoint
 from mcpgateway.services.encryption_service import protect_oauth_config_for_storage
 from mcpgateway.services.gateway_service import GatewayToolNameConflictError
@@ -61,7 +62,6 @@ from mcpgateway.utils.verify_credentials import get_auth_header_value
 
 logger = logging.getLogger(__name__)
 
-ADMIN_CSRF_COOKIE_NAME = "mcpgateway_csrf_token"
 ADMIN_CSRF_HEADER_NAME = "x-csrf-token"
 GRANT_TYPE_TOKEN_EXCHANGE = "token-exchange"  # nosec B105 - OAuth grant-type constant, not a credential
 

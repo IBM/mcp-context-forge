@@ -90,7 +90,7 @@ from mcpgateway.config import settings as app_settings
 logger = logging.getLogger(__name__)
 
 # Admin UI forms and scripts use this cookie name.
-ADMIN_CSRF_COOKIE_NAME = "mcpgateway_csrf_token"
+ADMIN_CSRF_COOKIE_NAME = app_settings.csrf_cookie_name
 
 
 def generate_csrf_token(user_id: str, session_id: str, secret: str, expiry: int) -> str:

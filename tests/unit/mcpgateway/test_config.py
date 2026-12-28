@@ -241,16 +241,7 @@ def test_csrf_cookie_name_default_matches_env_example():
 
 
 def test_admin_csrf_cookie_name_matches_config_default():
-    """ADMIN_CSRF_COOKIE_NAME in admin.py must equal config.py's csrf_cookie_name default.
-
-    admin.py reads and writes the CSRF cookie via a module-level constant
-    instead of settings.csrf_cookie_name, so it does not track operator
-    overrides of CSRF_COOKIE_NAME -- it only happens to work today because the
-    constant and the settings default are both "mcpgateway_csrf_token". This
-    pins that coincidence so any future drift between them (the exact class of
-    bug behind #5739 and #4712) fails a test instead of silently breaking the
-    admin CSRF flow.
-    """
+    """Check that Admin uses the default CSRF cookie name without an override."""
     # First-Party
     from mcpgateway import admin
 
@@ -266,14 +257,7 @@ def test_admin_csrf_cookie_name_matches_config_default():
 
 
 def test_oauth_router_csrf_cookie_name_matches_config_default():
-    """ADMIN_CSRF_COOKIE_NAME in routers/oauth_router.py must equal config.py's csrf_cookie_name default.
-
-    oauth_router.py independently duplicates the same constant as admin.py
-    (see test_admin_csrf_cookie_name_matches_config_default) rather than
-    reading settings.csrf_cookie_name. Both copies must stay pinned to the
-    settings default to avoid the class of drift that produced #5739 and
-    #4712.
-    """
+    """Check that OAuth uses the default CSRF cookie name without an override."""
     # First-Party
     from mcpgateway.routers import oauth_router
 
@@ -351,25 +335,18 @@ def _csrf_warnings(caplog):
     return [rec.getMessage() for rec in caplog.records if "CSRF CONFIGURATION WARNING" in rec.getMessage()]
 
 
-def test_csrf_name_override_warns_at_startup(caplog):
-    """Overriding CSRF_COOKIE_NAME/CSRF_TOKEN_NAME must warn loudly at startup.
-
-    Both settings govern CSRFMiddleware only; the Admin UI JS and the per-route
-    CSRF dependencies hardcode the defaults. An override desynchronizes them,
-    which shows up as intermittent 403 CSRF_TOKEN_INVALID on non-/admin browser
-    writes rather than an obvious failure. Fail loudly at boot instead.
-    """
+def test_csrf_header_name_override_warns_at_startup(caplog):
+    """Overriding the CSRF header name warns because clients must follow it."""
     caplog.set_level("WARNING", logger="mcpgateway.config")
 
     Settings(csrf_cookie_name="csrf_token", csrf_token_name="X-Probe-Csrf", environment="development", _env_file=None)
 
     warnings = _csrf_warnings(caplog)
-    assert any("CSRF_COOKIE_NAME" in msg and "csrf_token" in msg for msg in warnings), warnings
     assert any("CSRF_TOKEN_NAME" in msg and "X-Probe-Csrf" in msg for msg in warnings), warnings
 
 
 def test_csrf_default_names_do_not_warn(caplog):
-    """The default (and only supported) names must not produce startup noise."""
+    """The default names produce no startup warning."""
     caplog.set_level("WARNING", logger="mcpgateway.config")
 
     Settings(environment="development", _env_file=None)
@@ -391,20 +368,13 @@ def test_csrf_token_name_case_variant_does_not_warn(caplog):
     assert _csrf_warnings(caplog) == []
 
 
-def test_csrf_cookie_name_case_variant_warns(caplog):
-    """A cookie name differing only in case is a real desync, so must warn.
-
-    Cookie names are case-sensitive (RFC 6265): the browser would hold
-    MCPGateway_CSRF_Token and mcpgateway_csrf_token as two distinct cookies.
-    This pins the asymmetry against a well-meaning blanket casefold that would
-    silence a genuine mismatch.
-    """
+def test_csrf_cookie_name_override_does_not_warn(caplog):
+    """A custom CSRF cookie name is supported across the server and UI."""
     caplog.set_level("WARNING", logger="mcpgateway.config")
 
     Settings(csrf_cookie_name="MCPGateway_CSRF_Token", environment="development", _env_file=None)
 
-    warnings = _csrf_warnings(caplog)
-    assert any("CSRF_COOKIE_NAME" in msg for msg in warnings), warnings
+    assert _csrf_warnings(caplog) == []
 
 
 def test_csrf_name_override_silent_when_csrf_disabled(caplog):
