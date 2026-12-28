@@ -1038,6 +1038,26 @@ def _filter_error_content(exc: ResponseFilterError, tool_name: str) -> list:
     return [TextContent(type="text", text=str(exc))]
 
 
+def _tool_result_error_text(tool_result: Any) -> str:
+    """Return a message for a tool result that reports an error without one.
+
+    A post-invoke plugin can mark a result as an error while leaving the message
+    empty. The span status message, both metric calls and the failure log all read
+    ``error_message``, so the result's own text is the best available stand-in.
+
+    Args:
+        tool_result: The result left behind by the post-invoke hook.
+
+    Returns:
+        The first text content of the result, or a generic message when it has none.
+    """
+    for block in getattr(tool_result, "content", None) or []:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text.strip():
+            return text.strip()[: settings.rest_response_text_max_length]
+    return "Tool invocation returned an error result"
+
+
 def _as_content_blocks(value: Any) -> list:
     """Turn a filter result into MCP content blocks.
 
@@ -7751,6 +7771,11 @@ class ToolService(BaseService):
                                 # plugins provide only the content without structured content fields.
                                 structured = modified_result.get("structuredContent") if "structuredContent" in modified_result else modified_result.get("structured_content")
                                 is_error = modified_result.get("isError") if "isError" in modified_result else modified_result.get("is_error", tool_result.is_error)
+                                # A plugin that sends ``isError: null`` is expressing no opinion, not
+                                # success: fall back to the upstream flag so a null payload cannot turn
+                                # an upstream error into one.
+                                if is_error is None:
+                                    is_error = tool_result.is_error
                                 # Keep the result's _meta (e.g. the preserved upstream error code) unless the plugin set its own.
                                 meta = modified_result.get("_meta") if "_meta" in modified_result else modified_result.get("meta", getattr(tool_result, "meta", None))
 
@@ -7761,6 +7786,23 @@ class ToolService(BaseService):
                                     tool_result = ToolResult(content=[TextContent(type="text", text=modified_result if isinstance(modified_result, str) else orjson.dumps(modified_result).decode())])
                                 except Exception:
                                     tool_result = ToolResult(content=[TextContent(type="text", text=str(modified_result))])
+
+                    # The post-invoke hook can replace ``tool_result`` and its ``is_error``
+                    # flag, so ``success`` has to be read back from the result the hook left
+                    # behind. Otherwise a plugin that turns a success into an error, or
+                    # recovers an upstream error, leaves a stale flag on the span and in the
+                    # tool and server metrics (#7612).
+                    if tool_result is not None:
+                        success = not bool(getattr(tool_result, "is_error", False))
+                        # ``error_message`` feeds the span status message, both metric calls and the
+                        # failure log, so it has to agree with the flag the hook left behind (#7612).
+                        if success:
+                            error_message = None
+                        elif not error_message:
+                            error_message = _tool_result_error_text(tool_result)
+                        # A cancelled call is only a cancellation when nothing had failed yet, so the
+                        # classifier below has to see the post-hook outcome as well.
+                        upstream_failed = not success
 
                     # Retry: if the plugin requested a delayed retry and we haven't hit the gateway ceiling.
                     # retry_attempt is 0-based (0 = original call).  The condition allows retry_attempt
@@ -7798,20 +7840,27 @@ class ToolService(BaseService):
                 # Identity mapping rationale: see _emit_ctl_telemetry() docstring above.
                 _emit_ctl_telemetry()
                 return tool_result
-            except PluginViolationError:
+            except PluginViolationError as exc:
                 # Deliberate policy denial — emit partial telemetry so the summary span captures
                 # result.allowed=False and any pre-denial execution records.
                 # The hook-level handlers add CPEX's execution records and, when available,
                 # its immutable safe denial outcome before this outer handler flushes them.
+                # The caller gets an exception, so the span, metrics and log must not record the
+                # upstream success the dispatch left behind (#7612).
+                success = False
+                error_message = sanitize_exception_message(str(exc))[: settings.rest_response_text_max_length] or "Tool invocation blocked by plugin policy"
                 _emit_ctl_telemetry()
                 raise
-            except PluginError:
+            except PluginError as exc:
                 # Plugin outage (crash/timeout/misconfiguration) — mark the accumulator so
                 # the summary span carries cpex.control.plugin_error=True, emit partial
                 # telemetry (even when the accumulator is empty, e.g. first-plugin failure),
                 # and do NOT treat this as a policy denial (effective_allowed stays True).
                 # hook= is derived from _ctl_last_hook which is "pre" by default and updated
                 # to "post" immediately before the post-hook invoke_hook call.
+                # As with a denial, the raised exception must not be recorded as a success.
+                success = False
+                error_message = sanitize_exception_message(str(exc))[: settings.rest_response_text_max_length] or "Tool invocation failed because a plugin errored"
                 _ctl_acc.mark_plugin_error(hook=_ctl_last_hook)
                 _emit_ctl_telemetry()
                 raise
