@@ -20,7 +20,6 @@ import hashlib
 import hmac
 import logging
 import secrets
-import string
 from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple, Union
 import urllib.parse
@@ -2309,17 +2308,13 @@ class SSOService:
                 if approval_result is not True:
                     return None  # Blocked by approval workflow
 
-            # Create new user (either no approval required, or approval already granted)
-            # Generate a secure random password for SSO users (they won't use it)
-
-            random_password = "".join(secrets.choice(string.ascii_letters + string.digits + string.punctuation) for _ in range(32))
-
             # Determine if user should be admin based on domain/organization
             is_admin = self._should_user_be_admin(email, user_info, provider_ctx)
 
             user = await self.auth_service.create_user(
                 email=email,
-                password=random_password,  # Random password for SSO users (not used)
+                password="",  # nosec B106 — passwordless accounts store no local password hash
+                passwordless=True,
                 full_name=user_info.get("full_name", email),
                 is_admin=is_admin,
                 auth_provider=incoming_provider,

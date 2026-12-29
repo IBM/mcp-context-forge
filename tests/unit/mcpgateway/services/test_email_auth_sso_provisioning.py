@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway.auth_user_helpers import is_passwordless_user, PASSWORDLESS_HASH_TYPE
+from mcpgateway.config import settings
 from mcpgateway.db import EmailAuthEvent, EmailUser, Role, SSOProvider, UserRole, utc_now
 from mcpgateway.services.email_auth_service import EmailAuthService, SSOProviderValidationError, UserExistsError
 from mcpgateway.services.permission_service import PermissionService
@@ -71,6 +72,28 @@ async def test_create_sso_user_creates_passwordless_user(test_db, monkeypatch) -
     stored = test_db.execute(select(EmailUser).where(EmailUser.email == email)).scalar_one()
     assert stored.password_hash is None
     assert stored.password_hash_type == PASSWORDLESS_HASH_TYPE
+
+
+@pytest.mark.asyncio
+async def test_first_sso_login_creates_passwordless_user(test_db, monkeypatch) -> None:
+    """The local password policy must not block automatic SSO account creation."""
+    monkeypatch.setattr(settings, "auto_create_personal_teams", False)
+    monkeypatch.setattr(settings, "sso_require_admin_approval", False)
+    monkeypatch.setattr(settings, "password_policy_enabled", True)
+    monkeypatch.setattr(settings, "password_min_length_privileged", 36)
+    provider_id = _unique("oidc")
+    _add_provider(test_db, provider_id)
+    email = f"{_unique('first-login')}@example.com"
+
+    token = await SSOService(test_db).authenticate_or_create_user({"email": email, "provider": provider_id, "email_verified": True, "groups": []})
+
+    assert token is not None
+    stored = test_db.execute(select(EmailUser).where(EmailUser.email == email)).scalar_one()
+    assert stored.auth_provider == provider_id
+    assert stored.password_hash is None
+    assert stored.password_hash_type == PASSWORDLESS_HASH_TYPE
+    assert stored.password_changed_at is None
+    assert stored.password_change_required is False
 
 
 @pytest.mark.asyncio
