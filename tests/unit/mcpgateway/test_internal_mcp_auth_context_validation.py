@@ -93,6 +93,7 @@ def _rpc_request(payload=None):
     ("jwt_payload", "expected_server_id"),
     [
         ({"scopes": {"server_id": "srv-1"}}, "srv-1"),
+        ({"scopes": {"server_id": None}}, None),
         ({"scopes": {"server_id": ""}}, "__INVALID_SERVER_SCOPE_DENIED__"),
         ({"scopes": {"server_id": 123}}, "__INVALID_SERVER_SCOPE_DENIED__"),
         ({"scopes": {"permissions": ["tools.read"]}}, None),

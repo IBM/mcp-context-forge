@@ -388,14 +388,11 @@ class TestRPCServerIdScoping:
     def test_auto_injection_skipped_for_global_token(self):
         """Global token (scopes.server_id=None) must NOT auto-inject a server_id."""
         from types import SimpleNamespace  # noqa: PLC0415
+        from mcpgateway.auth_context import extract_scoped_server_id  # noqa: PLC0415
 
-        state = SimpleNamespace(_jwt_verified_payload=("tok", {"sub": "u@ex.com", "scopes": {"server_id": None, "permissions": ["*"]}}))
+        request = SimpleNamespace(state=SimpleNamespace(_jwt_verified_payload=("tok", {"sub": "u@ex.com", "scopes": {"server_id": None, "permissions": ["*"]}})))
         server_id = None
-
-        _cached = getattr(state, "_jwt_verified_payload", None)
-        _jwt_payload = _cached[1] if (isinstance(_cached, tuple) and len(_cached) == 2 and isinstance(_cached[1], dict)) else None
-        _token_scopes = _jwt_payload.get("scopes", {}) if _jwt_payload else {}
-        _token_server_id = _token_scopes.get("server_id") if _token_scopes else None
+        _token_server_id = extract_scoped_server_id(request)
 
         if server_id:
             pass
@@ -407,14 +404,11 @@ class TestRPCServerIdScoping:
     def test_auto_injection_skipped_when_no_jwt(self):
         """No JWT payload (basic auth) must NOT auto-inject a server_id."""
         from types import SimpleNamespace  # noqa: PLC0415
+        from mcpgateway.auth_context import extract_scoped_server_id  # noqa: PLC0415
 
-        state = SimpleNamespace(_jwt_verified_payload=None)
+        request = SimpleNamespace(state=SimpleNamespace(_jwt_verified_payload=None))
         server_id = None
-
-        _cached = getattr(state, "_jwt_verified_payload", None)
-        _jwt_payload = _cached[1] if (isinstance(_cached, tuple) and len(_cached) == 2 and isinstance(_cached[1], dict)) else None
-        _token_scopes = _jwt_payload.get("scopes", {}) if _jwt_payload else {}
-        _token_server_id = _token_scopes.get("server_id") if _token_scopes else None
+        _token_server_id = extract_scoped_server_id(request)
 
         if server_id:
             pass

@@ -1021,7 +1021,7 @@ def extract_scoped_server_id_from_payload(payload: Optional[Dict[str, Any]]) -> 
     Returns:
         str: Non-empty server ID string when properly scoped.
         INVALID_SERVER_ID_SENTINEL: When scopes dict contains an invalid/malformed server_id.
-        None: When the token is not server-scoped (no scopes dict or no server_id key).
+        None: When the token is not server-scoped (no scopes dict, no server_id key, or server_id is None).
     """
     if not isinstance(payload, dict):
         return None
@@ -1029,6 +1029,8 @@ def extract_scoped_server_id_from_payload(payload: Optional[Dict[str, Any]]) -> 
     if not isinstance(scopes, dict) or "server_id" not in scopes:
         return None
     server_id = scopes.get("server_id")
+    if server_id is None:
+        return None
     if isinstance(server_id, str) and server_id.strip():
         return server_id.strip()
     return INVALID_SERVER_ID_SENTINEL
@@ -1046,6 +1048,8 @@ def extract_scoped_server_id(request: Request) -> Optional[str]:
     internal_auth_context = get_internal_mcp_auth_context(request)
     if isinstance(internal_auth_context, dict) and "scoped_server_id" in internal_auth_context:
         server_id = internal_auth_context.get("scoped_server_id")
+        if server_id is None:
+            return None
         if isinstance(server_id, str) and server_id.strip():
             return server_id.strip()
         return INVALID_SERVER_ID_SENTINEL

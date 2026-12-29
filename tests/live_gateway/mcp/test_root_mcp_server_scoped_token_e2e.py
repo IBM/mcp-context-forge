@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from typing import Any
 
 # Third-Party
@@ -56,7 +57,7 @@ class _Gateway:
 
     def unscoped_token(self) -> str:
         """Return an admin token with no server scope."""
-        return make_test_jwt("admin@example.com", is_admin=True, teams=None, secret=self.signing_key, algorithm="HS256")
+        return make_test_jwt("admin@example.com", is_admin=True, teams=None, scopes={"server_id": None}, secret=self.signing_key, algorithm="HS256")
 
 
 def _create(admin: httpx.Client, path: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -75,7 +76,7 @@ def _register(admin: httpx.Client, label: str) -> tuple[str, str, str]:
 
 
 @pytest.fixture(scope="module")
-def gateway(tmp_path_factory):
+def gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Gateway]:
     """Start a gateway with two virtual servers and one server-less tool; yield a handle."""
     tmp_path = tmp_path_factory.mktemp("root-mcp-scope-gateway")
     port = _free_port()
@@ -209,7 +210,7 @@ def _rejected(response: httpx.Response) -> bool:
 # --- baseline ---------------------------------------------------------------------------------
 
 
-def test_unscoped_token_on_root_mcp_lists_the_whole_catalog(gateway):
+def test_unscoped_token_on_root_mcp_lists_the_whole_catalog(gateway: _Gateway) -> None:
     """Without a server scope, root /mcp lists tools from every server and the server-less tool."""
     names = _names(_mcp(gateway, "/mcp/", gateway.unscoped_token(), "tools/list"), "tools")
 
@@ -222,7 +223,7 @@ def test_unscoped_token_on_root_mcp_lists_the_whole_catalog(gateway):
 
 
 @pytest.mark.parametrize(("method", "key"), [("tools/list", "tools"), ("prompts/list", "prompts"), ("resources/list", "resources")])
-def test_server_scoped_token_on_root_mcp_lists_only_its_server(gateway, method, key):
+def test_server_scoped_token_on_root_mcp_lists_only_its_server(gateway: _Gateway, method: str, key: str) -> None:
     """A token scoped to S1 lists only S1 content on root /mcp."""
     names = _names(_mcp(gateway, "/mcp/", gateway.scoped_token("s1"), method), key)
 
@@ -257,21 +258,21 @@ def test_server_scoped_token_on_root_mcp_cannot_get_out_of_scope_prompt(gateway:
 # --- paths that already enforced the scope keep working ---------------------------------------
 
 
-def test_server_scoped_token_on_its_own_server_path_lists_its_tools(gateway):
+def test_server_scoped_token_on_its_own_server_path_lists_its_tools(gateway: _Gateway) -> None:
     """A token scoped to S1 lists the S1 tool on /servers/S1/mcp."""
     names = _names(_mcp(gateway, f"/servers/{gateway.server_ids['s1']}/mcp/", gateway.scoped_token("s1"), "tools/list"), "tools")
 
     assert _only(names, "s1"), names
 
 
-def test_server_scoped_token_is_denied_on_another_server_path(gateway):
+def test_server_scoped_token_is_denied_on_another_server_path(gateway: _Gateway) -> None:
     """A token scoped to S1 is denied on /servers/S2/mcp."""
     response = _mcp(gateway, f"/servers/{gateway.server_ids['s2']}/mcp/", gateway.scoped_token("s1"), "tools/list")
 
     assert response.status_code == 403, response.text
 
 
-def test_server_scoped_token_on_rpc_lists_only_its_server(gateway):
+def test_server_scoped_token_on_rpc_lists_only_its_server(gateway: _Gateway) -> None:
     """A token scoped to S1 lists only S1 tools on /rpc."""
     with httpx.Client(base_url=gateway.base_url, headers=make_auth_headers(gateway.scoped_token("s1")), timeout=15, trust_env=False) as client:
         response = client.post("/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})

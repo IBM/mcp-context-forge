@@ -162,6 +162,8 @@ async def test_request_context_denies_invalid_server_scope():
     [
         ({"server_id": SCOPED_SERVER, "permissions": ["tools.read"]}, SCOPED_SERVER),
         ({"permissions": ["tools.read"]}, None),
+        ({"server_id": None, "permissions": ["*"]}, None),
+        ({"server_id": None}, None),
         ({"server_id": ""}, "__INVALID_SERVER_SCOPE_DENIED__"),
         ({"server_id": 123}, "__INVALID_SERVER_SCOPE_DENIED__"),
         ("not-a-dict", None),

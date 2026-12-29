@@ -73,6 +73,7 @@ from starlette.responses import Response as starletteResponse
 from mcpgateway import __version__
 from mcpgateway.auth import get_current_user, get_user_team_roles, TokenValidationError, validate_token_user
 from mcpgateway.auth_context import (
+    INVALID_SERVER_ID_SENTINEL,
     _has_verified_jwt_payload,
     configuration_export_includes_roots,
     decode_internal_mcp_auth_context,
@@ -9897,15 +9898,8 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
         #   2. If request omits server_id but token is server-scoped, auto-inject the
         #      token's server_id so list operations stay properly scoped (parity with
         #      the REST middleware which denies /tools for server-scoped tokens).
-        _cached = getattr(request.state, "_jwt_verified_payload", None)
-        _jwt_payload = _cached[1] if (isinstance(_cached, tuple) and len(_cached) == 2 and isinstance(_cached[1], dict)) else None
-        _token_scopes = _jwt_payload.get("scopes", {}) if _jwt_payload else {}
-        _internal_auth_context = get_internal_mcp_auth_context(request)
-        if (not _token_scopes) and isinstance(_internal_auth_context, dict):
-            _scoped_server_id = _internal_auth_context.get("scoped_server_id")
-            if isinstance(_scoped_server_id, str) and _scoped_server_id:
-                _token_scopes = {"server_id": _scoped_server_id}
-        _token_server_id = _token_scopes.get("server_id") if _token_scopes else None
+        _token_server_id = extract_scoped_server_id(request)
+        _token_scopes = {"server_id": _token_server_id} if _token_server_id is not None else {}
 
         if server_id:
             if not validate_server_access(_token_scopes, server_id):
@@ -9918,6 +9912,15 @@ async def _handle_rpc_authenticated(request: Request, db: Session, user):
                     },
                 )
         elif _token_server_id is not None:
+            if _token_server_id == INVALID_SERVER_ID_SENTINEL:
+                return ORJSONResponse(
+                    status_code=403,
+                    content={
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32003, "message": "Token not authorized for server: invalid server scope"},
+                        "id": req_id,
+                    },
+                )
             server_id = _token_server_id
 
         # Public /rpc tools/call accepts an explicit virtual-server scope. Verify

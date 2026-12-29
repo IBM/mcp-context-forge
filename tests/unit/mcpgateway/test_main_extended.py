@@ -5544,6 +5544,7 @@ class TestUtilityFunctions:
         ("jwt_payload", "expected_server_id"),
         [
             ({"scopes": {"server_id": "server-s", "permissions": ["tools.read"]}}, "server-s"),
+            ({"scopes": {"server_id": None, "permissions": ["*"]}}, None),
             ({"scopes": {"permissions": ["tools.read"]}}, None),
             ({"scopes": {"server_id": ""}}, "__INVALID_SERVER_SCOPE_DENIED__"),
             ({"scopes": {"server_id": 123}}, "__INVALID_SERVER_SCOPE_DENIED__"),
