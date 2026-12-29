@@ -420,6 +420,24 @@ class TestGenericOidcWithoutEmailClaim:
 class TestGenericOidcWithEmailClaim:
     """Regression control: when Keycloak does release ``email``, it still wins over the fallbacks."""
 
+    def test_first_login_creates_sso_only_account(self, admin_api, generic_provider, keycloak_user, gateway_user_cleanup):
+        """The gateway accepts repeat SSO sign-ins and rejects local password login."""
+        email = f"{_unique('sso')}@example.com"
+        gateway_user_cleanup.append(email)
+        keycloak_user(email, email)
+
+        assert _browser_login(generic_provider, email).succeeded
+        user = _gateway_user(admin_api, email)
+        assert user is not None and user["auth_provider"] == generic_provider
+        assert user["password_change_required"] is False
+
+        local = httpx.post(f"{BASE_URL}/auth/email/login", json={"email": email, "password": KEYCLOAK_TEST_PASSWORD}, timeout=15)
+        assert local.status_code == 401
+        assert "jwt_token" not in local.cookies
+        assert _browser_login(generic_provider, email).succeeded
+        returning = _gateway_user(admin_api, email)
+        assert returning is not None and returning["created_at"] == user["created_at"]
+
     def test_email_claim_takes_precedence_over_preferred_username(self, admin_api, keycloak_admin, generic_provider, keycloak_user, gateway_user_cleanup):
         assert keycloak_admin.email_scope_is_default(), "The email scope must be back in the client's default scopes before this test"
         uid = uuid.uuid4().hex[:8]
