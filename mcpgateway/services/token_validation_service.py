@@ -29,6 +29,14 @@ from mcpgateway.utils.oauth_resource import derive_resource_origin
 
 logger = logging.getLogger(__name__)
 
+# Entra ID login host of each cloud, mapped to the issuer base of its v1 access tokens.
+# Azure Government shares the global v1 issuer. Azure Germany closed in 2021, so it is left out.
+_ENTRA_V1_ISSUER_BASES = {
+    "login.microsoftonline.com": "https://sts.windows.net",
+    "login.microsoftonline.us": "https://sts.windows.net",
+    "login.partner.microsoftonline.cn": "https://sts.chinacloudapi.cn",
+}
+
 
 @dataclass
 class TokenValidationResult:
@@ -143,12 +151,59 @@ def _derive_issuer_from_token_url(token_url: str) -> Optional[str]:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _derive_accepted_issuers(token_url: str) -> set[str]:
+    """Derive every ``iss`` value acceptable for tokens from ``token_url``.
+
+    Entra ID chooses the access token version from the *resource* app registration
+    (``requestedAccessTokenVersion``), not from the endpoint that issued the token. The
+    v2.0 endpoint can therefore return a v1 token whose issuer is
+    ``https://sts.windows.net/{tenant}/``. Both forms name the same tenant, so both are
+    accepted. The tenant must still match exactly.
+
+    Only the hosts in ``_ENTRA_V1_ISSUER_BASES`` are expanded. Any other URL keeps the
+    single issuer from :func:`_derive_issuer_from_token_url`.
+
+    Args:
+        token_url: The OAuth token endpoint URL.
+
+    Returns:
+        Accepted issuers with trailing slashes removed; empty when none can be derived.
+
+    Examples:
+        >>> sorted(_derive_accepted_issuers("https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"))
+        ['https://login.microsoftonline.com/tenant-abc/v2.0', 'https://sts.windows.net/tenant-abc']
+        >>> _derive_accepted_issuers("https://auth.example.com/oauth/token")
+        {'https://auth.example.com'}
+        >>> _derive_accepted_issuers("")
+        set()
+    """
+    derived = _derive_issuer_from_token_url(token_url)
+    if not derived:
+        return set()
+
+    parsed = urlparse(token_url)
+    host = parsed.netloc.lower()
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if parsed.scheme == "https" and host in _ENTRA_V1_ISSUER_BASES and path_parts[1:] in (["oauth2", "v2.0", "token"], ["oauth2", "token"]):
+        tenant = path_parts[0]
+        return {f"https://{host}/{tenant}/v2.0", f"{_ENTRA_V1_ISSUER_BASES[host]}/{tenant}"}
+
+    return {derived.rstrip("/")}
+
+
 def resolve_expected_token_issuers(oauth_config: Dict[str, Any]) -> set[str]:
     """Return the configured ``iss`` values accepted on access tokens.
 
     ``token_issuer`` (string or list) names the signing IdP when it differs from the
     authorization server; otherwise ``issuer`` is used. ``issuer`` stays the AS identity
     for CIMD/DCR, discovery and the RFC 9207 check, so it is never overwritten here.
+
+    ``token_issuer`` is always an exact match. When ``issuer`` is the Entra v2.0 issuer for
+    the tenant in ``token_url``, the v1 issuer of that tenant is accepted too, because Entra
+    can sign tokens with either (see :func:`_derive_accepted_issuers`).
+
+    An empty result means that nothing is configured. Callers that pin a learned audience
+    rely on this, so an issuer derived from ``token_url`` alone is never returned here.
 
     Args:
         oauth_config: Gateway OAuth configuration.
@@ -161,12 +216,26 @@ def resolve_expected_token_issuers(oauth_config: Dict[str, Any]) -> set[str]:
         ['https://as.example.com']
         >>> sorted(resolve_expected_token_issuers({"issuer": "https://as.example.com", "token_issuer": ["https://a.example.com/", "https://b.example.com"]}))
         ['https://a.example.com', 'https://b.example.com']
+        >>> entra = {"issuer": "https://login.microsoftonline.com/tenant-abc/v2.0", "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+        >>> sorted(resolve_expected_token_issuers(entra))
+        ['https://login.microsoftonline.com/tenant-abc/v2.0', 'https://sts.windows.net/tenant-abc']
         >>> resolve_expected_token_issuers({})
         set()
     """
-    configured = oauth_config.get("token_issuer") or oauth_config.get("issuer")
+    token_issuer = oauth_config.get("token_issuer")
+    configured = token_issuer or oauth_config.get("issuer")
     values = configured if isinstance(configured, list) else [configured]
-    return {value.rstrip("/") for value in values if isinstance(value, str) and value}
+    issuers = {value.rstrip("/") for value in values if isinstance(value, str) and value}
+    if token_issuer or not issuers:
+        return issuers
+
+    token_url = oauth_config.get("token_url")
+    if isinstance(token_url, str):
+        accepted = _derive_accepted_issuers(token_url)
+        # Expand only from the v2.0 form. An issuer set to the v1 form stays an exact match.
+        if any(issuer in accepted and issuer.endswith("/v2.0") for issuer in issuers):
+            issuers |= accepted
+    return issuers
 
 
 def _normalize_scope(scope_input: Any) -> set[str]:
@@ -331,8 +400,7 @@ def _validate_issuer(claims: Dict[str, Any], oauth_config: Dict[str, Any], gatew
     """
     expected_issuers = resolve_expected_token_issuers(oauth_config)
     if not expected_issuers:
-        derived = _derive_issuer_from_token_url(oauth_config.get("token_url", ""))
-        expected_issuers = {derived.rstrip("/")} if derived else set()
+        expected_issuers = _derive_accepted_issuers(oauth_config.get("token_url", ""))
     if not expected_issuers:
         return
 

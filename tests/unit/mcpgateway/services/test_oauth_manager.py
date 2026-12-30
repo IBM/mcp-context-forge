@@ -1712,6 +1712,18 @@ class TestIssuerPinningOnAudienceLearning:
         assert call_kwargs["learned_iss"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("tenant", "learned"), [("tenant-abc", "opaque-aud"), ("other-tenant", None)])
+    async def test_entra_v1_token_learned_only_for_same_tenant(self, oauth_manager, tenant, learned):
+        """An Entra v1 token matches a configured v2.0 issuer for the same tenant only (#4158)."""
+        credentials = {
+            "client_id": "cid",
+            "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token",
+            "issuer": "https://login.microsoftonline.com/tenant-abc/v2.0",
+        }
+        call_kwargs = await self._run_flow(oauth_manager, credentials, ("opaque-aud", f"https://sts.windows.net/{tenant}/"))
+        assert call_kwargs["learned_aud"] == learned
+
+    @pytest.mark.asyncio
     async def test_missing_iss_with_configured_issuer_suppresses_learned_values(self, oauth_manager):
         """A token without an iss claim cannot be pinned — do not persist its audience."""
         credentials = {"client_id": "cid", "token_url": "https://idp.example.com/token", "issuer": "https://idp.example.com"}

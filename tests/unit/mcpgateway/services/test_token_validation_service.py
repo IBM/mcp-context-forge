@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 # Third-Party
 import jwt
+import pytest
 
 # First-Party
 from mcpgateway.services.token_validation_service import (
@@ -18,6 +19,7 @@ from mcpgateway.services.token_validation_service import (
     _normalize_scope,
     TokenValidationResult,
     validate_oauth_token_claims,
+    resolve_expected_token_issuers,
 )
 
 
@@ -448,6 +450,101 @@ class TestValidateOauthTokenClaims:
         result = validate_oauth_token_claims(token, oauth_config, "https://gw.example.com", "test-gw")
 
         assert result.issuer_match is True
+
+    @pytest.mark.parametrize("endpoint", ["oauth2/v2.0/token", "oauth2/token"])
+    @pytest.mark.parametrize("issuer", ["https://sts.windows.net/tenant-abc/", "https://login.microsoftonline.com/tenant-abc/v2.0"])
+    def test_entra_v1_and_v2_issuers_accepted_for_same_tenant(self, endpoint, issuer):
+        """Entra picks the token version per resource, so either endpoint can yield either issuer (#4158)."""
+        token = _make_jwt({"iss": issuer})
+        oauth_config = {"token_url": f"https://login.microsoftonline.com/tenant-abc/{endpoint}"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is True
+        assert result.blocking_errors == []
+
+    @pytest.mark.parametrize(
+        "issuer",
+        [
+            "https://sts.windows.net/other-tenant/",
+            "https://login.microsoftonline.com/other-tenant/v2.0",
+            "https://sts.windows.net.evil.example/tenant-abc/",
+            "http://sts.windows.net/tenant-abc/",
+        ],
+    )
+    def test_entra_issuer_for_other_tenant_or_host_still_blocks(self, issuer):
+        token = _make_jwt({"iss": issuer})
+        oauth_config = {"token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
+        assert len(result.blocking_errors) == 1
+
+    @pytest.mark.parametrize("trailing", ["", "/"])
+    @pytest.mark.parametrize("issuer", ["https://sts.windows.net/tenant-abc/", "https://login.microsoftonline.com/tenant-abc/v2.0"])
+    def test_configured_entra_v2_issuer_accepts_both_versions(self, issuer, trailing):
+        """CIMD/DCR gateways must set ``issuer``, so the AS identity has to cover v1 tokens too."""
+        token = _make_jwt({"iss": issuer})
+        oauth_config = {
+            "issuer": f"https://login.microsoftonline.com/tenant-abc/v2.0{trailing}",
+            "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token",
+        }
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is True
+        assert result.blocking_errors == []
+
+    @pytest.mark.parametrize(
+        "configured",
+        [
+            {"token_issuer": "https://login.microsoftonline.com/tenant-abc/v2.0"},
+            {"issuer": "https://login.microsoftonline.com/tenant-abc/v2.0", "token_issuer": "https://login.microsoftonline.com/tenant-abc/v2.0"},
+            {"issuer": "https://login.microsoftonline.com/other-tenant/v2.0"},
+            {"issuer": "https://as.example.com"},
+        ],
+    )
+    def test_v1_issuer_blocked_for_token_issuer_or_unrelated_issuer(self, configured):
+        """``token_issuer`` is exact, and only the issuer of the ``token_url`` tenant expands."""
+        token = _make_jwt({"iss": "https://sts.windows.net/tenant-abc/"})
+        oauth_config = {**configured, "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
+
+    def test_issuer_set_to_v1_form_stays_exact(self):
+        token = _make_jwt({"iss": "https://login.microsoftonline.com/tenant-abc/v2.0"})
+        oauth_config = {"issuer": "https://sts.windows.net/tenant-abc/", "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
+
+    def test_resolver_returns_empty_when_only_token_url_is_set(self):
+        """Audience pinning is skipped when no issuer is configured, so nothing may be derived here."""
+        assert resolve_expected_token_issuers({"token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}) == set()
+
+    @pytest.mark.parametrize("with_issuer", [True, False])
+    @pytest.mark.parametrize(
+        ("host", "v1_base", "wrong_v1_base"),
+        [
+            ("login.microsoftonline.us", "https://sts.windows.net", "https://sts.chinacloudapi.cn"),
+            ("login.partner.microsoftonline.cn", "https://sts.chinacloudapi.cn", "https://sts.windows.net"),
+        ],
+    )
+    def test_national_cloud_v1_issuers(self, host, v1_base, wrong_v1_base, with_issuer):
+        oauth_config = {"token_url": f"https://{host}/tenant-abc/oauth2/v2.0/token"}
+        if with_issuer:
+            oauth_config["issuer"] = f"https://{host}/tenant-abc/v2.0"
+
+        accepted = validate_oauth_token_claims(_make_jwt({"iss": f"{v1_base}/tenant-abc/"}), oauth_config, "https://mcp.example.com", "gw")
+        rejected = validate_oauth_token_claims(_make_jwt({"iss": f"{wrong_v1_base}/tenant-abc/"}), oauth_config, "https://mcp.example.com", "gw")
+        assert accepted.issuer_match is True
+        assert rejected.issuer_match is False
+
+    def test_v1_issuer_not_accepted_for_entra_shaped_url_on_other_host(self):
+        token = _make_jwt({"iss": "https://sts.windows.net/tenant-abc/"})
+        oauth_config = {"token_url": "https://auth.example.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
 
     def test_issuer_trailing_slash_normalization(self):
         token = _make_jwt({"iss": "https://auth.example.com/"})
