@@ -17,7 +17,7 @@ from typing import Any, Dict, List
 
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 

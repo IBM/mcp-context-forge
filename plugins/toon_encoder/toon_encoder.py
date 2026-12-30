@@ -38,7 +38,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-import orjson
+import meteorjson as orjson
 
 from cpex.framework import (
     Plugin,

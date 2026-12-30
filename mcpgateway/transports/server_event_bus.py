@@ -34,7 +34,7 @@ import uuid
 
 # Third-Party
 from mcp_types import JSONRPCMessage
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config import settings

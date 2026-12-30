@@ -9,7 +9,7 @@ Redis backend publishes a single JSON-encoded payload (not double-encoded).
 The test injects a dummy Redis client to assert the published payload shape.
 """
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from mcpgateway.cache.session_registry import SessionRegistry

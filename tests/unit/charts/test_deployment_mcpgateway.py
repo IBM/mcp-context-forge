@@ -29,6 +29,9 @@ from typing import Any
 import pytest
 import yaml
 
+# Local
+from tests.unit.test_tls_compose import assert_gateway_origin_headers
+
 CHART_DIR = Path(__file__).resolve().parents[3] / "charts" / "mcp-stack"
 GATEWAY_DEPLOYMENT_NAME_SUFFIX = "mcp-stack-mcpgateway"
 
@@ -48,21 +51,66 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _helm_sets(*set_overrides: str) -> list[str]:
+    """Build Helm values arguments for the requested configuration."""
+    options = [f"{key}={value}" for key, value in REQUIRED_SECRETS.items()]
+    return [arg for option in (*options, *set_overrides) for arg in ("--set", option)]
+
+
 def _helm_template(*set_overrides: str) -> list[dict[str, Any]]:
     """Render the chart with the given --set overrides, return parsed manifests."""
-    sets: list[str] = []
-    for k, v in REQUIRED_SECRETS.items():
-        sets.extend(["--set", f"{k}={v}"])
-    for override in set_overrides:
-        sets.extend(["--set", override])
-
     result = subprocess.run(
-        ["helm", "template", "release-test", str(CHART_DIR), *sets],
+        ["helm", "template", "release-test", str(CHART_DIR), *_helm_sets(*set_overrides)],
         check=True,
         capture_output=True,
         text=True,
     )
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+@pytest.mark.parametrize("termination,target_port", [("edge", "http"), ("reencrypt", "https")])
+def test_helm_nginx_proxy_origin_headers_and_route(termination: str, target_port: str) -> None:
+    """Check the rendered nginx locations and the OpenShift Route upstream port."""
+    manifests = _helm_template(
+        "nginxProxy.enabled=true", f"nginxProxy.tls.enabled={str(termination == 'reencrypt').lower()}", "tls.enabled=true", "route.enabled=true", f"route.tls.termination={termination}"
+    )
+    configs = {item["metadata"]["name"]: item["data"]["nginx.conf"] for item in manifests if item["kind"] == "ConfigMap" and "nginx.conf" in item.get("data", {})}
+    assert {name.removeprefix("release-test-mcp-stack-") for name in configs} == {"nginx-config", "nginx-tls-config"}
+    for config in configs.values():
+        assert_gateway_origin_headers(config)
+
+    route = next(item["spec"] for item in manifests if item["kind"] == "Route")
+    assert route["to"]["name"] == "release-test-mcp-stack-nginx"
+    assert route["port"]["targetPort"] == target_port
+    assert route["tls"]["termination"] == termination
+
+
+@pytest.mark.parametrize(
+    "values,warning",
+    [
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS=null"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS="), False),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS=127.0.0.0/8"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS=::1/128"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS=0:0:0:0:0:0:0:1"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", r"mcpContextForge.config.FORWARDED_ALLOW_IPS=127.0.0.1\,2001:db8::1"), False),
+        (("nginxProxy.enabled=true", "route.enabled=true"), True),
+        (("nginxProxy.enabled=true", "nginxProxy.tls.enabled=true", "mcpContextForge.config.FORWARDED_ALLOW_IPS=192.0.2.10"), False),
+        (("nginxProxy.enabled=true",), False),
+        (("route.enabled=true",), False),
+        (("tls.enabled=true",), True),
+    ],
+)
+def test_helm_notes_warn_for_loopback_proxy_allowlist(values: tuple[str, ...], warning: bool) -> None:
+    """Warn when deployed nginx serves HTTPS and the gateway allowlist is loopback-only."""
+    result = subprocess.run(
+        ["helm", "install", "release-test", str(CHART_DIR), "--dry-run=client", *_helm_sets(*values)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert ("HTTPS OAuth discovery through bundled nginx requires its direct peers" in result.stdout) is warning
 
 
 def _gateway_deployment(manifests: list[dict[str, Any]]) -> dict[str, Any]:

@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # Third-Party
 from cpex.framework import (

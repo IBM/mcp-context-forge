@@ -42,7 +42,7 @@ from urllib.parse import urljoin, urlparse
 import uuid
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 try:
     # Third-Party

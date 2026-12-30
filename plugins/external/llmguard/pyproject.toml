@@ -45,7 +45,7 @@ authors = [
 dependencies = [
     "llm-guard>=0.3.16",
     "mcp>=2.2.0",
-    "orjson>=3.11.9",
+    "meteorjson>=3.13.0",
     "rapidfuzz>=3.14.5",
     "redis>=8.0.1",
 ]

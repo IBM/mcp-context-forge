@@ -124,7 +124,7 @@ SSO_PRESERVE_ADMIN_AUTH=true
 make dev
 
 # Or directly with uvicorn
-uvicorn mcpgateway.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn mcpgateway.main:app --no-proxy-headers --reload --host 0.0.0.0 --port 8000
 
 # Production
 make serve

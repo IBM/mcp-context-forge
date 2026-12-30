@@ -75,8 +75,8 @@ allowlist = [
   { name = "pylint-plugin-utils", license = "GPL", reason = "pylint plugin, dev-only" },
   # chardet: LGPL licensed, pulled in by older dependencies; dev-only transitive dep.
   { name = "chardet", license = "LGPL", reason = "legacy encoding detector, dev-only transitive dep" },
-  # pyphen: GPL-licensed hyphenation library, transitive dep of docs toolchain.
-  { name = "pyphen", license = "GPL", reason = "hyphenation library, docs toolchain only" },
+  # pyphen: GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1 — docs toolchain only, never shipped to production.
+  { name = "pyphen", license = "GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1", reason = "hyphenation library, docs toolchain only" },
   # Packages with missing/broken license metadata in sub-venvs (verified licenses manually).
   { name = "docutils", reason = "BSD/Public-Domain dual-licensed; metadata missing in sub-venvs" },
   { name = "ptyprocess", reason = "ISC licensed; metadata missing in some installs" },

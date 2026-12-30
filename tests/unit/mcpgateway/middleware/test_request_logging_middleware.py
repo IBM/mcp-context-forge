@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 Unit tests for request logging middleware.
 """
 
-import orjson
+import meteorjson as orjson
 import pytest
 from unittest.mock import MagicMock
 from fastapi import FastAPI, Request, Response

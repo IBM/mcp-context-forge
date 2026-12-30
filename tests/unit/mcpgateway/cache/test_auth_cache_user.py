@@ -105,7 +105,7 @@ class TestGetUser:
 
     @pytest.mark.asyncio
     async def test_redis_hit_populates_l1(self, cache, mock_redis):
-        import orjson
+        import meteorjson as orjson
 
         mock_redis.get = AsyncMock(return_value=orjson.dumps(_USER_DICT))
 
@@ -142,7 +142,7 @@ class TestGetUser:
 
     @pytest.mark.asyncio
     async def test_set_user_with_redis_stores_in_both_tiers(self, cache, mock_redis):
-        """Lines 463/466: import orjson and setex inside set_user try block."""
+        """Lines 463/466: import meteorjson as orjson and setex inside set_user try block."""
         with patch.object(cache, "_get_redis_client", return_value=mock_redis):
             await cache.set_user("test@example.com", _USER_DICT)
 

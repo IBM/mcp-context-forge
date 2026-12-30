@@ -26,7 +26,7 @@ import time
 from typing import Any, Dict, List, Optional, Pattern
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from starlette.middleware.base import BaseHTTPMiddleware

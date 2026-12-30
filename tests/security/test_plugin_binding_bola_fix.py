@@ -96,6 +96,7 @@ class TestA2AAgentPluginBindingRouters:
             limit=100,
             offset=0,
             allowed_teams={"team-a"},
+            agent_name=None,
         )
 
     @pytest.mark.asyncio
@@ -122,6 +123,7 @@ class TestA2AAgentPluginBindingRouters:
             limit=100,
             offset=0,
             allowed_teams={"team-a"},
+            agent_name=None,
         )
 
     @pytest.mark.asyncio
@@ -146,6 +148,7 @@ class TestA2AAgentPluginBindingRouters:
             limit=100,
             offset=0,
             allowed_teams=None,
+            agent_name=None,
         )
 
     @pytest.mark.asyncio
@@ -172,6 +175,7 @@ class TestA2AAgentPluginBindingRouters:
             limit=100,
             offset=0,
             allowed_teams=set(),
+            agent_name=None,
         )
 
 

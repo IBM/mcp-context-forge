@@ -723,7 +723,7 @@
             },
             "MAX_PROMPT_SIZE": {
               "type": "string",
-              "description": "Maximum prompt size in bytes",
+              "description": "Maximum rendered output in UTF-8 bytes; CONTENT_MAX_PROMPT_SIZE limits template source. Positive integer.",
               "default": "102400"
             },
             "MAX_RESOURCE_SIZE": {
@@ -1040,16 +1040,55 @@
             },
             "FORWARDED_ALLOW_IPS": {
               "type": "string",
-              "description": "Comma-separated proxy IPs/CIDRs allowed to set X-Forwarded-For/Proto"
+              "description": "Comma-separated direct proxy IPs/CIDRs allowed to set X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host. HTTP requests accept one protocol value of http or https."
             },
             "PROMPT_CACHE_SIZE": {
               "type": "string",
-              "description": "Prompt cache size",
+              "description": "Maximum compiled templates per rendering process. Positive integer.",
               "default": "100"
+            },
+            "PROMPT_RENDER_ALLOW_INPROCESS_DEV": {
+              "type": "string",
+              "description": "Development-only opt-in fallback without enforced memory or execution-time limits.",
+              "default": "false",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "PROMPT_RENDER_MAX_ARGUMENT_BYTES": {
+              "type": "string",
+              "description": "Aggregate argument UTF-8 byte limit (512-16777216).",
+              "default": "262144"
+            },
+            "PROMPT_RENDER_MAX_INTERMEDIATE_BYTES": {
+              "type": "string",
+              "description": "Guarded intermediate UTF-8 byte limit (512-16777216).",
+              "default": "1048576"
+            },
+            "PROMPT_RENDER_MEMORY_MB": {
+              "type": "string",
+              "description": "Additional worker address space above startup mappings in MiB (16-1024).",
+              "default": "128"
+            },
+            "PROMPT_RENDER_QUEUE_SIZE": {
+              "type": "string",
+              "description": "Maximum waiting renders per gateway worker (0-128).",
+              "default": "16"
+            },
+            "PROMPT_RENDER_QUEUE_TIMEOUT": {
+              "type": "string",
+              "description": "Maximum rendering slot queue wait in seconds (0-60).",
+              "default": "1"
+            },
+            "PROMPT_RENDER_WORKERS": {
+              "type": "string",
+              "description": "Isolated Linux rendering processes per gateway worker (1-8).",
+              "default": "1"
             },
             "PROMPT_RENDER_TIMEOUT": {
               "type": "string",
-              "description": "Prompt render timeout in seconds",
+              "description": "Compilation and rendering deadline in seconds, excluding queueing and startup. Finite positive number.",
               "default": "10"
             },
             "PROTOCOL_VERSION": {

@@ -12,7 +12,7 @@ import os
 import uuid
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 import pytest_asyncio
 from redis.asyncio import Redis

@@ -245,6 +245,24 @@ class TestRegisterTool:
         assert str(unknown.value) == str(hidden.value)
 
 
+@pytest.mark.parametrize(
+    ("clear_credentials", "stored_auth_type", "stored_config", "new_auth_type", "new_config", "expected"),
+    [
+        (True, "sigv4", None, None, None, False),
+        (False, None, None, "sigv4", None, True),
+        (False, "sigv4", None, None, CONFIG, False),
+        (False, "sigv4", None, "bearer", None, False),
+        (False, "sigv4", CONFIG, None, None, False),
+        (False, "sigv4", None, None, None, True),
+        (True, "sigv4", CONFIG, "sigv4", {**CONFIG, "region": "us-west-2"}, False),
+    ],
+)
+def test_update_inherits_sigv4(clear_credentials, stored_auth_type, stored_config, new_auth_type, new_config, expected):
+    tool = SimpleNamespace(auth_type=stored_auth_type, sigv4_config=stored_config)
+    update = _update(auth=SimpleNamespace(auth_type=new_auth_type) if new_auth_type else None, sigv4_config=new_config)
+    assert ToolService._update_inherits_sigv4(tool, update, clear_credentials) is expected
+
+
 def _stored_tool(**overrides):
     tool = MagicMock()
     tool.id = "t1"
@@ -657,7 +675,7 @@ class TestInheritedGatewayAccessWithoutIdentity:
         db = MagicMock()
 
         with pytest.raises(PermissionError, match="requester identity is required"):
-            await service._require_inherited_gateway_access(db, "gw-1", None)
+            await service._require_gateway_bind_access(db, "gw-1", None, require_sigv4=True)
 
         db.get.assert_not_called()
 
@@ -665,7 +683,7 @@ class TestInheritedGatewayAccessWithoutIdentity:
     async def test_tool_without_a_gateway_needs_no_identity(self, service):
         db = MagicMock()
 
-        await service._require_inherited_gateway_access(db, None, None)
+        await service._require_gateway_bind_access(db, None, None, require_sigv4=True)
 
         db.get.assert_not_called()
 
@@ -755,7 +773,7 @@ class TestBulkRegistrationEnforcesGatewayOwnership:
         plain = ToolCreate(name="plain", url="https://api.example.com/x", integration_type="REST", request_type="GET")
 
         with (
-            patch.object(service, "_require_inherited_gateway_access", AsyncMock(side_effect=PermissionError("No access"))) as guard,
+            patch.object(service, "_require_gateway_bind_access", AsyncMock(side_effect=PermissionError("No access"))) as guard,
             patch.object(service, "_load_authorized_tool_conflicts", AsyncMock(return_value=({}, set()))),
             patch.object(service, "_process_tool_chunk", return_value={"created": 1, "updated": 0, "skipped": 0, "failed": 0, "errors": []}) as process,
             patch("mcpgateway.services.tool_service._get_registry_cache", return_value=MagicMock(invalidate_tools=AsyncMock())),
@@ -767,6 +785,7 @@ class TestBulkRegistrationEnforcesGatewayOwnership:
 
         guard.assert_awaited_once()
         assert guard.await_args.args[1:] == ("gw-1", "dev@example.com", ["team-a"])
+        assert guard.await_args.kwargs == {"require_sigv4": True}
         assert [tool.name for tool in process.call_args.kwargs["chunk"]] == ["plain"]
         assert stats["failed"] == 1
         assert "inheriting" in stats["errors"][0]
@@ -790,7 +809,7 @@ class TestBulkRegistrationEnforcesGatewayOwnership:
         db = MagicMock()
 
         with (
-            patch.object(service, "_require_inherited_gateway_access", AsyncMock(return_value=None)),
+            patch.object(service, "_require_gateway_bind_access", AsyncMock(return_value=None)),
             patch.object(service, "_load_authorized_tool_conflicts", AsyncMock(return_value=({}, set()))),
             patch.object(service, "_process_tool_chunk", return_value={"created": 0, "updated": 0, "skipped": 1, "failed": 0, "errors": []}) as process,
         ):
@@ -804,7 +823,7 @@ class TestBulkRegistrationEnforcesGatewayOwnership:
         db = MagicMock()
 
         with (
-            patch.object(service, "_require_inherited_gateway_access", AsyncMock()) as guard,
+            patch.object(service, "_require_gateway_bind_access", AsyncMock()) as guard,
             patch.object(service, "_load_authorized_tool_conflicts", AsyncMock(return_value=({}, set()))),
             patch.object(service, "_process_tool_chunk", return_value={"created": 0, "updated": 0, "skipped": 1, "failed": 0, "errors": []}),
         ):
@@ -823,7 +842,7 @@ class TestUrlChangeOnInheritingTool:
 
         with (
             patch("mcpgateway.services.tool_service.get_for_update", return_value=tool),
-            patch.object(service, "_require_inherited_gateway_access", AsyncMock()) as guard,
+            patch.object(service, "_require_gateway_bind_access", AsyncMock()) as guard,
             patch.object(service, "convert_tool_to_read", return_value={}),
         ):
             await service.update_tool(db, "t1", _update(url="https://api.example.com/x", description="edited"), user_email="owner@example.com")
@@ -837,13 +856,14 @@ class TestUrlChangeOnInheritingTool:
 
         with (
             patch("mcpgateway.services.tool_service.get_for_update", return_value=tool),
-            patch.object(service, "_require_inherited_gateway_access", AsyncMock()) as guard,
+            patch.object(service, "_require_gateway_bind_access", AsyncMock()) as guard,
             patch.object(service, "convert_tool_to_read", return_value={}),
         ):
             await service.update_tool(db, "t1", _update(url="https://api.example.com/y"), user_email="owner@example.com", token_teams=["team-a"])
 
         guard.assert_awaited_once()
         assert guard.await_args.args[1:] == ("gw-1", "owner@example.com", ["team-a"])
+        assert guard.await_args.kwargs == {"require_sigv4": True}
 
 
 class TestResignRetryBudget:

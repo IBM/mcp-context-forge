@@ -445,6 +445,60 @@ class TestPubSubEvictionRedis:
         pubsub.close()
 
 
+class TestWildcardAgentBindingTwoWorkersRedis:
+    """A wildcard agent binding change must reach every worker over real Redis pub/sub."""
+
+    @staticmethod
+    def _worker(context_ids):
+        from mcpgateway.plugins.gateway_plugin_manager import TenantPluginManagerFactory
+
+        factory = TenantPluginManagerFactory.__new__(TenantPluginManagerFactory)
+        factory._managers = {cid: MagicMock() for cid in context_ids}
+        factory._lock = asyncio.Lock()
+        factory.reload_tenant = AsyncMock()
+        return factory
+
+    @pytest.mark.asyncio
+    async def test_agent_wildcard_change_reloads_agent_contexts_on_both_workers(self, async_redis, sync_redis):
+        """Both workers rebuild the team's agent managers; tool managers and other teams stay untouched."""
+        import mcpgateway.plugins as framework
+        from mcpgateway.plugins._redis import set_shared_redis_provider
+
+        async def provider():
+            return async_redis
+
+        set_shared_redis_provider(provider)
+
+        context_ids = ["a2a-agent::team_a::agent_1", "a2a-agent::team_a::agent_2", "a2a-agent::team_b::agent_1", "team_a::tool_1"]
+        workers = [self._worker(context_ids), self._worker(context_ids)]
+        subscriptions = []
+        for _ in workers:
+            pubsub = sync_redis.pubsub()
+            pubsub.subscribe("plugin:invalidation")
+            pubsub.get_message(timeout=1)  # Consume subscribe confirmation
+            subscriptions.append(pubsub)
+
+        assert await framework.publish_team_binding_change("team_a", kind="agent") is True
+
+        original = framework._plugin_manager_factory
+        try:
+            for factory, pubsub in zip(workers, subscriptions):
+                message = pubsub.get_message(timeout=2)
+                assert message is not None
+                framework._plugin_manager_factory = factory
+                await framework._handle_invalidation_message(message)
+        finally:
+            framework._plugin_manager_factory = original
+            set_shared_redis_provider(None)
+            for pubsub in subscriptions:
+                pubsub.unsubscribe()
+                pubsub.close()
+
+        for factory in workers:
+            reloaded = {call.args[0] for call in factory.reload_tenant.call_args_list}
+            assert reloaded == {"a2a-agent::team_a::agent_1", "a2a-agent::team_a::agent_2"}
+
+
 # ---------------------------------------------------------------------------
 # DB error fallback — real Redis (#4)
 # ---------------------------------------------------------------------------

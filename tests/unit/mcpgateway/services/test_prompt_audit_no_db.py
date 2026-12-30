@@ -115,10 +115,8 @@ def reset_jinja_singleton():
     import mcpgateway.services.prompt_service as ps
 
     ps._JINJA_ENV = None
-    ps._compile_jinja_template.cache_clear()
     yield
     ps._JINJA_ENV = None
-    ps._compile_jinja_template.cache_clear()
 
 
 @pytest.fixture

@@ -16,6 +16,9 @@ Before upgrading, grant `tools.read` to each completion caller's role through th
 roles already include this permission. For tokens with explicit `scope.permissions`,
 include `tools.read` when creating replacement tokens. Empty token scopes inherit
 RBAC permissions. Token visibility still limits accessible prompts and resources.
+With a `server_id` (named in the `/rpc` request, set by a server-scoped token, or taken from the
+`/servers/{id}/mcp` path), completion covers only the prompts and resources attached to that server.
+`POST /protocol/completion/complete` stays gateway-wide.
 Verify an authorized completion request and an insufficient-permission request before
 moving production callers to the new release. No database migration is required.
 
@@ -36,11 +39,12 @@ The product calls a registered upstream an "MCP server" and a virtual server a "
 | `gateway_id` | `mcp_server_id` | Tool, resource, and prompt create and update bodies; the MCP-server handshake test body |
 | `gateway_id` | `mcp_server_id` | Query filter on `GET /tools`, `GET /resources`, `GET /prompts`, and `GET /v1/search` |
 | `server` | `virtual_server` | Top-level key of the `POST /servers` and `POST /v1/virtual-servers` body |
+| `server_id` | `virtual_server_id` | Body of `POST /tools/preview/{name}` (also `serverId` and `virtualServerId`) |
 
 Rules:
 
 - Both spellings work in requests.
-- Responses that carry `gatewayId` also carry `mcpServerId` with the same value: tool, resource, and prompt records, the MCP-server refresh result, and the impact preview. Responses keep the original keys. The legacy keys stay until a later release announces their removal.
+- Responses that carry `gatewayId` also carry `mcpServerId` with the same value: tool, resource, and prompt records, the MCP-server refresh result, and the impact preview. Each protocol interface in a virtual server record carries `virtual_server_id` next to `server_id`. Responses keep the original keys. The legacy keys stay until a later release announces their removal.
 - Camel-case bodies accept `mcpServerId` where they accept `gatewayId`.
 - A request that sends both spellings with different values returns `422`.
 - A request that sends both spellings with the same value is accepted.
@@ -691,7 +695,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 
 #### Virtual-server-scoped preview
 
-Add `server_id` to preview a tool attached to a specific virtual server. The server must be
+Add `server_id` to preview a tool attached to a specific virtual server. The body also accepts
+`virtual_server_id` (and `serverId` or `virtualServerId`) with the same meaning. The server must be
 visible to the caller, and the tool must be attached to that server. Omitting `server_id` or
 setting it to `null` keeps the existing global tool lookup. Surrounding whitespace is
 stripped; the resulting ID must contain between 1 and 36 characters.
@@ -724,7 +729,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 | `401` | Authentication is missing or invalid. |
 | `403` | The caller lacks `tools.preview`, or token restrictions deny the request (including server-scoped API tokens). |
 | `404` | Preview is disabled, the tool is missing or inaccessible, or it is not attached to the requested server. Missing and inaccessible servers both return `{"detail":"Server not found: <server_id>"}`. |
-| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`. |
+| `422` | The request body is invalid, for example an empty, whitespace-only, or overlong `server_id`, or two spellings of the server ID with different values. |
 
 Response shape (`pre_hooks_run` lists the names of `preview_safe`-tagged plugins that actually
 ran — not a fixed set of built-in stages, so it's empty on a gateway with no such plugins

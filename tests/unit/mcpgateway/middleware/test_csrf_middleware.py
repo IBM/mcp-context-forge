@@ -74,6 +74,7 @@ async def test_post_without_token_returns_403():
     request.method = "POST"
     request.url.path = "/api/data"
     request.headers = {}
+    request.cookies = {"jwt_token": "browser-session"}
 
     with patch("mcpgateway.middleware.csrf_middleware.settings") as mock_settings:
         mock_settings.csrf_enabled = True
@@ -585,6 +586,7 @@ async def test_put_request_requires_csrf_token():
     request.method = "PUT"
     request.url.path = "/api/data/123"
     request.headers = {}
+    request.cookies = {"jwt_token": "browser-session"}
 
     with patch("mcpgateway.middleware.csrf_middleware.settings") as mock_settings:
         mock_settings.csrf_enabled = True
@@ -607,6 +609,7 @@ async def test_delete_request_requires_csrf_token():
     request.method = "DELETE"
     request.url.path = "/api/data/123"
     request.headers = {}
+    request.cookies = {"jwt_token": "browser-session"}
 
     with patch("mcpgateway.middleware.csrf_middleware.settings") as mock_settings:
         mock_settings.csrf_enabled = True
@@ -629,6 +632,7 @@ async def test_patch_request_requires_csrf_token():
     request.method = "PATCH"
     request.url.path = "/api/data/123"
     request.headers = {}
+    request.cookies = {"jwt_token": "browser-session"}
 
     with patch("mcpgateway.middleware.csrf_middleware.settings") as mock_settings:
         mock_settings.csrf_enabled = True
@@ -706,6 +710,7 @@ async def test_fallback_jwt_uuid_sub_uses_signed_email():
     request.method = "POST"
     request.url.path = "/api/data"
     request.headers = {"X-CSRF-Token": "valid_token"}
+    request.scope = {}
     request.state = SimpleNamespace()
     request.cookies = {"csrf_token": "valid_token", "jwt_token": "jwt-token"}
 
@@ -820,7 +825,7 @@ async def test_csrf_fallback_jwt_context_from_cookie_succeeds():
         patch("mcpgateway.middleware.csrf_middleware.get_csrf_service", return_value=mock_csrf_service),
         patch(
             "mcpgateway.middleware.csrf_middleware.verify_jwt_token_cached",
-            AsyncMock(return_value={"sub": "admin@example.com", "jti": "session-jti-1"}),
+            AsyncMock(return_value={"sub": "admin@example.com", "jti": "session-jti-1", "token_use": "session"}),
         ),
     ):
         mock_settings.csrf_enabled = True

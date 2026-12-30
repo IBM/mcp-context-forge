@@ -127,12 +127,9 @@ class ToolPluginBindingService:
         - If a row already exists → update mode/priority/config/updated_by/updated_at.
         - If no row exists → insert a new row.
 
-        **Stale tool pruning**: when a policy carries a ``binding_reference_id``,
-        any existing binding that shares the same ``binding_reference_id`` and
-        ``plugin_id`` but whose ``tool_name`` is *not* in the incoming
-        ``tool_names`` list is deleted.  This keeps the stored state in sync
-        when an external system sends a full replacement list of
-        tools on an update event.
+        A policy with a ``binding_reference_id`` replaces the tool list for that
+        reference and plugin within its team. Remove existing bindings for tools
+        absent from the incoming list. Preserve bindings in other teams.
 
         **Config replacement policy**: ``config`` is always fully replaced on
         update — it is NOT merged with the stored value.  To preserve existing
@@ -156,17 +153,13 @@ class ToolPluginBindingService:
         existing_rows = db.query(ToolPluginBinding).filter(ToolPluginBinding.team_id.in_(team_ids)).all()
         existing_map: dict = {(b.team_id, b.tool_name, b.plugin_id): b for b in existing_rows}
 
-        # Track which (binding_reference_id, plugin_id) pairs appear in this
-        # request and which tool_names are authoritative for each pair so we
-        # can prune stale rows after the upsert loop.
-        # Structure: {(binding_reference_id, plugin_id_value): set_of_incoming_tool_names}
-        ref_plugin_tool_names: dict = {}
+        ref_plugin_tool_names: dict[tuple[str, str, str], set[str]] = {}
 
         for team_id, team_policies in request.teams.items():
             for policy in team_policies.policies:
                 # Build the authoritative tool-name set for stale pruning.
                 if policy.binding_reference_id:
-                    key = (policy.binding_reference_id, policy.plugin_id)
+                    key = (team_id, policy.binding_reference_id, policy.plugin_id)
                     ref_plugin_tool_names.setdefault(key, set()).update(policy.tool_names)
 
                 for tool_name in policy.tool_names:
@@ -228,13 +221,12 @@ class ToolPluginBindingService:
                             policy.plugin_id,
                         )
 
-        # Prune stale tool bindings for any (binding_reference_id, plugin_id)
-        # pair present in this request — rows whose tool_name is no longer in
-        # the authoritative incoming list are deleted.
-        for (ref_id, plugin_id_val), incoming_tools in ref_plugin_tool_names.items():
+        # Shared reference IDs must not permit deletion outside the authorized team.
+        for (team_id, ref_id, plugin_id_val), incoming_tools in ref_plugin_tool_names.items():
             stale_rows = (
                 db.query(ToolPluginBinding)
                 .filter(
+                    ToolPluginBinding.team_id == team_id,
                     ToolPluginBinding.binding_reference_id == ref_id,
                     ToolPluginBinding.plugin_id == plugin_id_val,
                     ToolPluginBinding.tool_name.notin_(incoming_tools),

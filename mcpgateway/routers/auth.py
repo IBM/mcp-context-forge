@@ -33,7 +33,7 @@ from mcpgateway.services.audit_trail_service import get_audit_trail_service
 from mcpgateway.services.csrf_service import generate_csrf_token, set_csrf_cookie
 from mcpgateway.services.email_auth_service import EmailAuthService
 from mcpgateway.services.logging_service import LoggingService
-from mcpgateway.services.token_blocklist_service import get_token_blocklist_service
+from mcpgateway.services.token_blocklist_service import get_token_blocklist_service, revoke_session_token
 from mcpgateway.utils.security_cookies import set_auth_cookie
 from mcpgateway.utils.verify_credentials import (
     get_auth_header_value,
@@ -324,7 +324,7 @@ async def logout(request: Request, current_user: EmailUser = Depends(get_current
 
             # Revoke token using blocklist service
             blocklist_service = get_token_blocklist_service(db=db)
-            success = blocklist_service.revoke_token(jti=jti, revoked_by=user.email, reason="logout", token_expiry=token_expiry, last_activity=last_activity_dt)
+            success = await revoke_session_token(blocklist_service, jti, revoked_by=user.email, reason="logout", token_expiry=token_expiry, last_activity=last_activity_dt)
 
             if not success:
                 raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to revoke token")
@@ -588,9 +588,9 @@ async def refresh_session(request: Request, current_user: EmailUser = Depends(ge
     # Fail closed when revocation cannot be persisted.
     old_exp_ts = payload.get("exp")
     blocklist_service = get_token_blocklist_service()
-    rotated = await asyncio.to_thread(
-        blocklist_service.revoke_token,
-        jti=old_jti,
+    rotated = await revoke_session_token(
+        blocklist_service,
+        old_jti,
         revoked_by=current_user.email,
         reason="token_refresh",
         token_expiry=datetime.fromtimestamp(old_exp_ts, tz=timezone.utc) if old_exp_ts else None,

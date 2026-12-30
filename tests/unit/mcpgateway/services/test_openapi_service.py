@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 # First-Party

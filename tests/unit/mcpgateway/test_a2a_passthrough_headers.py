@@ -847,6 +847,7 @@ class TestStartupSecurityWarning:
 
         # Verify warning message mentions metric name
         warning_message = str(warning_calls[0])
+        assert "MCP gateway tools can also inherit credential headers" in warning_message
         assert "a2a.downstream_headers.forwarded" in warning_message, "Warning should mention metric name for monitoring"
 
     @pytest.mark.asyncio

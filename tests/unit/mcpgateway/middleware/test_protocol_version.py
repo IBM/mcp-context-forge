@@ -11,7 +11,7 @@ from typing import Dict, Iterable, Tuple
 
 # Third-Party
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
-import orjson
+import meteorjson as orjson
 import pytest
 from starlette.requests import Request
 from starlette.responses import Response

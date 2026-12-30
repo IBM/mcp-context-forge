@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 # Third-Party
 from fastapi import HTTPException
-import orjson
+import meteorjson as orjson
 import pytest
 from starlette.requests import Request
 

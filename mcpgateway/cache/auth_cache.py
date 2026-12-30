@@ -37,7 +37,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 logger = logging.getLogger(__name__)
 

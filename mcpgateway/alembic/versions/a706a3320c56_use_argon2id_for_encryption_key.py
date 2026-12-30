@@ -22,7 +22,7 @@ from argon2.low_level import hash_secret_raw, Type
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-import orjson
+import meteorjson as orjson
 import sqlalchemy as sa
 from sqlalchemy import text
 

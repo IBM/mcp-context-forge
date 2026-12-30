@@ -24,6 +24,7 @@ Security Compliance:
 """
 
 # Standard
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
@@ -95,6 +96,10 @@ class TokenBlocklistService:
 
         Returns:
             True if token was revoked successfully, False otherwise.
+
+        Note:
+            This method does not update the auth cache. To revoke a session token,
+            call ``revoke_session_token()`` instead.
 
         Examples:
             >>> service = TokenBlocklistService()
@@ -366,6 +371,77 @@ class TokenBlocklistService:
         except Exception as e:
             logger.error("Failed to get revocation stats: %s", e)
             return {"total_revoked": 0, "by_reason": {}}
+
+
+async def revoke_session_token(
+    blocklist_service: TokenBlocklistService,
+    jti: str,
+    revoked_by: str,
+    reason: str,
+    token_expiry: Optional[datetime] = None,
+    last_activity: Optional[datetime] = None,
+    fail_if_already_revoked: bool = False,
+) -> bool:
+    """Revoke a session token and mark it revoked in the auth cache.
+
+    ``get_current_user`` reads the auth cache before the blocklist, so a revoke
+    that skips the cache leaves a cached "not revoked" context. That context keeps
+    authenticating the token until its TTL expires. Use this function, not a bare
+    ``revoke_token()``, on every session revocation path.
+
+    The function runs ``blocklist_service.revoke_token()`` in a worker thread.
+    When the revocation persists, ``AuthCache.invalidate_revocation()`` adds the
+    JTI to the local revoked set and drops cached contexts for it. With a Redis
+    cache it also writes the ``revoke:{jti}`` marker and publishes the revocation
+    to the other workers. Without Redis, other workers can keep their cached
+    context for up to ``AUTH_CACHE_REVOCATION_TTL`` seconds.
+
+    Args:
+        blocklist_service: Blocklist service that persists the revocation.
+        jti: JWT ID to revoke.
+        revoked_by: Email of the user who revokes the token.
+        reason: Reason for revocation (logout, admin_logout, idle_timeout, token_refresh).
+        token_expiry: Original token expiry for cleanup scheduling.
+        last_activity: Last activity timestamp for the audit trail.
+        fail_if_already_revoked: Return False for an already-revoked JTI (compare-and-set for rotation).
+
+    Returns:
+        True if the revocation persisted. False if it did not; the auth cache stays unchanged.
+
+    Raises:
+        Exception: Any error from the auth cache update. The revocation is already
+            persisted at that point, so a retry of the same revocation updates the cache.
+
+    Examples:
+        >>> import asyncio
+        >>> from unittest.mock import AsyncMock, MagicMock, patch
+        >>> service = MagicMock()
+        >>> service.revoke_token.return_value = True
+        >>> with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as invalidate:
+        ...     asyncio.run(revoke_session_token(service, "jti-1", revoked_by="user@example.com", reason="logout"))
+        ...     invalidate.assert_awaited_once_with("jti-1")
+        True
+        >>> service.revoke_token.return_value = False
+        >>> with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as invalidate:
+        ...     asyncio.run(revoke_session_token(service, "jti-2", revoked_by="user@example.com", reason="logout"))
+        ...     invalidate.assert_not_awaited()
+        False
+    """
+    revoked = await asyncio.to_thread(
+        blocklist_service.revoke_token,
+        jti=jti,
+        revoked_by=revoked_by,
+        reason=reason,
+        token_expiry=token_expiry,
+        last_activity=last_activity,
+        fail_if_already_revoked=fail_if_already_revoked,
+    )
+    if revoked:
+        # First-Party
+        from mcpgateway.cache.auth_cache import auth_cache  # pylint: disable=import-outside-toplevel
+
+        await auth_cache.invalidate_revocation(jti)
+    return revoked
 
 
 # Singleton instance for convenience

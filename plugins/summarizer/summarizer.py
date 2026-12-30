@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field
 
 # First-Party

@@ -180,7 +180,7 @@ def _try_decode_services_auth(encoded: str, aesgcm) -> Optional[dict]:
         dict: Decrypted payload, or ``None`` if decryption fails.
     """
     # Third-Party
-    import orjson  # pylint: disable=import-outside-toplevel
+    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
     try:
         padded = encoded + "=" * (-len(encoded) % 4)
@@ -246,7 +246,7 @@ def _reencrypt_services_auth_value(
         ``"skipped_already_new"``, or ``"error:<message>"``.
     """
     # Third-Party
-    import orjson  # pylint: disable=import-outside-toplevel
+    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
     if value is None:
         return value, "skipped_null"

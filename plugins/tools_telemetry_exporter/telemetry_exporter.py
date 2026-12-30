@@ -12,7 +12,7 @@ import re
 from typing import Dict
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from cpex.framework import get_attr, Plugin, PluginConfig, PluginContext

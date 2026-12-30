@@ -43,6 +43,9 @@ from mcpgateway.config import settings
 from mcpgateway.db import Base, EmailUser
 from mcpgateway.main import app
 
+# Revocation paths write the process-wide auth cache; isolate it per test.
+pytestmark = pytest.mark.usefixtures("isolated_auth_cache")
+
 
 @pytest.fixture
 def test_engine():
@@ -223,6 +226,52 @@ class TestIdleTimeoutRedisHit:
         kwargs = mock_blocklist.revoke_token.call_args.kwargs
         assert kwargs["jti"] == jti
         assert kwargs["reason"] == "idle_timeout"
+
+    @staticmethod
+    def _idle_request_with_live_cache(client, cache, mock_blocklist):
+        """Seed a live cached context, send a request with an idle token, and return (response, cached context)."""
+        # Standard
+        import asyncio
+
+        # First-Party
+        from mcpgateway.cache.auth_cache import CachedAuthContext
+
+        token, jti = _build_token(last_activity=None)
+        asyncio.run(cache.set_auth_context("idle-test@example.com", jti, CachedAuthContext(user={"email": "idle-test@example.com"}, is_token_revoked=False)))
+        with (
+            _patched_settings(token_idle_timeout=60),
+            patch("mcpgateway.services.token_blocklist_service.get_token_blocklist_service", return_value=mock_blocklist),
+        ):
+            response = client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
+        return response, asyncio.run(cache.get_auth_context("idle-test@example.com", jti))
+
+    def test_idle_exceeded_marks_token_revoked_in_auth_cache(self, client, isolated_auth_cache):
+        """An idle-revoked token must be marked revoked in the auth cache for every later request."""
+        mock_blocklist = _make_blocklist_mock(last_activity_returns=datetime.now(timezone.utc) - timedelta(minutes=120))
+
+        response, cached = self._idle_request_with_live_cache(client, isolated_auth_cache, mock_blocklist)
+
+        assert response.status_code == 401
+        assert cached.is_token_revoked is True
+
+    def test_idle_exceeded_with_revoke_returning_false_does_not_mark_cache(self, client, isolated_auth_cache):
+        """A revocation that does not persist leaves the cached context unchanged."""
+        mock_blocklist = _make_blocklist_mock(last_activity_returns=datetime.now(timezone.utc) - timedelta(minutes=120))
+        mock_blocklist.revoke_token.return_value = False
+
+        response, cached = self._idle_request_with_live_cache(client, isolated_auth_cache, mock_blocklist)
+
+        assert response.status_code == 401
+        assert cached.is_token_revoked is False
+
+    def test_idle_exceeded_with_revoke_raising_does_not_mark_cache(self, client, isolated_auth_cache):
+        """A revocation that raises leaves the cached context unchanged and still returns 401."""
+        mock_blocklist = _make_blocklist_mock(last_activity_returns=datetime.now(timezone.utc) - timedelta(minutes=120), revoke_raises=True)
+
+        response, cached = self._idle_request_with_live_cache(client, isolated_auth_cache, mock_blocklist)
+
+        assert response.status_code == 401
+        assert cached.is_token_revoked is False
 
 
 class TestIdleTimeoutJwtFallback:

@@ -56,7 +56,7 @@ import importlib.util
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config import settings

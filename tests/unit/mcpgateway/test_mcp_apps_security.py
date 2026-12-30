@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 # Third-Party
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy.orm import Session
 

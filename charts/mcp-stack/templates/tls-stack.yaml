@@ -75,6 +75,7 @@ data:
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
           proxy_cache mcp_cache;
           proxy_cache_revalidate on;
@@ -113,6 +114,7 @@ data:
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-Host "";
           proxy_set_header Connection "";
           proxy_cache mcp_cache;
           proxy_cache_revalidate on;

@@ -234,6 +234,8 @@ mcpContextForge:
     pullPolicy: Always                     # Always pull to get latest image
 
   config:
+    # For HTTPS OAuth discovery, set FORWARDED_ALLOW_IPS in your cluster values to the direct nginx peers.
+    # The re-encrypt Route uses HTTPS to nginx. Nginx forwards to the gateway over HTTP.
     # Required for in-cluster MCP server registration (same as docker-compose.yml:218).
     # For tighter control, use SSRF_ALLOWED_NETWORKS to restrict to the cluster CIDR.
     SSRF_ALLOW_PRIVATE_NETWORKS: "true"

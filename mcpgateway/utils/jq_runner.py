@@ -28,7 +28,7 @@ from typing import Any
 
 # Third-Party
 import jq
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config import settings

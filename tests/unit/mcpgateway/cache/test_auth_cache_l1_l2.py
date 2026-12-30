@@ -14,7 +14,7 @@ Tests verify that:
 # Standard
 import builtins
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
 import pytest
@@ -130,7 +130,7 @@ class TestGetAuthContextL1L2:
 
         # Mock Redis to return data
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -189,7 +189,7 @@ class TestGetAuthContextL1L2:
 
         # First request: L1 miss, L2 hit
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -309,7 +309,7 @@ class TestGetUserTeamsL1L2:
 
         # Mock Redis to return teams
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         mock_redis.get = AsyncMock(return_value=orjson.dumps(teams))
 
@@ -504,7 +504,7 @@ class TestPerformanceMetrics:
     async def test_redis_hit_count_l2(self, auth_cache, mock_redis):
         """Test Redis hit count increments on L2 cache hit."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         redis_data = orjson.dumps(
             {
@@ -566,11 +566,22 @@ class TestAuthCacheInvalidation:
         jti = "revoked-jti"
         auth_cache._context_cache[f"user@example.com:{jti}"] = CacheEntry(value=CachedAuthContext(user={"email": "user@example.com"}), expiry=time.time() + 10)
 
+        async def _cached_ctx_keys(match):  # pylint: disable=unused-argument
+            yield "redis-ctx-key"
+
+        mock_redis.scan_iter = MagicMock(side_effect=_cached_ctx_keys)
+        mock_redis.sadd = AsyncMock()
+        mock_redis.publish = AsyncMock()
+
         with patch.object(auth_cache, "_get_redis_client", return_value=mock_redis):
             await auth_cache.invalidate_revocation(jti)
 
         assert jti in auth_cache._revoked_jtis
         assert not any(k.endswith(f":{jti}") for k in auth_cache._context_cache)
+        # Other workers learn about the revocation through the Redis marker and the invalidation channel
+        mock_redis.setex.assert_awaited_once_with(auth_cache._get_redis_key("revoke", jti), 86400, "1")
+        mock_redis.delete.assert_awaited_once_with("redis-ctx-key")
+        mock_redis.publish.assert_awaited_once_with("mcpgw:auth:invalidate", f"revoke:{jti}")
 
     def test_invalidate_all_clears_l1(self, auth_cache):
         auth_cache._user_cache["u"] = CacheEntry(value={"email": "u"}, expiry=time.time() + 10)
@@ -754,7 +765,7 @@ class TestUserTeamObjectsL1L2:
     @pytest.mark.asyncio
     async def test_get_user_team_objects_l2_hit_write_through(self, auth_cache, mock_redis):
         """Redis hit populates L1 (write-through)."""
-        import orjson
+        import meteorjson as orjson
 
         auth_cache._teams_list_enabled = True
         cache_key = "user@example.com:True"

@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator
 import uuid
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config import settings

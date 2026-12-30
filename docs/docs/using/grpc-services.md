@@ -213,9 +213,10 @@ Each gRPC service supports the following configuration:
 | `tls_enabled` | boolean | No | Use TLS connection (default: false) |
 | `tls_cert_path` | string | No | Path to TLS certificate |
 | `tls_key_path` | string | No | Path to TLS private key |
-| `grpc_metadata` | object | No | gRPC metadata headers |
+| `grpc_metadata` | object | No | Metadata headers. Responses mask every value. |
 | `tags` | array | No | Tags for categorization |
-| `team_id` | string | No | Team ownership |
+| `team_id` | string | No | Team ownership. The caller must belong to this team and include it in token scope. |
+| `owner_email` | string | No | Deprecated and ignored. ContextForge derives ownership from the authenticated caller. |
 | `visibility` | string | No | public/private/team (default: public) |
 
 ## Admin UI Operations
@@ -386,9 +387,23 @@ gRPC services support team-scoped access control:
 
 **Visibility options:**
 
-- `public`: Accessible to all users
+- `public`: Visible to authenticated platform users
 - `private`: Only accessible to owner
 - `team`: Accessible to team members
+
+Management operations require `admin.grpc` for the service's stored team. Public visibility permits discovery,
+but does not grant management permission. Token scope limits visibility independently of this permission.
+Requests outside token scope receive 403. A service lookup returns 404 when the service is absent or hidden.
+
+Services without `team_id` require a global or personal `admin.grpc` grant for creation and management.
+This includes existing team-less registrations. A team-scoped grant does not apply to a team-less service.
+Use an explicit `team_id` for new registrations managed through a team role.
+Administrator visibility still excludes another user's private services. Administrator status alone does not replace
+an explicit permission grant on these routes.
+
+Create, update, and reflection return 400 with a configuration error when target or TLS validation fails.
+Create and update validate configuration before saving. Runtime and upstream reflection failures return a generic 500.
+A name conflict returns a generic 409. Authorization failures return a generic 403.
 
 ## Security Considerations
 
@@ -420,6 +435,15 @@ Use gRPC metadata for authentication:
   }
 }
 ```
+
+Read and mutation responses mask **every** metadata value, including non-secret headers. Header names cannot
+reliably identify credentials. The mask comes from `MASKED_AUTH_VALUE`, which defaults to `*****`.
+The internal connection configuration retains the original values.
+
+For updates, omit `grpc_metadata` to preserve it. Submit an empty object to clear it. A supplied object replaces
+its headers. The configured mask is a reserved update marker: an existing header keeps its stored value.
+A masked header with no stored value returns 400. Supply the actual value when restoring a removed header.
+The reserved marker cannot represent a literal metadata value during an update. There is no unmasked read option.
 
 ### Network Access
 

@@ -210,7 +210,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -250,7 +250,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._system_ttl, orjson.dumps(stats))
             except Exception as e:
@@ -288,7 +288,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -329,7 +329,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._observability_ttl, orjson.dumps(stats))
             except Exception as e:
@@ -368,7 +368,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -410,7 +410,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._users_ttl, orjson.dumps(users))
             except Exception as e:
@@ -449,7 +449,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -491,7 +491,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._teams_ttl, orjson.dumps(teams))
             except Exception as e:
@@ -529,7 +529,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -570,7 +570,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._tags_ttl, orjson.dumps(tags))
             except Exception as e:
@@ -605,7 +605,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -645,7 +645,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._plugins_ttl, orjson.dumps(stats))
             except Exception as e:
@@ -683,7 +683,7 @@ class AdminStatsCache:
                 data = await redis.get(cache_key)
                 if data:
                     # Third-Party
-                    import orjson  # pylint: disable=import-outside-toplevel
+                    import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                     self._hit_count += 1
                     self._redis_hit_count += 1
@@ -724,7 +724,7 @@ class AdminStatsCache:
         if redis:
             try:
                 # Third-Party
-                import orjson  # pylint: disable=import-outside-toplevel
+                import meteorjson as orjson  # pylint: disable=import-outside-toplevel
 
                 await redis.setex(cache_key, self._performance_ttl, orjson.dumps(data))
             except Exception as e:

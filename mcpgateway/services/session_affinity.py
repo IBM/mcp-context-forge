@@ -40,7 +40,7 @@ import weakref
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.common.validators import SecurityValidator

@@ -3428,7 +3428,7 @@ class TestOAuthRouterAdditionalCoverage:
     @pytest.mark.asyncio
     async def test_oauth_callback_missing_gateway_id_in_state(self, mock_db, mock_request):
         import base64
-        import orjson
+        import meteorjson as orjson
 
         payload = orjson.dumps({"foo": "bar"})
         state_raw = payload + (b"0" * 32)
@@ -3444,7 +3444,7 @@ class TestOAuthRouterAdditionalCoverage:
     async def test_oauth_callback_resource_list_used_as_is(self, mock_db, mock_request):
         """Resource lists (learned from IdP aud arrays) are passed through unchanged in callback."""
         import base64
-        import orjson
+        import meteorjson as orjson
 
         mock_gateway = Mock(spec=Gateway)
         mock_gateway.id = "gateway123"

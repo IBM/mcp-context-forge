@@ -18,7 +18,7 @@ Tests cover:
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 # Third-Party
@@ -28,7 +28,7 @@ from sqlalchemy.orm import sessionmaker
 
 # First-Party
 from mcpgateway.db import Base, TokenRevocation, EmailUser, utc_now
-from mcpgateway.services.token_blocklist_service import TokenBlocklistService, get_token_blocklist_service
+from mcpgateway.services.token_blocklist_service import TokenBlocklistService, get_token_blocklist_service, revoke_session_token
 
 
 @pytest.fixture
@@ -701,3 +701,43 @@ class TestIsTokenRevokedFreshSession:
             result = service.is_token_revoked(str(uuid.uuid4()))
 
         assert result is True
+
+
+class TestRevokeSessionToken:
+    """``revoke_session_token()`` persists the revocation, then marks the JTI revoked in the auth cache."""
+
+    @pytest.mark.asyncio
+    async def test_revoke_session_token_delegates_to_invalidate_revocation(self):
+        """A persisted revocation passes every argument through and invalidates exactly that JTI."""
+        service = MagicMock()
+        service.revoke_token.return_value = True
+        expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+
+        with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as invalidate:
+            result = await revoke_session_token(service, "jti-1", revoked_by="user@example.com", reason="token_refresh", token_expiry=expiry, fail_if_already_revoked=True)
+
+        assert result is True
+        service.revoke_token.assert_called_once_with(jti="jti-1", revoked_by="user@example.com", reason="token_refresh", token_expiry=expiry, last_activity=None, fail_if_already_revoked=True)
+        invalidate.assert_awaited_once_with("jti-1")
+
+    @pytest.mark.asyncio
+    async def test_revoke_session_token_skips_cache_when_revocation_not_persisted(self):
+        """A revocation that does not persist leaves the auth cache unchanged."""
+        service = MagicMock()
+        service.revoke_token.return_value = False
+
+        with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock) as invalidate:
+            result = await revoke_session_token(service, "jti-1", revoked_by="user@example.com", reason="logout")
+
+        assert result is False
+        invalidate.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_revoke_session_token_propagates_cache_error(self):
+        """A cache failure after a persisted revoke reaches the caller, which decides the response."""
+        service = MagicMock()
+        service.revoke_token.return_value = True
+
+        with patch("mcpgateway.cache.auth_cache.auth_cache.invalidate_revocation", new_callable=AsyncMock, side_effect=RuntimeError("cache down")):
+            with pytest.raises(RuntimeError, match="cache down"):
+                await revoke_session_token(service, "jti-1", revoked_by="user@example.com", reason="logout")

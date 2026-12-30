@@ -65,7 +65,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 from jinja2 import Environment, FileSystemLoader
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 # First-Party

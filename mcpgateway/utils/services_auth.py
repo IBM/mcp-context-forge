@@ -39,7 +39,7 @@ from typing import Optional, Tuple
 
 # Third-Party
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-import orjson
+import meteorjson as orjson
 from pydantic import SecretStr
 
 # First-Party

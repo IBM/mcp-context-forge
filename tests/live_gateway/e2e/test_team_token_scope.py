@@ -395,7 +395,7 @@ def ui_scope(isolated_gateway: _GatewayFixture) -> Iterator[dict[str, Any]]:  # 
     ],
     indirect=True,
 )
-def test_expanded_admin_team_authorization_live(ui_scope: dict[str, Any]) -> None:
+def test_expanded_admin_team_authorization_live(ui_scope: dict[str, Any], isolated_gateway: _GatewayFixture) -> None:  # noqa: F811  pylint: disable=redefined-outer-name
     """All audited UI gaps reject foreign scope and preserve permitted controls."""
     import re
 
@@ -444,8 +444,8 @@ def test_expanded_admin_team_authorization_live(ui_scope: dict[str, Any]) -> Non
         scoped_admin = u["mint"]("admin", a)
         _denied(request(scoped_admin, "GET", f"{prefix}/users/partial", params={"render": "selector", "team_id": b}), sensitive)
         for params in ({"render": "selector"}, {"render": "selector", "team_id": a}):
-            assert request(scoped_admin, "GET", f"{prefix}/users/partial", params=params).status_code == 200
-        allowed_admin = u["mint"]("admin", b)
+            _denied(request(scoped_admin, "GET", f"{prefix}/users/partial", params=params), sensitive)
+        allowed_admin = isolated_gateway[1]
         selector = request(allowed_admin, "GET", f"{prefix}/users/partial", params={"render": "selector", "team_id": b, "per_page": 50})
         assert selector.status_code == 200
         assert re.search(r'data-user-email="' + re.escape(users["owner"]) + r'"\s+data-is-member="true"', selector.text)

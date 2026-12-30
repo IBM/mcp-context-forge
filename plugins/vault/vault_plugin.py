@@ -16,7 +16,7 @@ from enum import Enum
 from urllib.parse import urlparse, urlunparse
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel
 
 # First-Party

@@ -28,7 +28,7 @@ from typing import Any, List, Optional
 
 # Third-Party
 import jsonschema
-import orjson
+import meteorjson as orjson
 import referencing
 
 # First-Party

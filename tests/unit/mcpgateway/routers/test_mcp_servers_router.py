@@ -27,9 +27,11 @@ from sqlalchemy import create_engine, or_, select
 from sqlalchemy.orm import sessionmaker
 
 # First-Party
+from mcpgateway.config import settings
 from mcpgateway.db import Base, Gateway as DbGateway
 from mcpgateway.routers.mcp_servers_router import _validated_team_id, check_mcp_server_connectivity, check_mcp_server_handshake
 from mcpgateway.schemas import GatewayHandshakeRequest, GatewayHandshakeResponse, GatewayTestRequest, GatewayTestResponse
+from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.gateway_service import (
     _classify_handshake_error,
     _gateway_test_visibility_filters,
@@ -924,6 +926,7 @@ def _mock_gateway(**attributes):
     gateway.auth_value = None
     gateway.oauth_config = None
     gateway.ca_certificate = None
+    gateway.ca_certificate_sig = None
     gateway.client_cert = None
     gateway.client_key = None
     gateway.transport = "STREAMABLEHTTP"
@@ -1815,10 +1818,18 @@ async def test_handshake_form_authorization_skips_unobtainable_stored_oauth_toke
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("configure_handshake_env")
-async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
-    """A registered gateway's private CA and client certificate are used for the SDK connection."""
-    gateway = _mock_gateway(transport="STREAMABLEHTTP", ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+@pytest.mark.usefixtures("configure_handshake_env", "grant_stored_credential_authority")
+@pytest.mark.parametrize(("ca_certificate", "signing"), [("ca-pem", True), ("ca-pem", False), (None, True)])
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_handshake_uses_gateway_tls_credentials(user_ctx, db_session, monkeypatch, ca_certificate, signing, encrypted):
+    """Present stored client credentials with custom or system CA verification."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", signing)
+    monkeypatch.setattr(settings, "ed25519_public_key", "test-public-key")
+    gateway = _mock_gateway(transport="STREAMABLEHTTP", ca_certificate=ca_certificate, ca_certificate_sig="test-signature", client_cert="client-pem", client_key="key-pem")
+    if encrypted:
+        gateway.client_key = get_encryption_service(settings.auth_encryption_secret).encrypt_secret("key-pem")
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials"}
     db_session.execute.return_value.scalars.return_value.first.return_value = gateway
 
     request = GatewayHandshakeRequest(base_url="https://example.com", path="/mcp", headers={})
@@ -1826,15 +1837,26 @@ async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
     transport_cm, session = _mock_sdk_session()
     ssl_context = ssl.create_default_context()
 
-    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient:
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context", return_value=ssl_context) as mock_ssl:
-            with patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm):
-                with patch("mcpgateway.services.gateway_service.ClientSession", return_value=session):
-                    with patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport:
-                        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    with (
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient,
+        patch("mcpgateway.services.gateway_service.validate_signature", return_value=True) as verify_signature,
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl,
+        patch("mcpgateway.services.gateway_service.streamable_http_client", return_value=transport_cm),
+        patch("mcpgateway.services.gateway_service.ClientSession", return_value=session),
+        patch("mcpgateway.services.gateway_service._SniPinningTransport", wraps=_SniPinningTransport) as mock_transport,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token", new_callable=AsyncMock, return_value="test-token") as get_token,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
 
     assert result.success is True
-    mock_ssl.assert_called_once_with("ca-pem", client_cert="client-pem", client_key="key-pem")
+    assert result.credential_source == "stored"
+    if ca_certificate and signing:
+        verify_signature.assert_called_once_with(ca_certificate.encode(), gateway.ca_certificate_sig, settings.ed25519_public_key)
+    else:
+        verify_signature.assert_not_called()
+    if encrypted:
+        get_token.assert_awaited_once_with(gateway.oauth_config, ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
+    mock_ssl.assert_called_once_with(ca_certificate, client_cert="client-pem", client_key="key-pem")
     assert mock_transport.call_args.kwargs["verify"] is ssl_context
     # The stateless discover probe runs first, so it needs the same TLS settings or it fails
     # the handshake before the SDK client is ever built.
@@ -1843,21 +1865,116 @@ async def test_handshake_uses_gateway_custom_ca_for_tls(user_ctx, db_session):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("configure_allowlist")
-async def test_handshake_candidate_only_keeps_custom_ca_without_client_certificate(user_ctx, db_session):
-    """Candidate-only validation keeps server trust settings but excludes client credentials."""
-    gateway = _mock_gateway(id="gateway-1", url="https://example.com", ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+@pytest.mark.parametrize(
+    ("scheme", "oauth", "signature", "public_key"),
+    [
+        ("https", False, None, "test-public-key"),
+        ("https", False, "00", None),
+        ("http", True, "invalid-signature", "test-public-key"),
+    ],
+)
+async def test_handshake_rejects_unverified_ca_with_mtls(user_ctx, db_session, monkeypatch, scheme, oauth, signature, public_key):
+    """Reject mTLS before the MCP client or the OAuth client sends a request."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    monkeypatch.setattr(settings, "ed25519_public_key", public_key)
+    gateway = _mock_gateway(ca_certificate="ca-pem", ca_certificate_sig=signature, client_cert="client-pem", client_key="key-pem")
+    if oauth:
+        gateway.auth_type = "oauth"
+        gateway.oauth_config = {"grant_type": "client_credentials", "token_url": "https://example.com/token"}
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    request = GatewayHandshakeRequest(base_url=f"{scheme}://example.com")
+    with (
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as load_context,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token") as get_token,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failure_class == "transport"
+    assert result.error == "The gateway TLS configuration could not be loaded. Check the CA certificate, client certificate, and key."
+    load_context.assert_not_called()
+    get_token.assert_not_awaited()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_handshake_ignores_tls_material_for_plain_http(user_ctx, db_session, monkeypatch):
+    """Send plain HTTP requests without a CA check or a stored client key."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(ca_certificate="ca-pem", client_cert="client-pem", client_key="key-pem")
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    with (
+        patch("mcpgateway.services.gateway_service.validate_signature") as verify_signature,
+        patch("mcpgateway.services.gateway_service.get_encryption_service") as encryption,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=_mock_resilient_client(_discover_success())),
+    ):
+        result = await check_mcp_server_handshake(request=GatewayHandshakeRequest(base_url="http://example.com"), team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    assert result.credential_source == "none"
+    verify_signature.assert_not_called()
+    encryption.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_handshake_env")
+async def test_handshake_oauth_uses_default_trust_for_unverified_ca(user_ctx, db_session, monkeypatch):
+    """Use default trust for the token and MCP endpoints when the custom CA lacks a signature."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(auth_type="oauth", oauth_config={"grant_type": "client_credentials"}, ca_certificate="ca-pem")
+    db_session.execute.return_value.scalars.return_value.first.return_value = gateway
+    with (
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context") as load_context,
+        patch("mcpgateway.services.gateway_service.OAuthManager.get_access_token", return_value="token") as get_token,
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=_mock_resilient_client(_discover_success())),
+    ):
+        result = await check_mcp_server_handshake(request=GatewayHandshakeRequest(base_url="https://example.com"), team_id=None, user=user_ctx, db=db_session)
+    assert result.success
+    get_token.assert_awaited_once_with(gateway.oauth_config, ca_certificate=None, client_cert=None, client_key=None)
+    load_context.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_allowlist")
+async def test_handshake_reports_invalid_tls_material(user_ctx, db_session):
+    """Return a transport failure when the stored key cannot load."""
+    db_session.execute.return_value.scalars.return_value.first.return_value = _mock_gateway(client_cert="client-pem", client_key="key-pem")
+    request = GatewayHandshakeRequest(base_url="https://example.com")
+    with patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", side_effect=ValueError("private diagnostic")), patch("mcpgateway.services.gateway_service.ResilientHttpClient") as client:
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    assert not result.success
+    assert result.failure_class == "transport"
+    assert "private diagnostic" not in result.error
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("configure_allowlist")
+@pytest.mark.parametrize(("ca_certificate", "valid"), [("ca-pem", True), ("ca-pem", False), (None, False)])
+async def test_handshake_candidate_only_keeps_custom_ca_without_client_certificate(user_ctx, db_session, monkeypatch, ca_certificate, valid):
+    """Candidate-only validation uses a verified CA and excludes stored client credentials."""
+    monkeypatch.setattr(settings, "enable_ed25519_signing", True)
+    gateway = _mock_gateway(id="gateway-1", url="https://example.com", ca_certificate=ca_certificate, client_cert="client-pem", client_key="key-pem")
     db_session.execute.return_value.scalars.return_value.first.return_value = gateway
     request = GatewayHandshakeRequest(gateway_id="gateway-1", base_url="https://example.com", headers={}, credential_mode="candidate_only")
     mock_client = _mock_resilient_client(_discover_success())
     ssl_context = ssl.create_default_context()
 
-    with patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient:
-        with patch("mcpgateway.services.gateway_service.get_cached_ssl_context", return_value=ssl_context) as mock_ssl:
-            result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
+    with (
+        patch("mcpgateway.services.gateway_service.get_encryption_service") as encryption,
+        patch("mcpgateway.services.gateway_service.validate_signature", return_value=valid),
+        patch("mcpgateway.services.gateway_service.ResilientHttpClient", return_value=mock_client) as mock_resilient,
+        patch("mcpgateway.utils.ssl_context_cache.get_cached_ssl_context", return_value=ssl_context) as mock_ssl,
+    ):
+        result = await check_mcp_server_handshake(request=request, team_id=None, user=user_ctx, db=db_session)
 
     assert result.success is True
-    mock_ssl.assert_called_once_with("ca-pem", client_cert=None, client_key=None)
-    assert mock_resilient.call_args.kwargs["client_args"]["verify"] is ssl_context
+    encryption.assert_not_called()
+    if ca_certificate and valid:
+        mock_ssl.assert_called_once_with(ca_certificate, client_cert=None, client_key=None)
+        assert mock_resilient.call_args.kwargs["client_args"]["verify"] is ssl_context
+    else:
+        mock_ssl.assert_not_called()
 
 
 @pytest.mark.asyncio

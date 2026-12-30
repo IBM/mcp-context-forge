@@ -436,11 +436,11 @@ can be retargeted on the registry, and this service handles user sessions/auth, 
 an unexpected code swap on deploy matters. As part of each release:
 
 1. Check the latest published release tag of `contextforge-web-ui` (GitHub releases
-   or `ghcr.io/contextforge-org/contextforge-web-ui` tags).
+   or `ghcr.io/ibm/contextforge-web-ui` tags).
 2. Resolve that tag's manifest digest:
 
    ```bash
-   docker buildx imagetools inspect ghcr.io/contextforge-org/contextforge-web-ui:<tag>
+   docker buildx imagetools inspect ghcr.io/ibm/contextforge-web-ui:<tag>
    ```
 
    Use the top-level `Digest:` value (the multi-arch image index), not one of the

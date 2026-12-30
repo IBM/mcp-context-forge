@@ -16,7 +16,7 @@ import uuid
 # Third-Party
 import httpx
 import pytest
-import orjson
+import meteorjson as orjson
 from redis import Redis
 
 # Local

@@ -125,7 +125,7 @@ import uuid
 
 # Third-Party
 from fastapi import HTTPException, Request
-import orjson
+import meteorjson as orjson
 from sqlalchemy.orm import Session
 
 # First-Party

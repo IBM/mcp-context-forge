@@ -29,7 +29,7 @@ from mcp.client import Client as MCPSDKClient
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters
 import mcp_types
-import orjson
+import meteorjson as orjson
 
 try:
     # Third-Party

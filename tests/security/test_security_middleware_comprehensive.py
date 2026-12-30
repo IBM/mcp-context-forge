@@ -20,6 +20,7 @@ import pytest
 
 # First-Party
 from mcpgateway.config import settings
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.middleware.security_headers import SecurityHeadersMiddleware
 
 
@@ -528,40 +529,35 @@ class TestProtocolDetection:
     """Test various protocol detection scenarios for HSTS."""
 
     @pytest.mark.parametrize(
-        "request_scheme,forwarded_proto,expect_hsts",
+        "request_scheme,forwarded_proto,trusted,expect_hsts",
         [
-            ("https", None, True),
-            ("http", "https", True),
-            ("https", "https", True),
-            ("http", "http", False),
-            ("http", None, False),
-            ("https", "http", True),  # Request scheme takes precedence
+            ("https", None, False, True),
+            ("http", "https", True, True),
+            ("https", "https", True, True),
+            ("http", "http", True, False),
+            ("http", None, False, False),
+            ("https", "http", True, False),
+            ("http", "https", False, False),
+            ("https", "http", False, True),
         ],
     )
-    def test_hsts_protocol_detection_combinations(self, request_scheme: str, forwarded_proto: str, expect_hsts: bool):
-        """Test HSTS activation under various protocol scenarios."""
+    def test_hsts_protocol_detection_combinations(self, request_scheme: str, forwarded_proto: str | None, trusted: bool, expect_hsts: bool):
+        """Test HSTS with native and proxy-normalized schemes."""
         app = FastAPI()
         app.add_middleware(SecurityHeadersMiddleware)
+        app.add_middleware(ForwardedOriginMiddleware, trusted_hosts="192.0.2.1")
 
         @app.get("/test")
         def test_endpoint():
             return {"message": "test"}
 
         with patch.multiple(settings, security_headers_enabled=True, hsts_enabled=True):
-            client = TestClient(app)
-
-            # Mock the request URL scheme
-            headers = {}
-            if forwarded_proto:
-                headers["X-Forwarded-Proto"] = forwarded_proto
-
-            # Note: TestClient always uses 'http' scheme, so we test forwarded proto
+            peer = "192.0.2.1" if trusted else "192.0.2.2"
+            client = TestClient(app, base_url=f"{request_scheme}://testserver", client=(peer, 1234))
+            headers = {"X-Forwarded-Proto": forwarded_proto} if forwarded_proto else {}
             response = client.get("/test", headers=headers)
 
-            if expect_hsts and forwarded_proto == "https":
-                assert "Strict-Transport-Security" in response.headers
-            else:
-                assert "Strict-Transport-Security" not in response.headers
+            assert ("Strict-Transport-Security" in response.headers) == expect_hsts
 
 
 class TestConfigurationValidation:

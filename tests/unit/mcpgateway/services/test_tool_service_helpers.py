@@ -134,7 +134,7 @@ def test_as_content_blocks_wraps_a_malformed_block_list_as_text(value):
     from mcpgateway.common.models import TextContent
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     assert tool_service._as_content_blocks(value) == [TextContent(type="text", text=orjson.dumps(value).decode())]
 

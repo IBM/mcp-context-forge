@@ -33,7 +33,7 @@ from typing import cast, Optional
 import warnings
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session

@@ -75,6 +75,12 @@ def _get_registry_collector(metric_name: str):
 
 # Global Metrics
 # Exposed for import by services/plugins to increment counters
+prompt_render_worker_restarts_counter = Counter(
+    "prompt_render_worker_restarts_total",
+    "Successful prompt worker replacements after a timeout or worker failure",
+    ["reason"],
+)
+
 tool_timeout_counter = Counter(
     "tool_timeout_total",
     "Total number of tool invocation timeouts",

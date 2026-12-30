@@ -24,7 +24,7 @@ import uuid
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 # First-Party

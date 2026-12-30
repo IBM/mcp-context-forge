@@ -7,6 +7,7 @@ Unit tests for A2AAgentService.test_agent.
 """
 
 # Standard
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -227,3 +228,18 @@ async def test_public_only_token_gets_404_for_private_agent():
     assert hidden.status_code == 404
     assert hidden.body["error"] == missing.body["error"] == A2A_TEST_NOT_FOUND_MESSAGE
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_refusal_is_a_502_agent_error_without_the_task_id():
+    """The test route maps the owner refusal to the fixed agent_error body, so the task ID of another caller stays out of it (#7790)."""
+    # First-Party
+    from mcpgateway.services.a2a_service import A2ATaskOwnerError
+
+    service = _service("generic", invoke=AsyncMock(side_effect=A2ATaskOwnerError("The agent returned task 'secret-task', which another caller created")))
+
+    outcome = await service.test_agent(MagicMock(), "a1", user_email="u@x.com")
+
+    assert outcome.status_code == 502
+    assert outcome.body["error_type"] == "agent_error"
+    assert "secret-task" not in json.dumps(outcome.body)

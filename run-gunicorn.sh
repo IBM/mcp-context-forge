@@ -272,6 +272,10 @@ fi
 
 # Developer mode with hot reload (disables preload, enables file watching)
 GUNICORN_DEV_MODE=${GUNICORN_DEV_MODE:-false}
+if [[ "${GUNICORN_DEV_MODE}" == "true" && "${GUNICORN_WORKERS}" -gt 2 ]]; then
+    echo "   Reducing workers to 2 for developer mode (was ${GUNICORN_WORKERS})"
+    GUNICORN_WORKERS=2
+fi
 
 # Check for conflicting options
 if [[ "${GUNICORN_DEV_MODE}" == "true" && "${GUNICORN_PRELOAD_APP}" == "true" ]]; then
@@ -469,7 +473,6 @@ echo "────────────────────────�
 cmd=(
     gunicorn
     -c gunicorn.config.py
-    --worker-class uvicorn.workers.UvicornWorker
     --workers              "${GUNICORN_WORKERS}"
     --timeout              "${GUNICORN_TIMEOUT}"
     --max-requests         "${GUNICORN_MAX_REQUESTS}"
@@ -501,12 +504,6 @@ if [[ "${GUNICORN_DEV_MODE}" == "true" ]]; then
     cmd+=( --reload --reload-extra-file gunicorn.config.py )
     echo "🔧  Developer mode enabled - hot reload active"
     echo "   Watching for changes in Python files and gunicorn.config.py"
-
-    # In dev mode, reduce workers to 1 for better debugging
-    if [[ "${GUNICORN_WORKERS}" -gt 2 ]]; then
-        echo "   Reducing workers to 2 for developer mode (was ${GUNICORN_WORKERS})"
-        cmd[5]=2  # Update the workers argument
-    fi
 fi
 
 # Add preload flag if enabled (and not in dev mode)

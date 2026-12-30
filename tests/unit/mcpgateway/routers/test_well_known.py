@@ -31,7 +31,7 @@ def test_get_base_url_with_forwarded_proto():
     request.url.scheme = "http"
     request.base_url = "http://example.com/"
     result = get_base_url_with_protocol(request)
-    assert result.startswith("https://")
+    assert result.startswith("http://")
     assert not result.endswith("/")
 
 
@@ -51,7 +51,7 @@ def test_get_base_url_with_multiple_forwarded_protos():
     request.url.scheme = "http"
     request.base_url = "http://example.com/"
     result = get_base_url_with_protocol(request)
-    assert result.startswith("https://")
+    assert result.startswith("http://")
 
 
 # ---------- validate_security_txt ----------

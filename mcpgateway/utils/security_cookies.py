@@ -20,9 +20,39 @@ from mcpgateway.config import settings
 
 logger = logging.getLogger(__name__)
 
+GATEWAY_AUTH_COOKIE_NAMES = ("jwt_token", "access_token")
+_GATEWAY_LOGIN_COOKIES = frozenset((*GATEWAY_AUTH_COOKIE_NAMES, "sso_session_id", "sso_id_token_hint"))
+
 # RFC 6265 §6.1: browsers SHOULD support cookies of at least 4096 bytes
 _COOKIE_HARD_LIMIT = 4096
 _COOKIE_WARN_THRESHOLD = 3800
+
+
+def without_gateway_auth_cookies(headers: dict[str, str]) -> dict[str, str]:
+    """Remove gateway login cookies from inbound headers before MCP passthrough.
+
+    Args:
+        headers: Caller request headers.
+
+    Returns:
+        Headers that preserve ordinary cookie pairs and exclude gateway login cookies.
+    """
+    filtered = headers
+    for name, value in headers.items():
+        if name.lower() != "cookie":
+            continue
+        pairs = value.split(";")
+        retained = [pair for pair in pairs if pair.partition("=")[0].strip() not in _GATEWAY_LOGIN_COOKIES]
+        if len(retained) == len(pairs):
+            continue
+        if filtered is headers:
+            filtered = headers.copy()
+        remaining = "; ".join(pair.strip() for pair in retained if pair.strip())
+        if remaining:
+            filtered[name] = remaining
+        else:
+            del filtered[name]
+    return filtered
 
 
 class CookieTooLargeError(Exception):

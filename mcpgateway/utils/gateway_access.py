@@ -10,7 +10,7 @@ in direct_proxy mode, ensuring consistent RBAC enforcement across the codebase.
 """
 
 # Standard
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Protocol
 
 # Third-Party
 from sqlalchemy.orm import Session
@@ -24,6 +24,22 @@ from mcpgateway.utils.services_auth import decode_auth
 # Header name used by clients to target a specific gateway for direct_proxy mode.
 # Defined once here to avoid string literal repetition across the codebase.
 GATEWAY_ID_HEADER = "X-Context-Forge-Gateway-Id"
+
+
+class GatewayAccessTarget(Protocol):
+    """Gateway fields that the visibility and ownership checks read."""
+
+    @property
+    def owner_email(self) -> Optional[str]:
+        """Owner of the gateway."""
+
+    @property
+    def team_id(self) -> Optional[str]:
+        """Team of the gateway."""
+
+    @property
+    def visibility(self) -> Optional[str]:
+        """Visibility of the gateway."""
 
 
 def extract_gateway_id_from_headers(headers: Optional[Dict[str, str]]) -> Optional[str]:
@@ -46,7 +62,7 @@ def extract_gateway_id_from_headers(headers: Optional[Dict[str, str]]) -> Option
 
 async def check_gateway_access(
     db: Session,
-    gateway: DbGateway,
+    gateway: GatewayAccessTarget,
     user_email: Optional[str],
     token_teams: Optional[List[str]],
 ) -> bool:
@@ -61,7 +77,7 @@ async def check_gateway_access(
 
     Args:
         db: Database session for team membership lookup if needed.
-        gateway: Gateway ORM object.
+        gateway: Gateway ORM object, or any object with ``owner_email``, ``team_id`` and ``visibility``.
         user_email: Email of the requesting user (None = unauthenticated).
         token_teams: List of team IDs from token.
             - None = unrestricted admin access

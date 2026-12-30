@@ -91,7 +91,7 @@ def in_process_proxy(upstream, monkeypatch):
 
 def _gateway_prompt(transport: str = "streamable_http") -> SimpleNamespace:
     gateway = SimpleNamespace(id="gw-1", url="http://upstream.test/mcp", transport=transport, auth_type=None, auth_query_params=None)
-    return SimpleNamespace(name="up-needs-input", original_name="needs_input", description="relayed", gateway=gateway)
+    return SimpleNamespace(name="up-needs-input", original_name="needs_input", description="relayed", gateway=gateway, team_id=None)
 
 
 # --------------------------------------------------------------------------- #

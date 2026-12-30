@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-import orjson
+import meteorjson as orjson
 
 logger = logging.getLogger(__name__)
 

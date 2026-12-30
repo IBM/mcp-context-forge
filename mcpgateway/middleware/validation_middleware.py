@@ -24,7 +24,7 @@ import warnings
 
 # Third-Party
 from fastapi import HTTPException, Request, Response
-import orjson
+import meteorjson as orjson
 from starlette.middleware.base import BaseHTTPMiddleware
 
 # First-Party

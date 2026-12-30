@@ -226,7 +226,7 @@ async def test_compression_middleware_sets_content_length_correctly():
     )
 
     # 3. Verify compression actually happened (compressed size < uncompressed size)
-    import orjson
+    import meteorjson as orjson
 
     uncompressed_size = len(orjson.dumps(uncompressed_payload))
     assert actual_body_size < uncompressed_size, "Body should be compressed (smaller than uncompressed)"
@@ -386,7 +386,7 @@ async def test_large_response_with_compression():
     )
 
     # Verify significant compression (should be < 50% of original for this test data)
-    import orjson
+    import meteorjson as orjson
 
     uncompressed_size = len(orjson.dumps(large_payload))
     compression_ratio = actual_size / uncompressed_size

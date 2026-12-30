@@ -36,7 +36,7 @@
   </div>
   {% endif %}
 
-  {% if not agent_names %}
+  {% if not agent_names and not agent_choices %}
   <div class="bg-blue-100 border-l-4 border-blue-500 text-blue-700 p-4 rounded">
     <p class="font-bold">No A2A agents configured</p>
     <p class="text-sm">Create A2A agents first, then configure plugin bindings for them.</p>
@@ -159,7 +159,7 @@
                       class="mt-1 block w-full rounded-md border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm">
                 <option value="">Select a team</option>
                 {% for team in teams %}
-                <option value="{{ team.id }}">{{ team.name }}</option>
+                <option value="{{ team.id }}"{% if team.id == selected_team_id %} selected{% endif %}>{{ team.name }}</option>
                 {% endfor %}
               </select>
             </div>
@@ -171,6 +171,9 @@
                 <option value="*">* (All Agents)</option>
                 {% for name in agent_names %}
                 <option value="{{ name }}">{{ name }}</option>
+                {% endfor %}
+                {% for team_id, name in agent_choices %}
+                <option value="{{ name }}" data-team-id="{{ team_id }}" hidden disabled>{{ name }}</option>
                 {% endfor %}
               </select>
             </div>
@@ -281,6 +284,18 @@ function validateBindingForm() {
   container.querySelector('[data-action="filter-team"]')?.addEventListener('change', (e) => filterByTeam(e.target.value));
   container.querySelector('[data-action="open-binding-form"]')?.addEventListener('click', showAddBindingForm);
   container.querySelectorAll('[data-action="close-binding-form"]').forEach((el) => el.addEventListener('click', closeAddBindingForm));
+  const teamSelect = container.querySelector('#new-binding-team');
+  const agentSelect = container.querySelector('#new-binding-agent');
+  const updateAgentChoices = () => {
+    for (const option of agentSelect.querySelectorAll('option[data-team-id]')) {
+      option.hidden = option.disabled = option.dataset.teamId !== teamSelect.value;
+      if (option.disabled && option.selected) {
+        agentSelect.value = '';
+      }
+    }
+  };
+  teamSelect.addEventListener('change', updateAgentChoices);
+  updateAgentChoices();
   container.querySelector('#add-binding-form')?.addEventListener('htmx:beforeRequest', (e) => {
     if (!validateBindingForm()) {
       e.preventDefault();

@@ -28,7 +28,7 @@ from typing import Any
 
 # Third-Party
 from fastapi.responses import JSONResponse
-import orjson
+import meteorjson as orjson
 
 
 class ORJSONResponse(JSONResponse):

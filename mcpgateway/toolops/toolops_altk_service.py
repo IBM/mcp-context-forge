@@ -22,7 +22,7 @@ Structure:
 from typing import Any
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 try:
     # Third-Party

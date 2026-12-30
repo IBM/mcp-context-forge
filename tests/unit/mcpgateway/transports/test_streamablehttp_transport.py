@@ -46,11 +46,15 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 import mcp_types as types
 from mcp_types import PromptArgument
-import orjson
+import meteorjson as orjson
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 from starlette.types import Scope
 
 # First-Party
+from mcpgateway.db import A2AAgent, Base, Server, Tool
+from mcpgateway.middleware.forwarded_host import ForwardedOriginMiddleware
 from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 
 # ---------------------------------------------------------------------------
@@ -59,7 +63,7 @@ from mcpgateway.services.mcp_apps import MCP_UI_EXTENSION
 from mcpgateway.services.oauth_manager import OAuthEnforcementUnavailableError, OAuthRequiredError
 from mcpgateway.services.prompt_service import PromptNotFoundError, PromptUpstreamError, PromptValidationError
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceUpstreamError
-from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError
+from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
 from mcpgateway.transports import streamablehttp_transport as tr  # noqa: E402
 from mcpgateway.transports.streamablehttp_transport import (
     _MCPGATEWAY_CONTEXT_KEY,
@@ -480,6 +484,68 @@ async def test_call_tool_success(monkeypatch):
     assert isinstance(result[0], types.TextContent)
     assert result[0].type == "text"
     assert result[0].text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_checks_a2a_feature_flag_for_persisted_binding(monkeypatch):
+    """Dispatch a linked tool through MCP. Recheck the feature flag on the next call."""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    endpoint = "https://agent.example.com"
+    agent = A2AAgent(name="test-agent", endpoint_url=endpoint, visibility="public")
+    tool = Tool(original_name="a2a-test-agent", url=endpoint, integration_type="A2A", request_type="POST", visibility="public", input_schema={})
+    with Session(engine) as db:
+        db.add(agent)
+        db.flush()
+        tool.annotations = {"a2a_agent_id": agent.id}
+        agent.tool = tool
+        server = Server(name="test-server", visibility="public", tools=[tool])
+        db.add(server)
+        db.commit()
+        tool_name = tool.name
+        server_id = server.id
+
+    @asynccontextmanager
+    async def get_test_db():
+        with Session(engine) as db:
+            yield db
+
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={"response": "A2A transport fixture"})
+
+    @asynccontextmanager
+    async def stub_http_client(**_kwargs):
+        yield client
+
+    service = ToolService()
+    monkeypatch.setattr(tr, "get_db", get_test_db)
+    monkeypatch.setattr(tr, "tool_service", service)
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_get_plugin_manager", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_record_tool_metric_by_id", Mock())
+    monkeypatch.setattr("mcpgateway.services.tool_service.get_isolated_http_client", stub_http_client)
+    pin = AsyncMock(return_value=SimpleNamespace(endpoint_url=endpoint, headers={}, extensions={}))
+    monkeypatch.setattr("mcpgateway.services.tool_service.prepare_pinned_a2a_invocation", pin)
+    monkeypatch.setattr(tr.settings, "mcpgateway_a2a_enabled", True)
+    monkeypatch.setattr(tr.settings, "mcpgateway_session_affinity_enabled", False)
+    server_token = server_id_var.set(server_id)
+    headers_token = tr.request_headers_var.set({"x-mcp-session-id": "fixture-session"})
+    context_token = user_context_var.set({"email": "user@example.com", "is_authenticated": True, "teams": [], "scoped_permissions": ["tools.execute"]})
+    try:
+        result = await call_tool(tool_name, {"query": "hello"})
+        assert result[0].text == "A2A transport fixture"
+
+        monkeypatch.setattr(tr.settings, "mcpgateway_a2a_enabled", False)
+        denied = await call_tool(tool_name, {"query": "hello"})
+        assert denied.is_error is True
+        assert denied.content[0].text == f"Unknown tool: {tool_name}"
+        client.post.assert_awaited_once()
+        pin.assert_awaited_once()
+    finally:
+        user_context_var.reset(context_token)
+        tr.request_headers_var.reset(headers_token)
+        server_id_var.reset(server_token)
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -5741,6 +5807,40 @@ async def test_complete_forwards_request_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_server_id, expected",
+    [
+        pytest.param("default_server_id", None, id="global-mcp-sentinel"),
+        pytest.param(None, None, id="no-server"),
+        pytest.param("server-1", "server-1", id="named-server"),
+    ],
+)
+async def test_complete_passes_only_a_real_server_id_to_the_service(monkeypatch, request_server_id, expected):
+    """The unscoped /mcp endpoint sends the "default_server_id" sentinel. Completion treats it as no server, so it stays gateway-wide."""
+    monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
+    # Third-Party
+    import mcp_types as mcp_types
+
+    @asynccontextmanager
+    async def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)
+    monkeypatch.setattr(
+        "mcpgateway.transports.streamablehttp_transport._get_request_context_or_default",
+        AsyncMock(return_value=(request_server_id, {}, {"email": "viewer@example.com", "teams": [], "is_admin": False, "is_authenticated": True})),
+    )
+    with patch("mcpgateway.transports.streamablehttp_transport.completion_service") as mock_cs:
+        mock_cs.handle_completion = AsyncMock(return_value={"completion": {"values": [], "total": 0, "hasMore": False}})
+        argument = MagicMock()
+        argument.model_dump.return_value = {"name": "arg", "value": ""}
+
+        await tr.complete(mcp_types.PromptReference(type="ref/prompt", name="test"), argument)
+
+    assert mock_cs.handle_completion.await_args.kwargs["server_id"] == expected
+
+
+@pytest.mark.asyncio
 async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(monkeypatch):
     """Completion should use public-only scope when non-admin context has teams=None."""
     monkeypatch.setattr(tr, "_check_streamable_permission", AsyncMock(return_value=True))
@@ -5775,6 +5875,7 @@ async def test_complete_defaults_non_admin_without_teams_to_public_only_scope(mo
         assert result.completion.values == ["public"]
         assert mock_cs.handle_completion.await_args.kwargs["user_email"] == "viewer@example.com"
         assert mock_cs.handle_completion.await_args.kwargs["token_teams"] == []
+        assert mock_cs.handle_completion.await_args.kwargs["server_id"] == "server-1"
 
 
 @pytest.mark.asyncio
@@ -9806,7 +9907,7 @@ async def test_forwarded_post_injects_server_id_from_url(monkeypatch):
     injected into newly-created params dict before forwarding to /rpc.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -9861,7 +9962,7 @@ async def test_forwarded_post_injects_server_id_with_existing_params(monkeypatch
     in without overwriting existing values.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -9923,7 +10024,7 @@ async def test_forwarded_post_injects_server_id_with_non_dict_params(monkeypatch
     instead of crashing with TypeError and falling through to the SDK path.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -9976,7 +10077,7 @@ async def test_forwarded_post_no_server_id_in_url_no_injection(monkeypatch):
     server_id injection, ensuring the fix only applies to the correct URL pattern.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10100,7 +10201,7 @@ async def test_local_affinity_post_injects_server_id_regression(monkeypatch):
     (lines 1565-1572) continues to work after the internally-forwarded fix.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10168,7 +10269,7 @@ async def test_local_affinity_post_dispatches_to_internal_endpoint_with_auth_con
     Authorization header is preserved for the CSRF bearer short-circuit.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10231,7 +10332,7 @@ async def test_local_affinity_post_preserves_custom_auth_header(monkeypatch):
     the CSRF short-circuit keys on it, so hardcoding ``authorization`` would drop it.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -10298,7 +10399,7 @@ async def test_local_affinity_post_injects_server_id_with_non_dict_params(monkey
     Mirrors the forwarded-branch test to ensure parity between both injection paths.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     class DummySessionManager:
         @asynccontextmanager
@@ -13800,7 +13901,7 @@ async def test_get_request_context_auth_failure(monkeypatch, caplog):
 async def test_local_affinity_post_injects_server_id(monkeypatch):
     """Test handle_streamable_http injects server_id into params for local affinity (lines 1956-1960)."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -13862,7 +13963,7 @@ async def test_local_affinity_post_injects_server_id(monkeypatch):
 async def test_handle_streamable_http_server_scope_requires_servers_use(monkeypatch):
     """Server-scoped Streamable HTTP requests must enforce servers.use before dispatch."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -13906,7 +14007,7 @@ async def test_handle_streamable_http_server_scope_requires_servers_use(monkeypa
 async def test_denied_caller_never_reaches_the_instructions_resolver(monkeypatch):
     """A caller without permission on the virtual server gets 403 before any handshake answer or text lookup."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -13954,7 +14055,7 @@ async def test_handle_streamable_http_server_scope_rbac_forbidden_on_get(monkeyp
     would silently pass every existing 405 test while breaking this invariant.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -14002,7 +14103,7 @@ async def test_handle_streamable_http_server_scope_rbac_forbidden_on_get(monkeyp
 async def test_handle_streamable_http_server_scope_checks_any_team_for_team_api_token(monkeypatch):
     """Server-scoped MCP requests should check RBAC across token teams for API tokens."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -15005,7 +15106,7 @@ async def test_call_tool_uses_recovered_email_not_stale_contextvar(monkeypatch):
 async def test_local_affinity_post_injects_server_id_when_params_missing(monkeypatch):
     """server_id injection creates params dict when absent from JSON-RPC body."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -15066,7 +15167,7 @@ async def test_local_affinity_post_injects_server_id_when_params_missing(monkeyp
 async def test_local_affinity_post_no_injection_without_server_url(monkeypatch):
     """No server_id injection when URL does not match /servers/{id}/mcp pattern."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -15373,7 +15474,14 @@ class TestCheckServerOauthEnforcement:
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeypatch):
+@pytest.mark.parametrize(
+    "forwarding,prefix,origin",
+    [
+        ([], "", "http://gateway.example:8080"),
+        ([(b"x-forwarded-proto", b"https"), (b"x-forwarded-host", b"gateway.example:8443")], "/edge", "https://gateway.example:8443"),
+    ],
+)
+async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeypatch, forwarding, prefix, origin):
     """Permissive mode rejects unauthenticated requests to servers with oauth_enabled=True."""
     monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcp_require_auth", False)
 
@@ -15385,24 +15493,26 @@ async def test_streamable_http_auth_rejects_unauthenticated_oauth_server(monkeyp
 
     monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", _make_fake_get_db(mock_db))
 
-    scope = _make_scope("/servers/abc123def/mcp")
+    scope = _make_scope("/servers/abc123def/mcp", headers=[(b"host", b"gateway.example:8080"), *forwarding])
+    scope.update(scheme="http", root_path=f"{prefix}/servers/abc123def/mcp", app_root_path=prefix)
     called = []
 
     async def send(msg):
         called.append(msg)
 
+    async def app(normalized_scope, receive, send):
+        assert await streamable_http_auth(normalized_scope, receive, send) is False
+
     token = tr._oauth_checked_var.set(False)
     try:
-        result = await streamable_http_auth(scope, None, send)
+        await ForwardedOriginMiddleware(app, "127.0.0.1")(scope, None, send)
     finally:
         tr._oauth_checked_var.reset(token)
-    assert result is False
     assert len(called) == 2  # response start + body
     assert called[0]["status"] == 401
     # Verify WWW-Authenticate includes resource_metadata URL per RFC 9728
     www_auth = dict(called[0].get("headers", [])).get(b"www-authenticate", b"").decode()
-    assert "resource_metadata=" in www_auth
-    assert "abc123def" in www_auth  # pragma: allowlist secret
+    assert f'resource_metadata="{origin}{prefix}/.well-known/oauth-protected-resource/servers/abc123def/mcp"' in www_auth
 
 
 @pytest.mark.asyncio
@@ -15904,10 +16014,10 @@ class TestBuildResourceMetadataUrl:
         assert url == "https://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
 
     def test_x_forwarded_proto(self):
-        """Respects x-forwarded-proto header over scope scheme."""
+        """Use the normalized scope scheme."""
         scope = _make_scope("/servers/s1/mcp", headers=[(b"host", b"example.com"), (b"x-forwarded-proto", b"http")])
         url = tr._build_resource_metadata_url(scope, "s1")
-        assert url == "http://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
+        assert url == "https://example.com/.well-known/oauth-protected-resource/servers/s1/mcp"
 
     def test_server_tuple_fallback(self):
         """Falls back to scope["server"] tuple when no host header."""
@@ -16234,8 +16344,8 @@ async def test_complete_oauth_enforcement_rejects_unauthenticated(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_build_resource_metadata_url_invalid_proto_fallback():
-    """Invalid forwarded proto should fall back to https (line 476)."""
+def test_build_resource_metadata_url_missing_scheme_fallback():
+    """A missing scheme falls back to HTTPS."""
     scope = {
         "type": "http",
         "headers": [
@@ -17630,7 +17740,7 @@ async def test_handle_streamable_http_server_not_found_returns_404(monkeypatch):
     from contextlib import asynccontextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -17692,7 +17802,7 @@ async def test_handle_streamable_http_server_validation_db_error_returns_503(mon
     from contextlib import asynccontextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -17802,7 +17912,7 @@ class TestServerIdDenyPaths:
     async def _run_request(path: str) -> tuple:
         """Fire a request at the given path and return (status, body_dict)."""
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         # First-Party
         from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
@@ -20973,7 +21083,7 @@ async def test_affinity_span_attributes_owner_is_different_worker(monkeypatch):
     from contextlib import asynccontextmanager, contextmanager
 
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper
@@ -22168,3 +22278,47 @@ async def test_listen_over_modern_wire_ignores_same_uri_from_another_gateway(mon
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event.uri == "file:///a"
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_rejects_jsonrpc_batch_array():
+    """A JSON-RPC batch POSTed to the streamable HTTP app is rejected with HTTP 400 and a JSON-RPC error envelope."""
+    # Third-Party
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # pylint: disable=import-outside-toplevel
+
+    manager = StreamableHTTPSessionManager(app=tr.mcp_app, event_store=None, json_response=True, stateless=True)
+    body = orjson.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/",
+        "raw_path": b"/mcp/",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream")],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+        "scheme": "http",
+        "http_version": "1.1",
+    }
+    sent: list[dict] = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(5)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async with manager.run():
+        await manager.handle_request(scope, receive, send)
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    payload = orjson.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+    assert start["status"] == 400
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["error"]["code"] in (-32600, -32602)

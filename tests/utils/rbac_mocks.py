@@ -293,20 +293,6 @@ def mock_require_permission_decorator(permission: str, resource_type: Optional[s
     return decorator
 
 
-def mock_require_admin_permission():
-    """Mock version of require_admin_permission that always allows access.
-
-    Returns:
-        Callable: A decorator that doesn't perform any permission checks
-    """
-
-    def decorator(func):
-        # Return the function unchanged - no admin permission checking
-        return func
-
-    return decorator
-
-
 def mock_require_any_permission(permissions, resource_type: Optional[str] = None, allow_admin_bypass: bool = True):
     """Mock version of require_any_permission that always allows access.
 
@@ -369,13 +355,11 @@ def patch_rbac_decorators():
     # Store original functions
     originals = {
         "require_permission": rbac_module.require_permission,
-        "require_admin_permission": rbac_module.require_admin_permission,
         "require_any_permission": rbac_module.require_any_permission,
     }
 
     # Replace with mock versions
     rbac_module.require_permission = mock_require_permission_decorator
-    rbac_module.require_admin_permission = mock_require_admin_permission
     rbac_module.require_any_permission = mock_require_any_permission
 
     return originals
@@ -391,7 +375,6 @@ def restore_rbac_decorators(originals: Dict):
     import mcpgateway.middleware.rbac as rbac_module
 
     rbac_module.require_permission = originals["require_permission"]
-    rbac_module.require_admin_permission = originals["require_admin_permission"]
     rbac_module.require_any_permission = originals["require_any_permission"]
 
 

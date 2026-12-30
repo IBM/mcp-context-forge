@@ -743,7 +743,7 @@ class TestJWTClaimsDecoding:
         """Test decoding a valid JWT token."""
         import base64
 
-        import orjson
+        import meteorjson as orjson
 
         # Create a valid JWT-like structure
         header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
@@ -763,7 +763,7 @@ class TestJWTClaimsDecoding:
         """Test decoding JWT that needs base64 padding."""
         import base64
 
-        import orjson
+        import meteorjson as orjson
 
         header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
         # Short payload that will need padding

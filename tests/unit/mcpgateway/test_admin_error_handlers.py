@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 # First-Party
-from mcpgateway.services.server_service import ServerError, ServerNameConflictError
+from mcpgateway.services.server_service import ServerAssociationVisibilityError, ServerError, ServerNameConflictError
 
 
 class FakeForm(dict):
@@ -138,6 +138,28 @@ class TestAdminAddServerErrors:
 
             response = await admin_add_server(mock_request, mock_db, user=mock_user)
             assert response.status_code == 500
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+    async def test_admin_add_server_association_denial_is_bad_request(self, mock_request, mock_db, mock_user, allow_permission, scope):
+        """A denied association is a client error and keeps the token scope."""
+        from mcpgateway.admin import admin_add_server
+
+        with (
+            patch("mcpgateway.admin.server_service") as mock_service,
+            patch("mcpgateway.admin.TeamManagementService") as mock_team_service,
+            patch("mcpgateway.admin.get_scoped_resource_access_context", return_value=(mock_user["email"], scope)),
+        ):
+            mock_team_service.return_value.verify_team_for_user = AsyncMock(return_value=None)
+            message = "Requested association does not exist."
+            service = AsyncMock(side_effect=ServerAssociationVisibilityError(message))
+            mock_service.register_server = service
+
+            response = await admin_add_server(mock_request, mock_db, user=mock_user)
+
+        assert response.status_code == 400
+        assert service.call_args.kwargs["token_teams"] == scope
+        assert message.encode() in response.body
 
     @pytest.mark.asyncio
     async def test_admin_add_server_value_error(self, mock_request, mock_db, mock_user, allow_permission):
@@ -263,6 +285,28 @@ class TestAdminEditServerErrors:
 
             response = await admin_edit_server("test-id", mock_edit_request, mock_db, user=mock_user)
             assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", [None, [], ["team-a"]])
+    async def test_admin_edit_server_association_denial_is_bad_request(self, mock_edit_request, mock_db, mock_user, allow_permission, scope):
+        """A denied association is a client error and keeps the token scope."""
+        from mcpgateway.admin import admin_edit_server
+
+        with (
+            patch("mcpgateway.admin.server_service") as mock_service,
+            patch("mcpgateway.admin.TeamManagementService") as mock_team_service,
+            patch("mcpgateway.admin.get_scoped_resource_access_context", return_value=(mock_user["email"], scope)),
+        ):
+            mock_team_service.return_value.verify_team_for_user = AsyncMock(return_value=None)
+            message = "Requested association does not exist."
+            service = AsyncMock(side_effect=ServerAssociationVisibilityError(message))
+            mock_service.update_server = service
+
+            response = await admin_edit_server("test-id", mock_edit_request, mock_db, user=mock_user)
+
+        assert response.status_code == 400
+        assert service.call_args.kwargs["token_teams"] == scope
+        assert message.encode() in response.body
 
     @pytest.mark.asyncio
     async def test_admin_edit_server_runtime_error(self, mock_edit_request, mock_db, mock_user, allow_permission):

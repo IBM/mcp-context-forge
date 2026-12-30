@@ -105,7 +105,7 @@ class MCPProtocolVersionMiddleware(BaseHTTPMiddleware):
             ...     "scheme": "http",
             ... }
             >>> bad_resp = asyncio.run(MCPProtocolVersionMiddleware(app=None).dispatch(Request(bad_scope), call_next))
-            >>> import orjson; bad_err = orjson.loads(bad_resp.body)["error"]
+            >>> import meteorjson as orjson; bad_err = orjson.loads(bad_resp.body)["error"]
             >>> (bad_resp.status_code, bad_err["code"], bad_err["data"]["requested"])
             (400, -32022, 'bad')
         """

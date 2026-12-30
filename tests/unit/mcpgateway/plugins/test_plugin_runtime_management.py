@@ -912,6 +912,20 @@ class TestTeamBindingChangeRoundTrip:
         assert msg == {"type": "team_binding_change", "team_id": "team_a"}
 
     @pytest.mark.asyncio
+    async def test_publish_team_binding_change_for_agents_includes_kind(self):
+        from mcpgateway.plugins import publish_team_binding_change
+
+        client = AsyncMock()
+        client.publish = AsyncMock()
+
+        with _mock_redis(client=client):
+            ok = await publish_team_binding_change("team_a", kind="agent")
+
+        assert ok is True
+        msg = _unwrap_published_message(client.publish.call_args.args[1])
+        assert msg == {"type": "team_binding_change", "team_id": "team_a", "kind": "agent"}
+
+    @pytest.mark.asyncio
     async def test_handler_evicts_every_per_tool_context_for_team(self):
         """A team_binding_change frame on a remote worker must reload every ``team_a::*`` cache entry."""
         import json
@@ -937,6 +951,25 @@ class TestTeamBindingChangeRoundTrip:
 
         calls = [c.args[0] for c in factory.reload_tenant.call_args_list]
         assert set(calls) == {"team_a::tool_1", "team_a::tool_2"}  # team_b left alone
+
+    @pytest.mark.asyncio
+    async def test_handler_evicts_only_agent_contexts_for_agent_frame(self):
+        """A team_binding_change frame with kind=agent must leave tool contexts of the team alone."""
+        import mcpgateway.plugins as framework
+        from mcpgateway.plugins import _handle_invalidation_message
+
+        factory = _make_bare_factory(_managers={"team_a::tool_1": MagicMock(), "a2a-agent::team_a::agent_1": MagicMock(), "a2a-agent::team_b::agent_1": MagicMock()})
+        factory.reload_tenant = AsyncMock()
+
+        original_factory = framework._plugin_manager_factory
+        framework._plugin_manager_factory = factory
+        try:
+            frame = {"type": "message", "data": _json_mod.dumps({"type": "team_binding_change", "team_id": "team_a", "kind": "agent"})}
+            await _handle_invalidation_message(frame)
+        finally:
+            framework._plugin_manager_factory = original_factory
+
+        assert [c.args[0] for c in factory.reload_tenant.call_args_list] == ["a2a-agent::team_a::agent_1"]
 
 
 class TestSubscriberHandlesBindingChange:

@@ -13,7 +13,7 @@ and model management.
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
-import orjson
+import meteorjson as orjson
 from sqlalchemy.orm import Session
 
 # First-Party

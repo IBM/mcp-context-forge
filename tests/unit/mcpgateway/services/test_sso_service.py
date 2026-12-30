@@ -931,7 +931,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1047,7 +1047,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1090,7 +1090,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1131,7 +1131,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1172,7 +1172,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1211,7 +1211,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1249,7 +1249,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         fail_response = MagicMock()
         fail_response.status_code = 401
@@ -1300,7 +1300,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         user_response = MagicMock()
         user_response.status_code = 200
@@ -1343,7 +1343,7 @@ class TestGetUserInfo:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         fail_response = MagicMock()
         fail_response.status_code = 401
@@ -3121,7 +3121,7 @@ class TestDecodeJWTClaims:
         import base64
 
         # Third-Party
-        import orjson
+        import meteorjson as orjson
 
         payload = orjson.dumps({"sub": "123", "groups": ["admin"]})
         payload_b64 = base64.urlsafe_b64encode(payload).decode().rstrip("=")

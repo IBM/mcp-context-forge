@@ -214,11 +214,21 @@ to supply separate upstream authorization across the internal hop. The outbound 
 
 ### Configuration Hierarchy
 
-For gateways, the system follows this priority order:
+With `ENABLE_HEADER_PASSTHROUGH=true`, the stored gateway allowlist controls ordinary forwarding for registered MCP tools on the shared invocation path.
 
-1. **Gateway-specific headers** (highest priority)
-2. **Global configuration** (from database)
-3. **Environment variable defaults** (lowest priority)
+- A gateway stored with an unset (`null`) allowlist inherits the global allowlist. `PASSTHROUGH_HEADERS_SOURCE` selects the database, environment, or merged list.
+- By default, inherited lists forward ordinary headers such as `X-Trace-Id` and exclude credential headers such as `Cookie` and `X-API-Key`.
+- Set `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true` to allow eligible credential headers in the inherited list. ContextForge warns at startup when the global list contains credential headers and this setting is false.
+- An explicit gateway list replaces the global list. It can include eligible credential headers even when sensitive header passthrough is disabled.
+- An empty gateway list (`[]`) disables ordinary header forwarding for that gateway.
+
+ContextForge excludes the client's gateway authentication header (`AUTH_HEADER_NAME`) from passthrough.
+When this path forwards a caller's `Cookie` header, it removes gateway login cookies
+(`jwt_token`, `access_token`, `sso_session_id`, and `sso_id_token_hint`).
+See [Conflict Prevention](#conflict-prevention) for upstream authorization rules.
+
+REST tools use the effective global allowlist with their existing authentication and protocol protections.
+The sensitive-header flag controls MCP inheritance and outbound A2A headers.
 
 For A2A agents, the agent's `passthrough_headers` is an explicit per-agent allowlist. An unset value (`null`) and an empty list (`[]`) both block request-header forwarding; the global/default gateway list is not used as an implicit fallback. A2A tool plugin hooks receive only the non-sensitive subset of the allowlisted headers. Outbound A2A requests receive sensitive headers only when `ENABLE_SENSITIVE_HEADER_PASSTHROUGH=true`; otherwise sensitive headers are stripped even if they are allowlisted. The configured gateway authentication header is excluded in either case.
 

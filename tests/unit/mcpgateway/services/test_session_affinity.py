@@ -419,7 +419,7 @@ async def test_register_session_mapping_happy_path_writes_mapping_and_claims_own
 async def test_register_session_mapping_anonymous_user_hashes_to_literal_anonymous():
     """When no user_email is provided, user_identity is "anonymous" literal (not a hash)."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1091,7 +1091,7 @@ async def test_forward_to_owner_returns_none_when_redis_unavailable():
 async def test_forward_to_owner_decodes_hex_body_from_response():
     """Happy path: fake pubsub yields one message; the hex-encoded body is decoded back to bytes."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1129,7 +1129,7 @@ async def test_forward_to_owner_includes_auth_context_in_redis_payload():
     the public ``/rpc`` and fail with 401.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1172,7 +1172,7 @@ async def test_forward_to_owner_refuses_to_publish_without_auth_context():
     context, rather than emitting an unsigned payload the consumer would reject.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1203,7 +1203,7 @@ async def test_public_only_forward_signs_and_consumer_accepts():
     and is accepted by the owner-side consumer, which dispatches to ``/_internal/mcp/rpc``.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.auth_context import encode_internal_mcp_auth_context
@@ -1463,7 +1463,7 @@ class _FakeRedisWithListen(_FakeRedis):
 async def test_forward_request_to_owner_happy_path_via_pubsub():
     """Happy path: other worker owns session, we forward via pub/sub and receive the response."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1498,7 +1498,7 @@ async def test_forward_request_to_owner_envelope_carries_fresh_timestamp():
     and burst back-log accumulates work the requester has already timed out on.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.auth_context import verify_redis_forward_envelope
@@ -1536,7 +1536,7 @@ async def test_forward_request_to_owner_preserves_edge_traceparent_over_stale_am
     ambient one.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1575,7 +1575,7 @@ async def test_forward_request_to_owner_preserves_edge_traceparent_over_stale_am
 async def test_forward_request_to_owner_injects_ambient_trace_context_when_headers_lack_it():
     """Without an edge traceparent, the hop falls back to injecting the ambient context."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1775,7 +1775,7 @@ async def test_execute_forwarded_request_carries_trace_context_headers():
 async def test_execute_forwarded_http_request_carries_trace_context_headers():
     """traceparent/tracestate from an http_forward envelope are carried explicitly past the passthrough allowlist."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -1964,7 +1964,7 @@ async def test_execute_forwarded_request_generic_error_returns_wrapped_error():
 async def test_execute_forwarded_http_request_publishes_response_via_redis():
     """Happy path: dispatch in-process to the trusted internal endpoint and publish the response back."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2018,7 +2018,7 @@ async def test_execute_forwarded_http_request_publishes_response_via_redis():
 async def test_execute_forwarded_http_request_publishes_500_error_on_exception():
     """If the internal HTTP call raises, a 500 error envelope is still published to Redis."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2150,7 +2150,7 @@ class _ListenerPubSub:
 async def test_start_rpc_listener_dispatches_rpc_forward_and_http_forward_messages():
     """Happy path: listener receives one rpc_forward + one http_forward, dispatches each, then exits."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2222,7 +2222,7 @@ async def test_start_rpc_listener_dispatches_rpc_forward_and_http_forward_messag
 async def test_start_rpc_listener_tolerates_unknown_forward_type(caplog):
     """An unknown `type` field gets a WARNING and the loop continues (doesn't kill the listener)."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2474,7 +2474,7 @@ async def test_close_session_affinity_tolerates_notification_service_runtime_err
 async def test_forward_request_to_owner_forwards_to_new_owner_when_reclaim_lost():
     """Dead owner + CAS reclaim returns 0 (another worker won) → re-read owner and forward to them."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2747,7 +2747,7 @@ async def test_execute_forwarded_http_request_preserves_authorization_for_csrf_b
     itself is satisfied. Mirrors the Rust runtime forward path.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2793,7 +2793,7 @@ async def test_execute_forwarded_http_request_rejects_unsigned_context():
     endpoint is never called.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2842,7 +2842,7 @@ async def test_execute_forwarded_http_request_rejects_forged_signature():
     re-stamp it with a valid runtime-auth token: 403 published, never dispatched.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2883,7 +2883,7 @@ async def test_execute_forwarded_http_request_rejects_signature_bound_to_other_s
     onto another session (by rewriting ``mcp_session_id``) invalidates the signature.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.auth_context import FORWARD_SIG_FIELD, sign_redis_forward_envelope  # pylint: disable=import-outside-toplevel
@@ -2929,7 +2929,7 @@ async def test_execute_forwarded_http_request_preserves_custom_auth_header():
     the bearer and risk a 403 on the inner dispatch.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -2972,7 +2972,7 @@ async def test_execute_forwarded_http_request_preserves_custom_auth_header():
 async def test_execute_forwarded_http_request_acks_non_post_lifecycle_requests():
     """Lifecycle methods (DELETE, GET) don't carry a JSON-RPC body, so the owner just acks 200 without dispatching."""
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -3014,7 +3014,7 @@ async def test_execute_forwarded_http_request_acks_notification_method_without_d
     already accepted the notification. The owner just acknowledges receipt.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -3061,7 +3061,7 @@ async def test_execute_forwarded_http_request_initialises_params_when_missing_fo
     dict and writes the server_id into it.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity
@@ -3113,7 +3113,7 @@ async def test_execute_forwarded_http_request_dispatches_in_process_via_asgi_tra
     ``UpstreamSessionRegistry`` entry actually serves the request.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.services.session_affinity import SessionAffinity

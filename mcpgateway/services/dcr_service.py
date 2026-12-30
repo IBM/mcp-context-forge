@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 # Third-Party
 import httpx
-import orjson
+import meteorjson as orjson
 from sqlalchemy.orm import Session
 
 # First-Party

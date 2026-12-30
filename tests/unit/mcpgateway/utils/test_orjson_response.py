@@ -18,7 +18,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 from pydantic import BaseModel
 

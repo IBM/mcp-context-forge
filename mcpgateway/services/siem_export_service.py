@@ -28,7 +28,7 @@ import uuid
 
 # Third-Party
 from jinja2.sandbox import SandboxedEnvironment
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway import __version__

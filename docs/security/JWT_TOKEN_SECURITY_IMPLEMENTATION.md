@@ -120,8 +120,8 @@ last_activity_ts = payload.get("last_activity")
 if last_activity_ts and settings.token_idle_timeout > 0:
     idle_duration = current_time - last_activity
     if idle_duration > max_idle:
-        # Revoke token and reject request
-        blocklist_service.revoke_token(jti, email, "idle_timeout", ...)
+        # Revoke token, mark it revoked in the auth cache, and reject request
+        await revoke_session_token(blocklist_service, jti, revoked_by=email, reason="idle_timeout", ...)
         raise HTTPException(401, "Token exceeded idle timeout")
 
     # Update activity for valid tokens
@@ -143,7 +143,8 @@ async def logout(request: Request, db: Session = Depends(get_db)):
     - Supports audit trail for security monitoring
     """
     # Extract token and JTI
-    # Revoke token using blocklist service
+    # Revoke token and mark it revoked in the auth cache:
+    #   await revoke_session_token(blocklist_service, jti, revoked_by=user.email, reason="logout", ...)
     # Return success confirmation
 ```
 

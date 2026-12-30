@@ -51,7 +51,7 @@ import uuid
 
 # Third-Party
 import jwt  # PyJWT
-import orjson
+import meteorjson as orjson
 
 # First-Party
 from mcpgateway.config import settings

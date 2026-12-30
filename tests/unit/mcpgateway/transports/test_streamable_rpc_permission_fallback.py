@@ -66,6 +66,7 @@ async def test_check_streamable_permission_session_token_passes_check_any_team_t
     mock_ps.check_permission.assert_called_once()
     call_kwargs = mock_ps.check_permission.call_args.kwargs
     assert call_kwargs.get("check_any_team") is True, "Expected check_any_team=True to be threaded through to PermissionService"
+    assert call_kwargs["token_use"] == "session"
 
 
 @pytest.mark.asyncio
@@ -95,6 +96,7 @@ async def test_check_streamable_permission_api_token_check_any_team_true():
 
     call_kwargs = mock_ps.check_permission.call_args.kwargs
     assert call_kwargs.get("check_any_team") is True
+    assert call_kwargs["token_use"] == "api"
 
 
 @pytest.mark.asyncio
@@ -131,7 +133,7 @@ async def test_servers_use_check_passes_check_any_team_for_session_token():
     transport level before even reaching call_tool.
     """
     # Third-Party
-    import orjson
+    import meteorjson as orjson
 
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var

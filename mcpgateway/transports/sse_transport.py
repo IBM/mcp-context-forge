@@ -18,7 +18,7 @@ import uuid
 
 # Third-Party
 from fastapi import Request
-import orjson
+import meteorjson as orjson
 from sse_starlette.sse import EventSourceResponse as BaseEventSourceResponse
 
 # First-Party

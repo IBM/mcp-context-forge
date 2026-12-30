@@ -32,6 +32,9 @@ from fastapi.testclient import TestClient
 from mcpgateway.admin import enforce_admin_csrf
 from mcpgateway.config import settings
 
+# Revocation paths write the process-wide auth cache; isolate it per test.
+pytestmark = pytest.mark.usefixtures("isolated_auth_cache")
+
 
 @pytest.fixture
 def client(main_app_with_admin_api: FastAPI) -> TestClient:

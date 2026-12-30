@@ -49,7 +49,7 @@ from typing import Any, Dict, get_args, get_origin, Optional, Union
 import zipfile
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field, SecretStr
 
 # First-Party

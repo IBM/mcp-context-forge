@@ -14,7 +14,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 
 # Third-Party
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session

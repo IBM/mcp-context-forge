@@ -229,6 +229,29 @@ async def test_check_permission_with_audit(mock_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role_permissions,granted", [(["admin.plugins"], True), (["*"], True), (["tools.read"], False)])
+async def test_scoped_binding_permission_audits_matching_role_scope(mock_db, role_permissions, granted):
+    """Audit the concrete binding team and roles used for its decision."""
+    svc = PermissionService(mock_db, audit_enabled=True)
+    role = SimpleNamespace(name="binding-role", permissions=role_permissions, get_effective_permissions=lambda: role_permissions)
+    assignment = SimpleNamespace(role_id="role-a", role=role, scope="team", scope_id="team-a")
+    with (
+        patch.object(svc, "_get_user_roles", new=AsyncMock(return_value=[assignment])) as role_lookup,
+        patch.object(svc, "_is_user_admin", new=AsyncMock(return_value=True)) as admin_check,
+        patch.object(svc, "_log_permission_check", new=AsyncMock()) as audit,
+    ):
+        assert await svc.check_a2a_binding_permission("user@test.com", "team-a", {"team-a", "team-b"}) is granted
+        assert not await svc.check_a2a_binding_permission("user@test.com", "team-c", {"team-a", "team-b"})
+    admin_check.assert_not_awaited()
+    role_lookup.assert_awaited_once_with("user@test.com", "team-a", include_all_teams=False, token_teams=["team-a"])
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["team_id"] == "team-a"
+    assert audit.await_args.kwargs["permission"] == "admin.plugins"
+    assert audit.await_args.kwargs["granted"] is granted
+    assert audit.await_args.kwargs["roles_checked"] == {"roles": [{"id": "role-a", "name": "binding-role", "scope": "team", "permissions": role_permissions}]}
+
+
+@pytest.mark.asyncio
 async def test_check_permission_no_admin_bypass(svc):
     """allow_admin_bypass=False forces explicit permission check."""
     with patch.object(svc, "_is_user_admin", return_value=True):
@@ -816,7 +839,11 @@ async def test_global_only_permission_ignores_team_context(svc, permission, team
     """Global-only permissions are evaluated without team-scoped roles."""
     svc._is_user_admin = AsyncMock(return_value=False)
     svc.get_user_permissions = AsyncMock(return_value=set())
-    assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"]) is False
+    for token_use in (None, "api"):
+        assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"], token_use=token_use) is False
+    svc._is_user_admin.assert_not_awaited()
+    svc.get_user_permissions.assert_not_awaited()
+    assert await svc.check_permission("u@example.com", permission, team_id=team_id, check_any_team=check_any_team, token_teams=["team-a"], token_use="session") is False
     svc.get_user_permissions.assert_awaited_once_with("u@example.com", None, include_all_teams=False, token_teams=["team-a"])
 
 

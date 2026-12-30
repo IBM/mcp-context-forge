@@ -26,7 +26,7 @@ from uuid import uuid4
 # Third-Party
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-import orjson
+import meteorjson as orjson
 from pydantic import BaseModel, Field
 
 try:

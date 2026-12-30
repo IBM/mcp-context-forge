@@ -19,6 +19,9 @@ from mcpgateway.main import app
 from mcpgateway.routers.auth import get_db
 from mcpgateway.auth import get_current_user
 
+# Revocation paths write the process-wide auth cache; isolate it per test.
+pytestmark = pytest.mark.usefixtures("isolated_auth_cache")
+
 
 @pytest.fixture
 def mock_db():

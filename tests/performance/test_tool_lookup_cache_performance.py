@@ -17,7 +17,7 @@ import time
 from unittest.mock import AsyncMock, patch
 
 # Third-Party
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
