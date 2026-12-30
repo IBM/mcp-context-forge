@@ -29,6 +29,10 @@ from mcpgateway.utils.oauth_resource import derive_resource_origin
 
 logger = logging.getLogger(__name__)
 
+# Entra ID (public cloud): token endpoint host, and the issuer base of v1 access tokens.
+_ENTRA_PUBLIC_HOST = "login.microsoftonline.com"
+_ENTRA_V1_ISSUER_BASE = "https://sts.windows.net"
+
 
 @dataclass
 class TokenValidationResult:
@@ -141,6 +145,45 @@ def _derive_issuer_from_token_url(token_url: str) -> Optional[str]:
         return f"{parsed.scheme}://{parsed.netloc}/{tenant}/v2.0"
 
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _derive_accepted_issuers(token_url: str) -> set[str]:
+    """Derive every ``iss`` value acceptable for tokens from ``token_url``.
+
+    Entra ID chooses the access token version from the *resource* app registration
+    (``requestedAccessTokenVersion``), not from the endpoint that issued the token. The
+    v2.0 endpoint can therefore return a v1 token whose issuer is
+    ``https://sts.windows.net/{tenant}/``. Both forms name the same tenant, so both are
+    accepted. The tenant must still match exactly.
+
+    Only the Entra public cloud host is expanded. Any other URL keeps the single issuer
+    from :func:`_derive_issuer_from_token_url`.
+
+    Args:
+        token_url: The OAuth token endpoint URL.
+
+    Returns:
+        Accepted issuers with trailing slashes removed; empty when none can be derived.
+
+    Examples:
+        >>> sorted(_derive_accepted_issuers("https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"))
+        ['https://login.microsoftonline.com/tenant-abc/v2.0', 'https://sts.windows.net/tenant-abc']
+        >>> _derive_accepted_issuers("https://auth.example.com/oauth/token")
+        {'https://auth.example.com'}
+        >>> _derive_accepted_issuers("")
+        set()
+    """
+    derived = _derive_issuer_from_token_url(token_url)
+    if not derived:
+        return set()
+
+    parsed = urlparse(token_url)
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if parsed.scheme == "https" and parsed.netloc.lower() == _ENTRA_PUBLIC_HOST and path_parts[1:] in (["oauth2", "v2.0", "token"], ["oauth2", "token"]):
+        tenant = path_parts[0]
+        return {f"https://{_ENTRA_PUBLIC_HOST}/{tenant}/v2.0", f"{_ENTRA_V1_ISSUER_BASE}/{tenant}"}
+
+    return {derived.rstrip("/")}
 
 
 def resolve_expected_token_issuers(oauth_config: Dict[str, Any]) -> set[str]:
@@ -331,8 +374,7 @@ def _validate_issuer(claims: Dict[str, Any], oauth_config: Dict[str, Any], gatew
     """
     expected_issuers = resolve_expected_token_issuers(oauth_config)
     if not expected_issuers:
-        derived = _derive_issuer_from_token_url(oauth_config.get("token_url", ""))
-        expected_issuers = {derived.rstrip("/")} if derived else set()
+        expected_issuers = _derive_accepted_issuers(oauth_config.get("token_url", ""))
     if not expected_issuers:
         return
 

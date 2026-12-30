@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 # Third-Party
 import jwt
+import pytest
 
 # First-Party
 from mcpgateway.services.token_validation_service import (
@@ -448,6 +449,53 @@ class TestValidateOauthTokenClaims:
         result = validate_oauth_token_claims(token, oauth_config, "https://gw.example.com", "test-gw")
 
         assert result.issuer_match is True
+
+    @pytest.mark.parametrize("endpoint", ["oauth2/v2.0/token", "oauth2/token"])
+    @pytest.mark.parametrize("issuer", ["https://sts.windows.net/tenant-abc/", "https://login.microsoftonline.com/tenant-abc/v2.0"])
+    def test_entra_v1_and_v2_issuers_accepted_for_same_tenant(self, endpoint, issuer):
+        """Entra picks the token version per resource, so either endpoint can yield either issuer (#4158)."""
+        token = _make_jwt({"iss": issuer})
+        oauth_config = {"token_url": f"https://login.microsoftonline.com/tenant-abc/{endpoint}"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is True
+        assert result.blocking_errors == []
+
+    @pytest.mark.parametrize(
+        "issuer",
+        [
+            "https://sts.windows.net/other-tenant/",
+            "https://login.microsoftonline.com/other-tenant/v2.0",
+            "https://sts.windows.net.evil.example/tenant-abc/",
+            "http://sts.windows.net/tenant-abc/",
+        ],
+    )
+    def test_entra_issuer_for_other_tenant_or_host_still_blocks(self, issuer):
+        token = _make_jwt({"iss": issuer})
+        oauth_config = {"token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
+        assert len(result.blocking_errors) == 1
+
+    @pytest.mark.parametrize("key", ["issuer", "token_issuer"])
+    def test_configured_issuer_is_not_expanded_to_entra_v1(self, key):
+        """An issuer the operator sets stays an exact match."""
+        token = _make_jwt({"iss": "https://sts.windows.net/tenant-abc/"})
+        oauth_config = {
+            key: "https://login.microsoftonline.com/tenant-abc/v2.0",
+            "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token",
+        }
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
+
+    def test_v1_issuer_not_accepted_for_entra_shaped_url_on_other_host(self):
+        token = _make_jwt({"iss": "https://sts.windows.net/tenant-abc/"})
+        oauth_config = {"token_url": "https://auth.example.com/tenant-abc/oauth2/v2.0/token"}
+
+        result = validate_oauth_token_claims(token, oauth_config, "https://mcp.example.com", "gw")
+        assert result.issuer_match is False
 
     def test_issuer_trailing_slash_normalization(self):
         token = _make_jwt({"iss": "https://auth.example.com/"})

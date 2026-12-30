@@ -186,6 +186,8 @@ For `authorization_code` gateways, both status endpoints attach a `user_token_st
 }
 ```
 
+**Microsoft Entra ID**: When neither `token_issuer` nor `issuer` is set and `token_url` is on `login.microsoftonline.com`, validation accepts both the v2.0 issuer and the v1 issuer (`https://sts.windows.net/{tenant}/`) for the tenant in `token_url`. An issuer you set yourself must match exactly, so for v1 tokens set `token_issuer` to the `sts.windows.net` form. National clouds, and token URLs that name the tenant by domain or as `common`, still need `token_issuer`.
+
 ---
 
 ## Common Causes and Fixes
