@@ -177,7 +177,7 @@ For `authorization_code` gateways, both status endpoints attach a `user_token_st
 
 `issuer` is the AS identity. It drives Client ID Metadata Document (CIMD) registration, with Dynamic Client Registration (DCR) as the deprecated fallback, endpoint discovery and the RFC 9207 callback check. Do not change it to the IdP.
 
-**Fix**: Set `oauth_config.token_issuer` to the `iss` the access tokens carry. It accepts one URL or a list of up to five. The Admin UI field takes comma-separated URLs. Without `token_issuer`, validation uses `issuer`, then the `token_url` host.
+**Fix**: Set `oauth_config.token_issuer` to the `iss` the access tokens carry. It accepts one URL or a list of up to five. The Admin UI field takes comma-separated URLs. Without `token_issuer`, validation uses `issuer`, then an issuer derived from `token_url`: `https://{host}/{tenant}/v2.0` for a Microsoft Entra ID v2.0 URL, or the scheme and host for other providers.
 
 ```json
 {
@@ -186,7 +186,20 @@ For `authorization_code` gateways, both status endpoints attach a `user_token_st
 }
 ```
 
-**Microsoft Entra ID**: When neither `token_issuer` nor `issuer` is set and `token_url` is on `login.microsoftonline.com`, validation accepts both the v2.0 issuer and the v1 issuer (`https://sts.windows.net/{tenant}/`) for the tenant in `token_url`. An issuer you set yourself must match exactly, so for v1 tokens set `token_issuer` to the `sts.windows.net` form. National clouds, and token URLs that name the tenant by domain or as `common`, still need `token_issuer`.
+**Microsoft Entra ID**: The resource decides whether an access token is v1 or v2.0, so one tenant can issue both. ContextForge accepts both issuers for the tenant in `token_url` when `issuer` is not set, or when it is the v2.0 issuer of that same tenant. This covers the global, US Government and China (21Vianet) clouds.
+
+`token_issuer` is always an exact match. If you set it for Entra, list both forms, or tokens of the other version are rejected:
+
+```json
+{
+  "token_issuer": [
+    "https://login.microsoftonline.com/{tenant}/v2.0",
+    "https://sts.windows.net/{tenant}/"
+  ]
+}
+```
+
+You still need `token_issuer` when `token_url` names the tenant by domain, or uses `common` or `organizations`, because the token carries the tenant ID.
 
 ---
 

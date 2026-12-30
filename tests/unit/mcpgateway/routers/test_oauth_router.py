@@ -5342,6 +5342,20 @@ class TestPersistLearnedAudience:
         assert gateway.oauth_config == {**config, "resource": "aud-x"}
 
     @pytest.mark.asyncio
+    async def test_entra_v1_token_learned_only_for_same_tenant(self, mock_db):
+        """An Entra v1 token matches a configured v2.0 issuer for the same tenant only (#4158)."""
+        from mcpgateway.routers.oauth_router import _persist_learned_audience
+
+        config = {"issuer": "https://login.microsoftonline.com/tenant-abc/v2.0", "token_url": "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"}
+        gateway = self._gateway(config)
+        await _persist_learned_audience(gateway, {"token_aud": "aud-x", "token_iss": "https://sts.windows.net/other-tenant/"}, mock_db)
+        mock_db.flush.assert_not_called()
+
+        await _persist_learned_audience(gateway, {"token_aud": "aud-x", "token_iss": "https://sts.windows.net/tenant-abc/"}, mock_db)
+        mock_db.flush.assert_called_once_with()
+        assert gateway.oauth_config == {**config, "resource": "aud-x"}
+
+    @pytest.mark.asyncio
     async def test_persists_when_no_issuer_configured(self, mock_db):
         """Without a configured issuer the pinning check is skipped (non-OIDC setups)."""
         from mcpgateway.routers.oauth_router import _persist_learned_audience
