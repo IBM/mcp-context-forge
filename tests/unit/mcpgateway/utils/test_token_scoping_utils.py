@@ -65,15 +65,21 @@ async def test_extract_token_scopes_generic_exception():
 def test_is_token_server_scoped_and_get_server_id():
     assert token_scoping.is_token_server_scoped(None) is False
     assert token_scoping.is_token_server_scoped({"server_id": None}) is False
+    assert token_scoping.is_token_server_scoped({"server_id": ""}) is False
+    assert token_scoping.is_token_server_scoped({"server_id": 123}) is False
     assert token_scoping.is_token_server_scoped({"server_id": "abc"}) is True
 
     assert token_scoping.get_token_server_id(None) is None
     assert token_scoping.get_token_server_id({"server_id": None}) is None
+    assert token_scoping.get_token_server_id({"server_id": ""}) is None
+    assert token_scoping.get_token_server_id({"server_id": 123}) is None
     assert token_scoping.get_token_server_id({"server_id": "abc"}) == "abc"
 
 
 def test_validate_server_access():
     assert token_scoping.validate_server_access(None, "any") is True
     assert token_scoping.validate_server_access({"server_id": None}, "any") is True
+    assert token_scoping.validate_server_access({"server_id": ""}, "any") is False
+    assert token_scoping.validate_server_access({"server_id": 123}, "any") is False
     assert token_scoping.validate_server_access({"server_id": "srv-1"}, "srv-1") is True
     assert token_scoping.validate_server_access({"server_id": "srv-1"}, "srv-2") is False

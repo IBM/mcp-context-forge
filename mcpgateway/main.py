@@ -10614,8 +10614,12 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
 
         user_with_token["_passthrough_headers"] = safe_extract_headers_for_loopback(dict(request.headers), "SSE")
 
+        scoped_server_id = extract_scoped_server_id(request)
+        if scoped_server_id == INVALID_SERVER_ID_SENTINEL:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token not authorized for server: invalid server scope")
+
         # Create respond task and register for cancellation on disconnect
-        respond_task = asyncio.create_task(session_registry.respond(extract_scoped_server_id(request), user_with_token, session_id=transport.session_id))
+        respond_task = asyncio.create_task(session_registry.respond(scoped_server_id, user_with_token, session_id=transport.session_id))
         session_registry.register_respond_task(transport.session_id, respond_task)
 
         try:
@@ -10642,6 +10646,8 @@ async def utility_sse_endpoint(request: Request, user=Depends(get_current_user_w
         response.background = tasks
         logger.info("SSE connection established: %s", transport.session_id)
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("SSE connection error: %s", e)
         raise HTTPException(status_code=500, detail="SSE connection failed")

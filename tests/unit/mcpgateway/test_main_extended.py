@@ -5546,8 +5546,6 @@ class TestUtilityFunctions:
             ({"scopes": {"server_id": "server-s", "permissions": ["tools.read"]}}, "server-s"),
             ({"scopes": {"server_id": None, "permissions": ["*"]}}, None),
             ({"scopes": {"permissions": ["tools.read"]}}, None),
-            ({"scopes": {"server_id": ""}}, "__INVALID_SERVER_SCOPE_DENIED__"),
-            ({"scopes": {"server_id": 123}}, "__INVALID_SERVER_SCOPE_DENIED__"),
             ({}, None),
         ],
     )
@@ -5582,6 +5580,33 @@ class TestUtilityFunctions:
         assert response.status_code == 200
         respond.assert_called_once()
         assert respond.call_args.args[0] == expected_server_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "jwt_payload",
+        [
+            {"scopes": {"server_id": ""}},
+            {"scopes": {"server_id": 123}},
+        ],
+    )
+    async def test_utility_sse_rejects_invalid_server_scope(self, monkeypatch, allow_permission, jwt_payload):
+        """Root /sse rejects tokens with invalid server scopes with 403."""
+        # First-Party
+        import mcpgateway.main as main_mod
+
+        request = MagicMock(spec=Request)
+        request.headers = {"authorization": "Bearer token"}
+        request.cookies = {}
+        request.scope = {"root_path": ""}
+        request.state = SimpleNamespace(_jwt_verified_payload=("token", jwt_payload))
+
+        monkeypatch.setattr(main_mod, "update_url_protocol", lambda _req: "http://example.com")
+        monkeypatch.setattr(main_mod, "get_token_teams_from_request", lambda _req: None)
+
+        user = SimpleNamespace(email="user@example.com", is_admin=False)
+        with pytest.raises(HTTPException) as exc_info:
+            await main_mod.utility_sse_endpoint.__wrapped__(request, user=user)
+        assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_utility_sse_cookie_token_and_cleanup_warning(self, monkeypatch, allow_permission):

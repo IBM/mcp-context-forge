@@ -342,3 +342,10 @@ def test_server_scoped_token_on_root_sse_lists_only_its_server(gateway: _Gateway
     names = _sse_tool_names(gateway, gateway.scoped_token("s1"))
 
     assert _only(names, "s1"), names
+
+
+def test_malformed_server_scoped_token_on_root_sse_is_denied(gateway: _Gateway) -> None:
+    """Root /sse rejects a token with a malformed server scope with 403."""
+    token = make_test_jwt("admin@example.com", is_admin=True, teams=None, scopes={"server_id": ""}, secret=gateway.signing_key, algorithm="HS256")
+    with httpx.stream("GET", f"{gateway.base_url}/sse", headers=make_auth_headers(token), timeout=20) as stream:
+        assert stream.status_code == 403

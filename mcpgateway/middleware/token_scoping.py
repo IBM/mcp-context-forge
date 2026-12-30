@@ -26,7 +26,12 @@ from sqlalchemy.orm import Session
 
 # First-Party
 from mcpgateway.auth import normalize_token_teams, resolve_session_teams, validate_token_team_membership
-from mcpgateway.auth_context import get_jwt_user_email_from_payload, resolve_jwt_user_email_from_payload
+from mcpgateway.auth_context import (
+    INVALID_SERVER_ID_SENTINEL,
+    extract_scoped_server_id_from_payload,
+    get_jwt_user_email_from_payload,
+    resolve_jwt_user_email_from_payload,
+)
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent, Gateway, GrpcService, Permissions, Prompt, Resource, Server, Tool
@@ -1346,8 +1351,8 @@ class TokenScopingMiddleware:
             scopes = payload.get("scopes", {})
 
             # Check server ID restriction
-            server_id = scopes.get("server_id")
-            if not self._check_server_restriction(normalized_path, server_id):
+            server_id = extract_scoped_server_id_from_payload(payload)
+            if server_id == INVALID_SERVER_ID_SENTINEL or not self._check_server_restriction(normalized_path, server_id):
                 logger.warning(f"Token not authorized for this server. Required: {SecurityValidator.sanitize_log_message(str(server_id))}")
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ACCESS_DENIED_MSG)
 

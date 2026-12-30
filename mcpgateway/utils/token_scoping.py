@@ -86,9 +86,7 @@ def is_token_server_scoped(scopes: Optional[dict]) -> bool:
         >>> is_token_server_scoped(scopes)
         False
     """
-    if not scopes:
-        return False
-    return scopes.get("server_id") is not None
+    return get_token_server_id(scopes) is not None
 
 
 def get_token_server_id(scopes: Optional[dict]) -> Optional[str]:
@@ -108,9 +106,15 @@ def get_token_server_id(scopes: Optional[dict]) -> Optional[str]:
         >>> get_token_server_id(scopes) is None
         True
     """
-    if not scopes:
+    if not isinstance(scopes, dict):
         return None
-    return scopes.get("server_id")
+    # First-Party
+    from mcpgateway.auth_context import extract_scoped_server_id_from_payload, INVALID_SERVER_ID_SENTINEL  # pylint: disable=import-outside-toplevel
+
+    server_id = extract_scoped_server_id_from_payload({"scopes": scopes})
+    if server_id == INVALID_SERVER_ID_SENTINEL:
+        return None
+    return server_id
 
 
 def validate_server_access(scopes: Optional[dict], requested_server_id: str) -> bool:
@@ -136,7 +140,12 @@ def validate_server_access(scopes: Optional[dict], requested_server_id: str) -> 
     if not scopes:
         return True  # No scopes means full access (legacy tokens)
 
-    server_id = scopes.get("server_id")
+    # First-Party
+    from mcpgateway.auth_context import extract_scoped_server_id_from_payload, INVALID_SERVER_ID_SENTINEL  # pylint: disable=import-outside-toplevel
+
+    server_id = extract_scoped_server_id_from_payload({"scopes": scopes})
+    if server_id == INVALID_SERVER_ID_SENTINEL:
+        return False
     if server_id is None:
         return True  # Global scope token
 
