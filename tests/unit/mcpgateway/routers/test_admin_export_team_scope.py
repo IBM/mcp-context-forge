@@ -34,6 +34,19 @@ from sqlalchemy.pool import StaticPool
 # First-Party
 import mcpgateway.db as db_mod
 from mcpgateway.services.permission_service import PermissionService as RealPermissionService
+from mcpgateway.services.prompt_service import PromptService
+from mcpgateway.services.role_service import RoleService
+from mcpgateway.services.team_management_service import TeamManagementService
+from mcpgateway.bootstrap_db import bootstrap_default_roles
+from mcpgateway.cache.auth_cache import auth_cache
+from mcpgateway.config import settings
+from mcpgateway.schemas import PromptCreate, ToolCreate
+from mcpgateway.services.email_auth_service import EmailAuthService
+from mcpgateway.services.tool_service import ToolService
+from mcpgateway.utils.services_auth import encode_auth
+
+# Local
+from tests.helpers.auth import make_test_jwt
 
 ROOT = "root@example.com"
 ALICE = "alice@example.com"  # owner of Team A
@@ -50,6 +63,7 @@ B_TEAM_TEMPLATE = "TEAMB_TEAMVISIBLE_TEMPLATE_MARKER"
 B_TEAM_TOOL_DESC = "TEAMB_TEAMVISIBLE_TOOL_DESC_MARKER"
 B_GW_NAME = "teamb-gateway-marker"
 B_GW_URL = "http://93.184.215.14:9/teamb-gw"
+A_PROMPT = "teama-prompt"
 A_PROMPT_MARK = "TEAMA_OWN_TEMPLATE_MARKER"
 PT_NEW = "X-Marker-Header"
 B_MARKERS = [B_PRIV_TEMPLATE, B_PRIV_TOOL_HDR, B_TEAM_TEMPLATE, B_TEAM_TOOL_DESC, B_GW_NAME]
@@ -100,18 +114,6 @@ def _leaked(text: str) -> list:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path, main_app_with_admin_api):
-    # First-Party
-    from mcpgateway.bootstrap_db import bootstrap_default_roles
-    from mcpgateway.cache.auth_cache import auth_cache
-    from mcpgateway.config import settings
-    from mcpgateway.schemas import PromptCreate, ToolCreate
-    from mcpgateway.services.email_auth_service import EmailAuthService
-    from mcpgateway.services.prompt_service import PromptService
-    from mcpgateway.services.role_service import RoleService
-    from mcpgateway.services.team_management_service import TeamManagementService
-    from mcpgateway.services.tool_service import ToolService
-    from mcpgateway.utils.services_auth import encode_auth
-
     engine = create_engine(f"sqlite:///{tmp_path / 'adm.db'}", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     factory = sessionmaker(class_=db_mod.ResilientSession, autocommit=False, autoflush=False, expire_on_commit=False, bind=engine)
     original_sl, original_engine = db_mod.SessionLocal, db_mod.engine
@@ -168,7 +170,7 @@ def env(monkeypatch, tmp_path, main_app_with_admin_api):
                 db, PromptCreate(name=B_TEAM_PROMPT, description="b team", template=f"x {B_TEAM_TEMPLATE} {{{{a}}}}", arguments=[]), created_by=BOB, owner_email=BOB, team_id=e.team_b, visibility="team"
             )
             await ps.register_prompt(
-                db, PromptCreate(name="teama-prompt", description="a team", template=f"x {A_PROMPT_MARK} {{{{a}}}}", arguments=[]), created_by=ALICE, owner_email=ALICE, team_id=e.team_a, visibility="team"
+                db, PromptCreate(name=A_PROMPT, description="a team", template=f"x {A_PROMPT_MARK} {{{{a}}}}", arguments=[]), created_by=ALICE, owner_email=ALICE, team_id=e.team_a, visibility="team"
             )
             t = await ts_.register_tool(
                 db,
@@ -235,7 +237,7 @@ def cfg(env, hdr, prefix, team=True, types="tools,prompts,gateways"):
 
 
 def test_sanity_attacker_sees_only_team_a_and_markers_exist(env, attacker):
-    for path, own, other in (("/prompts", "teama-prompt", B_TEAM_PROMPT), ("/tools", None, "teamb_team_tool"), ("/gateways", None, B_GW_NAME)):
+    for path, own, other in (("/prompts", A_PROMPT, B_TEAM_PROMPT), ("/tools", None, "teamb_team_tool"), ("/gateways", None, B_GW_NAME)):
         r = env.client.get(path, headers=attacker)
         assert r.status_code == 200, r.text
         assert other not in r.text and B_PRIV_PROMPT not in r.text and "teamb_private_tool" not in r.text
@@ -299,6 +301,40 @@ def test_full_export_must_not_leak_team_b_team_visible(env, attacker, prefix):
     r = cfg(env, attacker, prefix)
     assert not _leaked(r.text), f"status={r.status_code}: leaked Team-B markers {_leaked(r.text)}"
     assert env.b_gw_auth not in r.text, "Team-B gateway encrypted auth_value exported"
+
+
+def test_authorized_export_respects_session_visibility(env: Env) -> None:
+    """Apply the authorized session's team scope and prompt ownership."""
+    owned_prompt = "teama-owned-private-prompt"
+
+    async def seed_exporter() -> None:
+        with env.factory() as db:
+            await TeamManagementService(db).add_member_to_team(env.team_b, ATTACKER, "member", invited_by=BOB)
+            roles = RoleService(db)
+            role = await roles.create_role(
+                name="global_config_exporter",
+                description="Global configuration export role",
+                scope="global",
+                permissions=["admin.system_config"],
+                created_by=ROOT,
+            )
+            await roles.assign_role_to_user(ATTACKER, role.id, "global", None, granted_by=ROOT)
+            await PromptService().register_prompt(
+                db,
+                PromptCreate(name=owned_prompt, template="Private prompt owned by the exporter", arguments=[]),
+                created_by=ATTACKER,
+                owner_email=ATTACKER,
+                team_id=env.team_a,
+                visibility="private",
+            )
+
+    asyncio.run(seed_exporter())
+    headers = env.h(make_test_jwt(ATTACKER, token_use="session", teams=[env.team_a]))
+    selection = {"entity_selections": {"prompts": [A_PROMPT, owned_prompt, B_TEAM_PROMPT, B_PRIV_PROMPT]}, "include_dependencies": False}
+
+    for response in (cfg(env, headers, "/admin", team=False, types="prompts"), sel(env, headers, "/admin", selection, team=False)):
+        assert response.status_code == 200, response.text
+        assert {prompt["name"] for prompt in response.json()["entities"]["prompts"]} == {A_PROMPT, owned_prompt}
 
 
 @pytest.mark.parametrize("with_team_id", [True, False], ids=["with_team_id", "without_team_id"])
