@@ -77,6 +77,7 @@ DEFAULT_ALLOWED_ATTRS: Dict[str, List[str]] = {
 }
 
 DANGEROUS_TAGS = {"script", "iframe", "object", "embed", "meta", "link", "style"}
+VOID_DANGEROUS_TAGS = {"meta", "link", "embed"}
 SAFE_TARGETS = {"_blank", "_self", "_parent", "_top"}
 
 ON_ATTR = re.compile(r"^on[a-z]+", re.IGNORECASE)
@@ -141,19 +142,21 @@ class _Sanitizer(HTMLParser):
         self.out: List[str] = []
         self.skip_stack: List[str] = []  # dangerous tag depth stack
 
-    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+    def _emit_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]], *, push_dangerous: bool = True) -> None:
         """Handle HTML start tags with sanitization.
 
         Args:
             tag: Tag name.
             attrs: List of attribute name-value pairs.
+            push_dangerous: Whether to push non-void dangerous tags onto skip_stack.
         """
-        if tag.lower() in DANGEROUS_TAGS:
-            self.skip_stack.append(tag.lower())
+        tag_l = tag.lower()
+        if tag_l in DANGEROUS_TAGS:
+            if push_dangerous and tag_l not in VOID_DANGEROUS_TAGS:
+                self.skip_stack.append(tag_l)
             return
         if self.skip_stack:
             return
-        tag_l = tag.lower()
         if tag_l not in self.cfg.allowed_tags:
             # Drop unknown tags but keep their inner content
             return
@@ -206,6 +209,15 @@ class _Sanitizer(HTMLParser):
         attr_str = "".join(f' {html.escape(k)}="{html.escape(v, quote=True)}"' for k, v in safe_attrs)
         self.out.append(f"<{tag_l}{attr_str}>")
 
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        """Handle HTML start tags with sanitization.
+
+        Args:
+            tag: Tag name.
+            attrs: List of attribute name-value pairs.
+        """
+        self._emit_starttag(tag, attrs, push_dangerous=True)
+
     def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         """Handle self-closing HTML tags.
 
@@ -213,10 +225,9 @@ class _Sanitizer(HTMLParser):
             tag: Tag name.
             attrs: List of attribute name-value pairs.
         """
-        # Treat as start + end for void tags
-        self.handle_starttag(tag, attrs)
-        # If we emitted, last char is '>' and tag is allowed; we can self-close by replacing last '>' with '/>'
-        if self.out and self.out[-1].startswith(f"<{tag.lower()}") and self.out[-1].endswith(">"):
+        before = len(self.out)
+        self._emit_starttag(tag, attrs, push_dangerous=False)
+        if len(self.out) > before and self.out[-1].endswith(">"):
             self.out[-1] = self.out[-1][:-1] + " />"
 
     def handle_endtag(self, tag: str) -> None:
@@ -227,8 +238,9 @@ class _Sanitizer(HTMLParser):
         """
         t = tag.lower()
         if t in DANGEROUS_TAGS:
-            if self.skip_stack and self.skip_stack[-1] == t:
-                self.skip_stack.pop()
+            if t in self.skip_stack:
+                while self.skip_stack and self.skip_stack.pop() != t:
+                    pass
             return
         if self.skip_stack:
             return
@@ -314,6 +326,7 @@ class SafeHTMLSanitizerPlugin(Plugin):
         parser = _Sanitizer(self._cfg)
         try:
             parser.feed(content.text)
+            parser.close()
             sanitized = parser.get_html()
         except Exception:
             # On parser errors, fall back to a minimal strip of dangerous tags
