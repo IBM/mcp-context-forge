@@ -373,6 +373,8 @@ def test_middleware_allows_versioned_exempt_path(middleware, mock_user, path):
         ("", "/admin", ""),
         ("/app", "/admin/overview", "/app"),
         ("/a?b", "/admin/overview", ""),
+        ("http://evil.com", "/admin/overview", ""),
+        ("//evil.com", "/admin/overview", "/evil.com"),
     ],
 )
 def test_admin_redirect_preserves_safe_prefixes(middleware, mock_user, monkeypatch, prefix, root_path, path, expected_root):
@@ -387,6 +389,7 @@ def test_admin_redirect_preserves_safe_prefixes(middleware, mock_user, monkeypat
 
     assert response.status_code == 303
     assert response.headers["location"] == f"{expected_root}{prefix}/admin/change-password-required"
+    assert not response.headers["location"].startswith("//")
 
 
 @pytest.mark.parametrize("prefix", ["", "/v1"])
