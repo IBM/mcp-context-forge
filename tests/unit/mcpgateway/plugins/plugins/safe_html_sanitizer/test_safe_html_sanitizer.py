@@ -66,8 +66,7 @@ def test_paired_dangerous_tags_still_strip_inner_content() -> None:
 
 
 def test_overlapping_dangerous_end_tag_unwinds_skip_stack() -> None:
-    # Drive handlers directly so this covers overlapping non-CDATA dangerous tags
-    # across Python versions (on newer Python, HTMLParser treats iframe as CDATA).
+    # Drive handlers directly to cover the unwinding logic independently of HTMLParser mode.
     sanitizer = _Sanitizer(SafeHTMLConfig())
     sanitizer.feed("<p>before</p>")
     sanitizer.handle_starttag("object", [])
@@ -76,6 +75,22 @@ def test_overlapping_dangerous_end_tag_unwinds_skip_stack() -> None:
     sanitizer.feed("<p>after</p>")
     sanitizer.close()
     assert sanitizer.get_html() == "<p>before</p><p>after</p>"
+    assert sanitizer.skip_stack == []
+
+
+def test_overlapping_dangerous_end_tag_via_feed() -> None:
+    sanitizer = _Sanitizer(SafeHTMLConfig())
+    sanitizer.feed('<p>before</p><object><iframe src="y"></object><p>after</p>')
+    sanitizer.close()
+    assert sanitizer.get_html() == "<p>before</p><p>after</p>"
+    assert sanitizer.skip_stack == []
+
+
+def test_top_level_script_preserves_cdata_mode() -> None:
+    sanitizer = _Sanitizer(SafeHTMLConfig())
+    sanitizer.feed('<p>a</p><script>var s = "<!--";</script><p>b</p>')
+    sanitizer.close()
+    assert sanitizer.get_html() == "<p>a</p><p>b</p>"
     assert sanitizer.skip_stack == []
 
 

@@ -209,6 +209,12 @@ class _Sanitizer(HTMLParser):
         attr_str = "".join(f' {html.escape(k)}="{html.escape(v, quote=True)}"' for k, v in safe_attrs)
         self.out.append(f"<{tag_l}{attr_str}>")
 
+    def set_cdata_mode(self, elem: str, *args: object, **kwargs: object) -> None:
+        """Avoid entering CDATA mode for nested dangerous tags so outer end tags still unwind."""
+        if len(self.skip_stack) > 1:
+            return
+        super().set_cdata_mode(elem, *args, **kwargs)
+
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         """Handle HTML start tags with sanitization.
 
