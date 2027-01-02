@@ -94,6 +94,25 @@ def test_top_level_script_preserves_cdata_mode() -> None:
     assert sanitizer.skip_stack == []
 
 
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (['<p>a</p><object><script>var s = "<!--";</script></object><p>b</p>'], "<p>a</p><p>b</p>"),
+        (["<p>a</p><object><style>/* <!-- */</style></object><p>b</p>"], "<p>a</p><p>b</p>"),
+        (["<p>a</p><object><script>", 'var s = "<!--";</script></object><p>b</p>'], "<p>a</p><p>b</p>"),
+        (['<p>a</p><object><script>var s = "</object><img src=x onerror=alert(1)>";</script></object><p>b</p>'], "<p>a</p><p>b</p>"),
+        (['<p>before</p><object><iframe src="y"></object><p>after</p>'], "<p>before</p><p>after</p>"),
+    ],
+)
+def test_nested_dangerous_cdata_elements_through_feed(chunks: list[str], expected: str) -> None:
+    sanitizer = _Sanitizer(SafeHTMLConfig())
+    for chunk in chunks:
+        sanitizer.feed(chunk)
+    sanitizer.close()
+    assert sanitizer.get_html() == expected
+    assert sanitizer.skip_stack == []
+
+
 def test_self_closing_dangerous_tag_inside_object_does_not_corrupt_stack() -> None:
     sanitizer = _Sanitizer(SafeHTMLConfig())
     sanitizer.feed("<p>before</p><object><iframe /></object><p>after</p>")

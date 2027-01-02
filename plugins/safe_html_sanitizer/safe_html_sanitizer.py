@@ -210,8 +210,8 @@ class _Sanitizer(HTMLParser):
         self.out.append(f"<{tag_l}{attr_str}>")
 
     def set_cdata_mode(self, elem: str, *args: object, **kwargs: object) -> None:
-        """Avoid entering CDATA mode for nested dangerous tags so outer end tags still unwind."""
-        if len(self.skip_stack) > 1:
+        """Avoid entering CDATA mode for nested iframe tags so outer end tags still unwind."""
+        if len(self.skip_stack) > 1 and elem.lower() == "iframe":
             return
         super().set_cdata_mode(elem, *args, **kwargs)
 
